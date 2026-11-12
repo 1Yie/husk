@@ -5,6 +5,10 @@
 
 mod files;
 mod migration;
+pub use files::executions::{
+    ExecutionError, ExecutionEvent, ExecutionEventKind, ExecutionEventPage, ExecutionInfo,
+    ExecutionLimits, ExecutionOutput, ExecutionOutputChunk, ExecutionScope, ExecutionStatus,
+};
 pub use files::{SessionDatabase, ToolRow};
 
 use std::path::{Path, PathBuf};
@@ -574,7 +578,9 @@ mod tests {
     fn removing_a_session_drops_its_job_record() {
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(&dir);
-        store.save_bg_jobs(3, &serde_json::json!([{"id": "bg-1"}])).unwrap();
+        store
+            .save_bg_jobs(3, &serde_json::json!([{"id": "bg-1"}]))
+            .unwrap();
         store.remove(3).unwrap();
         assert_eq!(store.load_bg_jobs(3), None);
     }
@@ -590,9 +596,15 @@ mod tests {
             arguments: args.into(),
         };
         let mut a1 = ChatMessage::assistant("");
-        a1.tool_calls = Some(vec![call("c1", "fuzzy_patch", "{\"path\":\"a\"}"), call("c2", "smart_read", "{}")]);
+        a1.tool_calls = Some(vec![
+            call("c1", "fuzzy_patch", "{\"path\":\"a\"}"),
+            call("c2", "smart_read", "{}"),
+        ]);
         let mut a2 = ChatMessage::assistant("");
-        a2.tool_calls = Some(vec![call("c3", "apply_patch", "{}"), call("c4", "fuzzy_patch", "{\"path\":\"b\"}")]);
+        a2.tool_calls = Some(vec![
+            call("c3", "apply_patch", "{}"),
+            call("c4", "fuzzy_patch", "{\"path\":\"b\"}"),
+        ]);
         let mut failed = ChatMessage::tool_result("c4", "refused");
         failed.is_error = Some(true);
         let history = vec![
@@ -615,11 +627,17 @@ mod tests {
         next[0] = ChatMessage::system("v2");
         store.commit_turn(&next, meta(8, 2)).unwrap();
 
-        let rows = store.tool_results(8, &["fuzzy_patch", "apply_patch"]).unwrap();
+        let rows = store
+            .tool_results(8, &["fuzzy_patch", "apply_patch"])
+            .unwrap();
         assert_eq!(
             rows,
             vec![
-                ("fuzzy_patch".into(), "{\"path\":\"a\"}".into(), "patched a".into()),
+                (
+                    "fuzzy_patch".into(),
+                    "{\"path\":\"a\"}".into(),
+                    "patched a".into()
+                ),
                 ("apply_patch".into(), "{}".into(), "updated b".into()),
             ]
         );
@@ -630,7 +648,12 @@ mod tests {
             .join(workspace_key(dir.path()))
             .join("8.index.json");
         std::fs::remove_file(&index).unwrap();
-        assert_eq!(test_store(&dir).tool_results(8, &["fuzzy_patch", "apply_patch"]).unwrap(), rows);
+        assert_eq!(
+            test_store(&dir)
+                .tool_results(8, &["fuzzy_patch", "apply_patch"])
+                .unwrap(),
+            rows
+        );
     }
 
     /// The subagent dock needs the failed calls too, and needs to point at the
@@ -646,9 +669,15 @@ mod tests {
             arguments: args.into(),
         };
         let mut a1 = ChatMessage::assistant("");
-        a1.tool_calls = Some(vec![call("c1", "fuzzy_patch", "{\"path\":\"a\"}"), call("c2", "smart_read", "{}")]);
+        a1.tool_calls = Some(vec![
+            call("c1", "fuzzy_patch", "{\"path\":\"a\"}"),
+            call("c2", "smart_read", "{}"),
+        ]);
         let mut a2 = ChatMessage::assistant("");
-        a2.tool_calls = Some(vec![call("c3", "apply_patch", "{}"), call("c4", "fuzzy_patch", "{\"path\":\"b\"}")]);
+        a2.tool_calls = Some(vec![
+            call("c3", "apply_patch", "{}"),
+            call("c4", "fuzzy_patch", "{\"path\":\"b\"}"),
+        ]);
         let mut failed = ChatMessage::tool_result("c4", "refused");
         failed.is_error = Some(true);
         let history = vec![
@@ -674,7 +703,14 @@ mod tests {
         let rows = store.tool_rows(8, &["fuzzy_patch", "apply_patch"]).unwrap();
         let summary: Vec<(&str, &str, &str, bool)> = rows
             .iter()
-            .map(|r| (r.tool.as_str(), r.args.as_str(), r.content.as_str(), r.is_error))
+            .map(|r| {
+                (
+                    r.tool.as_str(),
+                    r.args.as_str(),
+                    r.content.as_str(),
+                    r.is_error,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
@@ -703,7 +739,12 @@ mod tests {
             .join(workspace_key(dir.path()))
             .join("8.index.json");
         std::fs::remove_file(&index).unwrap();
-        assert_eq!(test_store(&dir).tool_rows(8, &["fuzzy_patch", "apply_patch"]).unwrap(), rows);
+        assert_eq!(
+            test_store(&dir)
+                .tool_rows(8, &["fuzzy_patch", "apply_patch"])
+                .unwrap(),
+            rows
+        );
     }
 
     /// An isolated store: temp db file + the tempdir as the workspace root.

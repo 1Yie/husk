@@ -6,7 +6,7 @@ invariants = ["旧 redb 数据只经校验过的快照导入，不加锁、不�
 
 会话持久化：基于文件的 JSONL 日志与原子索引。
 
-关键词：session persistence, jsonl journal, session index, migration, recent workspaces, workspace prefs, global rows, distill usage, bg job record, tool results, tool rows, linked roots, locked read-modify-write
+关键词：session persistence, jsonl journal, session index, migration, recent workspaces, workspace prefs, global rows, distill usage, bg job record, tool results, tool rows, linked roots, locked read-modify-write, execution audit, raw output
 
 ## 职责
 - `SessionStore` / `SessionDatabase`：每会话一份 JSONL 日志，锁只覆盖单次文件事务
@@ -18,11 +18,13 @@ invariants = ["旧 redb 数据只经校验过的快照导入，不加锁、不�
 - 后台任务记录 `save_bg_jobs` / `load_bg_jobs`：与 journal 同目录的 `{id}.bg.json`，原子写，删除会话时一并删除。载荷对本层不透明——形状由宿主定义，本层只负责存取；任务的进程本身不在持久化范围内
 - 关联工作区两层存取：持久许可是 `WorkspacePrefs.linked_roots`（`LinkedRootPref { path, access }`，随主工作区分区）；本会话许可是与 journal 同目录的 `{id}.links.json`（`save_session_links` / `load_session_links` / `update_session_links`），原子写，删除会话时一并删除，所以重启应用后本会话许可仍在
 - 数据目录由宿主经 `init_data_dir(_with_namespaces)` 注入
+- 执行审计与原始输出归属于可信 session / agent / execution scope；复用会话事务锁、删除保护与 state 目录生命周期，持久化通用 JSON 事件和不可变 raw bytes。API、配额、持久化边界、宿主调用顺序与验证入口集中在[包契约](../crates/agent-store/README.md#execution-audit)
 
 ## 不做
 - 不知道引擎、工具与权限；只存取已序列化的会话记录与线类型。`tool_rows` / `tool_results` 只按调用者给的工具名筛选，不认识任何具体工具
 - 不校验关联路径是否合法：校验属于宿主
 - 不合并两层许可：谁该赢（工作区那份更宽）是宿主的规则，本层原样保存两份
+- 不决定工具 effect、授权、模型截断或进程存活；执行中断由宿主确认后显式写入。存储不依赖 Kernel/Runtime 类型
 
 ## 对外契约
 - `SessionStore::{load_prefs, save_prefs, update_prefs}`、`{load_session_links, save_session_links, update_session_links}`：改一个字段用 `update_*`，它持锁完成读改写；`save_*` 是整份替换

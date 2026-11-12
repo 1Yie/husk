@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 
+pub mod executions;
+
 pub struct SessionDatabase {
     pub(super) root: PathBuf,
     _temporary: Option<tempfile::TempDir>,
@@ -666,14 +668,7 @@ impl SessionStore {
         clear_recovery: bool,
         f: impl FnOnce(&mut JournalWriter) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
-        locked(&self.lock(id), || {
-            let index = self.read_index_locked(id)?;
-            if index.deleted {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "session was deleted",
-                ));
-            }
+        self.transaction(id, |index| {
             let mut file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -693,6 +688,22 @@ impl SessionStore {
             let result = f(&mut writer)?;
             writer.commit()?;
             Ok(result)
+        })
+    }
+    fn transaction<T>(
+        &self,
+        id: i64,
+        f: impl FnOnce(JournalIndex) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        locked(&self.lock(id), || {
+            let index = self.read_index_locked(id)?;
+            if index.deleted {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "session was deleted",
+                ));
+            }
+            f(index)
         })
     }
     pub fn open(root: &Path) -> std::io::Result<Self> {
@@ -1525,10 +1536,7 @@ impl SessionStore {
     /// `load_prefs` + `save_prefs` pair is a lost update waiting for a second
     /// writer: a model pick, a linked workspace and the settings pane all
     /// write this one row from different threads.
-    pub fn update_prefs<T>(
-        &self,
-        f: impl FnOnce(&mut WorkspacePrefs) -> T,
-    ) -> std::io::Result<T> {
+    pub fn update_prefs<T>(&self, f: impl FnOnce(&mut WorkspacePrefs) -> T) -> std::io::Result<T> {
         locked(&self.directory().join("prefs.lock"), || {
             let path = self.directory().join("prefs.json");
             let mut prefs: WorkspacePrefs = read_json(&path)?.unwrap_or_default();
@@ -2288,7 +2296,10 @@ mod tests {
         let older = store
             .load_history_page_checked(1, None, 10, Some((page.anchor_len, &page.anchor)))
             .unwrap();
-        assert_eq!(older.history.last().unwrap().content.as_deref(), Some("draft, more"));
+        assert_eq!(
+            older.history.last().unwrap().content.as_deref(),
+            Some("draft, more")
+        );
     }
 
     #[test]
