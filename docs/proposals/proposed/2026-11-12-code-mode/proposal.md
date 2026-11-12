@@ -67,6 +67,10 @@ Each execution gets a fresh VM and worker lifetime. The kernel enforces limits i
 
 The parent invalidates the execution before terminating the worker. Late replies cannot trigger more calls. Pending tool operations receive the existing cancellation signal; staged writes are discarded according to their supported transaction contract. Already committed external effects remain explicit in the audit.
 
+The controller uses a process endpoint consisting of asynchronous stdio, process identity, termination, and wait operations. Unix can supply a Tokio child; Windows supplies an owned native AppContainer/Job child through an adapter. This keeps the stable Rust toolchain and avoids an additional privileged launcher. Tokio 1.53.3's custom spawn path requires `tokio_unstable`, so a concrete Tokio child is not the portable boundary.
+
+On 2026-11-12 the owner approved a hard JavaScript VM memory limit plus RSS monitoring and termination on macOS. RSS enforcement is reported as software monitoring, with possible transient overshoot; it is not reported as an OS hard quota. Linux and Windows report their actual native enforcement mechanism. A caller that explicitly requires an OS hard limit receives an unsupported-capability error where that guarantee is unavailable. File, network, and tool-permission boundaries remain strict.
+
 ### Internal Protocol and Lifecycle
 
 Exact Rust names remain an implementation detail, but the contract carries:
