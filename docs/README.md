@@ -20,6 +20,7 @@
 
 当前提案：
 
+- [`code-mode`](./proposals/proposed/2026-11-12-code-mode/proposal.md)：受限 JavaScript 执行策略、共享内核调用入口与安全前置范围；[调查报告](./research/code-mode/README.md)记录执行链路与 Runtime 比较。
 - [`windows-native-backdrop`](./proposals/proposed/2026-11-01-windows-native-backdrop/proposal.md)：在 Windows 11 上启用内嵌外框与原生窗外材质。
 - [`agent-activity`](./proposals/proposed/2026-11-01-agent-activity/proposal.md)：todo 增加进行中状态与一层子任务、子代理可后台运行、工具调用排队时即显示卡片。
 - [`status-strip`](./proposals/proposed/2026-11-01-status-strip/proposal.md)：标题栏统计区改成可配置的状态栏，模块可开关、可拖动排序，并补 todo/子代理/权限/成本模块。
