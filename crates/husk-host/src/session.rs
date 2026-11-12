@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::checkpoint::TurnCheckpoint;
 use crate::command::UiCommand;
-use agent_capabilities::{SandboxCtx, WorkspaceCtx, WorkspacePaths};
+use agent_capabilities::{WorkspaceCtx, WorkspacePaths};
 use agent_coding::tracker::WriteTracker;
 use agent_context::{
     git_snapshot, memory::TurnRecord, MemoryStore, TrackingMode, TurnDistiller, WorkspaceScanner,
@@ -1398,10 +1398,7 @@ impl SessionActor {
         // (an SSH worker, a test) has no local sandbox unless it asks for one.
         let (detected, _loud) = agent_sandbox::detect_backend();
         tool_ctx.install_paths(cfg.paths.clone());
-        tool_ctx.install_sandbox(Arc::new(
-            crate::sandbox_prefs::SwitchableSandbox::new(Arc::from(detected))
-                .with_deny_read(crate::sandbox_prefs::protected_paths(&cfg.paths)),
-        ));
+        crate::sandbox_prefs::install(&mut tool_ctx, Arc::from(detected), &cfg.paths);
         // Background services belong to this session: its `service` tool lists
         // and stops only its own, and they are killed when the session drops.
         agent_tools_shell::services::install_registry(&mut tool_ctx);

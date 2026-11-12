@@ -50,6 +50,19 @@ pub fn set(limits: SandboxLimits) {
 pub fn apply_to(cfg: &mut SandboxConfig) {
     apply_limits(cfg, &current());
 }
+/// Install both halves of the live product sandbox policy. Installing only
+/// SwitchableSandbox would honor the master switch but silently lose the
+/// network/resource/mount preferences used by shell config derivation.
+pub fn install<C: agent_capabilities::SandboxCtx>(
+    ctx: &mut C,
+    real: std::sync::Arc<dyn agent_sandbox::SandboxBackend>,
+    paths: &agent_paths::AppPaths,
+) {
+    ctx.install_sandbox_limits_provider(current);
+    ctx.install_sandbox(std::sync::Arc::new(
+        SwitchableSandbox::new(real).with_deny_read(protected_paths(paths)),
+    ));
+}
 
 /// Current and historical product configuration paths. The sandbox library
 /// keeps generic secret defaults; the host supplies its own private state.
@@ -132,6 +145,9 @@ impl agent_sandbox::SandboxBackend for SwitchableSandbox {
     fn tier(&self) -> agent_sandbox::SandboxTier {
         self.active().tier()
     }
+    fn capabilities(&self) -> agent_sandbox::SandboxCapabilities {
+        self.active().capabilities()
+    }
 
     async fn run_command(
         &self,
@@ -140,7 +156,9 @@ impl agent_sandbox::SandboxBackend for SwitchableSandbox {
         cfg: &SandboxConfig,
     ) -> anyhow::Result<agent_sandbox::CommandOutput> {
         let cfg = self.config(cfg);
-        self.active().run_command(cmd, args, &cfg).await
+        let backend = self.active();
+        backend.validate_config(&cfg)?;
+        backend.run_command(cmd, args, &cfg).await
     }
 
     fn wrap_spawn(
@@ -149,6 +167,21 @@ impl agent_sandbox::SandboxBackend for SwitchableSandbox {
         cmd: &str,
         args: &[&str],
     ) -> Option<tokio::process::Command> {
-        self.active().wrap_spawn(&self.config(cfg), cmd, args)
+        let cfg = self.config(cfg);
+        let backend = self.active();
+        backend.validate_config(&cfg).ok()?;
+        backend.wrap_spawn(&cfg, cmd, args)
+    }
+
+    fn wrap_spawn_sandboxed(
+        &self,
+        cfg: &SandboxConfig,
+        cmd: &str,
+        args: &[&str],
+    ) -> anyhow::Result<tokio::process::Command> {
+        // Select once: a live switch must not change the backend between
+        // checking confinement and constructing the command.
+        self.active()
+            .wrap_spawn_sandboxed(&self.config(cfg), cmd, args)
     }
 }

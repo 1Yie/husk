@@ -5,21 +5,21 @@ forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-tools-fs",
 
 可选宿主能力适配器：把工作区、沙盒、桌面接到通用工具上下文上。
 
-关键词：workspace ctx, sandbox ctx, desktop ctx, capability adapter, optional feature, app paths, linked roots, cross workspace, out of scope
+关键词：workspace ctx, sandbox ctx, live sandbox limits, desktop ctx, capability adapter, linked roots
 
 ## 职责
-- `WorkspaceCtx`（root / resolve / resolve_read / cancel）与 `WorkspacePaths`（app paths / workspace state dir）（workspace.rs）
-- 关联根 `LinkedRoots` / `LinkedRoot { path, access }`（workspace.rs）：宿主授予的其他目录。`resolve_read` 接受主根或任一关联根，`resolve`（写路径）接受主根或 `ReadWrite` 关联根；只读根上的写入报 `ToolError::Failed` 并说明原因。相对路径永远相对主根
-- 越界的**形状**归这里：落在所有根之外的路径返回 `ToolError::OutOfScope { path, suggestion }`，而不是 `PathEscape`——前者是「宿主也许能授予」的提问，后者留给真正的陷阱（悬空符号链接、指向别处的链接），跟着它们写就会写到不知道哪里。`suggest_root` 负责猜出该授予的项目根（`.git` / `Cargo.toml` / `package.json` / `pyproject.toml`）
-- 关联根槽是 `Arc<RwLock<…>>` 的共享句柄：宿主替换内容即热生效，子代理继承同一句柄
-- `SandboxCtx` / `SandboxSlot` / `SandboxLimitsSlot`（sandbox feature，sandbox.rs）
-- `DesktopCtx` / `DesktopSlot`（desktop feature，desktop.rs）；默认 features 为空
+- `WorkspaceCtx`（root / resolve / resolve_read / cancel）与 `WorkspacePaths`（app paths / workspace state dir）。
+- 关联根 `LinkedRoots` / `LinkedRoot { path, access }`：相对路径永远相对主根；读接受所有授权根，写只接受主根或 ReadWrite 根。
+- 越界用 `ToolError::OutOfScope`；符号链接逃逸与只读根写入仍是各自错误。`suggest_root` 猜测适合授予的项目根。
+- 关联根通过共享 Arc 热更新，子代理继承同一句柄。
+- `SandboxCtx` / `SandboxSlot` / 静态 `SandboxLimitsSlot`；可选 `SandboxLimitsProviderSlot` 每次读取实时限额，优先于静态快照，经共享扩展槽继承。`install_sandbox_limits_provider` 是宿主注入入口，不引入 Husk 依赖。
+- `DesktopCtx` / `DesktopSlot`；默认 features 为空。
 
 ## 不做
-- 不依赖内核：内核写 `impl Trait for ToolCtx`（本地类型 + 外来 trait）
-- 不决定策略（开关、限额、挂载、关联哪些目录、能不能授予归宿主）
+- 不依赖内核；内核给自己的 ToolCtx 实现外部 trait。
+- 不决定开关、限额、挂载或关联根策略；不读取 Husk 偏好。
 
 ## 对外契约
-- 能力以 trait + 扩展槽形式提供；工具包泛型到这些 trait，不命名后端类型
-- `WorkspaceCtx::roots()` 给出主根 + 关联根快照，供审计与沙盒挂载使用
-- 只有「根外」用 `OutOfScope`；符号链接逃逸、只读根写入仍是各自的错误——调用方（引擎）只把前者变成授权卡
+- 能力由 trait + 扩展槽提供；保留 `SandboxLimitsSlot(pub SandboxLimits)` 和 `with_sandbox_limits` 静态 API。
+- 真实实现位于关联仓库 korei-ext/crates/agent-capabilities；本节点 owns 保留抽取前概念路径，不声称已验证跨仓库所有权。
+- `WorkspaceCtx::roots()` 提供审计和挂载使用的根快照。
