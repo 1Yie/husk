@@ -27,7 +27,9 @@ Introduce a vendor-neutral execution strategy with a kernel-owned invocation gat
 
 No independent tool database or permission store is introduced. The new dependencies proposed for evaluation are `rquickjs` and a maintained JSON Schema validator such as `jsonschema`; remote schema resolution is disabled. Exact feature selection is a prototype result.
 
-Local development must resolve all shared korei packages to one source. A temporary local dependency override may be used for verification; final Git dependency publication and lockfile updates are separate delivery decisions. Existing uncommitted sandbox work remains owned by its original task.
+Local development must resolve all shared korei packages to one source. A temporary local dependency override may be used for verification; delivery uses the publication and revision-pinning policy below.
+
+On 2026-11-12 the owner authorized adopting the existing sandbox changes as a separately verified foundation and publishing accepted korei/korei-ext commits to `origin` branches named `task/code-mode-*`. This grant excludes pushing `main`, opening PRs, and merging. Husk pins published immutable revisions instead of committing machine-local dependency paths.
 
 ### Kernel Gateway
 
@@ -95,6 +97,14 @@ The owner selected option 1:
 2. **Staged scope:** deliver the Code Mode architecture and only capabilities whose required isolation can already be enforced. Refuse unsupported CoW/platform/effect combinations. Real CoW, Windows isolation, and unsupported remote effects remain explicit later work; this is a partial delivery against the original request.
 
 The first option preserves the original complete-delivery target. Neither option permits silently falling back to an unsandboxed worker, bypassing approval, or describing staged file writes as universal CoW.
+
+### Portable Snapshot Semantics
+
+On 2026-11-12 the owner selected native CoW where available, with a private full-copy snapshot on filesystems without native CoW. Native cloning and full copying are reported distinctly. Both modes keep execution writes out of the original workspace and publish changes through the same conflict-aware, audited commit path.
+
+This choice avoids introducing a privileged storage helper. Windows native block cloning requires the source and destination to be on the same ReFS volume; attaching a virtual disk requires `SE_MANAGE_VOLUME_PRIVILEGE`. See Microsoft's [block cloning documentation](https://learn.microsoft.com/en-us/windows-server/storage/refs/block-cloning) and [AttachVirtualDisk contract](https://learn.microsoft.com/en-us/windows/win32/api/virtdisk/nf-virtdisk-attachvirtualdisk), read on 2026-11-12.
+
+The native macOS `clonefile` mechanism was exercised with a 1 MiB binary fixture: writes to the original and clone remained isolated. This probe does not establish workspace transaction, conflict handling, or platform-wide runtime acceptance.
 
 ## Alternatives
 
