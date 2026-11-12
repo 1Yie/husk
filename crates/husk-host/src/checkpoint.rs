@@ -595,7 +595,11 @@ impl AgentHook for RecoveryHook {
         "husk.recovery"
     }
 
-    async fn before_tool_execute(&self, call: &mut ToolCall) -> anyhow::Result<()> {
+    async fn before_tool_execute(
+        &self,
+        _ctx: &agent_kernel::tools::registry::ToolCtx,
+        call: &mut ToolCall,
+    ) -> anyhow::Result<()> {
         if let Some(checkpoint) = self.checkpoint.upgrade() {
             checkpoint.dispatch(call);
         }

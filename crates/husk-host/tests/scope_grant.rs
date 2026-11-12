@@ -58,10 +58,14 @@ fn session_ctx(f: &Fixture, _store: Arc<SessionStore>) -> (Arc<ToolCtx>, Arc<Lin
     let mut ctx = ToolCtx::new().with_workspace(&f.ws);
     ctx.install_linked_roots(roots.clone());
     ctx.install_scope_grant(Arc::new(move |action: &str, path: &str, access: &str| {
-        let Some(layer) = husk_host::links::Layer::from_action(action) else {
-            return Err(format!("`{action}` is not a grant"));
-        };
-        hub.grant(1, path, access, layer).map(|_| ())
+        let hub = hub.clone();
+        let (action, path, access) = (action.to_owned(), path.to_owned(), access.to_owned());
+        Box::pin(async move {
+            let Some(layer) = husk_host::links::Layer::from_action(&action) else {
+                return Err(format!("`{action}` is not a grant"));
+            };
+            hub.grant(1, &path, &access, layer).map(|_| ())
+        })
     }));
     (Arc::new(ctx), roots)
 }
@@ -69,10 +73,7 @@ fn session_ctx(f: &Fixture, _store: Arc<SessionStore>) -> (Arc<ToolCtx>, Arc<Lin
 /// Drive one turn whose single tool call is `smart_read` on an out-of-scope
 /// path, answering the card with `verdict`. Returns (cards seen, the actions
 /// offered on the first card, the finished history).
-async fn run_once(
-    f: &Fixture,
-    approve: Option<&str>,
-) -> (usize, Vec<String>, Vec<ChatMessage>) {
+async fn run_once(f: &Fixture, approve: Option<&str>) -> (usize, Vec<String>, Vec<ChatMessage>) {
     let store = Arc::new(SessionStore::open(&f.ws).unwrap());
     let (ctx, _roots) = session_ctx(f, store);
     let provider = Arc::new(ScriptedProvider::new());
@@ -214,21 +215,15 @@ async fn a_granted_root_takes_a_patch_through_the_same_context() {
         .is_err());
     // …after it, the same call stages a commit.
     ctx.grant_scope("link:session", &target.to_string_lossy(), "readwrite")
+        .await
         .expect("host installed")
         .expect("granted");
     let staged = registry
         .dispatch("fuzzy_patch", patch, ctx.clone())
         .await
         .expect("a granted root is in scope");
-    staged
-        .commit
-        .expect("staged")
-        .apply
-        .await
-        .expect("applied");
-    assert!(std::fs::read_to_string(&target)
-        .unwrap()
-        .contains("-> u8"));
+    staged.commit.expect("staged").apply.await.expect("applied");
+    assert!(std::fs::read_to_string(&target).unwrap().contains("-> u8"));
 }
 
 /// A refusal raised by a READ asks for read access. The card a person answers
@@ -246,9 +241,14 @@ async fn a_read_refusal_grants_read_only() {
 
     // …and the file tools hold that line: reading works, writing does not.
     let (ctx, _roots) = session_ctx(&f, Arc::new(SessionStore::open(&f.ws).unwrap()));
-    ctx.grant_scope("link:session", &f.other.join("lib.rs").to_string_lossy(), "read")
-        .expect("host installed")
-        .expect("granted");
+    ctx.grant_scope(
+        "link:session",
+        &f.other.join("lib.rs").to_string_lossy(),
+        "read",
+    )
+    .await
+    .expect("host installed")
+    .expect("granted");
     let registry = husk_host::session::base_registries().0;
     let target = f.other.join("lib.rs");
     registry

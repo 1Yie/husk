@@ -84,7 +84,11 @@ impl AgentHook for RepeatGuard {
         Ok(agent_kernel::hooks::HookAction::Continue)
     }
 
-    async fn before_tool_execute(&self, call: &mut ToolCall) -> anyhow::Result<()> {
+    async fn before_tool_execute(
+        &self,
+        _ctx: &agent_kernel::tools::registry::ToolCtx,
+        call: &mut ToolCall,
+    ) -> anyhow::Result<()> {
         let key = call_key(call);
         let inner = self.lock();
         if inner.repeats >= REPEAT_LIMIT && inner.key.as_deref() == Some(key.as_str()) {
@@ -102,6 +106,7 @@ impl AgentHook for RepeatGuard {
 
     async fn after_tool_execute(
         &self,
+        _ctx: &agent_kernel::tools::registry::ToolCtx,
         call: &ToolCall,
         output: &mut String,
     ) -> anyhow::Result<()> {
@@ -137,50 +142,66 @@ mod tests {
     /// enough — and the refusal happens *before* the call runs again.
     #[tokio::test]
     async fn a_loop_is_refused_after_repeated_identical_results() {
+        let ctx = agent_kernel::tools::registry::ToolCtx::new();
         let guard = RepeatGuard::default();
         let mut c = call("bash", r#"{"command":"cargo test"}"#);
         for _ in 0..=REPEAT_LIMIT {
-            assert!(guard.before_tool_execute(&mut c).await.is_ok());
+            assert!(guard.before_tool_execute(&ctx, &mut c).await.is_ok());
             let mut out = "error[E0308]: mismatched types".to_string();
-            guard.after_tool_execute(&c, &mut out).await.unwrap();
+            guard.after_tool_execute(&ctx, &c, &mut out).await.unwrap();
         }
-        let err = guard.before_tool_execute(&mut c).await.unwrap_err().to_string();
+        let err = guard
+            .before_tool_execute(&ctx, &mut c)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("cargo test"), "{err}");
-        assert!(err.contains("没有任何变化") || err.contains("完全相同"), "{err}");
+        assert!(
+            err.contains("没有任何变化") || err.contains("完全相同"),
+            "{err}"
+        );
     }
 
     /// A different answer means the workspace moved — the streak is gone, so
     /// edit-then-retest is never mistaken for a loop.
     #[tokio::test]
     async fn a_changed_result_clears_the_streak() {
+        let ctx = agent_kernel::tools::registry::ToolCtx::new();
         let guard = RepeatGuard::default();
         let mut c = call("bash", r#"{"command":"cargo test"}"#);
         for _ in 0..=REPEAT_LIMIT {
-            guard.before_tool_execute(&mut c).await.unwrap();
+            guard.before_tool_execute(&ctx, &mut c).await.unwrap();
             let mut out = "fail".to_string();
-            guard.after_tool_execute(&c, &mut out).await.unwrap();
+            guard.after_tool_execute(&ctx, &c, &mut out).await.unwrap();
         }
         let mut out = "ok".to_string();
-        guard.after_tool_execute(&c, &mut out).await.unwrap();
+        guard.after_tool_execute(&ctx, &c, &mut out).await.unwrap();
         assert_eq!(guard.repeats(), 0);
-        assert!(guard.before_tool_execute(&mut c).await.is_ok());
+        assert!(guard.before_tool_execute(&ctx, &mut c).await.is_ok());
     }
 
     /// A different call in between — the edit a retry would be waiting for —
     /// also clears it.
     #[tokio::test]
     async fn another_call_in_between_clears_the_streak() {
+        let ctx = agent_kernel::tools::registry::ToolCtx::new();
         let guard = RepeatGuard::default();
         let mut test = call("bash", r#"{"command":"cargo test"}"#);
         for _ in 0..=REPEAT_LIMIT {
-            guard.before_tool_execute(&mut test).await.unwrap();
+            guard.before_tool_execute(&ctx, &mut test).await.unwrap();
             let mut out = "fail".to_string();
-            guard.after_tool_execute(&test, &mut out).await.unwrap();
+            guard
+                .after_tool_execute(&ctx, &test, &mut out)
+                .await
+                .unwrap();
         }
         let mut patch = call("fuzzy_patch", r#"{"path":"src/lib.rs"}"#);
-        guard.before_tool_execute(&mut patch).await.unwrap();
+        guard.before_tool_execute(&ctx, &mut patch).await.unwrap();
         let mut written = "patched".to_string();
-        guard.after_tool_execute(&patch, &mut written).await.unwrap();
-        assert!(guard.before_tool_execute(&mut test).await.is_ok());
+        guard
+            .after_tool_execute(&ctx, &patch, &mut written)
+            .await
+            .unwrap();
+        assert!(guard.before_tool_execute(&ctx, &mut test).await.is_ok());
     }
 }

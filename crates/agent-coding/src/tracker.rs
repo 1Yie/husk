@@ -39,7 +39,7 @@ impl WriteTracker {
     }
 
     /// Install this tracker on the context: as the file tools' write observer,
-    /// and as itself so [`crate::policy::CodingPolicy::from_ctx`] can find it.
+    /// and as itself so [`crate::policy::CodingPolicy`] can find it at dispatch.
     pub fn install(&self, ctx: &mut agent_kernel::tools::registry::ToolCtx) {
         ctx.ext
             .insert(Arc::new(WriteObserverSlot(Arc::new(self.clone()))));

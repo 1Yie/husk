@@ -1,7 +1,7 @@
 //! The coding product's turn policy — what happens when a model round goes
 //! quiet. Implements [`agent_kernel::turn_policy::TurnPolicy`], so the engine
 //! loop never names this type; the host installs it at spawn
-//! (`session.rs`) and hands [`coding_policy_factory`] to the subagent
+//! and hands [`coding_policy_factory`] to the subagent
 //! spawner for children.
 //!
 //! The policy owns its per-turn state (followup counters, the architecture
@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use agent_capabilities::WorkspaceCtx;
 use agent_ipc::UiEvent;
 use agent_kernel::tools::registry::ToolCtx;
 use agent_kernel::turn_policy::{Effect, TurnPolicy, Verdict};
@@ -23,14 +24,9 @@ use agent_llm_core::ChatMessage;
 /// Checks run in this order and the first one that asks for more work wins, so
 /// a round pushed back for a plan or a goal is never also blueprint-checked.
 pub struct CodingPolicy {
-    /// What this turn's tools wrote — fed by the file tools' observer, shared
-    /// with the host's undo.
-    writes: Option<crate::tracker::WriteTracker>,
     /// The session's `.blueprint/` switch — shared with the host, which flips
     /// it live from the settings; the engine never sees it.
     architecture: ArchitectureSwitch,
-    /// The workspace root the architecture check runs against.
-    workspace_root: PathBuf,
     /// The session's goal/plan signal, as installed in the context's
     /// extension slots. `None` in contexts that carry no contract tools —
     /// the matching contract then stays silent instead of assuming.
@@ -74,44 +70,26 @@ struct TurnCounters {
     goal_followups: usize,
     plan_followups: usize,
     blueprint_followups: usize,
-    /// Workspace snapshot taken before the first write, if any.
-    architecture_baseline: Option<crate::blueprint::Baseline>,
-    /// Whether the baseline was attempted, so a read-only turn pays for it at
-    /// most once and never at all.
-    architecture_baseline_taken: bool,
+    workspaces: Vec<WorkspaceTurn>,
     computer_actions: usize,
 }
 
+#[derive(Clone)]
+struct WorkspaceTurn {
+    root: PathBuf,
+    tracker: Option<Arc<crate::tracker::WriteTracker>>,
+    baseline: Option<crate::blueprint::Baseline>,
+}
+
 impl CodingPolicy {
-    pub fn new(
-        workspace_root: PathBuf,
-        goal: Option<std::sync::Arc<crate::goal::GoalController>>,
-        plan: Option<std::sync::Arc<crate::plan::PlanController>>,
-    ) -> Self {
+    /// Build from this context's own contract controllers.
+    pub fn from_ctx(ctx: &ToolCtx) -> Self {
         Self {
-            writes: None,
             architecture: ArchitectureSwitch::default(),
-            workspace_root,
-            goal,
-            plan,
+            goal: ctx.ext.get::<crate::goal::GoalController>(),
+            plan: ctx.ext.get::<crate::plan::PlanController>(),
             state: std::sync::Mutex::new(TurnCounters::default()),
         }
-    }
-
-    /// Build from a context's extension slots — the same slots the goal/plan
-    /// contract tools resolve their controllers through.
-    pub fn from_ctx(ctx: &ToolCtx, workspace_root: PathBuf) -> Self {
-        let workspace_root = workspace_root.canonicalize().unwrap_or(workspace_root);
-        let mut policy = Self::new(
-            workspace_root,
-            ctx.ext.get::<crate::goal::GoalController>(),
-            ctx.ext.get::<crate::plan::PlanController>(),
-        );
-        policy.writes = ctx
-            .ext
-            .get::<crate::tracker::WriteTracker>()
-            .map(|t| (*t).clone());
-        policy
     }
 
     /// Whether both contract controllers were found in the context. A host that
@@ -120,14 +98,6 @@ impl CodingPolicy {
     /// contracts never fire.
     pub fn has_contract(&self) -> bool {
         self.goal.is_some() && self.plan.is_some()
-    }
-
-    /// Read "what did this turn touch" from `tracker` (the same one the host's
-    /// undo and the context's write observer share). Without it the
-    /// architecture check sees no touched files.
-    pub fn with_write_tracker(mut self, tracker: crate::tracker::WriteTracker) -> Self {
-        self.writes = Some(tracker);
-        self
     }
 
     /// The handle the host flips when the user toggles `.blueprint/`.
@@ -166,7 +136,20 @@ impl TurnPolicy for CodingPolicy {
         }
     }
 
-    async fn before_dispatch(&self, tool: &str, is_readonly: bool) -> Option<String> {
+    async fn before_dispatch(
+        &self,
+        ctx: &ToolCtx,
+        tool: &str,
+        is_readonly: bool,
+    ) -> Option<String> {
+        let root = match ctx.root() {
+            Ok(root) => root.to_path_buf(),
+            Err(error) => return Some(error.to_string()),
+        };
+        let tracker = ctx.ext.get::<crate::tracker::WriteTracker>();
+        if agent_kernel::invocation_scope::is_invocation_scoped(ctx) && tracker.is_none() {
+            return Some("execution scope requires its own write tracker".into());
+        }
         // The architecture baseline is the workspace as the turn found it,
         // taken lazily right before the first tool that can change it — before
         // any write lands, so it is the state the turn started from. A
@@ -184,21 +167,34 @@ impl TurnPolicy for CodingPolicy {
                     ));
                 }
             }
-            if !state.architecture_baseline_taken && !is_readonly {
-                state.architecture_baseline_taken = true;
-                Some((self.workspace_root.clone(), self.architecture.get()))
+            let existing = state.workspaces.iter().position(|workspace| {
+                workspace.root == root
+                    && match (&workspace.tracker, &tracker) {
+                        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if existing.is_none() && !is_readonly {
+                let index = state.workspaces.len();
+                state.workspaces.push(WorkspaceTurn {
+                    root: root.clone(),
+                    tracker,
+                    baseline: None,
+                });
+                Some((index, root, self.architecture.get()))
             } else {
                 None
             }
         };
-        if let Some((root, architecture_enabled)) = take_baseline {
+        if let Some((index, root, architecture_enabled)) = take_baseline {
             let baseline = tokio::task::spawn_blocking(move || {
                 crate::blueprint::snapshot(&root, architecture_enabled)
             })
             .await
             .ok()
             .flatten();
-            self.state.lock().unwrap().architecture_baseline = baseline;
+            self.state.lock().unwrap().workspaces[index].baseline = baseline;
         }
         None
     }
@@ -245,12 +241,7 @@ impl TurnPolicy for CodingPolicy {
         // Blueprint contract — the files this turn wrote are checked against
         // `.blueprint/`. Errors buy one rework round; in goal mode a declared
         // completion is re-opened so the model has to declare again.
-        let touched = self
-            .writes
-            .as_ref()
-            .map(|w| w.touched_this_turn())
-            .unwrap_or_default();
-        let report = self.check_blueprint(touched).await;
+        let report = self.check_blueprint().await;
         let mut state = self.state.lock().unwrap();
         if let Some(r) = report
             .as_ref()
@@ -316,25 +307,45 @@ impl TurnPolicy for CodingPolicy {
 }
 
 impl CodingPolicy {
-    /// Run the architecture check over this turn's changes. `written` is what
-    /// the file tools reported; the baseline diff adds the paths a tool that
+    /// Run architecture checks over each executing workspace's tracked changes.
+    /// The baseline diff adds the paths a tool that
     /// bypasses the tracker (`bash`) rewrote. The baseline is taken lazily by
     /// [`TurnPolicy::before_dispatch`] before the first write, so it is the
     /// state the turn started from. A turn with no writes and no baseline
     /// skips the check.
-    async fn check_blueprint(&self, written: Vec<PathBuf>) -> Option<crate::blueprint::Report> {
-        let root = self.workspace_root.clone();
+    async fn check_blueprint(&self) -> Option<crate::blueprint::Report> {
         let enabled = self.architecture.get();
-        let baseline = self.state.lock().unwrap().architecture_baseline.clone();
-        if written.is_empty() && baseline.is_none() {
+        let workspaces = self.state.lock().unwrap().workspaces.clone();
+        if workspaces.is_empty() {
             return None;
         }
         tokio::task::spawn_blocking(move || {
-            let external = baseline
-                .as_ref()
-                .map(|before| crate::blueprint::changed_since(&root, before))
-                .unwrap_or_default();
-            crate::blueprint::check_turn(&root, enabled, &written, &external, baseline.as_ref())
+            let mut report = None::<crate::blueprint::Report>;
+            for workspace in workspaces {
+                let written = workspace
+                    .tracker
+                    .as_ref()
+                    .map(|tracker| tracker.touched_this_turn())
+                    .unwrap_or_default();
+                let external = workspace
+                    .baseline
+                    .as_ref()
+                    .map(|before| crate::blueprint::changed_since(&workspace.root, before))
+                    .unwrap_or_default();
+                if let Some(current) = crate::blueprint::check_turn(
+                    &workspace.root,
+                    enabled,
+                    &written,
+                    &external,
+                    workspace.baseline.as_ref(),
+                ) {
+                    report
+                        .get_or_insert_with(Default::default)
+                        .issues
+                        .extend(current.issues);
+                }
+            }
+            report
         })
         .await
         .ok()
@@ -342,14 +353,12 @@ impl CodingPolicy {
     }
 }
 
-/// The factory the host hands to the kernel's subagent spawner: install the
-/// child's own contract controllers, then build the coding policy over them.
-/// The kernel calls it per delegated child — it cannot name any of this
-/// itself, which is exactly the seam T9-3 opened.
+/// Install the child's own contract controllers, tracker and observation
+/// ledger, then build its policy. Workspace and backend services belong to
+/// the current child context assembled by the host.
 pub fn coding_policy_factory(
-    workspace_root: PathBuf,
-) -> Arc<dyn Fn(&mut ToolCtx) -> Box<dyn TurnPolicy> + Send + Sync> {
-    Arc::new(move |ctx: &mut ToolCtx| {
+) -> Arc<dyn Fn(&ToolCtx, &mut ToolCtx) -> Box<dyn TurnPolicy> + Send + Sync> {
+    Arc::new(|_parent: &ToolCtx, ctx: &mut ToolCtx| {
         crate::install_contract(ctx);
         // The child's own tracker, never the parent's: a child's writes must
         // not land in the parent's undo history.
@@ -357,14 +366,179 @@ pub fn coding_policy_factory(
         // Its own ledger too: the child cannot see what the parent read, so
         // "you saw this already" would be false there.
         crate::observe::ObservationLedger::install(ctx);
-        Box::new(CodingPolicy::from_ctx(ctx, workspace_root.clone()))
+        Box::new(CodingPolicy::from_ctx(ctx))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_kernel::invocation_scope::{InvocationIdentity, InvocationScope};
     use agent_kernel::turn_policy::TurnView;
+
+    fn workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".blueprint")).unwrap();
+        std::fs::create_dir(dir.path().join("unowned")).unwrap();
+        std::fs::write(
+            dir.path().join(".blueprint/product.md"),
+            "+++\nowns = [\"src/**\"]\n+++\nProduct sources.\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn scoped(root: &std::path::Path, id: &str, tracking: bool) -> InvocationScope {
+        let mut ctx = ToolCtx::new().with_workspace(root);
+        if tracking {
+            crate::tracker::WriteTracker::new(agent_context::TrackingMode::AgentOnly)
+                .install(&mut ctx);
+        }
+        InvocationScope::new(
+            Arc::new(ctx),
+            InvocationIdentity {
+                execution_id: id.into(),
+                agent_id: "root".into(),
+                session_id: "test".into(),
+                trace_id: None,
+                parent_call_id: None,
+            },
+            agent_kernel::hooks::HookChain::default(),
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn scoped_workspaces_keep_private_baselines_and_one_action_budget() {
+        let first = workspace();
+        let second = workspace();
+        let first_scope = scoped(first.path(), "first", true);
+        let second_scope = scoped(second.path(), "second", true);
+        let policy = CodingPolicy::from_ctx(first_scope.ctx());
+        for scope in [&first_scope, &second_scope] {
+            for _ in 0..MAX_COMPUTER_ACTIONS_PER_TURN / 2 {
+                assert!(policy
+                    .before_dispatch(scope.ctx(), "computer", false)
+                    .await
+                    .is_none());
+            }
+        }
+        assert!(policy
+            .before_dispatch(first_scope.ctx(), "computer", false)
+            .await
+            .unwrap()
+            .contains("action limit"));
+        assert_eq!(policy.state.lock().unwrap().workspaces.len(), 2);
+        for (scope, name) in [
+            (&first_scope, "unowned/first-only.rs"),
+            (&second_scope, "unowned/second-only.rs"),
+        ] {
+            std::fs::write(scope.ctx().root().unwrap().join(name), "pub fn orphan() {}").unwrap();
+            scope
+                .ctx()
+                .ext
+                .get::<crate::tracker::WriteTracker>()
+                .unwrap()
+                .lock()
+                .record_write(
+                    PathBuf::from(name),
+                    None,
+                    b"pub fn orphan() {}".to_vec(),
+                    "agent",
+                );
+        }
+        let Verdict::Nudge { hidden } = policy.on_quiet_round(&PlanView { notice: true }).await
+        else {
+            panic!("both execution workspaces must be checked");
+        };
+        assert!(hidden.contains("first-only.rs"), "{hidden}");
+        assert!(hidden.contains("second-only.rs"), "{hidden}");
+        policy.begin_turn();
+        assert!(policy
+            .before_dispatch(second_scope.ctx(), "computer", true)
+            .await
+            .is_none());
+        assert!(policy.state.lock().unwrap().workspaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn child_factory_uses_current_workspace_without_resetting_parent_budget() {
+        let parent_root = workspace();
+        let child_root = workspace();
+        let mut parent = ToolCtx::new().with_workspace(parent_root.path());
+        crate::install_contract(&mut parent);
+        crate::tracker::WriteTracker::new(agent_context::TrackingMode::AgentOnly)
+            .install(&mut parent);
+        let parent_policy = CodingPolicy::from_ctx(&parent);
+        for _ in 0..MAX_COMPUTER_ACTIONS_PER_TURN {
+            assert!(parent_policy
+                .before_dispatch(&parent, "computer", true)
+                .await
+                .is_none());
+        }
+        let mut child = ToolCtx::new().with_workspace(child_root.path());
+        let child_policy = coding_policy_factory()(&parent, &mut child);
+        assert!(!Arc::ptr_eq(
+            &parent.ext.get::<crate::goal::GoalController>().unwrap(),
+            &child.ext.get::<crate::goal::GoalController>().unwrap(),
+        ));
+        assert!(child_policy
+            .before_dispatch(&child, "bash", false)
+            .await
+            .is_none());
+        std::fs::write(
+            child.root().unwrap().join("unowned/child-only.rs"),
+            "pub fn orphan() {}",
+        )
+        .unwrap();
+        child
+            .ext
+            .get::<crate::tracker::WriteTracker>()
+            .unwrap()
+            .lock()
+            .record_write(
+                "unowned/child-only.rs",
+                None,
+                b"pub fn orphan() {}".to_vec(),
+                "agent",
+            );
+        assert!(parent
+            .ext
+            .get::<crate::tracker::WriteTracker>()
+            .unwrap()
+            .touched_this_turn()
+            .is_empty());
+        let Verdict::Nudge { hidden } = child_policy
+            .on_quiet_round(&PlanView { notice: true })
+            .await
+        else {
+            panic!("the child's workspace must be checked");
+        };
+        assert!(hidden.contains("child-only.rs"), "{hidden}");
+        assert!(parent_policy
+            .before_dispatch(&parent, "computer", true)
+            .await
+            .unwrap()
+            .contains("action limit"));
+    }
+
+    #[tokio::test]
+    async fn scoped_dispatch_reports_missing_workspace_or_tracker() {
+        let root = workspace();
+        let scope = scoped(root.path(), "missing-tracker", false);
+        let policy = CodingPolicy::from_ctx(scope.ctx());
+        assert!(policy
+            .before_dispatch(scope.ctx(), "bash", false)
+            .await
+            .unwrap()
+            .contains("write tracker"));
+        assert!(policy
+            .before_dispatch(&ToolCtx::new(), "bash", false)
+            .await
+            .is_some());
+    }
 
     /// The view a policy sees: plan mode, one tool call behind it, and the
     /// notice flag under test.
@@ -389,7 +563,7 @@ mod tests {
     #[tokio::test]
     async fn a_wake_up_gets_no_plan_nudge() {
         let ctx = ToolCtx::new();
-        let policy = CodingPolicy::from_ctx(&ctx, std::env::temp_dir());
+        let policy = CodingPolicy::from_ctx(&ctx);
 
         let wake = policy.on_quiet_round(&PlanView { notice: true }).await;
         assert!(

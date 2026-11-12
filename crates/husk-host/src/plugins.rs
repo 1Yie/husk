@@ -86,12 +86,19 @@ impl AgentHook for CommandAgentHook {
         })
     }
 
-    async fn before_tool_execute(&self, call: &mut ToolCall) -> anyhow::Result<()> {
+    async fn before_tool_execute(
+        &self,
+        ctx: &agent_kernel::tools::registry::ToolCtx,
+        call: &mut ToolCall,
+    ) -> anyhow::Result<()> {
         if self.spec.event != "before_tool_execute" {
             return Ok(());
         }
         if !self.spec.matches(&call.name) {
             return Ok(());
+        }
+        if agent_kernel::invocation_scope::is_invocation_scoped(ctx) {
+            anyhow::bail!("command hook requires execution-scope sandbox/profile binding");
         }
         // `ToolCall.arguments` is the wire's incremental JSON text, not a
         // value — a rewrite round-trips through `serde_json`.
@@ -108,12 +115,20 @@ impl AgentHook for CommandAgentHook {
         }
     }
 
-    async fn after_tool_execute(&self, call: &ToolCall, output: &mut String) -> anyhow::Result<()> {
+    async fn after_tool_execute(
+        &self,
+        ctx: &agent_kernel::tools::registry::ToolCtx,
+        call: &ToolCall,
+        output: &mut String,
+    ) -> anyhow::Result<()> {
         if self.spec.event != "after_tool_execute" {
             return Ok(());
         }
         if !self.spec.matches(&call.name) {
             return Ok(());
+        }
+        if agent_kernel::invocation_scope::is_invocation_scoped(ctx) {
+            anyhow::bail!("command hook requires execution-scope sandbox/profile binding");
         }
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
@@ -123,11 +138,20 @@ impl AgentHook for CommandAgentHook {
         Ok(())
     }
 
-    async fn on_state_transition(&self, old: &AgentState, new: &AgentState) {
+    async fn on_state_transition(
+        &self,
+        ctx: &agent_kernel::tools::registry::ToolCtx,
+        old: &AgentState,
+        new: &AgentState,
+    ) {
         if self.spec.event != "on_state_transition" {
             return;
         }
         if !self.spec.matches(&state_key(new)) {
+            return;
+        }
+        if agent_kernel::invocation_scope::is_invocation_scoped(ctx) {
+            tracing::error!("command hook requires execution-scope sandbox/profile binding");
             return;
         }
         self.spec

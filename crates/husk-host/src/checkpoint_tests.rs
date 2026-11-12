@@ -280,7 +280,11 @@ impl AgentHook for Veto {
     fn id(&self) -> &str {
         "test-veto"
     }
-    async fn before_tool_execute(&self, _call: &mut ToolCall) -> anyhow::Result<()> {
+    async fn before_tool_execute(
+        &self,
+        _ctx: &agent_kernel::tools::registry::ToolCtx,
+        _call: &mut ToolCall,
+    ) -> anyhow::Result<()> {
         Err(anyhow::anyhow!("vetoed"))
     }
 }
@@ -288,6 +292,10 @@ impl AgentHook for Veto {
 #[tokio::test]
 async fn exact_dispatch_ids_cover_vetoes_and_shared_plugin_reload() {
     let (_dir, store, checkpoint, _output) = setup();
+    let ctx = agent_capabilities::WorkspaceCtx::with_workspace(
+        agent_kernel::tools::registry::ToolCtx::new().with_session(1),
+        _dir.path(),
+    );
     let mut assistant = ChatMessage::assistant("");
     assistant.tool_calls = Some(vec![call("one", "{}"), call("two", "{}")]);
     checkpoint.begin(&[ChatMessage::system("system"), assistant], "task", meta());
@@ -297,13 +305,16 @@ async fn exact_dispatch_ids_cover_vetoes_and_shared_plugin_reload() {
     assert_eq!(shared.ids(), vec!["test-veto"]);
     assert_eq!(
         hooks
-            .run_before_tool(&mut call("one", "{}"))
+            .run_before_tool(&ctx, &mut call("one", "{}"))
             .await
             .unwrap_err(),
         "vetoed"
     );
     shared.replace(vec![]);
-    hooks.run_before_tool(&mut call("two", "{}")).await.unwrap();
+    hooks
+        .run_before_tool(&ctx, &mut call("two", "{}"))
+        .await
+        .unwrap();
     checkpoint.observe(&agent_ipc::UiEvent::ToolCallFinished {
         call_id: "queued-only".into(),
         name: "read".into(),
@@ -352,7 +363,11 @@ impl AgentHook for Slow {
     fn id(&self) -> &str {
         "test-slow"
     }
-    async fn before_tool_execute(&self, _call: &mut ToolCall) -> anyhow::Result<()> {
+    async fn before_tool_execute(
+        &self,
+        _ctx: &agent_kernel::tools::registry::ToolCtx,
+        _call: &mut ToolCall,
+    ) -> anyhow::Result<()> {
         // Two of these exceed one hook timeout; each alone stays under it.
         tokio::time::sleep(agent_kernel::hooks::HOOK_TIMEOUT / 2 + Duration::from_millis(100))
             .await;
@@ -366,6 +381,10 @@ impl AgentHook for Slow {
 #[tokio::test]
 async fn slow_plugins_cannot_push_a_later_veto_past_a_shared_timeout() {
     let (_dir, _store, checkpoint, _output) = setup();
+    let ctx = agent_capabilities::WorkspaceCtx::with_workspace(
+        agent_kernel::tools::registry::ToolCtx::new().with_session(1),
+        _dir.path(),
+    );
     let mut assistant = ChatMessage::assistant("");
     assistant.tool_calls = Some(vec![call("one", "{}")]);
     checkpoint.begin(&[ChatMessage::system("system"), assistant], "task", meta());
@@ -374,7 +393,7 @@ async fn slow_plugins_cannot_push_a_later_veto_past_a_shared_timeout() {
     let hooks = checkpoint.hooks(shared);
     assert_eq!(
         hooks
-            .run_before_tool(&mut call("one", "{}"))
+            .run_before_tool(&ctx, &mut call("one", "{}"))
             .await
             .unwrap_err(),
         "vetoed"

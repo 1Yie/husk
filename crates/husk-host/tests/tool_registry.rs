@@ -3,6 +3,8 @@
 use agent_capabilities::WorkspaceCtx;
 use std::sync::Arc;
 
+use agent_kernel::engine::{Engine, EngineIo};
+use agent_kernel::invocation::InvocationRequest;
 use agent_kernel::tools::registry::ToolClass;
 use agent_kernel::tools::ToolCtx;
 use husk_host::session::base_registries;
@@ -147,20 +149,43 @@ async fn a_real_batch_runs_and_isolates_a_shapeless_item() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
     let reg = Arc::new(base_registries().0);
-    let mut ctx = ToolCtx::new().with_workspace(dir.path());
-    ctx.active_registry = std::sync::RwLock::new(Some(reg.clone()));
-    let out = reg
-        .dispatch(
-            "batch_execute",
-            serde_json::json!({"calls": [
+    let ctx = ToolCtx::new().with_workspace(dir.path());
+    let mut engine = Engine::new(
+        Arc::new(agent_testkit::ScriptedProvider::new()),
+        reg,
+        Arc::new(ctx),
+        "test",
+        0.0,
+    );
+    let (ui_tx, _ui_rx) = agent_kernel::channels::UiSink::channel();
+    let (_steer_tx, steer_rx) = tokio::sync::mpsc::channel(4);
+    let (_notice_tx, notice_rx) = tokio::sync::mpsc::channel(4);
+    let io = EngineIo {
+        ui_tx,
+        steer_rx,
+        notice_rx,
+        cancel: Default::default(),
+    };
+    let turn = engine.begin_invocation_turn();
+    let out = engine
+        .invocation_gateway(&io, &turn, None)
+        .invoke(InvocationRequest::new(agent_llm::types::ToolCall {
+            id: "batch".into(),
+            name: "batch_execute".into(),
+            arguments: serde_json::json!({"calls": [
                 {"tool": "list_dir", "args": {"path": "."}},
                 {"name": "smart_read", "arguments": {"path": "a.rs"}},
                 {"path": "orphan.rs"}
-            ]}),
-            Arc::new(ctx),
-        )
-        .await
-        .expect("a bad item must not fail the batch");
+            ]})
+            .to_string(),
+        }))
+        .await;
+    assert!(
+        out.ok(),
+        "a bad item must not fail the batch: {:?}: {}",
+        out.status,
+        out.content,
+    );
     let text = out.content;
     assert!(text.contains("list_dir (ok"), "{text}");
     assert!(text.contains("smart_read (ok"), "{text}");
@@ -177,7 +202,8 @@ fn husk_batch_keeps_its_description_and_signature_inference() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(description.len(), 1018, "{description}");
+    assert_eq!(description.len(), 1055, "{description}");
+    assert!(description.contains("Use an object with a `calls` array and a `tool` string naming an available observation tool on each item as the canonical form, e.g."), "{description}");
     assert!(description
         .starts_with("The DEFAULT way to issue 2+ INDEPENDENT observation calls (smart_read"));
     assert!(description.ends_with("goal signals, and nested batch_execute."));
@@ -188,15 +214,53 @@ async fn husk_batch_infers_nameless_items_from_their_arguments() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn needle() {}\n").unwrap();
     let reg = Arc::new(base_registries().0);
-    let mut ctx = ToolCtx::new().with_workspace(dir.path());
-    ctx.active_registry = std::sync::RwLock::new(Some(reg.clone()));
-    let out = reg
+    let ctx = ToolCtx::new().with_workspace(dir.path());
+    let mut engine = Engine::new(
+        Arc::new(agent_testkit::ScriptedProvider::new()),
+        reg,
+        Arc::new(ctx),
+        "test",
+        0.0,
+    );
+    let (ui_tx, _ui_rx) = agent_kernel::channels::UiSink::channel();
+    let (_steer_tx, steer_rx) = tokio::sync::mpsc::channel(4);
+    let (_notice_tx, notice_rx) = tokio::sync::mpsc::channel(4);
+    let io = EngineIo {
+        ui_tx,
+        steer_rx,
+        notice_rx,
+        cancel: Default::default(),
+    };
+    let turn = engine.begin_invocation_turn();
+    let out = engine
+        .invocation_gateway(&io, &turn, None)
+        .invoke(InvocationRequest::new(agent_llm::types::ToolCall {
+            id: "batch".into(),
+            name: "batch_execute".into(),
+            arguments: serde_json::json!({"calls": [{"pattern": "needle", "max_hits": 5}]})
+                .to_string(),
+        }))
+        .await;
+    assert!(out.ok(), "{:?}: {}", out.status, out.content);
+    assert!(out.content.contains("smart_grep (ok"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn batch_requires_an_invocation_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(base_registries().0);
+    let ctx = Arc::new(ToolCtx::new().with_workspace(dir.path()));
+    let error = registry
         .dispatch(
             "batch_execute",
-            serde_json::json!({"calls": [{"pattern": "needle", "max_hits": 5}]}),
-            Arc::new(ctx),
+            serde_json::json!({"calls": [{"tool": "list_dir", "args": {"path": "."}}]}),
+            ctx,
         )
         .await
-        .unwrap();
-    assert!(out.content.contains("smart_grep (ok"), "{}", out.content);
+        .err()
+        .expect("a direct batch must fail without a gateway");
+    assert!(
+        error.to_string().contains("requires an invocation gateway"),
+        "{error}"
+    );
 }

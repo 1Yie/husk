@@ -158,10 +158,7 @@ fn rig_with(
     );
     // The turn contracts (the `computer` cap among them) are the coding
     // policy now — a bare `Engine::new` installs no product rules.
-    engine.set_policy(Box::new(agent_coding::policy::CodingPolicy::from_ctx(
-        &ctx,
-        dir.path().to_path_buf(),
-    )));
+    engine.set_policy(Box::new(agent_coding::policy::CodingPolicy::from_ctx(&ctx)));
     let mut gate = PermissionGate::from_mode_str(mode).with_policy(
         "computer",
         Arc::new(agent_coding::computer_policy::ComputerPolicy),
@@ -209,7 +206,10 @@ async fn run(
                 cards2.lock().unwrap().push((tool_name, diff));
                 *slot.lock().unwrap() = Some((
                     request_id,
-                    agent_kernel::tools::registry::ToolVerdict { approved: ok, action: None },
+                    agent_kernel::tools::registry::ToolVerdict {
+                        approved: ok,
+                        action: None,
+                    },
                 ));
             }
         }

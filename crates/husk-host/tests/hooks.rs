@@ -90,6 +90,65 @@ fn drain(rx: &mut agent_kernel::channels::UiReceiver) -> Vec<UiEvent> {
     events
 }
 
+#[tokio::test]
+async fn scoped_command_hooks_require_execution_specific_binding() {
+    use agent_capabilities::WorkspaceCtx;
+    use agent_kernel::invocation_scope::{InvocationIdentity, InvocationScope};
+    use agent_kernel::tools::registry::ToolCtx;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let chain = plugin_chain(
+        ws,
+        "boundary",
+        serde_json::json!([
+            {"event": "before_tool_execute", "run": {"command": "./before.sh"}},
+            {"event": "after_tool_execute", "run": {"command": "./after.sh"}},
+        ]),
+    );
+    script(ws, "boundary", "before.sh", "echo ran >> before.log");
+    script(ws, "boundary", "after.sh", "echo ran >> after.log");
+    let ctx = Arc::new(ToolCtx::new().with_workspace(ws));
+    let mut call = agent_llm::types::ToolCall {
+        id: "boundary".into(),
+        name: "list_dir".into(),
+        arguments: "{}".into(),
+    };
+    chain.run_before_tool(&ctx, &mut call).await.unwrap();
+    let mut output = "unchanged".to_string();
+    chain.run_after_tool(&ctx, &call, &mut output).await;
+    let scope = InvocationScope::new(
+        ctx,
+        InvocationIdentity {
+            execution_id: "test".into(),
+            agent_id: "root".into(),
+            session_id: "test".into(),
+            trace_id: None,
+            parent_call_id: None,
+        },
+        chain.clone(),
+        None,
+        None,
+        None,
+    );
+    let error = chain
+        .run_before_tool(scope.ctx(), &mut call)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("execution-scope sandbox/profile binding"),
+        "{error}"
+    );
+    chain.run_after_tool(scope.ctx(), &call, &mut output).await;
+    for log in ["before.log", "after.log"] {
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".husk/plugins/boundary").join(log)).unwrap(),
+            "ran\n",
+            "the ordinary hook runs once; the scoped hook requires its own binding",
+        );
+    }
+}
+
 fn tool_call_script(tool: &str, args: serde_json::Value) -> Vec<StreamChunk> {
     vec![
         StreamChunk::ToolCallDelta {

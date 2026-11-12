@@ -617,8 +617,8 @@ fn batch_profile() -> agent_kernel::tools::batch::BatchProfile {
     const DESCRIPTION: &str = "The DEFAULT way to issue 2+ INDEPENDENT observation calls \
          (smart_read, list_dir, smart_grep, web_fetch…) — pack them into \
          ONE round trip instead of firing read-only tools back to back. \
-         Args shape is always an object with a `calls` array, and every \
-         item MUST carry a `tool` string: \
+         Use an object with a `calls` array and a `tool` string naming an \
+         available observation tool on each item as the canonical form, e.g. \
          {\"calls\":[{\"tool\":\"smart_read\",\"args\":{\"path\":\"src/lib.rs\"}},\
          {\"tool\":\"smart_grep\",\"args\":{\"pattern\":\"TODO\"}}]}. \
          Known-target rule: if the targets are already known (e.g. three \
@@ -684,6 +684,7 @@ enum TurnInput {
 pub struct SessionActor {
     history: Vec<ChatMessage>,
     engine: Engine,
+    ctx: Arc<ToolCtx>,
     /// The coding policy's `.blueprint/` switch — the host owns the flip, the
     /// kernel engine knows nothing of it.
     architecture: agent_coding::policy::ArchitectureSwitch,
@@ -1349,10 +1350,15 @@ impl SessionActor {
             let hub = links.clone();
             tool_ctx.install_scope_grant(Arc::new(
                 move |action: &str, path: &str, access: &str| {
-                    let Some(layer) = crate::links::Layer::from_action(action) else {
-                        return Err(format!("`{action}` 不是本会话支持的授权动作"));
-                    };
-                    hub.grant(session_id, path, access, layer).map(|_| ())
+                    let hub = hub.clone();
+                    let (action, path, access) =
+                        (action.to_owned(), path.to_owned(), access.to_owned());
+                    Box::pin(async move {
+                        let Some(layer) = crate::links::Layer::from_action(&action) else {
+                            return Err(format!("`{action}` 不是本会话支持的授权动作"));
+                        };
+                        hub.grant(session_id, &path, &access, layer).map(|_| ())
+                    })
                 },
             ));
         }
@@ -1513,9 +1519,7 @@ impl SessionActor {
                 Arc::new(child_full),
                 Arc::new(child_ro),
             )
-            .with_policy(agent_coding::policy::coding_policy_factory(
-                cfg.workspace_root.clone(),
-            ))
+            .with_policy(agent_coding::policy::coding_policy_factory())
             .with_host(Arc::new(crate::subagents::HuskSubagents))
             // A child runs under this session's gate, and an escalation it hits
             // is answered by the person reading this stream.
@@ -1568,8 +1572,7 @@ impl SessionActor {
         // loop that repeats the same call with the same arguments is, and that
         // is a different check.
         engine.set_max_tool_rounds(usize::MAX);
-        let coding_policy =
-            agent_coding::policy::CodingPolicy::from_ctx(&ctx, cfg.workspace_root.clone());
+        let coding_policy = agent_coding::policy::CodingPolicy::from_ctx(&ctx);
         debug_assert!(
             coding_policy.has_contract(),
             "install_contract must run on the ToolCtx before the coding policy is built"
@@ -1699,6 +1702,7 @@ impl SessionActor {
             Self {
                 history,
                 engine,
+                ctx,
                 architecture,
                 model: cfg.model.clone(),
                 provider_name: cfg.provider_name.clone(),
@@ -2190,7 +2194,7 @@ impl SessionActor {
         self.state = AgentState::ScanningWorkspace;
         // The session's own writes feed the same transition slot the engine
         // emits into, so a state both sides announce is one hook event.
-        self.hooks.observe(&self.state).await;
+        self.hooks.observe(&self.ctx, &self.state).await;
         let turn = self.hunks.lock().begin_turn();
 
         // Refresh the skills catalog when a skill was added, removed, or
@@ -2275,7 +2279,7 @@ impl SessionActor {
             // frontend's turn-end notification.
             Ok(outcome) => {
                 self.state = AgentState::Finished;
-                self.hooks.observe(&self.state).await;
+                self.hooks.observe(&self.ctx, &self.state).await;
                 // The provider published cache *writes* for the final round;
                 // the shared turn outcome only carries prompt/completion/cached.
                 let cache_write = self
@@ -2310,7 +2314,7 @@ impl SessionActor {
             }
             Err(e) => {
                 self.state = AgentState::Failed(e.clone());
-                self.hooks.observe(&self.state).await;
+                self.hooks.observe(&self.ctx, &self.state).await;
                 warn!("turn failed: {e}");
                 // `run_turn` emits its own display line before every Err —
                 // a SystemMessage for cancel, an Error for transport and
@@ -3388,7 +3392,7 @@ impl SessionActor {
                 // but dropping the oneshot fails it fast either way.
                 self.ask_channel.clear();
                 self.state = AgentState::Finished;
-                self.hooks.observe(&self.state).await;
+                self.hooks.observe(&self.ctx, &self.state).await;
                 let _ = self
                     .io
                     .ui_tx

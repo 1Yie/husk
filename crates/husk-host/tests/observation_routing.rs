@@ -168,17 +168,39 @@ async fn grep_context_returns_surrounding_lines() {
 async fn a_batch_shares_the_ledger_with_direct_calls() {
     let ws = workspace();
     let (reg, ctx, _) = session(ws.path());
-    let out = call(
-        &reg,
-        &ctx,
-        "batch_execute",
-        serde_json::json!({"calls": [
-            {"tool": "smart_read", "args": {"path": "src/main.rs"}},
-            {"tool": "smart_grep", "args": {"pattern": "needle"}}
-        ]}),
-    )
-    .await;
-    assert!(out.contains("2 calls · 2 ok"), "{out}");
+    let mut engine = agent_kernel::engine::Engine::new(
+        Arc::new(agent_testkit::ScriptedProvider::new()),
+        reg.clone(),
+        ctx.clone(),
+        "test",
+        0.0,
+    );
+    let (ui_tx, _ui_rx) = agent_kernel::channels::UiSink::channel();
+    let (_steer_tx, steer_rx) = tokio::sync::mpsc::channel(4);
+    let (_notice_tx, notice_rx) = tokio::sync::mpsc::channel(4);
+    let io = agent_kernel::engine::EngineIo {
+        ui_tx,
+        steer_rx,
+        notice_rx,
+        cancel: Default::default(),
+    };
+    let turn = engine.begin_invocation_turn();
+    let out = engine
+        .invocation_gateway(&io, &turn, None)
+        .invoke(agent_kernel::invocation::InvocationRequest::new(
+            agent_llm::types::ToolCall {
+                id: "batch-ledger".into(),
+                name: "batch_execute".into(),
+                arguments: serde_json::json!({"calls": [
+                    {"tool": "smart_read", "args": {"path": "src/main.rs"}},
+                    {"tool": "smart_grep", "args": {"pattern": "needle"}}
+                ]})
+                .to_string(),
+            },
+        ))
+        .await;
+    assert!(out.ok(), "{:?}: {}", out.status, out.content);
+    assert!(out.content.contains("2 calls · 2 ok"), "{}", out.content);
     let again = call(
         &reg,
         &ctx,
