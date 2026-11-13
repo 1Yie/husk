@@ -8,3 +8,4 @@ Conclusion: The existing tool registry is reusable, but its dispatch method is n
 
 - [2026-11-12-execution-and-security](./2026-11-12-execution-and-security.md): execution ownership, reusable interfaces, security gaps, and integration gates.
 - [2026-11-12-javascript-runtime](./2026-11-12-javascript-runtime.md): JavaScript engine comparison, isolation layers, and prototype acceptance.
+- [2026-11-13-macos-tool-process-owner](./2026-11-13-macos-tool-process-owner.md): native fork escape evidence, owner cleanup/resource limits, and safe decision paths.
