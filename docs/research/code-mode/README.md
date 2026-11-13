@@ -10,3 +10,4 @@ Conclusion: The existing tool registry is reusable, but its dispatch method is n
 - [2026-11-12-javascript-runtime](./2026-11-12-javascript-runtime.md): JavaScript engine comparison, isolation layers, and prototype acceptance.
 - [2026-11-13-macos-tool-process-owner](./2026-11-13-macos-tool-process-owner.md): native fork escape evidence, owner cleanup/resource limits, and safe decision paths.
 - [2026-11-13-macos-vm-prototype](./2026-11-13-macos-vm-prototype.md): single-VM Linux boot, console output, fixture sharing, completed stop, measured marker stability, and remaining host-I/O drain questions.
+- [2026-11-13-macos-vm-io-lifecycle](./2026-11-13-macos-vm-io-lifecycle.md): stop, cancellation, timeout and validation-error observations; object release, launchd service attribution, and the unverified Host-I/O completion boundary.
