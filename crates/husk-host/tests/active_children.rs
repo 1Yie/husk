@@ -37,11 +37,8 @@ fn registry() -> ToolRegistry {
 #[tokio::test]
 async fn a_running_child_is_listed_for_the_session_that_owns_it() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = agent_paths::AppPaths::new(
-        dir.path().join("config"),
-        dir.path().join("data"),
-        ".husk",
-    );
+    let paths =
+        agent_paths::AppPaths::new(dir.path().join("config"), dir.path().join("data"), ".husk");
     let (manager, _events) = SessionManager::spawn_at(Some(dir.path().to_path_buf()), paths);
     let root = manager.workspace_root.to_string_lossy().into_owned();
     let id = manager.active_id;

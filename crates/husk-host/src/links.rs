@@ -101,7 +101,12 @@ impl LinkHub {
     /// Track a live session's handle. Called once per actor, at spawn: the
     /// handle is the same `Arc` its tool context holds, so [`Self::refresh`]
     /// reaches the tools of a session that is mid-turn.
-    pub fn register(&self, id: i64, roots: &Arc<LinkedRoots>, notices: &tokio::sync::mpsc::Sender<String>) {
+    pub fn register(
+        &self,
+        id: i64,
+        roots: &Arc<LinkedRoots>,
+        notices: &tokio::sync::mpsc::Sender<String>,
+    ) {
         let mut live = self.lock();
         live.retain(|l| l.id != id && l.roots.strong_count() > 0);
         live.push(Live {
@@ -275,20 +280,22 @@ impl LinkHub {
     /// how a stale file becomes a hole.
     fn kept<'a>(&self, prefs: impl Iterator<Item = &'a LinkedRootPref>) -> Vec<LinkedRoot> {
         prefs
-            .filter_map(|pref| match link_policy::validate(&pref.path, &self.root, &self.paths) {
-                Ok(canon) => Some(LinkedRoot {
-                    path: canon,
-                    access: link_policy::access_from_label(&pref.access),
-                }),
-                Err(reason) => {
-                    tracing::warn!(
-                        path = %pref.path.display(),
-                        %reason,
-                        "ignoring a stored linked workspace that no longer validates"
-                    );
-                    None
-                }
-            })
+            .filter_map(
+                |pref| match link_policy::validate(&pref.path, &self.root, &self.paths) {
+                    Ok(canon) => Some(LinkedRoot {
+                        path: canon,
+                        access: link_policy::access_from_label(&pref.access),
+                    }),
+                    Err(reason) => {
+                        tracing::warn!(
+                            path = %pref.path.display(),
+                            %reason,
+                            "ignoring a stored linked workspace that no longer validates"
+                        );
+                        None
+                    }
+                },
+            )
             .collect()
     }
 }
@@ -297,7 +304,10 @@ impl LinkHub {
 /// `/b` cannot become two entries with different access.
 pub fn set_link(links: &mut Vec<LinkedRootPref>, canon: &Path, access: RootAccess) {
     let label = access.as_str().to_string();
-    if let Some(existing) = links.iter_mut().find(|l| link_policy::same_path(&l.path, canon)) {
+    if let Some(existing) = links
+        .iter_mut()
+        .find(|l| link_policy::same_path(&l.path, canon))
+    {
         existing.access = label;
         return;
     }
@@ -312,5 +322,3 @@ pub fn set_link(links: &mut Vec<LinkedRootPref>, canon: &Path, access: RootAcces
 pub fn hub_for(root: &Path, paths: &AppPaths) -> Arc<LinkHub> {
     LinkHub::for_workspace(root, paths)
 }
-
-

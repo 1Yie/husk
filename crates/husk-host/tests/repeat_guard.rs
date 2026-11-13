@@ -80,7 +80,10 @@ async fn a_repeated_identical_call_is_refused_before_it_runs_again() {
     // Four identical results is what it takes to establish that nothing is
     // moving; from then on the call is refused every time it is repeated.
     let served = results.iter().filter(|r| r.contains("pub fn a()")).count();
-    assert_eq!(served, 4, "the reads before the loop were served: {results:#?}");
+    assert_eq!(
+        served, 4,
+        "the reads before the loop were served: {results:#?}"
+    );
     let refusals = results.iter().filter(|r| r.contains("已拒绝")).count();
     assert_eq!(refusals, 2, "the repeats are stopped: {results:#?}");
 }

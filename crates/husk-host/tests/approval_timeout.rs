@@ -82,13 +82,10 @@ async fn an_unanswered_approval_times_out_and_ends_the_turn() {
     )));
     assert!(!dir.path().join("out.txt").exists());
     assert!(matches!(
-        events
-            .iter()
-            .rev()
-            .find_map(|e| match e {
-                UiEvent::StateChanged(s) => Some(s),
-                _ => None,
-            }),
+        events.iter().rev().find_map(|e| match e {
+            UiEvent::StateChanged(s) => Some(s),
+            _ => None,
+        }),
         Some(AgentState::Finished)
     ));
 }

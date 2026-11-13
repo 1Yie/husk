@@ -694,7 +694,11 @@ fn a_respawned_session_keeps_the_earlier_jobs() {
             while let Some(ev) = channels.event_rx.recv().await {
                 if let agent_ipc::UiEvent::Custom { kind, payload } = ev {
                     let jobs = payload["jobs"].as_array().cloned().unwrap_or_default();
-                    if kind == BG_JOBS && jobs.last().is_some_and(|j| j["state"]["kind"] == "done" && j.get("restored").is_none()) {
+                    if kind == BG_JOBS
+                        && jobs.last().is_some_and(|j| {
+                            j["state"]["kind"] == "done" && j.get("restored").is_none()
+                        })
+                    {
                         return payload;
                     }
                 }
@@ -706,7 +710,10 @@ fn a_respawned_session_keeps_the_earlier_jobs() {
     });
 
     let jobs = last["jobs"].as_array().unwrap();
-    let commands: Vec<&str> = jobs.iter().map(|j| j["command"].as_str().unwrap()).collect();
+    let commands: Vec<&str> = jobs
+        .iter()
+        .map(|j| j["command"].as_str().unwrap())
+        .collect();
     assert_eq!(commands, ["echo old", "sleep 99", "echo fresh"], "{last}");
     // The new process numbers its jobs afresh; a restored row must not share
     // an id with one, or a removal would take the wrong row.
@@ -723,7 +730,10 @@ fn a_respawned_session_keeps_the_earlier_jobs() {
     // The log file dies with this process; the record keeps its tail, and the
     // live snapshot never carries it.
     assert!(
-        saved[2]["log_tail"].as_str().unwrap_or_default().contains("fresh"),
+        saved[2]["log_tail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("fresh"),
         "{saved}"
     );
     assert!(jobs[2].get("log_tail").is_none(), "{last}");

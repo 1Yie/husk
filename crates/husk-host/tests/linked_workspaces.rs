@@ -153,7 +153,6 @@ fn a_child_context_inherits_the_grant_handle() {
     assert!(child.resolve(&target.to_string_lossy()).is_err());
 }
 
-
 // ---- the workspace's grant hub ------------------------------------------
 
 fn app_paths(f: &Fixture) -> agent_paths::AppPaths {
@@ -188,14 +187,25 @@ fn a_grant_and_a_revocation_reach_every_live_session() {
     let f = fixture();
     let (hub, one, two) = handle_and_hub(&f);
 
-    hub.grant(1, &f.linked.to_string_lossy(), "readwrite", husk_host::links::Layer::Workspace)
-        .expect("granted");
+    hub.grant(
+        1,
+        &f.linked.to_string_lossy(),
+        "readwrite",
+        husk_host::links::Layer::Workspace,
+    )
+    .expect("granted");
     // Session 2 asked for nothing, yet the workspace-level grant is live in it.
     assert_eq!(
-        two.snapshot().iter().map(|r| r.path.clone()).collect::<Vec<_>>(),
+        two.snapshot()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect::<Vec<_>>(),
         vec![f.linked.canonicalize().unwrap()]
     );
-    assert!(one.snapshot().iter().any(|r| r.access == RootAccess::ReadWrite));
+    assert!(one
+        .snapshot()
+        .iter()
+        .any(|r| r.access == RootAccess::ReadWrite));
 
     hub.revoke(2, &f.linked).expect("revoked");
     assert!(one.snapshot().is_empty(), "the other window lost it too");

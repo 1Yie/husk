@@ -148,11 +148,8 @@ fn distillation_follows_the_session_model() {
     // cannot load; a loadable config missing `test` correctly makes it
     // unavailable instead of silently reusing another provider.
     let mut session_config = config(dir.path(), provider.clone(), "m1");
-    session_config.paths = agent_paths::AppPaths::new(
-        dir.path().join("config"),
-        dir.path().join("data"),
-        ".husk",
-    );
+    session_config.paths =
+        agent_paths::AppPaths::new(dir.path().join("config"), dir.path().join("data"), ".husk");
     std::fs::create_dir_all(&session_config.paths.config_dir).unwrap();
     std::fs::write(
         session_config.paths.config_dir.join("config.toml"),
@@ -162,8 +159,7 @@ fn distillation_follows_the_session_model() {
     assert!(agent_llm::AppConfig::load(&session_config.paths.config_dir, None).is_err());
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (mut actor, _channels) =
-        rt.block_on(async { SessionActor::spawn(session_config) });
+    let (mut actor, _channels) = rt.block_on(async { SessionActor::spawn(session_config) });
     rt.block_on(actor.handle(UiCommand::Prompt {
         text: "first".into(),
     }));

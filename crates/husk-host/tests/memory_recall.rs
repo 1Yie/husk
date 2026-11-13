@@ -105,7 +105,12 @@ async fn a_recalled_fact_is_not_sent_twice() {
         .iter()
         .filter(|r| r.contains("zzpingu"))
         .count();
-    assert_eq!(sent, 1, "the same fact was re-sent: {:?}", recall_rows(&actor));
+    assert_eq!(
+        sent,
+        1,
+        "the same fact was re-sent: {:?}",
+        recall_rows(&actor)
+    );
 }
 
 /// The stable block is rendered once per spawn, so a `remember` mid-session
@@ -114,9 +119,8 @@ async fn a_recalled_fact_is_not_sent_twice() {
 #[tokio::test]
 async fn a_mid_session_remember_reaches_the_next_message() {
     let dir = tempfile::tempdir().unwrap();
-    let stub = Arc::new(
-        ScriptedProvider::new().with_script(remember_call("nxmsg_key", "nxmsg value")),
-    );
+    let stub =
+        Arc::new(ScriptedProvider::new().with_script(remember_call("nxmsg_key", "nxmsg value")));
     stub.script_text("done");
     stub.script_text("ok");
     let mut actor = session(dir.path(), stub);
