@@ -612,7 +612,7 @@ impl SessionStore {
             .join("executions-v1")
     }
 
-    fn execution_transaction<T>(
+    pub(super) fn execution_transaction<T>(
         &self,
         scope: ExecutionScope<'_>,
         _writing: bool,
@@ -1155,7 +1155,7 @@ fn no_link(metadata: &Metadata) -> Result<(), ExecutionError> {
     Ok(())
 }
 
-fn check_directory(path: &Path) -> Result<(), ExecutionError> {
+pub(super) fn check_directory(path: &Path) -> Result<(), ExecutionError> {
     let metadata = fs::symlink_metadata(path)?;
     no_link(&metadata)?;
     if !metadata.is_dir() {
@@ -1194,14 +1194,14 @@ fn same_file(before: &Metadata, after: &Metadata) -> Result<(), ExecutionError> 
     Ok(())
 }
 
-fn open_regular(path: &Path) -> Result<File, ExecutionError> {
+pub(super) fn open_regular(path: &Path) -> Result<File, ExecutionError> {
     let before = check_regular(path)?;
     let file = File::open(path)?;
     same_file(&before, &file.metadata()?)?;
     Ok(file)
 }
 
-fn private_directory(path: &Path) -> Result<(), ExecutionError> {
+pub(super) fn private_directory(path: &Path) -> Result<(), ExecutionError> {
     if exists(path)? {
         return check_directory(path);
     }

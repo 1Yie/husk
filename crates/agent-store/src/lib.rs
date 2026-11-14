@@ -5,6 +5,9 @@
 
 mod files;
 mod migration;
+pub use files::execution_views::{
+    ExecutionViewAuthority, ExecutionViewControl, ExecutionViewPhase, NativePath,
+};
 pub use files::executions::{
     ExecutionError, ExecutionEvent, ExecutionEventKind, ExecutionEventPage, ExecutionInfo,
     ExecutionLimits, ExecutionOutput, ExecutionOutputChunk, ExecutionScope, ExecutionStatus,
@@ -131,6 +134,8 @@ pub struct SessionMeta {
     /// workspace default at spawn".
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub execution_strategy: Option<String>,
     #[serde(default)]
     pub agent_mode: Option<String>,
     #[serde(default)]

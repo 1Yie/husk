@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 
+pub mod execution_views;
 pub mod executions;
 
 pub struct SessionDatabase {
@@ -520,6 +521,9 @@ impl JournalWriter {
 }
 
 impl SessionStore {
+    pub fn is_durable(&self) -> bool {
+        self.db._temporary.is_none()
+    }
     fn directory(&self) -> PathBuf {
         self.db.root.join(&self.ws)
     }
@@ -1444,6 +1448,7 @@ impl SessionStore {
             current.model = meta.model;
             current.provider = meta.provider;
             current.permission_mode = meta.permission_mode;
+            current.execution_strategy = meta.execution_strategy;
             current.agent_mode = meta.agent_mode;
             current.thinking_level = meta.thinking_level;
             current.updated_at = meta.updated_at;
@@ -1472,8 +1477,10 @@ impl SessionStore {
         .expect("allocate session id")
     }
     pub fn remove(&self, id: i64) -> std::io::Result<()> {
+        self.check_execution_view_deletion(id)?;
         if !self.is_deleted(id) {
             self.write_with(id, true, |w| {
+                self.check_execution_view_deletion(id)?;
                 w.record(Record::Deleted)?;
                 w.index.deleted = true;
                 w.index.messages.clear();
