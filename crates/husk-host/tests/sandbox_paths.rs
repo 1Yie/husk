@@ -119,10 +119,7 @@ async fn product_install_observes_preferences_and_live_updates_in_scoped_context
     let _restore = Restore(sandbox_prefs::current());
     let dir = tempfile::tempdir().unwrap();
     let paths = AppPaths::new(dir.path().join("private"), dir.path(), ".host");
-    let backend = Arc::new(RecordingBackend {
-        snapshots: true,
-        ..Default::default()
-    });
+    let backend = Arc::new(RecordingBackend::default());
     sandbox_prefs::set(SandboxLimits {
         enabled: Some(true),
         network: Some(false),
@@ -138,12 +135,9 @@ async fn product_install_observes_preferences_and_live_updates_in_scoped_context
     // Delegated contexts inherit insert_shared slots, as does this scope.
     let scoped = ctx.with_cancel(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     for context in [&ctx, &scoped] {
-        let (_, cfg) = agent_tools_shell::sandbox_cfg::prepare(
-            context,
-            "curl https://example.com",
-            Duration::from_secs(10),
-        )
-        .unwrap();
+        let (_, cfg) =
+            agent_tools_shell::sandbox_cfg::prepare(context, "ls", Duration::from_secs(10))
+                .unwrap();
         assert!(!cfg.allow_network);
         assert!(cfg.allowed_domains.is_empty());
         assert_eq!(cfg.max_memory_mb, 321);
@@ -188,20 +182,29 @@ async fn product_install_observes_preferences_and_live_updates_in_scoped_context
 }
 
 #[tokio::test]
-async fn host_wrapper_refuses_unsupported_snapshots_without_forwarding() {
-    let backend = Arc::new(RecordingBackend::default());
-    let sandbox = SwitchableSandbox::with_limits(backend.clone(), || SandboxLimits {
-        enabled: Some(true),
-        ..Default::default()
-    });
-    let cfg = SandboxConfig {
-        snapshot: agent_sandbox::SnapshotMode::Required,
-        ..Default::default()
-    };
-    assert!(sandbox
-        .run_command("must-not-run", &[], &cfg)
-        .await
-        .is_err());
-    assert!(sandbox.wrap_spawn(&cfg, "must-not-run", &[]).is_none());
-    assert!(backend.configs.lock().unwrap().is_empty());
+async fn host_wrapper_refuses_unleased_snapshots_without_forwarding() {
+    use agent_sandbox::SnapshotMode;
+
+    for snapshots in [false, true] {
+        let backend = Arc::new(RecordingBackend {
+            snapshots,
+            ..Default::default()
+        });
+        let sandbox = SwitchableSandbox::with_limits(backend.clone(), || SandboxLimits {
+            enabled: Some(true),
+            ..Default::default()
+        });
+        for snapshot in [SnapshotMode::Cow, SnapshotMode::Required] {
+            let cfg = SandboxConfig {
+                snapshot,
+                ..Default::default()
+            };
+            assert!(sandbox
+                .run_command("must-not-run", &[], &cfg)
+                .await
+                .is_err());
+            assert!(sandbox.wrap_spawn(&cfg, "must-not-run", &[]).is_none());
+            assert!(backend.configs.lock().unwrap().is_empty());
+        }
+    }
 }

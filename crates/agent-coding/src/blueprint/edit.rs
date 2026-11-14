@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use agent_capabilities::WorkspaceCtx;
+use agent_capabilities::{WorkspaceCtx, WorkspaceIo};
 use futures::FutureExt;
 use serde::Deserialize;
 
@@ -105,12 +105,13 @@ async fn exec(args: Args, ctx: Arc<ToolCtx>) -> Result<ToolResult, ToolError> {
     let parsed: EditArgs = serde_json::from_value(args)
         .map_err(|e| ToolError::Args(format!("blueprint_edit args: {e}")))?;
     let root = ctx.root()?.to_path_buf();
+    let io = ctx.workspace_io()?;
     let observer = ctx
         .ext
         .get::<agent_tools_fs::commit::WriteObserverSlot>()
         .map(|s| s.0.clone());
     // Node files are small and the walk is blocking I/O.
-    tokio::task::spawn_blocking(move || run(&root, parsed, observer))
+    tokio::task::spawn_blocking(move || run(&root, parsed, observer, io))
         .await
         .map_err(|e| ToolError::Failed(format!("blueprint_edit task: {e}")))?
 }
@@ -119,6 +120,7 @@ fn run(
     root: &Path,
     args: EditArgs,
     observer: Option<Arc<dyn WriteObserver>>,
+    io: WorkspaceIo<ToolCtx>,
 ) -> Result<ToolResult, ToolError> {
     let EditArgs {
         action,
@@ -142,6 +144,7 @@ fn run(
         .as_ref()
         .map_or_else(|| format!("{BLUEPRINT_DIR}/{name}.md"), |n| n.file.clone());
     let path = root.join(&rel);
+    let target = io.stage_write(&path)?;
 
     let (fields, prose, op) = match action {
         Action::Create => {
@@ -153,7 +156,7 @@ fn run(
             // The lookup is by node name, the file by stem: a file can sit at
             // `<name>.md` while declaring another name (`node = "…"`), and
             // writing over it would silently delete that node.
-            if path.exists() {
+            if target.before().is_some() {
                 let owner = blueprint
                     .as_ref()
                     .and_then(|bp| bp.nodes.iter().find(|n| n.file == rel))
@@ -182,8 +185,9 @@ fn run(
             let node = existing
                 .as_ref()
                 .ok_or_else(|| unknown_node(&name, &blueprint))?;
-            let text = std::fs::read_to_string(&path)?;
-            let (mut fm, old_body) = match parse_node_file(&path, &text) {
+            let text = std::str::from_utf8(target.before().unwrap_or_default())
+                .map_err(|error| ToolError::Failed(format!("cannot read node file: {error}")))?;
+            let (mut fm, old_body) = match parse_node_file(&path, text) {
                 NodeParse::Node(fm, body) => (fm, body),
                 NodeParse::Malformed(msg) => {
                     return Err(ToolError::Failed(format!("{}: {msg}", node.file)))
@@ -246,8 +250,9 @@ fn run(
         }
     };
 
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let diff = unified(&old, &String::from_utf8_lossy(&content), &rel);
+    let old = std::str::from_utf8(target.before().unwrap_or_default())
+        .map_err(|error| ToolError::Failed(format!("cannot read node file: {error}")))?;
+    let diff = unified(old, &String::from_utf8_lossy(&content), &rel);
     let verb = match (op, existing.is_some()) {
         (WriteOp::Delete, _) => "deleted",
         (WriteOp::Write, true) => "updated",
@@ -265,7 +270,7 @@ fn run(
     summary.push_str(&diff);
 
     let write = FileWrite {
-        path,
+        target,
         content,
         op,
         // `/blueprint init` creates the first node before the directory exists.
@@ -430,6 +435,11 @@ mod tests {
             }
             _ => panic!("rendered node must load: {text}"),
         }
+        let commit = out.commit.unwrap();
+        (commit.verify)().unwrap();
+        commit.apply.await.unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        assert!(Blueprint::load(r).unwrap().node("web").is_some());
     }
 
     #[tokio::test]
@@ -461,6 +471,13 @@ mod tests {
             out.content
         );
         assert!(!out.content.contains("-forbidden_deps"), "{}", out.content);
+        let path = r.join(".blueprint/core.md");
+        let concurrent = "+++\nowns = [\"changed/**\"]\n+++\nConcurrent edit.\n";
+        std::fs::write(&path, concurrent).unwrap();
+        let commit = out.commit.unwrap();
+        assert!((commit.verify)().is_err());
+        assert!(commit.apply.await.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), concurrent);
     }
 
     #[tokio::test]
