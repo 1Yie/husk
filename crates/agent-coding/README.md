@@ -24,6 +24,14 @@ remaining budget intact.
 This factory supplies the coding contract. Execution-specific sandbox services
 and command-hook binding belong to the host's scope assembly.
 
+## Blueprint edits
+
+`blueprint_edit` finds and reads nodes through the executing context's
+`WorkspaceIo`. Node paths remain workspace-relative, including when directory
+enumeration uses private-view coordinates. Consecutive edits can update or delete
+a node created in the same unpublished view. Staged writes retain their pinned
+preimages for optimistic verification.
+
 ## Verification
 
 From the workspace root:

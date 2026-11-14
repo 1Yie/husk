@@ -133,7 +133,7 @@ fn run(
     } = args;
     let name = node.trim().to_string();
     validate_name(&name)?;
-    let blueprint = Blueprint::load(root);
+    let blueprint = Blueprint::load_with_io(root, &io)?;
     if blueprint.is_none() && !matches!(action, Action::Create) {
         return Err(ToolError::Failed(format!(
             "this workspace has no `{BLUEPRINT_DIR}/` — bootstrap one with `/blueprint init`"
@@ -478,6 +478,28 @@ mod tests {
         assert!((commit.verify)().is_err());
         assert!(commit.apply.await.is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), concurrent);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_lookup_handles_a_directory_alias_cycle() {
+        let d = tempfile::tempdir().unwrap();
+        seed(d.path());
+        std::os::unix::fs::symlink(
+            d.path().join(BLUEPRINT_DIR),
+            d.path().join(".blueprint/again"),
+        )
+        .unwrap();
+        let out = edit(
+            d.path(),
+            serde_json::json!({"action": "update", "node": "core", "body": "Updated."}),
+        )
+        .await
+        .unwrap();
+        out.commit.unwrap().apply.await.unwrap();
+        assert!(std::fs::read_to_string(d.path().join(".blueprint/core.md"))
+            .unwrap()
+            .contains("Updated."));
     }
 
     #[tokio::test]

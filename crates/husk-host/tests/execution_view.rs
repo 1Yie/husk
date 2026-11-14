@@ -256,3 +256,76 @@ fn new_root_authorization_cannot_fall_through_to_the_original_workspace() {
         "original"
     );
 }
+
+#[tokio::test]
+async fn blueprint_edits_find_nodes_created_by_an_earlier_call_in_the_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let base = ToolCtx::new().with_workspace(&root);
+    let view = prepare(&base, temp.path());
+    let ctx = scoped(&view, &base);
+    let tool = agent_coding::blueprint::edit::spec();
+    for args in [
+        serde_json::json!({"action": "create", "node": "core", "owns": ["src/**"]}),
+        serde_json::json!({"action": "update", "node": "core", "body": "Private revision."}),
+    ] {
+        let out = (tool.exec)(args, ctx.clone()).await.unwrap();
+        let commit = out.commit.unwrap();
+        (commit.verify)().unwrap();
+        commit.apply.await.unwrap();
+    }
+    assert!(ctx
+        .workspace_io()
+        .unwrap()
+        .read_to_string(Path::new(".blueprint/core.md"))
+        .unwrap()
+        .contains("Private revision."));
+    assert!(!root.join(".blueprint").exists());
+    let out = (tool.exec)(
+        serde_json::json!({"action": "delete", "node": "core"}),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    out.commit.unwrap().apply.await.unwrap();
+    assert!(ctx
+        .workspace_io()
+        .unwrap()
+        .read_optional(Path::new(".blueprint/core.md"))
+        .unwrap()
+        .is_none());
+    drop(ctx);
+    view.rollback().unwrap();
+    assert!(!root.join(".blueprint").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blueprint_lookup_rejects_a_private_symlink_to_host_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join(".blueprint")).unwrap();
+    let outside = temp.path().join("private-host.md");
+    std::fs::write(&outside, "HOST_PRIVATE_SENTINEL").unwrap();
+    let base = ToolCtx::new().with_workspace(&root);
+    let view = prepare(&base, temp.path());
+    let ctx = scoped(&view, &base);
+    let private = ctx.workspace_io().unwrap().io_root(Path::new(".")).unwrap();
+    std::os::unix::fs::symlink(&outside, private.join(".blueprint/escaped.md")).unwrap();
+    let result = (agent_coding::blueprint::edit::spec().exec)(
+        serde_json::json!({"action": "create", "node": "core", "owns": ["src/**"]}),
+        ctx.clone(),
+    )
+    .await;
+    let error = result.err().expect("private symlink must be rejected");
+    assert!(!error.to_string().contains("HOST_PRIVATE_SENTINEL"));
+    assert!(!root.join(".blueprint/core.md").exists());
+    drop(ctx);
+    view.rollback().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(outside).unwrap(),
+        "HOST_PRIVATE_SENTINEL"
+    );
+}

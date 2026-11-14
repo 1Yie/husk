@@ -47,6 +47,8 @@ pub use runtime::{changed_since, check_turn, command, nudge, prompt_block, snaps
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use agent_capabilities::{WorkspaceCtx, WorkspaceIo};
+use agent_kernel::tools::registry::ToolError;
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 
@@ -230,6 +232,53 @@ impl Blueprint {
         }
         let mut files = Vec::new();
         collect_md(&dir, &mut files);
+        Some(Self::from_files(root, files, |path| {
+            std::fs::read_to_string(path)
+        }))
+    }
+
+    fn load_with_io<C: WorkspaceCtx>(
+        root: &Path,
+        io: &WorkspaceIo<C>,
+    ) -> Result<Option<Self>, ToolError> {
+        let Some(dir) = io
+            .read_dir(root)?
+            .into_iter()
+            .find(|path| path.file_name().is_some_and(|name| name == BLUEPRINT_DIR))
+        else {
+            return Ok(None);
+        };
+        if !io.metadata(&dir)?.is_dir() {
+            return Ok(None);
+        }
+        let mut directories = vec![dir];
+        let mut visited = std::collections::HashSet::new();
+        let mut files = Vec::new();
+        while let Some(directory) = directories.pop() {
+            if !visited.insert(io.resolve(&directory, false)?) {
+                continue;
+            }
+            for path in io.read_dir(&directory)? {
+                let metadata = io.metadata(&path)?;
+                if metadata.is_dir() {
+                    directories.push(path);
+                } else if metadata.is_file()
+                    && path.extension().is_some_and(|extension| extension == "md")
+                {
+                    files.push(io.source_path(&path)?);
+                }
+            }
+        }
+        Ok(Some(Self::from_files(root, files, |path| {
+            io.read_to_string(path)
+        })))
+    }
+
+    fn from_files<E: std::fmt::Display>(
+        root: &Path,
+        mut files: Vec<PathBuf>,
+        read: impl Fn(&Path) -> Result<String, E>,
+    ) -> Self {
         files.sort();
 
         let mut nodes: Vec<Node> = Vec::new();
@@ -237,7 +286,7 @@ impl Blueprint {
         let mut load_errors = Vec::new();
         for path in files {
             let rel = rel_str(root, &path);
-            let text = match std::fs::read_to_string(&path) {
+            let text = match read(&path) {
                 Ok(text) => text,
                 Err(e) => {
                     load_errors.push((rel, format!("cannot read node file: {e}")));
@@ -283,12 +332,12 @@ impl Blueprint {
                 body,
             });
         }
-        Some(Self {
+        Self {
             root: root.to_path_buf(),
             nodes,
             owners,
             load_errors,
-        })
+        }
     }
 
     pub fn node(&self, name: &str) -> Option<&Node> {
