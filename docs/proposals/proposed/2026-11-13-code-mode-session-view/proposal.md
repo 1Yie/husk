@@ -44,6 +44,23 @@ Cancellation and permission revocation retain their own lifecycle requirements.
 
 ## Implementation Boundaries
 
+### Publication Decisions Accepted on 2026-11-14
+
+The owner selected the existing per-tool approval boundary for successful
+execution. Once all leases are released and current authorization and conflict
+checks pass, publication does not require an additional whole-diff confirmation.
+
+JavaScript errors, timeouts and user cancellation retain private changes for
+an explicit user decision to publish or discard. Session-level services keep
+their established lifecycle. A later successful invocation does not implicitly
+authorize publication of changes that are awaiting that decision.
+
+The owner also selected `serena_status` and `serena_stop` within the existing
+`serena` meta-tool as the explicit server-control surface. Stop confirms process
+and stdio cleanup before reporting completion.
+
+### Integration Requirements
+
 - Reuse the existing session registries and isolated process owners.
 - Bind cached services to their execution view and authorization context.
 - Preserve live workspace and linked-root authorization checks.
