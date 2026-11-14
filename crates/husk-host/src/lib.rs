@@ -8,6 +8,7 @@ pub mod child_route;
 pub mod command;
 pub mod commands;
 mod context_breakdown;
+pub mod execution_view;
 pub mod link_policy;
 pub mod links;
 mod live_context;

@@ -28,6 +28,24 @@ without a captured workspace root. Scoped delegation requires the kernel's
 trusted scoped-child service factory; this package's ordinary session setup
 does not supply execution-specific backends.
 
+## Session execution views
+
+[`SessionExecutionView`](src/execution_view.rs) owns a private snapshot of a
+workspace and its prepared linked roots. Bound contexts retain their logical
+workspace path and shared Host services; workspace file capabilities operate
+on the private view. The storage root must exist and satisfy the sandbox's
+private-directory requirements.
+
+Every bound context and open file retains a lease. Sealing waits for all leases
+to be released. After review, publication checks current write authorization
+for the entire diff and rechecks it at publication cancellation checkpoints.
+Concurrent original-workspace edits remain conflicts in the publication report.
+Callers retain the report's recovery material whenever publication is partial.
+
+The view is exercised by the [execution-view tests](tests/execution_view.rs).
+Production session assembly uses ordinary contexts and its existing process
+backends.
+
 ## Verification
 
 From the workspace root:
