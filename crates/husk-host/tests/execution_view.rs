@@ -4,7 +4,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 use agent_capabilities::{LinkedRoot, LinkedRoots, RootAccess, WorkspaceCtx};
 use agent_kernel::tools::registry::ToolCtx;
 use agent_sandbox::snapshot::{SnapshotBudget, SnapshotPreference, SnapshotState};
-use husk_host::execution_view::SessionExecutionView;
+use husk_host::execution_view::{PublicationApproval, SessionExecutionView};
 
 fn prepare(ctx: &ToolCtx, storage: &Path) -> SessionExecutionView {
     let storage = storage.join("snapshots");
@@ -88,7 +88,9 @@ fn contexts_share_private_edits_and_preserve_host_services_and_logical_paths() {
     assert!(view.seal().is_err());
     drop(file);
     assert_eq!(view.try_seal().unwrap().unwrap().len(), 1);
-    let report = view.publish(&base, || false).unwrap();
+    let report = view
+        .publish(&base, PublicationApproval::ToolApprovals, || false)
+        .unwrap();
     assert_eq!(report.applied.len(), 1);
     assert!(report.conflicts.is_empty());
     assert_eq!(view.state(), SnapshotState::Published);
@@ -228,7 +230,9 @@ async fn process_blockers_report_explicit_stops_and_release_before_publication()
     assert!(!bridge.is_healthy());
     drop(bound);
     assert_eq!(view.try_seal().unwrap().unwrap().len(), 2);
-    let report = view.publish(&base, || false).unwrap();
+    let report = view
+        .publish(&base, PublicationApproval::ToolApprovals, || false)
+        .unwrap();
     assert_eq!(report.applied.len(), 2);
     assert!(report.conflicts.is_empty());
     assert_eq!(
@@ -273,6 +277,56 @@ fn separate_sessions_keep_independent_views_of_the_same_workspace() {
 }
 
 #[test]
+fn failed_view_keeps_later_edits_pending_until_an_explicit_decision() {
+    for conflict in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), "original").unwrap();
+        let base = ToolCtx::new().with_workspace(&root);
+        let mut view = prepare(&base, temp.path());
+        let first = scoped(&view, &base);
+        write(&first, Path::new("file"), b"before failure");
+        view.retain_for_user_decision();
+        drop(first);
+        let later = scoped(&view, &base);
+        write(&later, Path::new("file"), b"later successful edit");
+        drop(later);
+        assert!(view.requires_publication_decision());
+        assert!(view.try_seal().unwrap().is_some());
+        assert!(view
+            .publish(&base, PublicationApproval::ToolApprovals, || false)
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("file")).unwrap(),
+            "original"
+        );
+        if conflict {
+            std::fs::write(root.join("file"), "concurrent edit").unwrap();
+        }
+        let report = view
+            .publish(&base, PublicationApproval::UserDecision, || false)
+            .unwrap();
+        if conflict {
+            assert_eq!(report.conflicts.len(), 1);
+            assert!(report.applied.is_empty());
+            assert!(view.requires_publication_decision());
+            assert_eq!(
+                std::fs::read_to_string(root.join("file")).unwrap(),
+                "concurrent edit"
+            );
+        } else {
+            assert_eq!(report.applied.len(), 1);
+            assert!(!view.requires_publication_decision());
+            assert_eq!(
+                std::fs::read_to_string(root.join("file")).unwrap(),
+                "later successful edit"
+            );
+        }
+    }
+}
+
+#[test]
 fn revoking_a_link_blocks_live_io_and_the_entire_publication() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");
@@ -299,7 +353,10 @@ fn revoking_a_link_blocks_live_io_and_the_entire_publication() {
         .is_err());
     drop(ctx);
     assert_eq!(view.seal().unwrap().len(), 2);
-    assert!(view.publish(&base, || false).is_err());
+    view.retain_for_user_decision();
+    assert!(view
+        .publish(&base, PublicationApproval::UserDecision, || false)
+        .is_err());
     assert_eq!(view.state(), SnapshotState::Sealed);
     assert!(!root.join("local").exists());
     assert!(!linked.join("file").exists());
@@ -307,12 +364,20 @@ fn revoking_a_link_blocks_live_io_and_the_entire_publication() {
         path: linked.clone(),
         access: RootAccess::Read,
     }]);
-    assert!(view.publish(&base, || false).is_err());
+    assert!(view
+        .publish(&base, PublicationApproval::UserDecision, || false)
+        .is_err());
     grants.set(vec![LinkedRoot {
         path: linked.clone(),
         access: RootAccess::ReadWrite,
     }]);
-    assert_eq!(view.publish(&base, || false).unwrap().applied.len(), 2);
+    assert_eq!(
+        view.publish(&base, PublicationApproval::UserDecision, || false)
+            .unwrap()
+            .applied
+            .len(),
+        2
+    );
     assert_eq!(
         std::fs::read_to_string(linked.join("file")).unwrap(),
         "pending"
@@ -332,7 +397,9 @@ fn publishing_preserves_a_concurrent_host_edit() {
     drop(ctx);
     view.seal().unwrap();
     std::fs::write(root.join("file"), "concurrent host edit").unwrap();
-    let report = view.publish(&base, || false).unwrap();
+    let report = view
+        .publish(&base, PublicationApproval::ToolApprovals, || false)
+        .unwrap();
     assert!(report.applied.is_empty());
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(
@@ -362,7 +429,7 @@ fn revocation_at_a_publication_checkpoint_stops_before_host_changes() {
     drop(ctx);
     view.seal().unwrap();
     let report = view
-        .publish(&base, || {
+        .publish(&base, PublicationApproval::ToolApprovals, || {
             grants.set(Vec::new());
             false
         })

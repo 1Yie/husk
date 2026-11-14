@@ -43,6 +43,11 @@ background jobs and Serena server with explicit stop operations. Inspection
 does not stop healthy services or start Serena; all remaining invocation and
 file leases must still be released before sealing.
 
+Views retained after an invocation failure require explicit user authorization
+to publish. Later private edits keep that requirement in place. The Host passes
+the publication approval source explicitly; user approval still requires current
+write access and conflict checks. Failed publication retains the decision state.
+
 After review, publication checks current write authorization
 for the entire diff and rechecks it at publication cancellation checkpoints.
 Concurrent original-workspace edits remain conflicts in the publication report.

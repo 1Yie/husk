@@ -19,11 +19,18 @@ pub struct PublicationBlocker {
     pub args: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationApproval {
+    ToolApprovals,
+    UserDecision,
+}
+
 /// The session retains this owner while invocation contexts and processes lease its files.
 pub struct SessionExecutionView {
     workspace: PathBuf,
     roots: BTreeMap<RootId, PathBuf>,
     snapshot: WorkspaceSnapshot,
+    requires_publication_decision: bool,
 }
 
 impl SessionExecutionView {
@@ -54,6 +61,7 @@ impl SessionExecutionView {
             workspace,
             roots,
             snapshot,
+            requires_publication_decision: false,
         })
     }
 
@@ -66,6 +74,14 @@ impl SessionExecutionView {
 
     pub fn state(&self) -> SnapshotState {
         self.snapshot.state()
+    }
+
+    pub fn retain_for_user_decision(&mut self) {
+        self.requires_publication_decision = true;
+    }
+
+    pub fn requires_publication_decision(&self) -> bool {
+        self.requires_publication_decision
     }
 
     /// Seal only after every file, invocation and process lease has been released.
@@ -145,9 +161,13 @@ impl SessionExecutionView {
     pub fn publish(
         &mut self,
         ctx: &ToolCtx,
+        approval: PublicationApproval,
         cancelled: impl Fn() -> bool,
     ) -> Result<PublishReport> {
         self.check_workspace(ctx)?;
+        if self.requires_publication_decision && approval != PublicationApproval::UserDecision {
+            bail!("workspace publication awaits an explicit user decision");
+        }
         // Validate the entire diff before publishing any root, including changes
         // made by processes whose permissions may have been revoked meanwhile.
         let paths = self
@@ -180,8 +200,13 @@ impl SessionExecutionView {
                 );
             }
         }
-        self.snapshot
-            .publish(|| cancelled() || paths.iter().any(|path| !writable(path)))
+        let report = self
+            .snapshot
+            .publish(|| cancelled() || paths.iter().any(|path| !writable(path)))?;
+        if self.snapshot.state() == SnapshotState::Published {
+            self.requires_publication_decision = false;
+        }
+        Ok(report)
     }
 
     pub fn rollback(self) -> Result<()> {
