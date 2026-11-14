@@ -1408,6 +1408,9 @@ impl SessionActor {
         // Background services belong to this session: its `service` tool lists
         // and stops only its own, and they are killed when the session drops.
         agent_tools_shell::services::install_registry(&mut tool_ctx);
+        // Prepared Serena calls keep one MCP server for this session's lease
+        // and authorization. The registry is shared with delegated children.
+        agent_tools_serena::install_registry(&mut tool_ctx);
         // Background jobs share that lifetime. A finished job pushes a notice
         // into the engine's notice channel (delivered between tool calls, or
         // at the next turn when the session is idle). The UI learns of it
