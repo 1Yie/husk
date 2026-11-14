@@ -1,15 +1,23 @@
 //! Session-owned workspace staging, independent of invocation and Host storage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use agent_capabilities::{PathScope, RootAccess, WorkspaceCtx};
-use agent_kernel::tools::registry::ToolCtx;
+use agent_kernel::tools::registry::{ToolContext, ToolCtx};
 use agent_sandbox::snapshot::{
     PublishReport, RootId, SnapshotBudget, SnapshotChange, SnapshotPreference, SnapshotState,
     WorkspaceSnapshot,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+
+/// A running service and the explicit tool operation that can stop it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PublicationBlocker {
+    pub summary: String,
+    pub tool: &'static str,
+    pub args: serde_json::Value,
+}
 
 /// The session retains this owner while invocation contexts and processes lease its files.
 pub struct SessionExecutionView {
@@ -63,6 +71,74 @@ impl SessionExecutionView {
     /// Seal only after every file, invocation and process lease has been released.
     pub fn seal(&mut self) -> Result<&[SnapshotChange]> {
         self.snapshot.seal()
+    }
+
+    /// Leave the view open while any invocation, file or process lease remains.
+    pub fn try_seal(&mut self) -> Result<Option<&[SnapshotChange]>> {
+        self.snapshot.try_seal()
+    }
+
+    /// Report process blockers without stopping healthy services or starting Serena.
+    pub async fn publication_blockers(&self, ctx: &ToolCtx) -> Result<Vec<PublicationBlocker>> {
+        self.check_workspace(ctx)?;
+        if self.state() != SnapshotState::Prepared {
+            return Ok(Vec::new());
+        }
+        let bound = self.bind(ctx.with_cancel(ctx.cancel.clone().unwrap_or_default()))?;
+        let lease = bound
+            .workspace_lease()
+            .context("execution view binding has no lease")?;
+        let views = lease
+            .roots()
+            .map(|root| lease.working_root(root).map(Path::to_path_buf))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let mut blockers = Vec::new();
+        if let Some(slot) = ctx.service::<agent_tools_shell::services::ServiceRegistrySlot>() {
+            for service in slot.0.services().await {
+                if service.active
+                    && service
+                        .workspace_view
+                        .as_ref()
+                        .is_some_and(|view| views.contains(view))
+                {
+                    blockers.push(PublicationBlocker {
+                        summary: format!("service {}: {}", service.id, service.status),
+                        tool: "service",
+                        args: serde_json::json!({"action": "stop", "id": service.id}),
+                    });
+                }
+            }
+        }
+        if let Some(slot) = ctx.service::<agent_tools_shell::bg::BgRegistrySlot>() {
+            for view in &views {
+                for job in slot.0.jobs_for_view(view) {
+                    let state = match job.state {
+                        agent_tools_shell::bg::BgJobState::Running => "running",
+                        agent_tools_shell::bg::BgJobState::Paused => "paused",
+                        agent_tools_shell::bg::BgJobState::Done { .. } => continue,
+                    };
+                    blockers.push(PublicationBlocker {
+                        summary: format!("background job {}: {state}", job.id),
+                        tool: "bg_run",
+                        args: serde_json::json!({"action": "kill", "id": job.id}),
+                    });
+                }
+            }
+        }
+        if let Some(slot) = ctx.service::<agent_tools_serena::SerenaRegistrySlot>() {
+            let status = slot.0.status(&bound).await?;
+            if status != agent_tools_serena::SerenaStatus::Stopped {
+                blockers.push(PublicationBlocker {
+                    summary: match status {
+                        agent_tools_serena::SerenaStatus::Running => "serena: running".into(),
+                        _ => "serena: cleanup pending".into(),
+                    },
+                    tool: "serena",
+                    args: serde_json::json!({"tool": "serena_stop"}),
+                });
+            }
+        }
+        Ok(blockers)
     }
 
     /// Publish reviewed changes after rechecking current workspace authorization.

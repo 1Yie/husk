@@ -37,12 +37,20 @@ on the private view. The storage root must exist and satisfy the sandbox's
 private-directory requirements.
 
 Every bound context and open file retains a lease. Sealing waits for all leases
-to be released. After review, publication checks current write authorization
+to be released. `try_seal` distinguishes pending leases from validation errors.
+`publication_blockers` reports the current view's persistent shell services,
+background jobs and Serena server with explicit stop operations. Inspection
+does not stop healthy services or start Serena; all remaining invocation and
+file leases must still be released before sealing.
+
+After review, publication checks current write authorization
 for the entire diff and rechecks it at publication cancellation checkpoints.
 Concurrent original-workspace edits remain conflicts in the publication report.
 Callers retain the report's recovery material whenever publication is partial.
 
 The view is exercised by the [execution-view tests](tests/execution_view.rs).
+On macOS, these include three real isolated services, blocker inspection,
+explicit stops, confirmed cleanup and publication into the original workspace.
 Production session assembly uses ordinary contexts and its existing process
 backends.
 

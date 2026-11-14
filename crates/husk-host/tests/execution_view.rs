@@ -76,6 +76,7 @@ fn contexts_share_private_edits_and_preserve_host_services_and_logical_paths() {
         "original"
     );
     assert!(view.seal().is_err());
+    assert!(view.try_seal().unwrap().is_none());
     drop(first);
     assert!(view.seal().is_err());
     let file = second
@@ -86,7 +87,7 @@ fn contexts_share_private_edits_and_preserve_host_services_and_logical_paths() {
     drop(second);
     assert!(view.seal().is_err());
     drop(file);
-    assert_eq!(view.seal().unwrap().len(), 1);
+    assert_eq!(view.try_seal().unwrap().unwrap().len(), 1);
     let report = view.publish(&base, || false).unwrap();
     assert_eq!(report.applied.len(), 1);
     assert!(report.conflicts.is_empty());
@@ -94,6 +95,149 @@ fn contexts_share_private_edits_and_preserve_host_services_and_logical_paths() {
     assert_eq!(
         std::fs::read_to_string(root.join("file")).unwrap(),
         "private"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn serena_stdio_probe() {
+    use std::io::{BufRead, Write};
+    if std::env::var_os("HUSK_SERENA_PROBE").is_none() {
+        return;
+    }
+    for line in std::io::stdin().lock().lines() {
+        let request: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let Some(id) = request.get("id") else {
+            continue;
+        };
+        let result = match request["method"].as_str().unwrap() {
+            "initialize" => serde_json::json!({
+                "protocolVersion":"2024-11-05",
+                "capabilities":{},
+                "serverInfo":{"name":"husk-probe","version":"1"}
+            }),
+            "tools/list" => serde_json::json!({"tools":[]}),
+            _ => serde_json::json!({"content":[{"type":"text","text":"ok"}]}),
+        };
+        writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::json!({
+                "jsonrpc":"2.0", "id":id, "result":result
+            })
+        )
+        .unwrap();
+        std::io::stdout().flush().unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn process_blockers_report_explicit_stops_and_release_before_publication() {
+    use agent_capabilities::SandboxCtx;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let mut base = ToolCtx::new().with_workspace(&root);
+    base.install_sandbox(Arc::new(agent_sandbox::MacSandboxExec));
+    agent_tools_shell::services::install_registry(&mut base);
+    agent_tools_shell::bg::install_registry(&mut base);
+    let serena = Arc::new(agent_tools_serena::SerenaRegistry::with_env(
+        agent_tools_serena::SerenaLaunch {
+            program: Some(std::env::current_exe().unwrap().display().to_string()),
+            source: String::new(),
+            modes: Vec::new(),
+            argv_override: Some(vec![
+                "--exact".into(),
+                "serena_stdio_probe".into(),
+                "--nocapture".into(),
+                "--quiet".into(),
+            ]),
+        },
+        vec![
+            ("HUSK_SERENA_PROBE".into(), "1".into()),
+            ("RUST_TEST_THREADS".into(), "1".into()),
+        ],
+    ));
+    base.ext
+        .insert_shared(Arc::new(agent_tools_serena::SerenaRegistrySlot(
+            serena.clone(),
+        )));
+    let mut view = prepare(&base, temp.path());
+    assert!(view.publication_blockers(&base).await.unwrap().is_empty());
+    assert_eq!(serena.spawn_count(), 0);
+    let bound = scoped(&view, &base);
+    (agent_tools_shell::bash::spec::<ToolCtx>().exec)(
+        serde_json::json!({
+            "command":"printf service > service-effect; while :; do :; done",
+            "persistent":true
+        }),
+        bound.clone(),
+    )
+    .await
+    .unwrap();
+    (agent_tools_shell::bg::spec::<ToolCtx>().exec)(
+        serde_json::json!({
+            "action":"run",
+            "command":"printf job > job-effect; while :; do :; done",
+            "notify":false
+        }),
+        bound.clone(),
+    )
+    .await
+    .unwrap();
+    let bridge = tokio::time::timeout(Duration::from_secs(10), serena.bridge(&*bound))
+        .await
+        .unwrap()
+        .unwrap();
+    let io = bound.workspace_io().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while io.read_to_string(Path::new("service-effect")).is_err()
+            || io.read_to_string(Path::new("job-effect")).is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(io);
+    let blockers = view.publication_blockers(&base).await.unwrap();
+    assert_eq!(
+        blockers.iter().map(|item| item.tool).collect::<Vec<_>>(),
+        vec!["service", "bg_run", "serena"]
+    );
+    assert!(view.try_seal().unwrap().is_none());
+    assert!(bridge.is_healthy());
+    assert!(!root.join("service-effect").exists());
+    assert!(!root.join("job-effect").exists());
+    let other = prepare(&base, temp.path());
+    assert!(other.publication_blockers(&base).await.unwrap().is_empty());
+    other.rollback().unwrap();
+    let tools = [
+        agent_tools_shell::services::spec::<ToolCtx>(),
+        agent_tools_shell::bg::spec::<ToolCtx>(),
+        agent_tools_serena::spec::<ToolCtx>(),
+    ];
+    for blocker in blockers {
+        let tool = tools.iter().find(|tool| tool.name == blocker.tool).unwrap();
+        (tool.exec)(blocker.args, bound.clone()).await.unwrap();
+    }
+    assert!(view.publication_blockers(&base).await.unwrap().is_empty());
+    assert!(!bridge.is_healthy());
+    drop(bound);
+    assert_eq!(view.try_seal().unwrap().unwrap().len(), 2);
+    let report = view.publish(&base, || false).unwrap();
+    assert_eq!(report.applied.len(), 2);
+    assert!(report.conflicts.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("service-effect")).unwrap(),
+        "service"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("job-effect")).unwrap(),
+        "job"
     );
 }
 
