@@ -107,19 +107,15 @@ the app executable and supplies explicit runtime grants and private storage.
 Worker launches clear the inherited environment. Linux startup reports the
 missing trusted launcher and delegated cgroup and leaves Code Mode unavailable.
 
-The persistent view control/CAS and immutable-manifest store APIs are prepared,
-including a pre-tombstone deletion guard and lossless native-path encoding.
-Snapshot retain/checkpoint/reopen and restart exit-proof integration remain
-pending dependencies. An unresolved view is retained by container and root identity when its handler
-is dropped, and the next handler reopens that directory when the identity still
-matches. A mismatch is recorded as recovery required and is not deleted.
-Before the isolated worker starts, its execution is recorded. After it exits, a
-read-only process-table query must show that the recorded identity is gone.
-Anything unprovable, including another platform or a changed boot session, stays
-a recovery record and is not signalled. Orphaned directories are not deleted
-automatically.
-Its manifest still requires snapshot identity, integrity and snapshot-budget
-integration.
+The session view control and immutable manifests live in
+[`agent-store`](../agent-store/README.md#session-execution-views). Dropping an
+unresolved handler retains the private directory by container and root identity.
+The next handler reopens that directory when every identity still matches. A
+mismatch is recovery required and is not deleted. Before an isolated worker
+starts, its execution is recorded. After it exits, a read-only process-table
+query must show that the recorded identity is gone. An unprovable result,
+including another platform or a changed boot session, stays a recovery record
+and is not signalled. Orphaned directories are not deleted automatically.
 
 The [runtime tests](tests/code_mode_runtime.rs) exercise real macOS isolation,
 Engine gateway dispatch, successful publication, failure retention, real human

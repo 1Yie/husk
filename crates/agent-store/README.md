@@ -47,6 +47,16 @@ actual next offset, the total byte size, and a completion flag. Empty output and
 an offset at EOF are supported. UTF-8 characters may span pages; decoding and
 model-facing truncation belong to the host.
 
+## Session execution views
+
+`SessionStore` persists one view-control record and immutable manifests under
+the session state directory. The record shape, compare-and-swap rules and
+native-path encoding are in
+[`src/files/execution_views.rs`](src/files/execution_views.rs). Snapshot bytes,
+identity checks and process-exit proof stay with the sandbox and host. The
+store does not delete a retained directory, and a session tombstone still
+rejects a late writer.
+
 ## Bounds and retention
 
 `ExecutionLimits::default` is the canonical finite default configuration;
