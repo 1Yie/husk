@@ -2,6 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use agent_capabilities::{PathScope, RootAccess, WorkspaceCtx};
 use agent_kernel::tools::registry::{ToolContext, ToolCtx};
@@ -30,7 +34,7 @@ pub struct SessionExecutionView {
     workspace: PathBuf,
     roots: BTreeMap<RootId, PathBuf>,
     snapshot: WorkspaceSnapshot,
-    requires_publication_decision: bool,
+    requires_publication_decision: Arc<AtomicBool>,
 }
 
 impl SessionExecutionView {
@@ -61,7 +65,7 @@ impl SessionExecutionView {
             workspace,
             roots,
             snapshot,
-            requires_publication_decision: false,
+            requires_publication_decision: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -77,11 +81,16 @@ impl SessionExecutionView {
     }
 
     pub fn retain_for_user_decision(&mut self) {
-        self.requires_publication_decision = true;
+        self.requires_publication_decision
+            .store(true, Ordering::Release);
     }
 
     pub fn requires_publication_decision(&self) -> bool {
-        self.requires_publication_decision
+        self.requires_publication_decision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn decision_flag(&self) -> Arc<AtomicBool> {
+        self.requires_publication_decision.clone()
     }
 
     /// Seal only after every file, invocation and process lease has been released.
@@ -165,7 +174,7 @@ impl SessionExecutionView {
         cancelled: impl Fn() -> bool,
     ) -> Result<PublishReport> {
         self.check_workspace(ctx)?;
-        if self.requires_publication_decision && approval != PublicationApproval::UserDecision {
+        if self.requires_publication_decision() && approval != PublicationApproval::UserDecision {
             bail!("workspace publication awaits an explicit user decision");
         }
         // Validate the entire diff before publishing any root, including changes
@@ -204,7 +213,8 @@ impl SessionExecutionView {
             .snapshot
             .publish(|| cancelled() || paths.iter().any(|path| !writable(path)))?;
         if self.snapshot.state() == SnapshotState::Published {
-            self.requires_publication_decision = false;
+            self.requires_publication_decision
+                .store(false, Ordering::Release);
         }
         Ok(report)
     }

@@ -682,6 +682,7 @@ enum TurnInput {
 
 /// One live session: owns history + engine, consumes commands, emits events.
 pub struct SessionActor {
+    code_mode: Option<Arc<crate::code_mode::HostCodeModeHandler>>,
     history: Vec<ChatMessage>,
     engine: Engine,
     ctx: Arc<ToolCtx>,
@@ -982,6 +983,134 @@ pub(crate) fn supports_fast_mode(cfg: &agent_llm::AppConfig, provider: &str, mod
 }
 
 impl SessionActor {
+    pub(crate) fn engine_set_code_mode_at_spawn(&mut self) {
+        self.engine
+            .set_strategy(agent_kernel::code_mode::EngineStrategy::CodeMode);
+    }
+    /// Install trusted runtime grants before starting the actor.
+    pub fn install_code_mode(
+        &mut self,
+        config: crate::code_mode::HostCodeModeConfig,
+    ) -> anyhow::Result<Arc<crate::code_mode::HostCodeModeHandler>> {
+        if self
+            .code_mode
+            .as_ref()
+            .is_some_and(|h| h.has_unresolved_view())
+        {
+            anyhow::bail!("resolve the current private view before replacing its runtime");
+        }
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Code Mode requires durable session storage"))?;
+        let local: Vec<Arc<dyn agent_kernel::hooks::AgentHook>> = vec![self.repeat_guard.clone()];
+        let layered = HookChain::layered(local, &self.hooks);
+        let hooks = self.checkpoint.as_ref().map_or_else(
+            || layered.clone(),
+            |checkpoint| checkpoint.hooks(layered.clone()),
+        );
+        let handler = Arc::new(crate::code_mode::HostCodeModeHandler::new(
+            config,
+            store,
+            self.session_id,
+            &self.ctx,
+            hooks,
+            self.plugins.clone().map(crate::plugins::router_handle),
+        )?);
+        self.engine.set_code_mode_handler(handler.clone());
+        self.code_mode = Some(handler.clone());
+        Ok(handler)
+    }
+
+    pub fn code_mode_handler(&self) -> Option<Arc<crate::code_mode::HostCodeModeHandler>> {
+        self.code_mode.clone()
+    }
+
+    pub async fn set_execution_strategy(
+        &mut self,
+        strategy: crate::code_mode::ExecutionStrategy,
+    ) -> anyhow::Result<()> {
+        use crate::code_mode::ExecutionStrategy;
+        if self
+            .code_mode
+            .as_ref()
+            .is_some_and(|h| h.has_unresolved_view())
+        {
+            anyhow::bail!("resolve the private view before switching execution_strategy");
+        }
+        let strategy = match strategy {
+            ExecutionStrategy::React => agent_kernel::code_mode::EngineStrategy::ReAct,
+            ExecutionStrategy::CodeMode if self.code_mode.is_some() => {
+                agent_kernel::code_mode::EngineStrategy::CodeMode
+            }
+            ExecutionStrategy::CodeMode => {
+                anyhow::bail!("Code Mode runtime has not been installed")
+            }
+        };
+        self.engine.set_strategy(strategy);
+        self.persist_settings();
+        Ok(())
+    }
+
+    async fn execution_status(&self) -> anyhow::Result<serde_json::Value> {
+        let mut status = match &self.code_mode {
+            Some(handler) => handler.status(&self.ctx).await?,
+            None => serde_json::json!({"root":self.workspace_root,"session_id":self.session_id,
+                "view_id":null,"revision":0,"view":{"publication":"none"},"drain_pending":false}),
+        };
+        status["execution_strategy"] = serde_json::json!(match self.engine.strategy() {
+            agent_kernel::code_mode::EngineStrategy::ReAct => "react",
+            agent_kernel::code_mode::EngineStrategy::CodeMode => "code_mode",
+        });
+        status["runtime_available"] = serde_json::json!(self.code_mode.is_some());
+        Ok(status)
+    }
+
+    async fn handle_execution_request(
+        &mut self,
+        request: &crate::code_mode::HostExecutionRequest,
+    ) -> anyhow::Result<serde_json::Value> {
+        use crate::code_mode::HostExecutionAction;
+        if request.session_id != self.session_id
+            || std::path::Path::new(&request.root).canonicalize()?
+                != self.workspace_root.canonicalize()?
+        {
+            anyhow::bail!("execution request does not match the owning workspace and session");
+        }
+        match &request.action {
+            HostExecutionAction::Status => {}
+            HostExecutionAction::InstallRuntime(config) => {
+                self.install_code_mode(config.clone())?;
+            }
+            HostExecutionAction::SetStrategy(strategy) => {
+                self.set_execution_strategy(*strategy).await?
+            }
+            HostExecutionAction::Resolve {
+                view_id,
+                revision,
+                decision,
+            } => {
+                let handler = self
+                    .code_mode
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Code Mode runtime unavailable"))?;
+                handler
+                    .resolve(&self.ctx, view_id, *revision, *decision)
+                    .await?;
+            }
+        }
+        let status = self.execution_status().await?;
+        let kind = match &request.action {
+            HostExecutionAction::SetStrategy(_) => "execution_strategy.changed",
+            _ => "code_mode.publication",
+        };
+        let _ = self.io.ui_tx.send(UiEvent::Custom {
+            kind: kind.into(),
+            payload: status.clone(),
+        });
+        Ok(status)
+    }
+
     /// Boot a session: scan workspace + git snapshot → render system prompt →
     /// return the actor plus the UI channel endpoints.
     pub fn spawn(
@@ -1524,6 +1653,7 @@ impl SessionActor {
             )
             .with_policy(agent_coding::policy::coding_policy_factory())
             .with_host(Arc::new(crate::subagents::HuskSubagents))
+            .with_scoped_services(Arc::new(crate::code_mode::scoped_child_services))
             // A child runs under this session's gate, and an escalation it hits
             // is answered by the person reading this stream.
             .with_parent_gate(permissions.clone())
@@ -1703,6 +1833,7 @@ impl SessionActor {
                 .is_some_and(|app| supports_fast_mode(&app, &cfg.provider_name, &cfg.model));
         (
             Self {
+                code_mode: None,
                 history,
                 engine,
                 ctx,
@@ -1942,7 +2073,10 @@ impl SessionActor {
             |checkpoint| checkpoint.hooks(layered.clone()),
         );
         self.hooks = chain;
-        self.engine.set_hooks(engine_chain);
+        self.engine.set_hooks(engine_chain.clone());
+        if let Some(handler) = &self.code_mode {
+            handler.set_hooks(engine_chain);
+        }
     }
 
     /// Resolved provider keys for the egress masker. Installed before the
@@ -2275,6 +2409,14 @@ impl SessionActor {
         // The turn is over either way: `streaming` warming stops, `idle`
         // switches to the idle horizon.
         self.warming.settle();
+        if self.code_mode.is_some() {
+            if let Ok(status) = self.execution_status().await {
+                let _ = self.io.ui_tx.send(UiEvent::Custom {
+                    kind: "code_mode.publication".into(),
+                    payload: status,
+                });
+            }
+        }
         match result {
             // `run_turn` already emitted the terminal `StateChanged` on every
             // exit path (Finished at the assistant-message boundary, Failed at
@@ -2487,6 +2629,13 @@ impl SessionActor {
             model: (!model.is_empty()).then_some(model),
             provider: (!provider.is_empty()).then_some(provider),
             permission_mode: Some(self.current_permission_mode()),
+            execution_strategy: Some(
+                match self.engine.strategy() {
+                    agent_kernel::code_mode::EngineStrategy::ReAct => "react",
+                    agent_kernel::code_mode::EngineStrategy::CodeMode => "code_mode",
+                }
+                .into(),
+            ),
             agent_mode: Some(self.engine.agent_mode()),
             thinking_level: self.engine.thinking_level(),
             queued_prompts: self.queued.lock().unwrap().iter().cloned().collect(),
@@ -2628,6 +2777,13 @@ impl SessionActor {
             model: (!model.is_empty()).then_some(model),
             provider: (!provider.is_empty()).then_some(provider),
             permission_mode: Some(self.current_permission_mode()),
+            execution_strategy: Some(
+                match self.engine.strategy() {
+                    agent_kernel::code_mode::EngineStrategy::ReAct => "react",
+                    agent_kernel::code_mode::EngineStrategy::CodeMode => "code_mode",
+                }
+                .into(),
+            ),
             agent_mode: Some(self.engine.agent_mode()),
             thinking_level: self.engine.thinking_level(),
             queued_prompts: self.queued.lock().unwrap().iter().cloned().collect(),
@@ -3203,6 +3359,13 @@ impl SessionActor {
 
     async fn handle_command(&mut self, cmd: UiCommand) {
         match cmd {
+            UiCommand::HostExecution(request) => {
+                let result = self
+                    .handle_execution_request(&request)
+                    .await
+                    .map_err(|e| e.to_string());
+                request.complete(result);
+            }
             UiCommand::Prompt { text } => {
                 self.handle_prompt(text).await;
                 self.drain_queue().await;

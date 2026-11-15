@@ -37,6 +37,89 @@ fn migrate_legacy_dir(legacy: &std::path::Path, dir: &std::path::Path) {
 /// keep sidebar `running`/`preview` truthful as events stream past.
 pub struct KernelState(pub Arc<Mutex<SessionManager>>);
 
+fn installed_code_mode_runtime(
+    paths: &agent_paths::AppPaths,
+) -> Result<husk_host::code_mode::HostCodeModeConfig, String> {
+    #[cfg(target_os = "linux")]
+    return Err(
+        "Linux Code Mode unavailable: this app bundle has no trusted isolated launcher \
+         or delegated cgroup v2 subtree; no unconfined worker will be started."
+            .into(),
+    );
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        use agent_sandbox::{
+            snapshot::{SnapshotBudget, SnapshotPreference},
+            spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement},
+        };
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let worker = executable
+            .parent()
+            .ok_or("application executable has no parent")?
+            .join(if cfg!(windows) {
+                "husk-code-mode-worker.exe"
+            } else {
+                "husk-code-mode-worker"
+            });
+        if !worker.is_file() {
+            return Err(format!(
+                "Code Mode worker is missing from the app-owned sidecar path: {}",
+                worker.display()
+            ));
+        }
+        let storage_root = paths.data_dir.join("code-mode");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&storage_root)
+                .map_err(|error| format!("Code Mode private storage: {error}"))?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&storage_root)
+            .map_err(|error| format!("Code Mode private storage: {error}"))?;
+        Ok(husk_host::code_mode::HostCodeModeConfig {
+            worker: IsolatedSpawn {
+                executable: worker,
+                linux_launcher: None,
+                linux_cgroup_parent: None,
+                args: Vec::new(),
+                root: None,
+                kind: ExecutionKind::Worker,
+                read_only: if cfg!(target_os = "macos") {
+                    vec!["/usr/lib".into(), "/System/Library".into()]
+                } else {
+                    Vec::new()
+                },
+                deny_read: Vec::new(),
+                deny_write: Vec::new(),
+                env: Vec::new(),
+                max_memory_bytes: 256 * 1024 * 1024,
+                max_processes: 1,
+                memory_enforcement: if cfg!(target_os = "macos") {
+                    MemoryEnforcement::MonitoredRss
+                } else {
+                    MemoryEnforcement::OsHard
+                },
+                tool_policy: None,
+            },
+            storage_root,
+            snapshot_budget: SnapshotBudget {
+                max_bytes: 256 * 1024 * 1024,
+                max_entries: 65536,
+                max_depth: 64,
+            },
+            snapshot_preference: SnapshotPreference::PrivateCopy,
+            limits: Default::default(),
+            audit_limits: Default::default(),
+            drain_timeout: std::time::Duration::from_secs(5),
+        })
+    }
+}
+
 impl KernelState {
     /// Boot the manager (resumes the latest session or creates one) and
     /// return it together with its `event_rx` — the receiver is moved out
@@ -48,7 +131,14 @@ impl KernelState {
         Self,
         std::sync::mpsc::Receiver<(String, i64, agent_ipc::UiEvent)>,
     ) {
-        let (mut mgr, rx) = SessionManager::spawn(app_paths());
+        let paths = app_paths();
+        let (mut mgr, rx) = match installed_code_mode_runtime(&paths) {
+            Ok(runtime) => SessionManager::spawn_with_code_mode_runtime(paths, runtime),
+            Err(error) => {
+                tracing::warn!("{error}");
+                SessionManager::spawn(paths)
+            }
+        };
         if std::env::args().any(|arg| arg == "--new-window") && mgr.workspace_active {
             mgr.new_session();
         }

@@ -40,6 +40,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-code-mode"
+version = "0.1.0"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=36b536106ebd2de0b04fd8792585f716daa87e08#36b536106ebd2de0b04fd8792585f716daa87e08"
+dependencies = [
+ "agent-tool",
+ "async-trait",
+ "futures",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "agent-coding"
 version = "0.1.0"
 dependencies = [
@@ -110,7 +124,7 @@ dependencies = [
 [[package]]
 name = "agent-ipc"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei.git?rev=289cf864018a19d8b3cb31b5374a1d48f035faca#289cf864018a19d8b3cb31b5374a1d48f035faca"
+source = "git+ssh://git@github.com/1Yie/korei.git?rev=48702a797cbd938c37b569db201ee152af1e9cc9#48702a797cbd938c37b569db201ee152af1e9cc9"
 dependencies = [
  "serde",
  "serde_json",
@@ -120,7 +134,7 @@ dependencies = [
 [[package]]
 name = "agent-kernel"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei.git?rev=289cf864018a19d8b3cb31b5374a1d48f035faca#289cf864018a19d8b3cb31b5374a1d48f035faca"
+source = "git+ssh://git@github.com/1Yie/korei.git?rev=48702a797cbd938c37b569db201ee152af1e9cc9#48702a797cbd938c37b569db201ee152af1e9cc9"
 dependencies = [
  "agent-ipc",
  "agent-llm-core",
@@ -163,7 +177,7 @@ dependencies = [
 [[package]]
 name = "agent-llm-core"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei.git?rev=289cf864018a19d8b3cb31b5374a1d48f035faca#289cf864018a19d8b3cb31b5374a1d48f035faca"
+source = "git+ssh://git@github.com/1Yie/korei.git?rev=48702a797cbd938c37b569db201ee152af1e9cc9#48702a797cbd938c37b569db201ee152af1e9cc9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -250,7 +264,7 @@ dependencies = [
 [[package]]
 name = "agent-testkit"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei.git?rev=289cf864018a19d8b3cb31b5374a1d48f035faca#289cf864018a19d8b3cb31b5374a1d48f035faca"
+source = "git+ssh://git@github.com/1Yie/korei.git?rev=48702a797cbd938c37b569db201ee152af1e9cc9#48702a797cbd938c37b569db201ee152af1e9cc9"
 dependencies = [
  "agent-llm-core",
  "anyhow",
@@ -263,7 +277,7 @@ dependencies = [
 [[package]]
 name = "agent-tool"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei.git?rev=289cf864018a19d8b3cb31b5374a1d48f035faca#289cf864018a19d8b3cb31b5374a1d48f035faca"
+source = "git+ssh://git@github.com/1Yie/korei.git?rev=48702a797cbd938c37b569db201ee152af1e9cc9#48702a797cbd938c37b569db201ee152af1e9cc9"
 dependencies = [
  "agent-llm-core",
  "futures",
@@ -4180,6 +4194,7 @@ name = "husk-host"
 version = "0.1.0"
 dependencies = [
  "agent-capabilities",
+ "agent-code-mode",
  "agent-coding",
  "agent-computer",
  "agent-context",
@@ -6546,6 +6561,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "relative-path"
+version = "2.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38540a682c6e9bca04a8bca9e5ec5a6ba168dfbb04c9998fe517a9befb92eb68"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6721,6 +6745,35 @@ name = "roxmltree"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
+
+[[package]]
+name = "rquickjs"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+dependencies = [
+ "rquickjs-core",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
+dependencies = [
+ "hashbrown 0.17.1",
+ "relative-path",
+ "rquickjs-sys",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "rustc-demangle"

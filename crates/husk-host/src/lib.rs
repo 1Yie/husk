@@ -5,6 +5,7 @@
 
 mod checkpoint;
 pub mod child_route;
+pub mod code_mode;
 pub mod command;
 pub mod commands;
 mod context_breakdown;

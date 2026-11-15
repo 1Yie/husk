@@ -407,6 +407,7 @@ pub fn deliver_decision(
 /// A session's live handles — the actor runs on its own thread; these are
 /// the UI's write endpoints into it.
 pub struct SessionHandle {
+    pub code_mode: Option<Arc<crate::code_mode::HostCodeModeHandler>>,
     #[allow(dead_code)]
     pub id: i64,
     pub cmd_tx: tokio::sync::mpsc::Sender<crate::command::UiCommand>,
@@ -473,6 +474,7 @@ pub struct SessionHandle {
 /// actors' handles + the tagged event queue; the frontend keeps
 /// `active_id` and renders that session's stream.
 pub struct SessionManager {
+    code_mode_runtime: Option<crate::code_mode::HostCodeModeConfig>,
     /// Where the host keeps config and workspace-local state. Supplied by the
     /// product, which knows its own name.
     paths: AppPaths,
@@ -572,6 +574,32 @@ fn plugin_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 impl SessionManager {
+    /// Configure trusted process grants for actors created after this call.
+    pub fn configure_code_mode_runtime(&mut self, config: crate::code_mode::HostCodeModeConfig) {
+        self.code_mode_runtime = Some(config);
+    }
+
+    pub fn begin_execution_request(
+        &self,
+        root: &str,
+        session_id: i64,
+        action: crate::code_mode::HostExecutionAction,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        let handle = self
+            .handle_at(root, session_id)
+            .ok_or("session is not open in the requested workspace")?;
+        if handle.running {
+            return Err("execution control requires an idle session".into());
+        }
+        let (request, reply) =
+            crate::code_mode::HostExecutionRequest::new(root.into(), session_id, action);
+        handle
+            .cmd_tx
+            .try_send(crate::command::UiCommand::HostExecution(request))
+            .map_err(|e| format!("execution control could not be queued: {e}"))?;
+        Ok(reply)
+    }
+
     /// Mutable access to a session's live handle in the ACTIVE workspace
     /// (sidebar running/preview).
     pub fn handle_mut(&mut self, id: i64) -> Option<&mut SessionHandle> {
@@ -756,6 +784,22 @@ impl SessionManager {
         root: Option<std::path::PathBuf>,
         paths: AppPaths,
     ) -> (Self, std_mpsc::Receiver<(String, i64, UiEvent)>) {
+        Self::spawn_at_with_runtime(root, paths, None)
+    }
+
+    /// Boot with app-owned grants before resuming or creating the first actor.
+    pub fn spawn_with_code_mode_runtime(
+        paths: AppPaths,
+        runtime: crate::code_mode::HostCodeModeConfig,
+    ) -> (Self, std_mpsc::Receiver<(String, i64, UiEvent)>) {
+        Self::spawn_at_with_runtime(None, paths, Some(runtime))
+    }
+
+    fn spawn_at_with_runtime(
+        root: Option<std::path::PathBuf>,
+        paths: AppPaths,
+        runtime: Option<crate::code_mode::HostCodeModeConfig>,
+    ) -> (Self, std_mpsc::Receiver<(String, i64, UiEvent)>) {
         // The session database is a process-wide singleton, so its directory is
         // set once here rather than passed to every read.
         crate::office::init_store(paths.data_dir.clone());
@@ -846,7 +890,8 @@ impl SessionManager {
                 &cfg.providers,
                 (default_pname.clone(), default_model.clone()),
             );
-            let mgr = Self {
+            let mut mgr = Self {
+                code_mode_runtime: None,
                 paths: paths.clone(),
                 plugins: plugins_for_manager.clone(),
                 hooks: hooks_for_manager,
@@ -901,6 +946,9 @@ impl SessionManager {
                 workspace_root: std::path::PathBuf::new(),
                 workspace_active: false,
             };
+            if let Some(runtime) = runtime {
+                mgr.configure_code_mode_runtime(runtime);
+            }
             return (mgr, event_rx);
         };
 
@@ -980,6 +1028,7 @@ impl SessionManager {
 
         let config_stamp = Self::config_stamp_now(&paths.config_dir);
         let mut mgr = Self {
+            code_mode_runtime: None,
             paths,
             plugins: plugins_for_manager,
             hooks: hooks_for_manager,
@@ -1020,6 +1069,9 @@ impl SessionManager {
             workspace_active: true,
         };
 
+        if let Some(runtime) = runtime {
+            mgr.configure_code_mode_runtime(runtime);
+        }
         // Resume the session the user last had open; fall back to the
         // most recent when it no longer exists, or start fresh.
         let first = mgr
@@ -1416,6 +1468,37 @@ impl SessionManager {
             // Fresh session — caller-assigned id so store + sidebar agree.
             None => SessionActor::spawn_with_id(cfg, id),
         };
+        if let Some(config) = &self.code_mode_runtime {
+            if let Err(error) = actor.install_code_mode(config.clone()) {
+                let _ = channels.event_tx.send(agent_ipc::UiEvent::Error(format!(
+                    "Code Mode runtime unavailable: {error}"
+                )));
+            }
+        }
+        let strategy = meta
+            .as_ref()
+            .and_then(|m| m.execution_strategy.as_deref())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::prefs::load_default_preferences().execution_strategy);
+        let parsed = match crate::code_mode::ExecutionStrategy::parse(&strategy) {
+            Ok(strategy) => strategy,
+            Err(error) => {
+                let _ = channels
+                    .event_tx
+                    .send(agent_ipc::UiEvent::Error(error.to_string()));
+                return;
+            }
+        };
+        if parsed == crate::code_mode::ExecutionStrategy::CodeMode {
+            if actor.code_mode_handler().is_none() {
+                let _ = channels.event_tx.send(agent_ipc::UiEvent::Error(
+                    "Code Mode requires an installed trusted runtime".into(),
+                ));
+                return;
+            }
+            actor.engine_set_code_mode_at_spawn();
+        }
+        let code_mode = actor.code_mode_handler();
         actor.set_usage_observer(usage_observer.clone());
 
         // Say WHY the session cannot answer, once, before the first turn. The
@@ -1541,6 +1624,7 @@ impl SessionManager {
         self.handles.insert(
             id,
             SessionHandle {
+                code_mode,
                 id,
                 cmd_tx,
                 decision,
@@ -1744,6 +1828,17 @@ impl SessionManager {
     /// until the user creates one.
     pub fn delete_session(&mut self, id: i64) {
         if !self.workspace_active {
+            return;
+        }
+        if self
+            .handles
+            .get(&id)
+            .and_then(|h| h.code_mode.as_ref())
+            .is_some_and(|h| h.has_unresolved_view())
+        {
+            if let Some(handle) = self.handles.get(&id) {
+                let _ = handle.ui.send(agent_ipc::UiEvent::Error("Resolve or explicitly discard the Code Mode private view before deleting this session".into()));
+            }
             return;
         }
         if let Err(error) = self.store.remove(id) {
@@ -2965,6 +3060,7 @@ impl SessionManager {
         let stored = crate::prefs::try_load_default_preferences().unwrap_or_default();
         let lim = crate::sandbox_prefs::current();
         crate::prefs::DefaultPreferences {
+            execution_strategy: stored.execution_strategy,
             permission_mode: stored.permission_mode,
             thinking_level: stored.thinking_level,
             agent_mode: stored.agent_mode,
@@ -3643,6 +3739,93 @@ pub(crate) fn model_for(cfg: &AppConfig, provider: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn startup_runtime_reaches_first_actor_and_running_control_is_rejected() {
+        use crate::code_mode::{HostCodeModeConfig, HostExecutionAction};
+        use agent_sandbox::{
+            snapshot::{SnapshotBudget, SnapshotPreference},
+            spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement},
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let storage_root = base.join("private");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&storage_root).unwrap();
+        std::fs::set_permissions(&storage_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = HostCodeModeConfig {
+            worker: IsolatedSpawn {
+                executable: std::env::current_exe().unwrap(),
+                linux_launcher: None,
+                linux_cgroup_parent: None,
+                args: Vec::new(),
+                root: None,
+                kind: ExecutionKind::Worker,
+                read_only: vec!["/usr/lib".into(), "/System/Library".into()],
+                deny_read: Vec::new(),
+                deny_write: Vec::new(),
+                env: Vec::new(),
+                max_memory_bytes: 256 * 1024 * 1024,
+                max_processes: 1,
+                memory_enforcement: MemoryEnforcement::MonitoredRss,
+                tool_policy: None,
+            },
+            storage_root,
+            snapshot_budget: SnapshotBudget {
+                max_bytes: 1024 * 1024,
+                max_entries: 128,
+                max_depth: 16,
+            },
+            snapshot_preference: SnapshotPreference::PrivateCopy,
+            limits: Default::default(),
+            audit_limits: Default::default(),
+            drain_timeout: std::time::Duration::from_secs(2),
+        };
+        let mut unavailable_config = config.clone();
+        unavailable_config.worker.executable = base.join("missing-worker");
+        let (mut mgr, _) =
+            SessionManager::spawn_at_with_runtime(Some(root.clone()), test_paths(), Some(config));
+        let id = mgr.active_id;
+        assert!(mgr.handles.get(&id).unwrap().code_mode.is_some());
+        let root = root.to_str().unwrap();
+        let reply = mgr
+            .begin_execution_request(root, id, HostExecutionAction::Status)
+            .unwrap();
+        let status = reply.blocking_recv().unwrap().unwrap();
+        assert_eq!(status["runtime_available"], true);
+        assert!(mgr
+            .begin_execution_request(root, id + 1, HostExecutionAction::Status)
+            .is_err());
+        assert!(mgr
+            .begin_execution_request(base.to_str().unwrap(), id, HostExecutionAction::Status)
+            .is_err());
+        mgr.handles.get_mut(&id).unwrap().running = true;
+        assert_eq!(
+            mgr.begin_execution_request(root, id, HostExecutionAction::Status)
+                .unwrap_err(),
+            "execution control requires an idle session",
+        );
+        mgr.handles.get(&id).unwrap().shutdown.notify_one();
+        let (unavailable, _) = SessionManager::spawn_at_with_runtime(
+            Some(std::path::PathBuf::from(root)),
+            test_paths(),
+            Some(unavailable_config),
+        );
+        let id = unavailable.active_id;
+        assert!(unavailable.handles.contains_key(&id));
+        assert!(unavailable.handles.get(&id).unwrap().code_mode.is_none());
+        let reply = unavailable
+            .begin_execution_request(root, id, HostExecutionAction::Status)
+            .unwrap();
+        assert_eq!(
+            reply.blocking_recv().unwrap().unwrap()["runtime_available"],
+            false
+        );
+        unavailable.handles.get(&id).unwrap().shutdown.notify_one();
+    }
+
     /// Throwaway app paths — a test must never write to the real user dirs.
     fn test_paths() -> AppPaths {
         let base = std::env::temp_dir().join(format!("husk-test-{}", std::process::id()));
@@ -3709,6 +3892,7 @@ max = "max"
         mgr.handles.insert(
             i64::MAX,
             SessionHandle {
+                code_mode: None,
                 id: i64::MAX,
                 cmd_tx,
                 decision: Arc::new(Mutex::new(None)),
@@ -4083,6 +4267,7 @@ max = "max"
             let (ui, _ui_rx) = agent_kernel::channels::UiSink::channel();
             (
                 SessionHandle {
+                    code_mode: None,
                     id,
                     cmd_tx,
                     decision: Arc::new(Mutex::new(None)),
@@ -4169,6 +4354,7 @@ max = "max"
             mgr.handles.insert(
                 id,
                 SessionHandle {
+                    code_mode: None,
                     id,
                     cmd_tx,
                     decision: Arc::new(Mutex::new(None)),
@@ -4407,6 +4593,7 @@ max = "max"
         mgr.handles.insert(
             7,
             SessionHandle {
+                code_mode: None,
                 id: 7,
                 cmd_tx,
                 decision: Arc::new(Mutex::new(None)),

@@ -24,9 +24,9 @@ The callback owns its captured handles and strings and holds no synchronous
 mutex guard across an await.
 
 The session installs the [coding policy factory](../agent-coding/README.md#turn-policy)
-without a captured workspace root. Scoped delegation requires the kernel's
-trusted scoped-child service factory; this package's ordinary session setup
-does not supply execution-specific backends.
+without a captured workspace root. The installed scoped-child service factory
+reads the current invocation's trusted private-view marker and builds an
+independent Code Mode handler. Ordinary unscoped delegation uses ReAct.
 
 ## Session execution views
 
@@ -56,8 +56,75 @@ Callers retain the report's recovery material whenever publication is partial.
 The view is exercised by the [execution-view tests](tests/execution_view.rs).
 On macOS, these include three real isolated services, blocker inspection,
 explicit stops, confirmed cleanup and publication into the original workspace.
-Production session assembly uses ordinary contexts and its existing process
-backends.
+Production sessions default to ReAct. The optional runtime installation and
+publication control are described below.
+
+## Code Mode runtime
+
+[`HostCodeModeHandler`](src/code_mode.rs) launches `husk-code-mode-worker` through
+`WorkerScope`, `spawn_isolated` and `ManagedChild`. Its trusted configuration
+supplies the executable, runtime grants, private storage and resource limits.
+It requires an actual durable session database. Linux additionally requires an
+explicit trusted launcher and delegated cgroup parent.
+
+The handler borrows the Engine's scoped invocation gateway. Admitted calls are
+polled independently of guest waiters and drained before terminal audit.
+Durable audit barriers precede effects; raw program inputs and capability outputs
+stay in bounded execution artifacts rather than outer history. Successful
+programs publish only after actual leases release and permission/conflict checks
+pass. Failure retains the user-decision requirement across later invocations.
+
+Delegated Code Mode children borrow the parent's prepared workspace lease and
+share its user-decision flag. Each child has its own worker, handler and execution
+audit identity. Its gateway retains the kernel's child scope, permissions and
+policy; child cleanup drains its admitted calls without closing the parent scope.
+The parent alone seals and publishes the view. Child failure, timeout or
+cancellation retains the decision flag even when the parent program succeeds.
+The marker weakly references the lease; the factory retains no program context.
+
+`SessionActor::install_code_mode` installs this handler without changing the
+default strategy. `SessionManager::configure_code_mode_runtime` supplies trusted
+configuration for newly created actors. `spawn_with_code_mode_runtime` installs
+that configuration before the first actor is resumed or created.
+`execution_strategy` uses `react` or `code_mode`; session metadata overrides the global default, and old data uses
+ReAct. Matching command hooks keep their scoped fail-closed behavior.
+
+Tauri's `code_mode_state`, `execution_strategy_set` and `code_mode_resolve`
+address an idle actor by root/session and await its actual result. Publication
+decisions also match the view identity and revision. Host-only command messages
+have no deserializable `UiCommand` representation. `code_mode.publication`
+and `execution_strategy.changed` carry Host state independently of program
+`code_mode.finished`.
+
+The Tauri [native build entry points](../app-tauri/package.json) prepare the
+worker with [the sidecar build script](../app-tauri/prepare-code-mode-worker.mjs).
+The [bundle configuration](../app-tauri/tauri.conf.json) ships it as an external
+binary; [application startup](../app-tauri/backend/kernel.rs) locates it beside
+the app executable and supplies explicit runtime grants and private storage.
+Worker launches clear the inherited environment. Linux startup reports the
+missing trusted launcher and delegated cgroup and leaves Code Mode unavailable.
+
+The persistent view control/CAS and immutable-manifest store APIs are prepared,
+including a pre-tombstone deletion guard and lossless native-path encoding.
+Snapshot retain/checkpoint/reopen and restart exit-proof integration remain
+pending dependencies. The view store is not connected to snapshot execution,
+publication or recovery, so its deletion guard does not yet protect live views.
+Handler teardown currently leaks an unresolved view owner to preserve its private
+bytes; this is an incomplete retention path, with no supported restart recovery.
+Its manifest still requires snapshot identity, integrity and snapshot-budget
+integration. Online root admission also requires dependency integration.
+
+The [runtime tests](tests/code_mode_runtime.rs) exercise real macOS isolation,
+Engine gateway dispatch, successful publication, failure retention, real human
+refusal and cancellation audit, exact actor controls and explicit service stops.
+The same suite can exercise a prepared app sidecar:
+
+```sh
+node crates/app-tauri/prepare-code-mode-worker.mjs
+HUSK_TEST_CODE_MODE_WORKER=/absolute/path/to/husk-code-mode-worker \
+  CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 nice -n 10 \
+  cargo test --locked -p husk-host --test code_mode_runtime
+```
 
 ## Verification
 

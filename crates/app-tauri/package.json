@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "npm --prefix frontend run dev",
-    "build": "npm --prefix frontend run build"
+    "dev": "node prepare-code-mode-worker.mjs && npm --prefix frontend run dev",
+    "build": "node prepare-code-mode-worker.mjs --release && npm --prefix frontend run build"
   }
 }

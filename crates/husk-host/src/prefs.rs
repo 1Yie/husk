@@ -23,6 +23,8 @@ use crate::office::is_office_root;
 /// Global user default preferences for fresh/new sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DefaultPreferences {
+    #[serde(default = "default_execution_strategy")]
+    pub execution_strategy: String,
     /// Default model for sessions whose workspace saved no model —
     /// a (provider, model) pair validated against `providers` at resolve
     /// time; absent → the config's own `active_provider`/`active_model`.
@@ -206,6 +208,7 @@ fn default_pref_thinking_level() -> Option<String> {
 impl Default for DefaultPreferences {
     fn default() -> Self {
         Self {
+            execution_strategy: default_execution_strategy(),
             active_provider: None,
             active_model: None,
             subagent_provider: None,
@@ -235,6 +238,10 @@ impl Default for DefaultPreferences {
             schema_version: DEFAULT_PREFERENCES_VERSION,
         }
     }
+}
+
+fn default_execution_strategy() -> String {
+    "react".into()
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +467,8 @@ pub fn try_load_default_preferences() -> Option<DefaultPreferences> {
 }
 
 pub fn save_default_preferences(prefs: &DefaultPreferences) -> std::io::Result<()> {
+    crate::code_mode::ExecutionStrategy::parse(&prefs.execution_strategy)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     global_put("default_preferences", prefs)
 }
 

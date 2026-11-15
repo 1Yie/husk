@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 /// hot-patches the plan without resetting the state machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UiCommand {
+    #[serde(skip)]
+    HostExecution(std::sync::Arc<crate::code_mode::HostExecutionRequest>),
     /// A fresh user prompt.
     Prompt { text: String },
     /// Mid-turn steering text, injected into the running turn as a tagged

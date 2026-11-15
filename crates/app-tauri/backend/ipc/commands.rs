@@ -10,6 +10,89 @@ use tauri::State;
 
 use crate::kernel::KernelState;
 
+async fn execution_control(
+    state: &State<'_, KernelState>,
+    root: String,
+    session_id: i64,
+    action: husk_host::code_mode::HostExecutionAction,
+) -> Result<serde_json::Value, String> {
+    let reply = {
+        let mgr = state.0.lock().map_err(|e| e.to_string())?;
+        mgr.begin_execution_request(&root, session_id, action)?
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), reply)
+        .await
+        .map_err(|_| "execution control remains pending; query the owning session".to_string())?
+        .map_err(|_| "session closed before execution control completed".to_string())?
+}
+
+#[tauri::command]
+pub async fn code_mode_state(
+    state: State<'_, KernelState>,
+    root: String,
+    session_id: i64,
+) -> Result<serde_json::Value, String> {
+    execution_control(
+        &state,
+        root,
+        session_id,
+        husk_host::code_mode::HostExecutionAction::Status,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn execution_strategy_set(
+    state: State<'_, KernelState>,
+    root: String,
+    session_id: i64,
+    execution_strategy: String,
+) -> Result<serde_json::Value, String> {
+    let strategy = husk_host::code_mode::ExecutionStrategy::parse(&execution_strategy)
+        .map_err(|e| e.to_string())?;
+    execution_control(
+        &state,
+        root,
+        session_id,
+        husk_host::code_mode::HostExecutionAction::SetStrategy(strategy),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn code_mode_resolve(
+    state: State<'_, KernelState>,
+    root: String,
+    session_id: i64,
+    view_id: String,
+    revision: u64,
+    decision: husk_host::code_mode::UserPublicationDecision,
+) -> Result<serde_json::Value, String> {
+    execution_control(
+        &state,
+        root,
+        session_id,
+        husk_host::code_mode::HostExecutionAction::Resolve {
+            view_id,
+            revision,
+            decision,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn execution_strategy_default_set(
+    execution_strategy: String,
+) -> Result<serde_json::Value, String> {
+    husk_host::code_mode::ExecutionStrategy::parse(&execution_strategy)
+        .map_err(|e| e.to_string())?;
+    let mut defaults = husk_host::prefs::load_default_preferences();
+    defaults.execution_strategy = execution_strategy;
+    husk_host::prefs::save_default_preferences(&defaults).map_err(|e| e.to_string())?;
+    serde_json::to_value(defaults).map_err(|e| e.to_string())
+}
+
 /// `paste_clipboard` — read the *system* clipboard from Rust, for the composer's
 /// Ctrl+V and its context menu.
 ///
