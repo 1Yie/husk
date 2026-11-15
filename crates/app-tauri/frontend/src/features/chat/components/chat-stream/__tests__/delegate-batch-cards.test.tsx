@@ -208,8 +208,8 @@ describe('a batch_execute restored from history', () => {
 		);
 		// The tools phase starts closed; the capsule's items live in its body.
 		fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
-		const first = screen.getByRole('button', { name: /smart_read/ });
-		const second = screen.getByRole('button', { name: /smart_grep/ });
+		const first = screen.getByRole('button', { name: /Smart Read/ });
+		const second = screen.getByRole('button', { name: /Smart Grep/ });
 		expect(first).toHaveAttribute('aria-expanded', 'false');
 		expect(second).toHaveAttribute('aria-expanded', 'false');
 

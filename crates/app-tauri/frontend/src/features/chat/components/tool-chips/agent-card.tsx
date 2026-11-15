@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { Orb } from '@/features/chat/components/agent-orb/index';
 import { ThinkingBlock } from '@/features/chat/components/chat-stream/turn-blocks';
+import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
 import type { ToolChipRow } from '@/features/chat/components/tool-chips/index';
 import { RowDetail } from '@/features/chat/components/tool-chips/row-detail';
 import { reportBody } from '@/features/chat/hooks/report-text';
@@ -312,7 +313,7 @@ export function AgentCard({
 						<Bot className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
 					)}
 					<span className="shrink-0 text-[12.5px] font-medium text-neutral-700">
-						{row.label}
+						{displayToolLabel(row.label)}
 					</span>
 					{row.chip ? (
 						<TooltipSimple

@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from 'react';
 import { ChevronDown } from '@keyline-icons/react';
 import { AgentCard } from '@/features/chat/components/tool-chips/agent-card';
+import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
 import { DiffView } from '@/features/chat/components/diff-view/index';
 import { RowDetail } from '@/features/chat/components/tool-chips/row-detail';
 import type { ChildSegment } from '@/features/chat/hooks/stream-view';
@@ -195,10 +196,6 @@ function asChipText(value: unknown): string {
 		return `${value.getFullYear()}年${value.getMonth() + 1}月${value.getDate()}日`;
 	}
 	return String(value ?? '');
-}
-
-function displayToolLabel(label: string): string {
-	return label === 'wait_child' ? '等待子代理' : label;
 }
 
 function formatChipArgs(label: string, chip: string): string {

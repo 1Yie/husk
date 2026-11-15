@@ -38,9 +38,9 @@ test.each([
 		);
 		fireEvent.click(screen.getByRole('button', { expanded: false }));
 		if (parent)
-			fireEvent.click(screen.getByRole('button', { name: /^bundle/ }));
+			fireEvent.click(screen.getByRole('button', { name: /^Bundle/ }));
 		expect(
-			screen.getByRole('button', { name: /smart_read.*queued.txt.*排队中/ })
+			screen.getByRole('button', { name: /Smart Read.*queued.txt.*排队中/ })
 		).toBeInTheDocument();
 
 		view = applyEvents(view, [started('smart_read', 'read')]);
@@ -48,7 +48,7 @@ test.each([
 			<ChatStream view={view} sessionKey={`queue-${parent ?? 'root'}`} />
 		);
 		expect(
-			screen.getByRole('button', { name: /smart_read.*queued.txt.*进行中/ })
+			screen.getByRole('button', { name: /Smart Read.*queued.txt.*进行中/ })
 		).toBeInTheDocument();
 
 		view = applyEvents(view, [
@@ -66,7 +66,7 @@ test.each([
 			<ChatStream view={view} sessionKey={`queue-${parent ?? 'root'}`} />
 		);
 		expect(
-			screen.getByRole('button', { name: /smart_read.*queued.txt.*完成/ })
+			screen.getByRole('button', { name: /Smart Read.*queued.txt.*完成/ })
 		).toBeInTheDocument();
 	}
 );
