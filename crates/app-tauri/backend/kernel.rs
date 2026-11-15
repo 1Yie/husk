@@ -37,6 +37,50 @@ fn migrate_legacy_dir(legacy: &std::path::Path, dir: &std::path::Path) {
 /// keep sidebar `running`/`preview` truthful as events stream past.
 pub struct KernelState(pub Arc<Mutex<SessionManager>>);
 
+fn stage_worker(
+    data_dir: &std::path::Path,
+    built: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let dir = data_dir.join("code-mode-worker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|error| format!("Code Mode worker directory: {error}"))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Code Mode worker directory: {error}"))?;
+    let name = built
+        .file_name()
+        .ok_or("Code Mode worker has no file name")?;
+    let dest = dir.join(name);
+    let refresh = match (built.metadata(), dest.metadata()) {
+        (Ok(source), Ok(staged)) => source
+            .modified()
+            .ok()
+            .zip(staged.modified().ok())
+            .is_none_or(|(source, staged)| source > staged),
+        _ => true,
+    };
+    if refresh {
+        std::fs::copy(built, &dest).map_err(|error| format!("Code Mode worker copy: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&dest)
+                .map_err(|error| error.to_string())?
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&dest, permissions).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(dest)
+}
+
 fn installed_code_mode_runtime(
     paths: &agent_paths::AppPaths,
 ) -> Result<husk_host::code_mode::HostCodeModeConfig, String> {
@@ -54,7 +98,7 @@ fn installed_code_mode_runtime(
             spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement},
         };
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-        let worker = executable
+        let built = executable
             .parent()
             .ok_or("application executable has no parent")?
             .join(if cfg!(windows) {
@@ -62,12 +106,18 @@ fn installed_code_mode_runtime(
             } else {
                 "husk-code-mode-worker"
             });
-        if !worker.is_file() {
+        if !built.is_file() {
             return Err(format!(
-                "Code Mode worker is missing from the app-owned sidecar path: {}",
-                worker.display()
+                "Code Mode worker is missing beside the app executable: {}",
+                built.display()
             ));
         }
+        // The built file sits in target/ during `cargo tauri dev`, which is
+        // inside this repo when that repo is the open workspace. Isolation
+        // refuses an executable inside a workspace, so the process that
+        // actually runs is a copy outside every workspace and outside the
+        // private snapshot directory.
+        let worker = stage_worker(&paths.data_dir, &built)?;
         let storage_root = paths.data_dir.join("code-mode");
         #[cfg(unix)]
         {

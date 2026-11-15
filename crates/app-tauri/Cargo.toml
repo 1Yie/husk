@@ -4,11 +4,16 @@ version = "0.4.4"
 edition = "2021"
 description = "Husk — Tauri desktop shell: React + Tailwind frontend over the shared kernel wiring"
 license = "MIT"
+default-run = "husk"
 build = "build.rs"
 
 [[bin]]
 name = "husk"
 path = "backend/main.rs"
+
+[[bin]]
+name = "husk-code-mode-worker"
+path = "../husk-host/src/bin/husk-code-mode-worker.rs"
 
 [[test]]
 name = "macos_traffic_lights"
@@ -17,6 +22,7 @@ harness = false
 
 [dependencies]
 agent-context = { path = "../agent-context" }
+agent-code-mode = { workspace = true }
 agent-kernel = { workspace = true }
 agent-store = { path = "../agent-store" }
 husk-host = { path = "../husk-host" }

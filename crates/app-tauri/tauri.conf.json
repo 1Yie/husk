@@ -31,7 +31,6 @@
   },
   "bundle": {
     "active": true,
-    "externalBin": ["binaries/husk-code-mode-worker"],
     "targets": [
       "deb",
       "rpm",
