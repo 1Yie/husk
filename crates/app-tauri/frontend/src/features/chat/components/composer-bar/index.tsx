@@ -54,6 +54,8 @@ import {
 import { useDockStore } from '@/features/chat/components/dock/state';
 import { openSettings } from '@/lib/settings-bus';
 import { AttachmentChips } from '@/features/chat/components/composer-bar/attachment-chips';
+import { CodeModePublication } from './code-mode-publication';
+import { useCodeMode } from '@/features/chat/hooks/use-code-mode';
 import { TokenMirror } from '@/features/chat/components/composer-bar/token-mirror';
 import {
 	ModePicker,
@@ -229,6 +231,21 @@ function ComposerBarContent({
 	// Where a pending steer is parked — the store's key is `root:id` of THIS
 	// session, and the view the row renders from is the store's copy.
 	const storeRoot = useAgentStore((s) => s.workspaceRoot);
+	const codeMode = useCodeMode(workspaceRoot || storeRoot, sessionId);
+	const execution = {
+		strategy: codeMode.state?.execution_strategy ?? ('react' as const),
+		runtimeAvailable: codeMode.state?.runtime_available ?? false,
+		disabledReason: codeMode.busy
+			? '正在更新执行策略。'
+			: view.streaming
+				? '请等待当前会话执行结束后再切换。'
+				: !codeMode.state
+					? (codeMode.error ?? '正在读取执行策略。')
+					: codeMode.state.view_id !== null
+						? '请先发布或丢弃当前私有改动。'
+						: undefined,
+		switchStrategy: codeMode.switchStrategy,
+	};
 	const steerSession = useMemo(
 		() =>
 			sessionId === undefined
@@ -1169,6 +1186,13 @@ function ComposerBarContent({
 					className="pointer-events-auto mx-auto flex w-full max-w-3xl flex-col
 						gap-2"
 				>
+					<CodeModePublication
+						state={codeMode.state}
+						busy={codeMode.busy}
+						running={view.streaming}
+						error={codeMode.error}
+						resolve={codeMode.resolve}
+					/>
 					{planReady ||
 					(pending && !isComputerApproval) ||
 					question ||
@@ -1838,6 +1862,7 @@ function ComposerBarContent({
 								/>
 
 								<ComposerToolbar
+									execution={execution}
 									agentMode={agentMode}
 									agentModeLabel={agentModeLabel}
 									switchAgentMode={switchAgentMode}
@@ -1906,6 +1931,7 @@ function ComposerBarContent({
 							/>
 
 							<ComposerToolbar
+								execution={execution}
 								agentMode={agentMode}
 								agentModeLabel={agentModeLabel}
 								switchAgentMode={switchAgentMode}
@@ -2477,6 +2503,7 @@ function ComposerMenu({
 }
 
 function ComposerToolbar({
+	execution,
 	agentMode,
 	agentModeLabel,
 	switchAgentMode,
@@ -2508,6 +2535,7 @@ function ComposerToolbar({
 	submit,
 	cancel,
 }: {
+	execution: Parameters<typeof ModePicker>[0]['execution'];
 	agentMode: string;
 	agentModeLabel: string;
 	switchAgentMode: (m: string) => Promise<void>;
@@ -2624,6 +2652,7 @@ function ComposerToolbar({
 				</DropdownMenu>
 
 				<ModePicker
+					execution={execution}
 					agentMode={agentMode}
 					agentModeLabel={agentModeLabel}
 					switchAgentMode={switchAgentMode}

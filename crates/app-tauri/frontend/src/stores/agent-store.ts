@@ -12,6 +12,10 @@
 
 import { create } from 'zustand';
 import * as agent from '@/lib/agent-ipc';
+import {
+	acceptCodeModeState,
+	type CodeModeState,
+} from '@/lib/agent-ipc/code-mode';
 import type { AgentEventEnvelope } from '@/types';
 import { applyEvents } from '@/features/chat/hooks/apply-event';
 import {
@@ -163,6 +167,7 @@ interface AgentStore {
 	/** Replace a session's background-job list — a `bg_list` seed or the list
 	 *  a `bg_control` call returned. Live updates arrive as `husk:bg_jobs`. */
 	setBgJobs: (root: string, id: number, jobs: BgJob[]) => void;
+	setCodeMode: (root: string, id: number, state: CodeModeState) => void;
 	/** Park a「等待插入」row — a steer the composer just sent. The host says
 	 *  nothing when it takes one, so the row outlives the IPC call and drops
 	 *  only on the echo (`UserSteer` / a late `UserPrompt`) or a failed send. */
@@ -209,6 +214,7 @@ export const useAgentStore = create<AgentStore>((set) => ({
 					turnOpen: existing.turnOpen,
 					turnStartedAt: existing.turnStartedAt,
 					pendingQuestion: existing.pendingQuestion,
+					codeMode: existing.codeMode,
 					// The `bg_list` seed writes a list history never had; a live
 					// `husk:bg_jobs` snapshot is newer than the persisted record.
 					bgJobs: existing.bgJobs,
@@ -422,6 +428,17 @@ export const useAgentStore = create<AgentStore>((set) => ({
 			const next = new Map(s.views);
 			next.set(k, { ...v, items });
 			return { views: next };
+		}),
+
+	setCodeMode: (root, id, state) =>
+		set((s) => {
+			const k = viewKey(root, id);
+			const view = s.views.get(k) ?? provisionalView();
+			const codeMode = acceptCodeModeState(view.codeMode, state, root, id);
+			if (codeMode === view.codeMode) return s;
+			const views = new Map(s.views);
+			views.set(k, { ...view, codeMode });
+			return { views };
 		}),
 
 	setBgJobs: (root, id, jobs) =>
@@ -639,6 +656,22 @@ export function initAgentStore(): () => void {
 			const byView = new Map<string, AgentEventEnvelope['event'][]>();
 			for (const { session, event, root } of batch) {
 				const k = viewKey(root ?? '', session);
+				if (
+					typeof event === 'object' &&
+					'Custom' in event &&
+					(event.Custom.kind === 'code_mode.publication' ||
+						event.Custom.kind === 'execution_strategy.changed')
+				) {
+					const view = next.get(k) ?? provisionalView();
+					const codeMode = acceptCodeModeState(
+						view.codeMode,
+						event.Custom.payload,
+						root ?? '',
+						session
+					);
+					if (codeMode !== view.codeMode) next.set(k, { ...view, codeMode });
+					continue;
+				}
 				const g = byView.get(k);
 				if (g) g.push(event);
 				else byView.set(k, [event]);

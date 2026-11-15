@@ -1,0 +1,131 @@
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { beforeEach, expect, test, vi } from 'vitest';
+import { useCodeMode } from '../use-code-mode';
+import {
+	setDefaultExecutionStrategy,
+	type CodeModeState,
+	type PublicationIdentity,
+} from '@/lib/agent-ipc/code-mode';
+import { useAgentStore } from '@/stores/agent-store';
+import { deferred, mockCommand, tauri } from '@/test/tauri';
+
+const state = (patch: Partial<CodeModeState> = {}): CodeModeState => ({
+	root: '/project',
+	session_id: 1,
+	execution_strategy: 'react',
+	runtime_available: true,
+	view_id: null,
+	revision: 0,
+	view: { publication: 'none' },
+	drain_pending: false,
+	...patch,
+});
+
+beforeEach(() => {
+	useAgentStore.setState(useAgentStore.getInitialState(), true);
+	mockCommand('code_mode_state', () => state());
+});
+
+test('strategy rejection keeps the actor strategy and shows its reason', async () => {
+	mockCommand('execution_strategy_set', () =>
+		Promise.reject('session is running')
+	);
+	const { result } = renderHook(() => useCodeMode('/project', 1));
+	await waitFor(() =>
+		expect(result.current.state?.execution_strategy).toBe('react')
+	);
+	await act(() => result.current.switchStrategy('code_mode'));
+	expect(result.current.state?.execution_strategy).toBe('react');
+	expect(result.current.error).toBe('session is running');
+	expect(tauri.invoke).toHaveBeenCalledWith('execution_strategy_set', {
+		root: '/project',
+		sessionId: 1,
+		executionStrategy: 'code_mode',
+	});
+});
+
+test('live publication wins over an earlier state read', async () => {
+	const read = deferred<CodeModeState>();
+	mockCommand('code_mode_state', () => read.promise);
+	const { result } = renderHook(() => useCodeMode('/project', 1));
+	const live = state({
+		revision: 3,
+		view_id: 'v',
+		view: { publication: 'pending' },
+	});
+	act(() => useAgentStore.getState().setCodeMode('/project', 1, live));
+	await act(async () => read.resolve(state()));
+	expect(result.current.state).toEqual(live);
+});
+
+test('resolve carries full identity, rejects stale confirmation and prevents duplicate writes', async () => {
+	const pending = state({
+		view_id: 'v',
+		revision: 2,
+		view: { publication: 'pending', reason: 'failed' },
+		requires_user_decision: true,
+	});
+	mockCommand('code_mode_state', () => pending);
+	const write = deferred<CodeModeState>();
+	const resolve = vi.fn(() => write.promise);
+	mockCommand('code_mode_resolve', resolve);
+	const { result } = renderHook(() => useCodeMode('/project', 1));
+	await waitFor(() => expect(result.current.state?.view_id).toBe('v'));
+	const identity: PublicationIdentity = {
+		root: '/project',
+		sessionId: 1,
+		viewId: 'v',
+		revision: 2,
+	};
+	await act(() =>
+		result.current.resolve({ ...identity, revision: 1 }, 'discard')
+	);
+	expect(resolve).not.toHaveBeenCalled();
+	expect(result.current.error).toContain('私有改动已变化');
+
+	let first!: Promise<void>;
+	act(() => {
+		first = result.current.resolve(identity, 'publish');
+	});
+	await act(() => result.current.resolve(identity, 'publish'));
+	expect(resolve).toHaveBeenCalledTimes(1);
+	expect(tauri.invoke).toHaveBeenLastCalledWith('code_mode_resolve', {
+		...identity,
+		decision: 'publish',
+	});
+	await act(async () => {
+		write.reject('audit failed');
+		await first;
+	});
+	expect(result.current.state).toEqual(pending);
+	expect(result.current.error).toBe('audit failed');
+	expect(result.current.busy).toBe(false);
+
+	mockCommand('code_mode_resolve', () => state({ revision: 3 }));
+	await act(() => result.current.resolve(identity, 'discard'));
+	expect(result.current.state?.view.publication).toBe('none');
+});
+
+test('a response from the previous session cannot update the new session', async () => {
+	const read = deferred<CodeModeState>();
+	mockCommand('code_mode_state', (args) =>
+		args?.sessionId === 1 ? read.promise : state({ session_id: 2 })
+	);
+	const { result, rerender } = renderHook(
+		({ id }) => useCodeMode('/project', id),
+		{ initialProps: { id: 1 } }
+	);
+	rerender({ id: 2 });
+	await waitFor(() => expect(result.current.state?.session_id).toBe(2));
+	await act(async () => read.resolve(state({ revision: 50 })));
+	expect(result.current.state?.session_id).toBe(2);
+});
+
+test('default strategy uses the dedicated command', async () => {
+	mockCommand('execution_strategy_default_set', () => undefined);
+	await setDefaultExecutionStrategy('code_mode');
+	expect(tauri.invoke).toHaveBeenLastCalledWith(
+		'execution_strategy_default_set',
+		{ executionStrategy: 'code_mode' }
+	);
+});

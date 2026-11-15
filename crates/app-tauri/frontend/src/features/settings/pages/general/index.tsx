@@ -21,6 +21,11 @@ import {
 	Zap,
 } from '@keyline-icons/react';
 import { toast } from 'sonner';
+import {
+	EXECUTION_STRATEGIES,
+	setDefaultExecutionStrategy,
+	type ExecutionStrategy,
+} from '@/lib/agent-ipc/code-mode';
 import { Switch } from '@/components/ui/switch';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { SkeletonControl } from '@/components/ui/skeleton';
@@ -133,6 +138,7 @@ const SANDBOX_PROCS_OPTIONS = [
  * the same defaults the backend applies. */
 function prefsToState(prefs: DefaultPrefs) {
 	return {
+		executionStrategy: prefs.execution_strategy ?? 'react',
 		permission: prefs.permission_mode || 'auto',
 		activeModelKey:
 			prefs.active_provider && prefs.active_model
@@ -177,6 +183,11 @@ export function GeneralPane() {
 	const [init] = useState(() => prefsToState(cached?.prefs ?? {}));
 	const [ready, setReady] = useState(cached !== null);
 	const [permission, setPermission] = useState(init.permission);
+	const [executionStrategy, setExecutionStrategy] = useState<ExecutionStrategy>(
+		init.executionStrategy
+	);
+	const [strategySaving, setStrategySaving] = useState(false);
+	const [strategyError, setStrategyError] = useState<string>();
 	const [activeModelKey, setActiveModelKey] = useState(init.activeModelKey);
 	const [subagentModelKey, setSubagentModelKey] = useState(
 		init.subagentModelKey
@@ -221,6 +232,7 @@ export function GeneralPane() {
 				cached = { prefs, providers: provs };
 				if (!alive) return;
 				const s = prefsToState(prefs);
+				setExecutionStrategy(s.executionStrategy);
 				setPermission(s.permission);
 				setActiveModelKey(s.activeModelKey);
 				setSubagentModelKey(s.subagentModelKey);
@@ -329,6 +341,49 @@ export function GeneralPane() {
 			<SettingsSection title="启动与会话">
 				<KvList>
 					<KvListContent>
+						<SettingRow
+							title="默认执行策略"
+							description="未单独设置策略的会话使用此默认值。"
+							icon={<Bot className="h-4 w-4" />}
+							wideControl
+						>
+							{ready ? (
+								<div className="flex min-w-0 flex-col gap-1">
+									<SettingSelect
+										value={executionStrategy}
+										disabled={strategySaving}
+										ariaLabel="默认执行策略"
+										options={EXECUTION_STRATEGIES}
+										onChange={(value) => {
+											const strategy = value as ExecutionStrategy;
+											setStrategySaving(true);
+											setStrategyError(undefined);
+											void setDefaultExecutionStrategy(strategy)
+												.then(() => {
+													setExecutionStrategy(strategy);
+													if (cached)
+														cached = {
+															...cached,
+															prefs: {
+																...cached.prefs,
+																execution_strategy: strategy,
+															},
+														};
+												})
+												.catch((e) => setStrategyError(String(e)))
+												.finally(() => setStrategySaving(false));
+										}}
+									/>
+									{strategyError && (
+										<p role="alert" className="text-xs text-error">
+											{strategyError}
+										</p>
+									)}
+								</div>
+							) : (
+								<SkeletonControl />
+							)}
+						</SettingRow>
 						<SettingRow
 							title="启动模式"
 							icon={<FileText className="h-4 w-4" />}

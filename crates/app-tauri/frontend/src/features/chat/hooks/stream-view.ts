@@ -4,6 +4,7 @@
 
 import type { AgentState, ApprovalActions, PlanPayload } from '@/types';
 import type { SessionChild } from '@/features/chat/hooks/running-children';
+import type { CodeModeState } from '@/lib/agent-ipc/code-mode';
 
 /** One run inside a delegated child's body. A text run is the child's streamed
  *  answer, a thinking run its reasoning — both drawn where they happened; a tool
@@ -283,6 +284,7 @@ export type BgEndReason =
 	'exited' | 'signaled' | 'killed' | 'timeout' | 'log_cap' | 'error';
 
 export interface SessionView {
+	codeMode?: CodeModeState;
 	/** An unresolved `QuestionAsked` — the composer renders it in the same
 	 * slot as an approval strip. Cleared when answered (locally), when the
 	 * turn ends, or when a new prompt lands. */

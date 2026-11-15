@@ -6,11 +6,11 @@
 export type ToolbarDensity = 'full' | 'compact' | 'tight';
 
 /** From here the labelled pills and the model's name plus thinking chip fit. */
-export const TOOLBAR_FULL_MIN = 560;
+export const TOOLBAR_FULL_MIN = 660;
 
 /** Below this even icons are crowded — the mode controls fold into one button
  *  and the model name gets the tightest cap. */
-export const TOOLBAR_COMPACT_MIN = 400;
+export const TOOLBAR_COMPACT_MIN = 440;
 
 export function toolbarDensity(width: number): ToolbarDensity {
 	if (width >= TOOLBAR_FULL_MIN) return 'full';

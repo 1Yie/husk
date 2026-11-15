@@ -46,7 +46,11 @@ import {
 	SURFACE_OVERLAY_HOVER,
 } from '@/lib/theme';
 import type { ToolbarDensity } from '@/features/chat/components/composer-bar/toolbar-density';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import {
+	EXECUTION_STRATEGIES,
+	type ExecutionStrategy,
+} from '@/lib/agent-ipc/code-mode';
 
 // Each mode carries its own icon so the trigger and the menu tell the modes
 // apart at a glance, instead of one shield for every choice.
@@ -113,7 +117,14 @@ export const AGENT_MODES = [
 ] as const;
 
 type ModeSpec =
-	(typeof AGENT_MODES)[number] | (typeof PERMISSION_MODES)[number];
+	| (typeof AGENT_MODES)[number]
+	| (typeof PERMISSION_MODES)[number]
+	| {
+			value: ExecutionStrategy;
+			label: string;
+			desc: string;
+			icon: typeof Route;
+	  };
 
 /** Pill chrome shared by every left-hand control. `shrink-0` at every tier: a
  *  pill allowed to shrink collapses into a bordered sliver with no label. */
@@ -133,6 +144,7 @@ function PickerTrigger({
 	iconLabel,
 	label,
 	icon,
+	buttonRef,
 }: {
 	labelled: boolean;
 	/** The short name the trigger carries while its label is on screen. */
@@ -141,10 +153,12 @@ function PickerTrigger({
 	iconLabel: string;
 	label: string;
 	icon: React.ReactNode;
+	buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
 	const trigger = (
 		<DropdownMenuTrigger asChild>
 			<button
+				ref={buttonRef}
 				aria-label={labelled ? ariaLabel : iconLabel}
 				className={labelled ? PILL : ICON_PILL}
 			>
@@ -174,15 +188,18 @@ function ModeItem({
 	mode,
 	active,
 	onSelect,
+	disabled = false,
 }: {
 	mode: ModeSpec;
 	active: boolean;
 	onSelect: (value: string) => void;
+	disabled?: boolean;
 }) {
 	const Icon = mode.icon;
 	return (
 		<DropdownMenuItem
-			onClick={() => onSelect(mode.value)}
+			onSelect={() => onSelect(mode.value)}
+			disabled={disabled}
 			className="flex cursor-pointer flex-col items-start gap-0.5 px-2 py-2"
 		>
 			<div className="flex w-full items-center justify-between">
@@ -190,7 +207,10 @@ function ModeItem({
 					className="flex items-center gap-1.5 text-xs font-medium
 						text-neutral-800"
 				>
-					<Icon className={cn('h-3.5 w-3.5 shrink-0', INK_OVERLAY_SECONDARY)} />
+					<Icon
+						aria-hidden="true"
+						className={cn('h-3.5 w-3.5 shrink-0', INK_OVERLAY_SECONDARY)}
+					/>
 					{mode.label}
 				</span>
 				{active && <Check className="h-3.5 w-3.5 shrink-0 text-neutral-800" />}
@@ -216,6 +236,7 @@ export function ModePicker({
 	workspaceRoot,
 	sessionId,
 	density = 'full',
+	execution,
 }: {
 	agentMode: string;
 	agentModeLabel: string;
@@ -233,6 +254,12 @@ export function ModePicker({
 	sessionId?: number;
 	/** The toolbar's own width tier (see toolbar-density.ts). */
 	density?: ToolbarDensity;
+	execution?: {
+		strategy: ExecutionStrategy;
+		disabledReason?: string;
+		runtimeAvailable: boolean;
+		switchStrategy: (strategy: ExecutionStrategy) => Promise<void>;
+	};
 }) {
 	const ModeIcon =
 		PERMISSION_MODES.find((m) => m.value === mode)?.icon ?? Shield;
@@ -246,6 +273,49 @@ export function ModePicker({
 	// switched from the sidebar tab, not a per-session pick.
 	const agentModes = AGENT_MODES.filter((m) => m.value !== 'office');
 	const labelled = density === 'full';
+	const strategyTrigger = useRef<HTMLButtonElement>(null);
+	const collapsedTrigger = useRef<HTMLButtonElement>(null);
+	const restoreKeyboardFocus = useRef(false);
+	const trackKeyboardClose = (event: React.KeyboardEvent) => {
+		if (['Escape', 'Enter', ' '].includes(event.key))
+			restoreKeyboardFocus.current = true;
+	};
+	const restoreFocus = (trigger: HTMLButtonElement | null) => {
+		if (restoreKeyboardFocus.current) trigger?.focus();
+		restoreKeyboardFocus.current = false;
+	};
+	const strategyItems = execution && (
+		<>
+			<DropdownMenuLabel className={OVERLAY_HEADING}>
+				执行策略
+			</DropdownMenuLabel>
+			<DropdownMenuSeparator />
+			<DropdownMenuGroup>
+				{EXECUTION_STRATEGIES.map((strategy) => (
+					<ModeItem
+						key={strategy.value}
+						mode={{
+							value: strategy.value,
+							label: strategy.label,
+							desc: strategy.description,
+							icon: Route,
+						}}
+						active={execution.strategy === strategy.value}
+						disabled={
+							!!execution.disabledReason ||
+							(strategy.value === 'code_mode' && !execution.runtimeAvailable)
+						}
+						onSelect={() => void execution.switchStrategy(strategy.value)}
+					/>
+				))}
+			</DropdownMenuGroup>
+			{(execution.disabledReason || !execution.runtimeAvailable) && (
+				<p className={cn('px-2 py-1.5 text-xs', INK_OVERLAY_SECONDARY)}>
+					{execution.disabledReason ?? 'Code Mode runtime 不可用。'}
+				</p>
+			)}
+		</>
+	);
 
 	return (
 		<>
@@ -258,14 +328,24 @@ export function ModePicker({
 					<Tooltip>
 						<TooltipTrigger asChild>
 							<DropdownMenuTrigger asChild>
-								<button aria-label="模式与权限" className={ICON_PILL}>
+								<button
+									ref={collapsedTrigger}
+									aria-label="模式与权限"
+									className={ICON_PILL}
+								>
 									<SlidersHorizontal className="h-3.5 w-3.5 text-neutral-500" />
 								</button>
 							</DropdownMenuTrigger>
 						</TooltipTrigger>
 						<TooltipContent side="top">模式与权限</TooltipContent>
 					</Tooltip>
-					<DropdownMenuContent align="start" side="top" className="w-64">
+					<DropdownMenuContent
+						align="start"
+						side="top"
+						className="w-64"
+						onKeyDownCapture={trackKeyboardClose}
+						onCloseAutoFocus={() => restoreFocus(collapsedTrigger.current)}
+					>
 						<DropdownMenuLabel className={OVERLAY_HEADING}>
 							代理模式
 						</DropdownMenuLabel>
@@ -295,6 +375,8 @@ export function ModePicker({
 								/>
 							))}
 						</DropdownMenuGroup>
+						{strategyItems && <DropdownMenuSeparator />}
+						{strategyItems}
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}
@@ -358,6 +440,33 @@ export function ModePicker({
 								/>
 							))}
 						</DropdownMenuGroup>
+					</DropdownMenuContent>
+				</DropdownMenu>
+			)}
+
+			{!officeMode && density !== 'tight' && execution && (
+				<DropdownMenu>
+					<PickerTrigger
+						labelled={labelled}
+						ariaLabel="执行策略"
+						buttonRef={strategyTrigger}
+						iconLabel={`执行策略：${execution.strategy === 'code_mode' ? 'Code Mode' : 'ReAct'}`}
+						label={execution.strategy === 'code_mode' ? 'Code Mode' : 'ReAct'}
+						icon={
+							<Route
+								aria-hidden="true"
+								className="h-3.5 w-3.5 shrink-0 text-neutral-500"
+							/>
+						}
+					/>
+					<DropdownMenuContent
+						align="start"
+						side="top"
+						className="w-72"
+						onKeyDownCapture={trackKeyboardClose}
+						onCloseAutoFocus={() => restoreFocus(strategyTrigger.current)}
+					>
+						{strategyItems}
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}

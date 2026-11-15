@@ -97,6 +97,7 @@ export interface SessionUsage {
  * has no in-memory events for that session yet. */
 export async function openSession(id: number) {
 	const r = await invoke<{
+		execution_strategy?: string | null;
 		active: number;
 		history: ChatMessage[];
 		history_total?: number;
@@ -873,6 +874,7 @@ export function deleteRule(name: string, scope?: 'workspace' | 'global') {
 }
 
 export interface DefaultPrefs {
+	execution_strategy?: import('./code-mode').ExecutionStrategy;
 	permission_mode?: string;
 	thinking_level?: string;
 	agent_mode?: string;
