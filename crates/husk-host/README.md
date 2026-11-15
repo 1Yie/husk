@@ -85,12 +85,13 @@ The parent alone seals and publishes the view. Child failure, timeout or
 cancellation retains the decision flag even when the parent program succeeds.
 The marker weakly references the lease; the factory retains no program context.
 
-`SessionActor::install_code_mode` installs this handler without changing the
-default strategy. `SessionManager::configure_code_mode_runtime` supplies trusted
-configuration for newly created actors. `spawn_with_code_mode_runtime` installs
-that configuration before the first actor is resumed or created.
-`execution_strategy` uses `react` or `code_mode`; session metadata overrides the global default, and old data uses
-ReAct. Matching command hooks keep their scoped fail-closed behavior.
+`SessionActor::install_code_mode` installs this handler without choosing a
+strategy by itself. A programming session (anything other than `office`) uses
+Code Mode once that runtime is installed, including when its agent mode
+changes; an office session stays on ReAct. A missing runtime leaves the
+session on ReAct instead of failing startup. `execution_strategy` still
+records `react` or `code_mode`. Matching command hooks keep their scoped
+fail-closed behavior.
 
 Tauri's `code_mode_state`, `execution_strategy_set` and `code_mode_resolve`
 address an idle actor by root/session and await its actual result. Publication
@@ -99,13 +100,11 @@ have no deserializable `UiCommand` representation. `code_mode.publication`
 and `execution_strategy.changed` carry Host state independently of program
 `code_mode.finished`.
 
-The Tauri [native build entry points](../app-tauri/package.json) prepare the
-worker with [the sidecar build script](../app-tauri/prepare-code-mode-worker.mjs).
-The [bundle configuration](../app-tauri/tauri.conf.json) ships it as an external
-binary; [application startup](../app-tauri/backend/kernel.rs) locates it beside
-the app executable and supplies explicit runtime grants and private storage.
-Worker launches clear the inherited environment. Linux startup reports the
-missing trusted launcher and delegated cgroup and leaves Code Mode unavailable.
+`cargo tauri dev` compiles `husk-code-mode-worker` beside `husk`. Startup
+copies that file under the app data directory before installing the runtime,
+so a dev build inside an open workspace is not used as the isolated
+executable. Linux still has no trusted launcher or delegated cgroup, so Code
+Mode stays unavailable there.
 
 The session view control and immutable manifests live in
 [`agent-store`](../agent-store/README.md#session-execution-views). Dropping an

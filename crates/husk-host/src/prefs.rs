@@ -241,7 +241,7 @@ impl Default for DefaultPreferences {
 }
 
 fn default_execution_strategy() -> String {
-    "react".into()
+    "code_mode".into()
 }
 
 // ---------------------------------------------------------------------------

@@ -983,9 +983,16 @@ pub(crate) fn supports_fast_mode(cfg: &agent_llm::AppConfig, provider: &str, mod
 }
 
 impl SessionActor {
-    pub(crate) fn engine_set_code_mode_at_spawn(&mut self) {
-        self.engine
-            .set_strategy(agent_kernel::code_mode::EngineStrategy::CodeMode);
+    /// Programming sessions use Code Mode when its runtime is installed.
+    /// Office sessions stay on ReAct. There is no separate strategy switch.
+    pub(crate) fn apply_workspace_execution(&mut self) {
+        let programming = self.engine.agent_mode() != "office";
+        let strategy = if programming && self.code_mode.is_some() {
+            agent_kernel::code_mode::EngineStrategy::CodeMode
+        } else {
+            agent_kernel::code_mode::EngineStrategy::ReAct
+        };
+        self.engine.set_strategy(strategy);
     }
     /// Install trusted runtime grants before starting the actor.
     pub fn install_code_mode(
@@ -3535,6 +3542,7 @@ impl SessionActor {
             UiCommand::SetAgentMode { mode } => {
                 let new = crate::mode::AgentMode::from_str(&mode);
                 self.engine.set_agent_mode(new.as_str());
+                self.apply_workspace_execution();
                 self.persist_settings();
             }
             UiCommand::Cancel => {

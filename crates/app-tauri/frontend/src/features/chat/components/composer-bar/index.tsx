@@ -62,11 +62,7 @@ import {
 	PERMISSION_MODES,
 	AGENT_MODES,
 } from '@/features/chat/components/composer-bar/mode-picker';
-import {
-	THINKING_LEVELS,
-	normalizeThinkingLevel,
-	thinkingSuffix,
-} from '@/lib/thinking';
+import { THINKING_LEVELS, normalizeThinkingLevel } from '@/lib/thinking';
 import { Orb } from '@/features/chat/components/agent-orb/index';
 import {
 	parseTodos,
@@ -137,10 +133,8 @@ import {
 	DropdownMenu,
 	DropdownMenuContent,
 	DropdownMenuTrigger,
-	DropdownMenuLabel,
 	DropdownMenuSeparator,
 	DropdownMenuItem,
-	DropdownMenuGroup,
 } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -153,7 +147,7 @@ import {
 	TooltipSimple,
 } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import { INK_MUTED, SURFACE_OVERLAY } from '@/lib/theme';
+import { INK_MUTED } from '@/lib/theme';
 
 function isImeKeyDown(event: KeyboardEvent): boolean {
 	// WebKit may deliver compositionend before the final keydown, so checking
@@ -176,6 +170,42 @@ function toolIcon(name: string) {
 		return <Search className={cls} />;
 	if (name === 'todo') return <ListCheck className={cls} />;
 	return <Wrench className={cls} />;
+}
+
+function todoStatusMark(status: string) {
+	if (status === 'completed') {
+		return (
+			<span
+				className="inline-flex h-3.5 w-3.5 items-center justify-center
+					rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
+			>
+				<Check className="h-2 w-2 stroke-[3]" />
+			</span>
+		);
+	}
+	if (status === 'in_progress') {
+		return (
+			<span
+				className="inline-flex h-3.5 w-3.5 items-center justify-center
+					rounded-full border border-amber-500/70 bg-amber-500/10"
+			>
+				<span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+			</span>
+		);
+	}
+	return (
+		<span
+			className="inline-flex h-3.5 w-3.5 items-center justify-center
+				rounded-full border border-neutral-300 transition-colors
+				group-hover:border-neutral-400"
+		/>
+	);
+}
+
+function composerPlaceholder(streaming: boolean, officeMode?: boolean): string {
+	if (streaming) return '插入指示引导生成 (Steer)…';
+	if (officeMode) return '输入消息…';
+	return '输入消息… @ 引用文件 · / 命令 · $ 技能';
 }
 
 export const ComposerBar = memo(
@@ -232,20 +262,6 @@ function ComposerBarContent({
 	// session, and the view the row renders from is the store's copy.
 	const storeRoot = useAgentStore((s) => s.workspaceRoot);
 	const codeMode = useCodeMode(workspaceRoot || storeRoot, sessionId);
-	const execution = {
-		strategy: codeMode.state?.execution_strategy ?? ('react' as const),
-		runtimeAvailable: codeMode.state?.runtime_available ?? false,
-		disabledReason: codeMode.busy
-			? '正在更新执行策略。'
-			: view.streaming
-				? '请等待当前会话执行结束后再切换。'
-				: !codeMode.state
-					? (codeMode.error ?? '正在读取执行策略。')
-					: codeMode.state.view_id !== null
-						? '请先发布或丢弃当前私有改动。'
-						: undefined,
-		switchStrategy: codeMode.switchStrategy,
-	};
 	const steerSession = useMemo(
 		() =>
 			sessionId === undefined
@@ -695,8 +711,7 @@ function ComposerBarContent({
 			'textarea[data-composer]'
 		);
 		const caret = el?.selectionStart ?? text.length;
-		const next =
-			text.slice(0, mention.start) + insert + ' ' + text.slice(caret);
+		const next = `${text.slice(0, mention.start)}${insert} ${text.slice(caret)}`;
 		setText(next);
 		setMention(null);
 		requestAnimationFrame(() => {
@@ -1511,34 +1526,7 @@ function ComposerBarContent({
 															className="flex h-4 w-3.5 shrink-0 items-center
 																justify-center"
 														>
-															{item.status === 'completed' ? (
-																<span
-																	className="inline-flex h-3.5 w-3.5
-																		items-center justify-center rounded-full
-																		bg-emerald-500/20 text-emerald-600
-																		dark:text-emerald-400"
-																>
-																	<Check className="h-2 w-2 stroke-[3]" />
-																</span>
-															) : item.status === 'in_progress' ? (
-																<span
-																	className="inline-flex h-3.5 w-3.5
-																		items-center justify-center rounded-full
-																		border border-amber-500/70 bg-amber-500/10"
-																>
-																	<span
-																		className="h-1.5 w-1.5 rounded-full
-																			bg-amber-500"
-																	/>
-																</span>
-															) : (
-																<span
-																	className="inline-flex h-3.5 w-3.5
-																		items-center justify-center rounded-full
-																		border border-neutral-300 transition-colors
-																		group-hover:border-neutral-400"
-																/>
-															)}
+															{todoStatusMark(item.status)}
 														</span>
 														<span
 															className="shrink-0 select-none font-mono
@@ -1862,7 +1850,6 @@ function ComposerBarContent({
 								/>
 
 								<ComposerToolbar
-									execution={execution}
 									agentMode={agentMode}
 									agentModeLabel={agentModeLabel}
 									switchAgentMode={switchAgentMode}
@@ -1931,7 +1918,6 @@ function ComposerBarContent({
 							/>
 
 							<ComposerToolbar
-								execution={execution}
 								agentMode={agentMode}
 								agentModeLabel={agentModeLabel}
 								switchAgentMode={switchAgentMode}
@@ -2242,16 +2228,7 @@ function ComposerTextarea({
 	}, [value]);
 
 	return (
-		<div
-			className="relative"
-			onContextMenu={(e) => {
-				// Owning the right-click here means suppressing the native menu
-				// ourselves: the app-wide guard skips editable surfaces, because the
-				// other menus' triggers do this inside Radix.
-				e.preventDefault();
-				setMenuPoint({ x: e.clientX, y: e.clientY });
-			}}
-		>
+		<div className="relative">
 			{open && (
 				<MentionPopup
 					rows={mentionRows}
@@ -2266,6 +2243,13 @@ function ComposerTextarea({
 				ref={taRef}
 				data-composer
 				value={value}
+				onContextMenu={(e) => {
+					// Owning the right-click here means suppressing the native menu
+					// ourselves: the app-wide guard skips editable surfaces, because the
+					// other menus' triggers do this inside Radix.
+					e.preventDefault();
+					setMenuPoint({ x: e.clientX, y: e.clientY });
+				}}
 				onChange={(e) => {
 					onChange(e.target.value);
 					onRefreshMention(
@@ -2376,13 +2360,7 @@ function ComposerTextarea({
 						onSubmit();
 					}
 				}}
-				placeholder={
-					streaming
-						? '插入指示引导生成 (Steer)…'
-						: officeMode
-							? '输入消息…'
-							: '输入消息… @ 引用文件 · / 命令 · $ 技能'
-				}
+				placeholder={composerPlaceholder(streaming, officeMode)}
 				rows={1}
 				// `dark:bg-transparent` is load-bearing: the base Textarea carries an opaque
 				// dark surface, and a plain `bg-transparent` cannot cancel a `dark:` variant.
@@ -2502,8 +2480,111 @@ function ComposerMenu({
 	);
 }
 
+function ComposerSendControl({
+	streaming,
+	canSubmit,
+	submit,
+	cancel,
+}: {
+	streaming: boolean;
+	canSubmit: boolean;
+	submit: () => Promise<void>;
+	cancel: () => Promise<void>;
+}) {
+	if (streaming) {
+		return (
+			<>
+				{canSubmit && (
+					<Tooltip>
+						<TooltipTrigger asChild>
+							<button
+								type="button"
+								className="shadow-xs flex h-8 w-8 shrink-0 cursor-pointer
+									items-center justify-center rounded-full border
+									border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
+									bg-neutral-100 text-neutral-700 transition-all
+									hover:bg-neutral-200 active:scale-95
+									dark:border-[var(--husk-n300)] dark:bg-[var(--husk-hover)]
+									dark:hover:bg-[var(--husk-border)]"
+								onClick={() => void submit()}
+								aria-label="排队发送"
+							>
+								<ListPlus className="h-4 w-4" />
+							</button>
+						</TooltipTrigger>
+						<TooltipContent side="top">
+							排队发送 — 回合结束后自动发出 (Enter)
+						</TooltipContent>
+					</Tooltip>
+				)}
+				<Tooltip>
+					<TooltipTrigger asChild>
+						<button
+							type="button"
+							className="shadow-xs group relative flex h-8 w-8 shrink-0
+								cursor-pointer items-center justify-center rounded-full border
+								border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
+								bg-neutral-100 transition-all hover:bg-neutral-200
+								dark:border-[var(--husk-n300)] dark:bg-[var(--husk-hover)]
+								dark:hover:bg-[var(--husk-border)]"
+							onClick={() => void cancel()}
+							aria-label="中断回复"
+						>
+							<Orb
+								variant="B5"
+								size={16}
+								className="text-neutral-800 transition-opacity duration-150
+									group-hover:opacity-0"
+							/>
+							<Square
+								className="absolute h-2.5 w-2.5 fill-neutral-800
+									text-neutral-800 opacity-0 transition-opacity duration-150
+									group-hover:opacity-100"
+							/>
+						</button>
+					</TooltipTrigger>
+					<TooltipContent side="top">中断当前回复</TooltipContent>
+				</Tooltip>
+			</>
+		);
+	}
+	if (canSubmit) {
+		return (
+			<Tooltip>
+				<TooltipTrigger asChild>
+					<button
+						type="button"
+						className="shadow-xs flex h-8 w-8 shrink-0 cursor-pointer
+							items-center justify-center rounded-full bg-neutral-900 text-white
+							transition-all hover:bg-black active:scale-95"
+						onClick={() => void submit()}
+						aria-label="发送"
+					>
+						<ArrowUp className="h-4 w-4" />
+					</button>
+				</TooltipTrigger>
+				<TooltipContent side="top">发送 (Enter)</TooltipContent>
+			</Tooltip>
+		);
+	}
+	return (
+		<button
+			type="button"
+			disabled
+			className="flex h-8 w-8 shrink-0 cursor-not-allowed select-none
+				items-center justify-center rounded-full border
+				border-[color-mix(in_srgb,var(--husk-n200)_50%,transparent)]
+				bg-neutral-100 text-neutral-300 transition-all
+				dark:border-[var(--husk-border)] dark:bg-[var(--husk-active)]
+				dark:text-[var(--husk-focus)]"
+			aria-label="无法发送 (请输入内容)"
+		>
+			<ArrowUp className="h-4 w-4" />
+		</button>
+	);
+}
+
 function ComposerToolbar({
-	execution,
 	agentMode,
 	agentModeLabel,
 	switchAgentMode,
@@ -2535,7 +2616,6 @@ function ComposerToolbar({
 	submit,
 	cancel,
 }: {
-	execution: Parameters<typeof ModePicker>[0]['execution'];
 	agentMode: string;
 	agentModeLabel: string;
 	switchAgentMode: (m: string) => Promise<void>;
@@ -2652,7 +2732,6 @@ function ComposerToolbar({
 				</DropdownMenu>
 
 				<ModePicker
-					execution={execution}
 					agentMode={agentMode}
 					agentModeLabel={agentModeLabel}
 					switchAgentMode={switchAgentMode}
@@ -2687,92 +2766,12 @@ function ComposerToolbar({
 					onConfigureModel={() => openSettings('model')}
 				/>
 
-				{streaming ? (
-					<>
-						{canSubmit && (
-							<Tooltip>
-								<TooltipTrigger asChild>
-									<button
-										type="button"
-										className="shadow-xs flex h-8 w-8 shrink-0 cursor-pointer
-											items-center justify-center rounded-full border
-											border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
-											bg-neutral-100 text-neutral-700 transition-all
-											hover:bg-neutral-200 active:scale-95
-											dark:border-[var(--husk-n300)] dark:bg-[var(--husk-hover)]
-											dark:hover:bg-[var(--husk-border)]"
-										onClick={() => void submit()}
-										aria-label="排队发送"
-									>
-										<ListPlus className="h-4 w-4" />
-									</button>
-								</TooltipTrigger>
-								<TooltipContent side="top">
-									排队发送 — 回合结束后自动发出 (Enter)
-								</TooltipContent>
-							</Tooltip>
-						)}
-						<Tooltip>
-							<TooltipTrigger asChild>
-								<button
-									type="button"
-									className="shadow-xs group relative flex h-8 w-8 shrink-0
-										cursor-pointer items-center justify-center rounded-full
-										border
-										border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
-										bg-neutral-100 transition-all hover:bg-neutral-200
-										dark:border-[var(--husk-n300)] dark:bg-[var(--husk-hover)]
-										dark:hover:bg-[var(--husk-border)]"
-									onClick={() => void cancel()}
-									aria-label="中断回复"
-								>
-									<Orb
-										variant="B5"
-										size={16}
-										className="text-neutral-800 transition-opacity duration-150
-											group-hover:opacity-0"
-									/>
-									<Square
-										className="absolute h-2.5 w-2.5 fill-neutral-800
-											text-neutral-800 opacity-0 transition-opacity duration-150
-											group-hover:opacity-100"
-									/>
-								</button>
-							</TooltipTrigger>
-							<TooltipContent side="top">中断当前回复</TooltipContent>
-						</Tooltip>
-					</>
-				) : canSubmit ? (
-					<Tooltip>
-						<TooltipTrigger asChild>
-							<button
-								type="button"
-								className="shadow-xs flex h-8 w-8 shrink-0 cursor-pointer
-									items-center justify-center rounded-full bg-neutral-900
-									text-white transition-all hover:bg-black active:scale-95"
-								onClick={() => void submit()}
-								aria-label="发送"
-							>
-								<ArrowUp className="h-4 w-4" />
-							</button>
-						</TooltipTrigger>
-						<TooltipContent side="top">发送 (Enter)</TooltipContent>
-					</Tooltip>
-				) : (
-					<button
-						type="button"
-						disabled
-						className="flex h-8 w-8 shrink-0 cursor-not-allowed select-none
-							items-center justify-center rounded-full border
-							border-[color-mix(in_srgb,var(--husk-n200)_50%,transparent)]
-							bg-neutral-100 text-neutral-300 transition-all
-							dark:border-[var(--husk-border)] dark:bg-[var(--husk-active)]
-							dark:text-[var(--husk-focus)]"
-						aria-label="无法发送 (请输入内容)"
-					>
-						<ArrowUp className="h-4 w-4" />
-					</button>
-				)}
+				<ComposerSendControl
+					streaming={streaming}
+					canSubmit={canSubmit}
+					submit={submit}
+					cancel={cancel}
+				/>
 			</div>
 		</div>
 	);

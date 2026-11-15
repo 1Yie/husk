@@ -1470,34 +1470,13 @@ impl SessionManager {
         };
         if let Some(config) = &self.code_mode_runtime {
             if let Err(error) = actor.install_code_mode(config.clone()) {
+                tracing::warn!("Code Mode runtime unavailable: {error:#}");
                 let _ = channels.event_tx.send(agent_ipc::UiEvent::Error(format!(
                     "Code Mode runtime unavailable: {error}"
                 )));
             }
         }
-        let strategy = meta
-            .as_ref()
-            .and_then(|m| m.execution_strategy.as_deref())
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::prefs::load_default_preferences().execution_strategy);
-        let parsed = match crate::code_mode::ExecutionStrategy::parse(&strategy) {
-            Ok(strategy) => strategy,
-            Err(error) => {
-                let _ = channels
-                    .event_tx
-                    .send(agent_ipc::UiEvent::Error(error.to_string()));
-                return;
-            }
-        };
-        if parsed == crate::code_mode::ExecutionStrategy::CodeMode {
-            if actor.code_mode_handler().is_none() {
-                let _ = channels.event_tx.send(agent_ipc::UiEvent::Error(
-                    "Code Mode requires an installed trusted runtime".into(),
-                ));
-                return;
-            }
-            actor.engine_set_code_mode_at_spawn();
-        }
+        actor.apply_workspace_execution();
         let code_mode = actor.code_mode_handler();
         actor.set_usage_observer(usage_observer.clone());
 
