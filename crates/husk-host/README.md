@@ -31,10 +31,13 @@ independent Code Mode handler. Ordinary unscoped delegation uses ReAct.
 ## Session execution views
 
 [`SessionExecutionView`](src/execution_view.rs) owns a private snapshot of a
-workspace and its prepared linked roots. Bound contexts retain their logical
-workspace path and shared Host services; workspace file capabilities operate
-on the private view. The storage root must exist and satisfy the sandbox's
-private-directory requirements.
+workspace and its prepared linked roots. A later pure addition is admitted
+through the sandbox's checked root batch before the next owned execution.
+Rejection leaves the existing snapshot and its leases unchanged. Revocation
+still takes effect through the shared grant list. Bound contexts retain their
+logical workspace path and shared Host services; workspace file capabilities
+operate on the private view. The storage root must exist and satisfy the
+sandbox's private-directory requirements.
 
 Every bound context and open file retains a lease. Sealing waits for all leases
 to be released. `try_seal` distinguishes pending leases from validation errors.
@@ -112,7 +115,7 @@ publication or recovery, so its deletion guard does not yet protect live views.
 Handler teardown currently leaks an unresolved view owner to preserve its private
 bytes; this is an incomplete retention path, with no supported restart recovery.
 Its manifest still requires snapshot identity, integrity and snapshot-budget
-integration. Online root admission also requires dependency integration.
+integration.
 
 The [runtime tests](tests/code_mode_runtime.rs) exercise real macOS isolation,
 Engine gateway dispatch, successful publication, failure retention, real human

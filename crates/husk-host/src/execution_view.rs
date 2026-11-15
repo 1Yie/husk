@@ -69,6 +69,33 @@ impl SessionExecutionView {
         })
     }
 
+    /// Add linked directories that were granted after preparation.
+    ///
+    /// Existing roots stay in place. A rejected batch leaves this view usable
+    /// for status and stop. Live access changes stay on the shared grant list.
+    pub fn admit_linked(&mut self, ctx: &ToolCtx) -> Result<()> {
+        self.check_workspace(ctx)?;
+        let mut added = Vec::new();
+        for linked in ctx.linked_roots().iter() {
+            let path = linked.path.canonicalize()?;
+            if self.roots.values().any(|existing| existing == &path) || added.contains(&path) {
+                continue;
+            }
+            added.push(path);
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        let ids = self
+            .snapshot
+            .append_roots_checked(&added, |_, _| Ok(()))
+            .context("linked root admission was rejected")?;
+        for (id, path) in ids.into_iter().zip(added) {
+            self.roots.insert(id, path);
+        }
+        Ok(())
+    }
+
     /// Bind a derived invocation context without changing its logical or Host roots.
     pub fn bind(&self, mut ctx: ToolCtx) -> Result<ToolCtx> {
         self.check_workspace(&ctx)?;

@@ -440,6 +440,61 @@ fn revocation_at_a_publication_checkpoint_stops_before_host_changes() {
 }
 
 #[test]
+fn admitting_a_new_root_keeps_the_old_lease_and_a_rejected_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let linked = temp.path().join("linked");
+    let nested = root.join("nested");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&linked).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let linked = linked.canonicalize().unwrap();
+    std::fs::write(root.join("file"), "original").unwrap();
+    std::fs::write(linked.join("file"), "linked").unwrap();
+    let grants = Arc::new(LinkedRoots::default());
+    let mut base = ToolCtx::new().with_workspace(&root);
+    base.install_linked_roots(grants.clone());
+    let mut view = prepare(&base, temp.path());
+    let old = scoped(&view, &base);
+    write(&old, Path::new("file"), b"private");
+    grants.set(vec![LinkedRoot {
+        path: nested.canonicalize().unwrap(),
+        access: RootAccess::ReadWrite,
+    }]);
+    assert!(view.admit_linked(&base).is_err());
+    assert!(
+        old.workspace_io()
+            .unwrap()
+            .read_to_string(Path::new("file"))
+            .unwrap()
+            == "private"
+    );
+    grants.set(vec![LinkedRoot {
+        path: linked.clone(),
+        access: RootAccess::ReadWrite,
+    }]);
+    view.admit_linked(&base).unwrap();
+    assert!(old
+        .workspace_io()
+        .unwrap()
+        .open(&linked.join("file"))
+        .is_err());
+    let fresh = scoped(&view, &base);
+    assert_eq!(
+        fresh
+            .workspace_io()
+            .unwrap()
+            .read_to_string(&linked.join("file"))
+            .unwrap(),
+        "linked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("file")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
 fn new_root_authorization_cannot_fall_through_to_the_original_workspace() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");

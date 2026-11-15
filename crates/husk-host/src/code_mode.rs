@@ -463,6 +463,13 @@ impl HostCodeModeHandler {
             )?);
             state.view_id = Some(execution_id.clone());
         }
+        if self.borrowed.is_none() {
+            state
+                .view
+                .as_mut()
+                .context("owned Code Mode has no execution view")?
+                .admit_linked(ctx.tool_ctx)?;
+        }
         state.revision += 1;
         let scope = if self.borrowed.is_some() {
             None
