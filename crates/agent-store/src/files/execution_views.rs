@@ -228,6 +228,38 @@ impl SessionStore {
         })
     }
 
+    pub fn execution_view_manifest(
+        &self,
+        session_id: i64,
+        name: &str,
+    ) -> Result<Value, ExecutionError> {
+        if name.is_empty()
+            || name.len() > 160
+            || name.contains(['/', '\\'])
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        {
+            return Err(ExecutionError::Invalid(
+                "invalid private view manifest name".into(),
+            ));
+        }
+        self.execution_transaction(control_scope(session_id), false, || {
+            let path = self.view_directory(session_id).join(name);
+            let file = open_regular(&path)?;
+            let mut bytes = Vec::new();
+            file.take(MANIFEST_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MANIFEST_LIMIT {
+                return Err(ExecutionError::Corrupt(
+                    "view manifest exceeds its budget".into(),
+                ));
+            }
+            serde_json::from_slice(&bytes)
+                .map_err(|e| ExecutionError::Corrupt(format!("invalid view manifest: {e}")))
+        })
+    }
+
     pub(super) fn check_execution_view_deletion(&self, id: i64) -> io::Result<()> {
         match self.read_view_control_locked(id) {
             Ok(Some(control)) if control.phase != ExecutionViewPhase::Closed => Err(io::Error::other(

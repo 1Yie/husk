@@ -440,6 +440,40 @@ fn revocation_at_a_publication_checkpoint_stops_before_host_changes() {
 }
 
 #[test]
+fn retained_private_bytes_reopen_after_the_view_is_dropped() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("file"), "original").unwrap();
+    let base = ToolCtx::new().with_workspace(&root);
+    let view = prepare(&base, temp.path());
+    let ctx = scoped(&view, &base);
+    write(&ctx, Path::new("file"), b"private");
+    drop(ctx);
+    let workspace = view.workspace().to_path_buf();
+    let retained = view.retain_private().unwrap();
+    drop(view);
+    assert_eq!(
+        std::fs::read(retained.roots[0].working.join("file")).unwrap(),
+        b"private"
+    );
+    let reopened = SessionExecutionView::reopen_retained(&workspace, &retained, true).unwrap();
+    assert!(reopened.requires_publication_decision());
+    let ctx = scoped(&reopened, &base);
+    assert_eq!(
+        ctx.workspace_io()
+            .unwrap()
+            .read_to_string(Path::new("file"))
+            .unwrap(),
+        "private"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("file")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
 fn admitting_a_new_root_keeps_the_old_lease_and_a_rejected_batch() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");

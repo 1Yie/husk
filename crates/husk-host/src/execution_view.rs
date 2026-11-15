@@ -10,8 +10,8 @@ use std::sync::{
 use agent_capabilities::{PathScope, RootAccess, WorkspaceCtx};
 use agent_kernel::tools::registry::{ToolContext, ToolCtx};
 use agent_sandbox::snapshot::{
-    PublishReport, RootId, SnapshotBudget, SnapshotChange, SnapshotPreference, SnapshotState,
-    WorkspaceSnapshot,
+    PublishReport, RetainedSnapshot, RootId, SnapshotBudget, SnapshotChange, SnapshotPreference,
+    SnapshotState, WorkspaceSnapshot,
 };
 use anyhow::{bail, Context, Result};
 
@@ -69,6 +69,32 @@ impl SessionExecutionView {
         })
     }
 
+    /// Keep the private directory and return the identity needed to reopen it.
+    pub fn retain_private(&self) -> Result<RetainedSnapshot> {
+        self.snapshot.retain_private()
+    }
+
+    /// Rebuild a view from a retained directory whose identity still matches.
+    pub fn reopen_retained(
+        workspace: &Path,
+        record: &RetainedSnapshot,
+        needs_decision: bool,
+    ) -> Result<Self> {
+        let snapshot = WorkspaceSnapshot::reopen(record)?;
+        let lease = snapshot.lease()?;
+        let roots = lease
+            .roots()
+            .map(|root| Ok((root, lease.source_root(root)?.to_path_buf())))
+            .collect::<Result<_>>()?;
+        drop(lease);
+        Ok(Self {
+            workspace: workspace.canonicalize()?,
+            roots,
+            snapshot,
+            requires_publication_decision: Arc::new(AtomicBool::new(needs_decision)),
+        })
+    }
+
     /// Add linked directories that were granted after preparation.
     ///
     /// Existing roots stay in place. A rejected batch leaves this view usable
@@ -105,6 +131,10 @@ impl SessionExecutionView {
 
     pub fn state(&self) -> SnapshotState {
         self.snapshot.state()
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
     }
 
     pub fn retain_for_user_decision(&mut self) {

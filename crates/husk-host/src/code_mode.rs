@@ -30,10 +30,16 @@ use agent_kernel::{
 use agent_llm::types::ToolCall;
 use agent_sandbox::{
     process::ManagedChild,
-    snapshot::{SnapshotBudget, SnapshotPreference, SnapshotState, WorkerScope},
+    snapshot::{
+        RetainedRoot, RetainedSnapshot, SnapshotBudget, SnapshotPreference, SnapshotState,
+        WorkerScope,
+    },
     spawn::{spawn_isolated, ExecutionKind, IsolatedSpawn, MemoryEnforcement},
 };
-use agent_store::{ExecutionLimits, ExecutionScope, ExecutionStatus, SessionStore};
+use agent_store::{
+    ExecutionLimits, ExecutionScope, ExecutionStatus, ExecutionViewAuthority, ExecutionViewControl,
+    ExecutionViewPhase, NativePath, SessionStore,
+};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
@@ -328,6 +334,7 @@ impl HostCodeModeHandler {
             .context("Code Mode requires a persisted session")?;
         let schema_budget = SchemaBudget::new(config.limits.max_concurrent)
             .map_err(|e| anyhow::anyhow!(e.message))?;
+        let restored = restore_retained_view(&store, session_id);
         Ok(Self {
             config,
             store,
@@ -337,10 +344,10 @@ impl HostCodeModeHandler {
             schema_budget,
             borrowed: None,
             state: AsyncMutex::new(SessionState {
-                view: None,
+                view: restored.view,
                 pending: None,
-                view_id: None,
-                revision: 0,
+                view_id: restored.view_id,
+                revision: restored.revision,
             }),
         })
     }
@@ -788,12 +795,289 @@ impl HostCodeModeHandler {
 impl Drop for HostCodeModeHandler {
     fn drop(&mut self) {
         let state = self.state.get_mut();
-        // An undecided view owns recoverable bytes; teardown has no discard authority.
-        if let Some(view) = state.view.take() {
-            std::mem::forget(view);
-            tracing::warn!("Code Mode private view retained at teardown; recovery requires the snapshot reopen contract");
+        let Some(view) = state.view.take() else {
+            return;
+        };
+        let workspace = view.workspace().to_path_buf();
+        let decision = view.requires_publication_decision();
+        match view.retain_private() {
+            Ok(record) => {
+                if let Err(error) = persist_retained_view(
+                    &self.store,
+                    self.session_id,
+                    state.view_id.as_deref(),
+                    &workspace,
+                    decision,
+                    &record,
+                ) {
+                    tracing::error!("Code Mode retained view was kept but not recorded: {error:#}");
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    "Code Mode private view could not be recorded for reopen: {error:#}"
+                );
+            }
         }
     }
+}
+
+struct RestoredView {
+    view: Option<SessionExecutionView>,
+    view_id: Option<String>,
+    revision: u64,
+}
+
+fn restore_retained_view(store: &SessionStore, session_id: i64) -> RestoredView {
+    let Ok(Some(control)) = store.execution_view_control(session_id) else {
+        return RestoredView {
+            view: None,
+            view_id: None,
+            revision: 0,
+        };
+    };
+    if !control.needs_user_decision {
+        return RestoredView {
+            view: None,
+            view_id: None,
+            revision: 0,
+        };
+    }
+    let Some(name) = control.manifest.as_deref() else {
+        return RestoredView {
+            view: None,
+            view_id: Some(control.view_id),
+            revision: control.revision,
+        };
+    };
+    match store
+        .execution_view_manifest(session_id, name)
+        .and_then(|value| {
+            decode_retained_view(&value)
+                .map_err(|error| agent_store::ExecutionError::Corrupt(error.to_string()))
+        }) {
+        Ok(view) => RestoredView {
+            view: Some(view),
+            view_id: Some(control.view_id),
+            revision: control.revision,
+        },
+        Err(error) => {
+            tracing::error!("Code Mode retained view needs recovery: {error}");
+            let _ = mark_view_recovery(store, session_id, &control);
+            RestoredView {
+                view: None,
+                view_id: Some(control.view_id),
+                revision: control.revision,
+            }
+        }
+    }
+}
+
+fn persist_retained_view(
+    store: &SessionStore,
+    session_id: i64,
+    view_id: Option<&str>,
+    workspace: &std::path::Path,
+    decision: bool,
+    record: &RetainedSnapshot,
+) -> Result<()> {
+    let Some(view_id) = view_id else {
+        bail!("retained view has no identity");
+    };
+    let manifest = retained_manifest(workspace, decision, record);
+    let name = store
+        .retain_execution_view_manifest(session_id, view_id, &manifest)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let current = store
+        .execution_view_control(session_id)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let expected = current.as_ref().map_or(0, |control| control.revision);
+    let next = ExecutionViewControl {
+        view_id: view_id.to_owned(),
+        revision: expected.checked_add(1).context("view revision overflow")?,
+        phase: ExecutionViewPhase::AwaitingDecision,
+        needs_user_decision: true,
+        manifest: Some(name),
+        in_flight_execution: None,
+        recovery_refs: Vec::new(),
+    };
+    store
+        .compare_exchange_execution_view(
+            session_id,
+            expected,
+            &next,
+            ExecutionViewAuthority::Execution,
+        )
+        .map_err(|error| anyhow::anyhow!(error))
+}
+
+fn mark_view_recovery(
+    store: &SessionStore,
+    session_id: i64,
+    current: &ExecutionViewControl,
+) -> Result<(), agent_store::ExecutionError> {
+    if current.phase == ExecutionViewPhase::RecoveryRequired {
+        return Ok(());
+    }
+    let next = ExecutionViewControl {
+        phase: ExecutionViewPhase::RecoveryRequired,
+        revision: current
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| agent_store::ExecutionError::Invalid("view revision overflow".into()))?,
+        ..current.clone()
+    };
+    store.compare_exchange_execution_view(
+        session_id,
+        current.revision,
+        &next,
+        ExecutionViewAuthority::Execution,
+    )
+}
+
+fn retained_manifest(
+    workspace: &std::path::Path,
+    decision: bool,
+    record: &RetainedSnapshot,
+) -> Value {
+    json!({
+        "version": 1,
+        "workspace": NativePath::from_path(workspace),
+        "needs_user_decision": decision,
+        "container": NativePath::from_path(&record.container),
+        "container_identity": [record.container_identity.0, record.container_identity.1],
+        "budget": {
+            "max_bytes": record.budget.max_bytes,
+            "max_entries": record.budget.max_entries,
+            "max_depth": record.budget.max_depth,
+        },
+        "preference": match record.preference {
+            SnapshotPreference::NativePreferred => "native_preferred",
+            SnapshotPreference::PrivateCopy => "private_copy",
+        },
+        "stats": {
+            "native_cow_files": record.stats.native_cow_files,
+            "private_copy_files": record.stats.private_copy_files,
+            "prepared_bytes": record.stats.prepared_bytes,
+            "prepared_entries": record.stats.prepared_entries,
+        },
+        "roots": record.roots.iter().map(retained_root_json).collect::<Vec<_>>(),
+    })
+}
+
+fn retained_root_json(root: &RetainedRoot) -> Value {
+    json!({
+        "source": NativePath::from_path(&root.source),
+        "source_identity": [root.source_identity.0, root.source_identity.1],
+        "baseline": NativePath::from_path(&root.baseline),
+        "baseline_identity": [root.baseline_identity.0, root.baseline_identity.1],
+        "working": NativePath::from_path(&root.working),
+        "working_identity": [root.working_identity.0, root.working_identity.1],
+    })
+}
+
+fn decode_retained_view(value: &Value) -> Result<SessionExecutionView> {
+    if value.get("version").and_then(Value::as_u64) != Some(1) {
+        bail!("unsupported retained view manifest");
+    }
+    let workspace = native_path(value.get("workspace").context("missing workspace")?)?;
+    let decision = value
+        .get("needs_user_decision")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let record = RetainedSnapshot {
+        container: native_path(value.get("container").context("missing container")?)?,
+        container_identity: identity_pair(
+            value
+                .get("container_identity")
+                .context("missing container identity")?,
+        )?,
+        budget: SnapshotBudget {
+            max_bytes: value
+                .pointer("/budget/max_bytes")
+                .and_then(Value::as_u64)
+                .context("missing snapshot budget")?,
+            max_entries: value
+                .pointer("/budget/max_entries")
+                .and_then(Value::as_u64)
+                .context("missing snapshot budget")?,
+            max_depth: value
+                .pointer("/budget/max_depth")
+                .and_then(Value::as_u64)
+                .context("missing snapshot budget")? as usize,
+        },
+        preference: match value.get("preference").and_then(Value::as_str) {
+            Some("native_preferred") => SnapshotPreference::NativePreferred,
+            Some("private_copy") => SnapshotPreference::PrivateCopy,
+            _ => bail!("unknown snapshot preference"),
+        },
+        stats: agent_sandbox::snapshot::SnapshotStats {
+            native_cow_files: value
+                .pointer("/stats/native_cow_files")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            private_copy_files: value
+                .pointer("/stats/private_copy_files")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            prepared_bytes: value
+                .pointer("/stats/prepared_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            prepared_entries: value
+                .pointer("/stats/prepared_entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        },
+        roots: value
+            .get("roots")
+            .and_then(Value::as_array)
+            .context("missing retained roots")?
+            .iter()
+            .map(decode_root)
+            .collect::<Result<_>>()?,
+    };
+    SessionExecutionView::reopen_retained(&workspace, &record, decision)
+}
+
+fn decode_root(value: &Value) -> Result<RetainedRoot> {
+    Ok(RetainedRoot {
+        source: native_path(value.get("source").context("missing source")?)?,
+        source_identity: identity_pair(
+            value
+                .get("source_identity")
+                .context("missing source identity")?,
+        )?,
+        baseline: native_path(value.get("baseline").context("missing baseline")?)?,
+        baseline_identity: identity_pair(
+            value
+                .get("baseline_identity")
+                .context("missing baseline identity")?,
+        )?,
+        working: native_path(value.get("working").context("missing working root")?)?,
+        working_identity: identity_pair(
+            value
+                .get("working_identity")
+                .context("missing working identity")?,
+        )?,
+    })
+}
+
+fn native_path(value: &Value) -> Result<std::path::PathBuf> {
+    let path: NativePath = serde_json::from_value(value.clone())?;
+    path.to_path().map_err(|error| anyhow::anyhow!(error))
+}
+
+fn identity_pair(value: &Value) -> Result<(u64, u64)> {
+    let pair = value.as_array().context("identity is not a pair")?;
+    Ok((
+        pair.first()
+            .and_then(Value::as_u64)
+            .context("identity is incomplete")?,
+        pair.get(1)
+            .and_then(Value::as_u64)
+            .context("identity is incomplete")?,
+    ))
 }
 
 #[async_trait]

@@ -110,10 +110,11 @@ missing trusted launcher and delegated cgroup and leaves Code Mode unavailable.
 The persistent view control/CAS and immutable-manifest store APIs are prepared,
 including a pre-tombstone deletion guard and lossless native-path encoding.
 Snapshot retain/checkpoint/reopen and restart exit-proof integration remain
-pending dependencies. The view store is not connected to snapshot execution,
-publication or recovery, so its deletion guard does not yet protect live views.
-Handler teardown currently leaks an unresolved view owner to preserve its private
-bytes; this is an incomplete retention path, with no supported restart recovery.
+pending dependencies. An unresolved view is retained by container and root identity when its handler
+is dropped, and the next handler reopens that directory when the identity still
+matches. A mismatch is recorded as recovery required and is not deleted.
+Launch intent, process exit proof and automatic discard of an orphaned directory
+remain pending.
 Its manifest still requires snapshot identity, integrity and snapshot-budget
 integration.
 
