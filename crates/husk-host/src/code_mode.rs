@@ -284,13 +284,14 @@ pub fn scoped_child_services(
         .check(parent)
         .and_then(|_| borrowed.check(child))
         .map_err(|e| e.to_string())?;
-    let mut handler = HostCodeModeHandler::new(
+    let mut handler = HostCodeModeHandler::create(
         borrowed.config.clone(),
         borrowed.store.clone(),
         borrowed.session_id,
         child,
         borrowed.hooks.clone(),
         borrowed.plugins.clone(),
+        false,
     )
     .map_err(|e| e.to_string())?;
     handler.borrowed = Some(borrowed.clone());
@@ -324,6 +325,18 @@ impl HostCodeModeHandler {
         hooks: HookChain,
         plugins: Option<PluginHandle>,
     ) -> Result<Self> {
+        Self::create(config, store, session_id, ctx, hooks, plugins, true)
+    }
+
+    fn create(
+        config: HostCodeModeConfig,
+        store: Arc<SessionStore>,
+        session_id: i64,
+        ctx: &ToolCtx,
+        hooks: HookChain,
+        plugins: Option<PluginHandle>,
+        restore: bool,
+    ) -> Result<Self> {
         config.validate(ctx)?;
         if !store.is_durable() {
             bail!("Code Mode requires an actual durable session database");
@@ -334,7 +347,15 @@ impl HostCodeModeHandler {
             .context("Code Mode requires a persisted session")?;
         let schema_budget = SchemaBudget::new(config.limits.max_concurrent)
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        let restored = restore_retained_view(&store, session_id);
+        let restored = if restore {
+            restore_retained_view(&store, session_id)
+        } else {
+            RestoredView {
+                view: None,
+                view_id: None,
+                revision: 0,
+            }
+        };
         Ok(Self {
             config,
             store,
@@ -526,6 +547,16 @@ impl HostCodeModeHandler {
             "program",
             &json!({"code": request.code, "params": request.params}),
         )?;
+        let launch_view = if let Some(borrowed) = &self.borrowed {
+            Some(borrowed.view_id.clone())
+        } else {
+            state.view_id.clone()
+        };
+        if let Some(view_id) = &launch_view {
+            begin_launch_intent(&self.store, self.session_id, view_id, &execution_id)?;
+        } else if self.borrowed.is_none() {
+            bail!("cannot start Code Mode without a recorded view");
+        }
         let private_worker = WorkerScope::prepare(&self.config.storage_root)?;
         let child = match spawn_isolated(private_worker, &self.config.worker) {
             Ok(child) => child,
@@ -542,6 +573,26 @@ impl HostCodeModeHandler {
                 return Err(error.context("Code Mode isolated worker could not start"));
             }
         };
+        if let Some(view_id) = &launch_view {
+            let identity = child
+                .id()
+                .and_then(|pid| agent_sandbox::exit_proof::identify(pid).ok());
+            if let Err(error) = store_launch_identity(
+                &self.store,
+                self.session_id,
+                view_id,
+                &execution_id,
+                identity,
+            ) {
+                tracing::error!("Code Mode launch identity was not recorded: {error:#}");
+            }
+        }
+        let exit_check = launch_view.map(|view_id| LaunchCheck {
+            store: self.store.clone(),
+            session_id: self.session_id,
+            view_id,
+            execution_id: execution_id.clone(),
+        });
         let mut child = ManagedChild::from(child);
         let stdin = child.stdin.take().context("worker stdin missing")?;
         let stdout = child.stdout.take().context("worker stdout missing")?;
@@ -552,6 +603,7 @@ impl HostCodeModeHandler {
             process: Box::new(IsolatedWorker {
                 child,
                 reaped: reaped.clone(),
+                exit_check,
             }),
             stdin,
             stdout,
@@ -794,6 +846,7 @@ impl HostCodeModeHandler {
 
 impl Drop for HostCodeModeHandler {
     fn drop(&mut self) {
+        let _ = settle_open_launches(&self.store, self.session_id);
         let state = self.state.get_mut();
         let Some(view) = state.view.take() else {
             return;
@@ -829,6 +882,7 @@ struct RestoredView {
 }
 
 fn restore_retained_view(store: &SessionStore, session_id: i64) -> RestoredView {
+    let _ = settle_open_launches(store, session_id);
     let Ok(Some(control)) = store.execution_view_control(session_id) else {
         return RestoredView {
             view: None,
@@ -892,14 +946,27 @@ fn persist_retained_view(
         .execution_view_control(session_id)
         .map_err(|error| anyhow::anyhow!(error))?;
     let expected = current.as_ref().map_or(0, |control| control.revision);
+    let blocked = current.as_ref().is_some_and(|control| {
+        control.phase == ExecutionViewPhase::RecoveryRequired
+            || control.in_flight_execution.is_some()
+    });
     let next = ExecutionViewControl {
         view_id: view_id.to_owned(),
         revision: expected.checked_add(1).context("view revision overflow")?,
-        phase: ExecutionViewPhase::AwaitingDecision,
+        phase: if blocked {
+            ExecutionViewPhase::RecoveryRequired
+        } else {
+            ExecutionViewPhase::AwaitingDecision
+        },
         needs_user_decision: true,
         manifest: Some(name),
-        in_flight_execution: None,
-        recovery_refs: Vec::new(),
+        in_flight_execution: current
+            .as_ref()
+            .and_then(|control| control.in_flight_execution.clone()),
+        recovery_refs: current
+            .as_ref()
+            .map(|control| control.recovery_refs.clone())
+            .unwrap_or_default(),
     };
     store
         .compare_exchange_execution_view(
@@ -1285,9 +1352,231 @@ impl ExecutionObserver for StopObserver {
     }
 }
 
+struct LaunchEntry {
+    execution_id: String,
+    identity: Option<agent_sandbox::exit_proof::ProcessIdentity>,
+    unprovable: bool,
+}
+
+fn begin_launch_intent(
+    store: &SessionStore,
+    session_id: i64,
+    view_id: &str,
+    execution_id: &str,
+) -> Result<()> {
+    update_launches(store, session_id, view_id, |entries| {
+        entries.push(LaunchEntry {
+            execution_id: execution_id.to_owned(),
+            identity: None,
+            unprovable: false,
+        });
+    })
+}
+
+fn store_launch_identity(
+    store: &SessionStore,
+    session_id: i64,
+    view_id: &str,
+    execution_id: &str,
+    identity: Option<agent_sandbox::exit_proof::ProcessIdentity>,
+) -> Result<()> {
+    update_launches(store, session_id, view_id, |entries| {
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.execution_id == execution_id)
+        {
+            entry.identity = identity;
+            entry.unprovable = entry.identity.is_none();
+        }
+    })
+}
+
+fn settle_launch(check: &LaunchCheck) -> Result<()> {
+    update_launches(&check.store, check.session_id, &check.view_id, |entries| {
+        settle_entries(entries, Some(&check.execution_id))
+    })
+}
+
+fn settle_open_launches(store: &SessionStore, session_id: i64) -> Result<()> {
+    let Some(control) = store
+        .execution_view_control(session_id)
+        .map_err(|error| anyhow::anyhow!(error))?
+    else {
+        return Ok(());
+    };
+    if control.phase != ExecutionViewPhase::InFlight
+        && control.phase != ExecutionViewPhase::RecoveryRequired
+    {
+        return Ok(());
+    }
+    update_launches(store, session_id, &control.view_id, |entries| {
+        settle_entries(entries, None);
+    })
+}
+
+fn settle_entries(entries: &mut Vec<LaunchEntry>, only: Option<&str>) {
+    entries.retain_mut(|entry| {
+        if only.is_some_and(|id| entry.execution_id != id) || entry.unprovable {
+            return true;
+        }
+        let observation = entry
+            .identity
+            .as_ref()
+            .map(agent_sandbox::exit_proof::observe)
+            .unwrap_or(agent_sandbox::exit_proof::ExitObservation::Unprovable(
+                "launch identity was not captured",
+            ));
+        match observation {
+            agent_sandbox::exit_proof::ExitObservation::Exited => false,
+            agent_sandbox::exit_proof::ExitObservation::Alive
+            | agent_sandbox::exit_proof::ExitObservation::Unprovable(_) => {
+                entry.unprovable = true;
+                true
+            }
+        }
+    });
+}
+
+fn update_launches(
+    store: &SessionStore,
+    session_id: i64,
+    view_id: &str,
+    edit: impl FnOnce(&mut Vec<LaunchEntry>),
+) -> Result<()> {
+    let current = store
+        .execution_view_control(session_id)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let expected = current.as_ref().map_or(0, |control| control.revision);
+    let mut entries = current
+        .as_ref()
+        .map(|control| load_launch_entries(store, session_id, control))
+        .transpose()?
+        .unwrap_or_default();
+    edit(&mut entries);
+    let manifest = json!({
+        "version": 1,
+        "entries": entries.iter().map(launch_entry_json).collect::<Vec<_>>(),
+    });
+    let name = store
+        .retain_execution_view_manifest(session_id, view_id, &manifest)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let needs = current
+        .as_ref()
+        .is_some_and(|control| control.needs_user_decision);
+    let snapshot = current.and_then(|control| control.manifest);
+    let blocked = entries.iter().any(|entry| entry.unprovable);
+    let phase = if blocked {
+        ExecutionViewPhase::RecoveryRequired
+    } else if !entries.is_empty() {
+        ExecutionViewPhase::InFlight
+    } else if needs || snapshot.is_some() {
+        ExecutionViewPhase::AwaitingDecision
+    } else {
+        ExecutionViewPhase::Prepared
+    };
+    let mut refs = vec![name];
+    let next = ExecutionViewControl {
+        view_id: view_id.to_owned(),
+        revision: expected.checked_add(1).context("view revision overflow")?,
+        phase,
+        needs_user_decision: needs || blocked,
+        manifest: snapshot,
+        in_flight_execution: entries
+            .iter()
+            .find(|entry| !entry.unprovable)
+            .map(|entry| entry.execution_id.clone()),
+        recovery_refs: {
+            refs.truncate(32);
+            refs
+        },
+    };
+    store
+        .compare_exchange_execution_view(
+            session_id,
+            expected,
+            &next,
+            ExecutionViewAuthority::Execution,
+        )
+        .map_err(|error| anyhow::anyhow!(error))
+}
+
+fn load_launch_entries(
+    store: &SessionStore,
+    session_id: i64,
+    control: &ExecutionViewControl,
+) -> Result<Vec<LaunchEntry>> {
+    let Some(name) = control.recovery_refs.first() else {
+        return Ok(Vec::new());
+    };
+    let value = store
+        .execution_view_manifest(session_id, name)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    if value.get("version").and_then(Value::as_u64) != Some(1) {
+        return Ok(Vec::new());
+    }
+    value
+        .get("entries")
+        .and_then(Value::as_array)
+        .context("launch record has no entries")?
+        .iter()
+        .map(decode_launch_entry)
+        .collect()
+}
+
+fn launch_entry_json(entry: &LaunchEntry) -> Value {
+    json!({
+        "execution_id": entry.execution_id,
+        "unprovable": entry.unprovable,
+        "boot_id": entry.identity.as_ref().map(|identity| identity.boot_id.clone()),
+        "pid": entry.identity.as_ref().map(|identity| identity.pid),
+        "start_sec": entry.identity.as_ref().map(|identity| identity.start_sec),
+        "start_usec": entry.identity.as_ref().map(|identity| identity.start_usec),
+    })
+}
+
+fn decode_launch_entry(value: &Value) -> Result<LaunchEntry> {
+    let execution_id = value
+        .get("execution_id")
+        .and_then(Value::as_str)
+        .context("launch entry has no execution")?
+        .to_owned();
+    let identity = match (
+        value.get("boot_id").and_then(Value::as_str),
+        value.get("pid").and_then(Value::as_u64),
+        value.get("start_sec").and_then(Value::as_u64),
+        value.get("start_usec").and_then(Value::as_u64),
+    ) {
+        (Some(boot_id), Some(pid), Some(start_sec), Some(start_usec)) => {
+            Some(agent_sandbox::exit_proof::ProcessIdentity {
+                boot_id: boot_id.to_owned(),
+                pid: u32::try_from(pid).context("launch pid does not fit")?,
+                start_sec,
+                start_usec,
+            })
+        }
+        _ => None,
+    };
+    Ok(LaunchEntry {
+        execution_id,
+        identity,
+        unprovable: value
+            .get("unprovable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+struct LaunchCheck {
+    store: Arc<SessionStore>,
+    session_id: i64,
+    view_id: String,
+    execution_id: String,
+}
+
 struct IsolatedWorker {
     child: Arc<AsyncMutex<ManagedChild>>,
     reaped: Arc<AtomicBool>,
+    exit_check: Option<LaunchCheck>,
 }
 
 #[async_trait]
@@ -1297,6 +1586,11 @@ impl WorkerProcess for IsolatedWorker {
             CodeModeError::new(ErrorKind::WorkerCrash, "worker cleanup was not confirmed")
         })?;
         self.reaped.store(true, Ordering::Release);
+        if let Some(check) = &self.exit_check {
+            if let Err(error) = settle_launch(check) {
+                tracing::error!("Code Mode exit proof was not recorded: {error:#}");
+            }
+        }
         if status.success() {
             Ok(())
         } else {

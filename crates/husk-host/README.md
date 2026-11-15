@@ -113,8 +113,11 @@ Snapshot retain/checkpoint/reopen and restart exit-proof integration remain
 pending dependencies. An unresolved view is retained by container and root identity when its handler
 is dropped, and the next handler reopens that directory when the identity still
 matches. A mismatch is recorded as recovery required and is not deleted.
-Launch intent, process exit proof and automatic discard of an orphaned directory
-remain pending.
+Before the isolated worker starts, its execution is recorded. After it exits, a
+read-only process-table query must show that the recorded identity is gone.
+Anything unprovable, including another platform or a changed boot session, stays
+a recovery record and is not signalled. Orphaned directories are not deleted
+automatically.
 Its manifest still requires snapshot identity, integrity and snapshot-budget
 integration.
 
