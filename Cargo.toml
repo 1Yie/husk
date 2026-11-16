@@ -77,6 +77,7 @@ agent-testkit = { path = "../korei/crates/agent-testkit" }
 
 [patch."https://github.com/1Yie/korei-ext.git"]
 agent-sandbox = { path = "../korei-ext/crates/agent-sandbox" }
+agent-code-mode = { path = "../korei-ext/crates/agent-code-mode" }
 
 [profile.dev]
 panic = "unwind"       # tests need unwinding; debug UX needs backtraces

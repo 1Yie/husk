@@ -70,6 +70,15 @@ supplies the executable, runtime grants, private storage and resource limits.
 It requires an actual durable session database. Linux additionally requires an
 explicit trusted launcher and delegated cgroup parent.
 
+Filesystem and process work inside a program uses the native `fs.readDir`,
+`fs.readText`, `fs.writeText` and `process.run` APIs. Those calls share the
+prepared private view, admission queue, budget, cancellation and execution
+audit. `tools.list`, `tools.describe` and `tools.call` remain for external
+services, interaction and specialized capabilities that have no native
+equivalent. Basic file and process tools are not offered there. `bash` is
+available only with `persistent` set, because a managed shell outlives one
+call. `service` and `bg_run` stay available.
+
 The handler borrows the Engine's scoped invocation gateway. Admitted calls are
 polled independently of guest waiters and drained before terminal audit.
 Durable audit barriers precede effects; raw program inputs and capability outputs

@@ -12,6 +12,69 @@ const HISTORY_PAGE: usize = 80;
 /// Trace rows can contain large tool results; use smaller pages than chat.
 const RAW_HISTORY_PAGE: usize = 40;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeModeExecutionRead {
+    agent_id: String,
+    execution_id: String,
+    read: CodeModeRead,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CodeModeRead {
+    Events { from_sequence: u64 },
+    Output { output_id: String, offset: u64 },
+}
+
+fn code_mode_execution_read(
+    store: &agent_store::SessionStore,
+    session_id: i64,
+    request: CodeModeExecutionRead,
+) -> Result<serde_json::Value, String> {
+    use agent_store::{ExecutionLimits, ExecutionScope};
+    if session_id <= 0 {
+        return Err("invalid session ID".into());
+    }
+    store.meta(session_id).map_err(|error| error.to_string())?;
+    let scope = ExecutionScope {
+        session_id,
+        agent_id: &request.agent_id,
+        execution_id: &request.execution_id,
+    };
+    store
+        .execution_info(scope)
+        .map_err(|error| error.to_string())?;
+    let limits = ExecutionLimits::default();
+    match request.read {
+        CodeModeRead::Events { from_sequence } => {
+            if from_sequence > i64::MAX as u64 {
+                return Err("invalid execution sequence".into());
+            }
+            let page = store
+                .execution_events(scope, from_sequence, 64, limits.page_bytes)
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({
+                "kind": "events", "events": page.events,
+                "next_sequence": page.next_sequence, "complete": page.complete,
+                "status": serde_json::to_value(page.execution.status).map_err(|e| e.to_string())?
+            }))
+        }
+        CodeModeRead::Output { output_id, offset } => {
+            if offset > i64::MAX as u64 {
+                return Err("invalid output offset".into());
+            }
+            let chunk = store
+                .execution_output(scope, &output_id, offset, limits.page_bytes)
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({
+                "kind": "output", "output": chunk.output, "offset": chunk.offset,
+                "bytes": chunk.bytes, "next_offset": chunk.next_offset, "complete": chunk.complete
+            }))
+        }
+    }
+}
+
 /// The rows `changes_feed` ships, as the webview reads them.
 fn change_feed_rows(rows: Vec<(String, String, String)>) -> Vec<serde_json::Value> {
     rows.into_iter()
@@ -124,6 +187,25 @@ fn agent_session_inner(
     path: Option<String>,
     payload: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
+    if op == "code_mode_execution_read" {
+        let request: CodeModeExecutionRead =
+            serde_json::from_value(payload.ok_or("missing execution read payload")?)
+                .map_err(|error| error.to_string())?;
+        let requested = std::path::PathBuf::from(path.ok_or("missing workspace path")?)
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let (store, root) = {
+            let manager = state.lock().map_err(|error| error.to_string())?;
+            (
+                manager.active_store().ok_or("no active workspace")?,
+                manager.workspace_root.clone(),
+            )
+        };
+        if root.canonicalize().map_err(|error| error.to_string())? != requested {
+            return Err("workspace path does not match the active store".into());
+        }
+        return code_mode_execution_read(&store, id.ok_or("missing session ID")?, request);
+    }
     // Native dialogs (rfd → AppKit `runModal`) run on the MAIN thread via a
     // channel, and never while the kernel mutex is held: the modal loop's
     // nested runloop pumps webview IPC callbacks, and a re-entrant

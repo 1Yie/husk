@@ -11,6 +11,8 @@ use std::{
 };
 
 use agent_capabilities::WorkspaceCtx;
+mod native;
+
 use agent_code_mode::{
     BridgeRequestContext, CodeModeError, CodeModeLimits, ControllerStopCause, ErrorKind,
     ExecutionEvent, ExecutionObserver, ProcessEndpoint, SchemaBudget, ToolBridge, WorkerProcess,
@@ -622,6 +624,7 @@ impl HostCodeModeHandler {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         emit_stage(
+            accounting.audit.as_deref(),
             &ctx,
             &execution_id,
             self.session_id,
@@ -662,7 +665,11 @@ impl HostCodeModeHandler {
             .effective_limits(&request, ctx.remaining_tool_calls)?;
         // JSON is parsed as data inside the function; it cannot escape into source.
         let encoded = serde_json::to_string(&serde_json::to_string(&request.params)?)?;
-        let source = format!("const params = JSON.parse({encoded});\n{}", request.code);
+        let source = format!(
+            "const params = JSON.parse({encoded});
+{}",
+            request.code
+        );
         if source.len() > limits.max_source_bytes {
             return Err(anyhow::anyhow!(
                 "Code Mode source and serialized params exceed the source budget"
@@ -717,6 +724,7 @@ impl HostCodeModeHandler {
             let preference = self.config.snapshot_preference;
             drop(state);
             emit_stage(
+                accounting.audit.as_deref(),
                 &ctx,
                 &execution_id,
                 self.session_id,
@@ -777,6 +785,7 @@ impl HostCodeModeHandler {
                 "code_mode snapshot_committed"
             );
             emit_stage(
+                accounting.audit.as_deref(),
                 &ctx,
                 &execution_id,
                 self.session_id,
@@ -887,7 +896,11 @@ impl HostCodeModeHandler {
         } else if self.borrowed.is_none() {
             bail!("cannot start Code Mode without a recorded view");
         }
+        if let Some(view_id) = &launch_view {
+            audit.set_view_id(view_id);
+        }
         emit_stage(
+            accounting.audit.as_deref(),
             &ctx,
             &execution_id,
             self.session_id,
@@ -950,6 +963,7 @@ impl HostCodeModeHandler {
             "code_mode runtime_initializing"
         );
         emit_stage(
+            accounting.audit.as_deref(),
             &ctx,
             &execution_id,
             self.session_id,
@@ -1020,20 +1034,22 @@ impl HostCodeModeHandler {
                     biased;
                     response = &mut runtime => break response,
                     Some(job) = jobs.next(), if !jobs.is_empty() => {
-                        let (outcome, tool_name, tool_started): (
-                            InvocationOutcome,
-                            String,
-                            Instant,
-                        ) = job;
+                        let (outcome, tracked) = job;
+                        record_completed_operation(
+                            accounting.audit.as_deref(),
+                            &outcome,
+                            &tracked,
+                        )?;
                         emit_stage(
+                            accounting.audit.as_deref(),
                             &ctx,
                             &execution_id,
                             self.session_id,
                             CodeModePhase::Progress,
                             "tool.completed",
-                            &tool_name,
+                            &tracked.operation,
                             &expected,
-                            tool_started.elapsed().as_millis(),
+                            tracked.started.elapsed().as_millis(),
                             None,
                         );
                         count_outcome(&outcome, accounting, &observer);
@@ -1044,29 +1060,52 @@ impl HostCodeModeHandler {
                             continue;
                         }
                         reserved += 1;
-                        let tool_name = call.request.call.name.clone();
-                        let tool_started = Instant::now();
+                        let native_parts = call.native.as_ref().map(native::spec);
+                        let tracked = TrackedCall {
+                            operation_id: call.operation_id,
+                            operation: native_parts
+                                .as_ref()
+                                .map(|(spec, _, _)| spec.name.to_string())
+                                .unwrap_or_else(|| "tools.call".into()),
+                            name: native_parts.is_none().then(|| call.request.call.name.clone()),
+                            tool_call_id: call.request.call.id.clone(),
+                            started: Instant::now(),
+                            native: call.native.is_some(),
+                        };
+                        note_operation(accounting.audit.as_deref(), accepted_operation(&tracked));
                         emit_stage(
+                            accounting.audit.as_deref(),
                             &ctx,
                             &execution_id,
                             self.session_id,
                             CodeModePhase::Progress,
                             "tool.started",
-                            &tool_name,
+                            &tracked.operation,
                             &expected,
                             opened.elapsed().as_millis(),
                             None,
                         );
                         let gateway = &gateway;
                         jobs.push(async move {
-                            let outcome = gateway.invoke(call.request).await;
+                            let outcome = if let Some((spec, policy_name, _)) = native_parts {
+                                gateway.invoke_native(call.request, spec, policy_name).await
+                            } else {
+                                gateway.invoke(call.request).await
+                            };
                             let reply = if outcome.ok() {
                                 Ok(serde_json::from_str(&outcome.content).unwrap_or_else(|_| Value::String(outcome.content.clone())))
                             } else {
-                                Err(tool_error("authorized tool invocation failed; consult execution audit"))
+                                Err(CodeModeError::new(
+                                    if tracked.native {
+                                        agent_code_mode::ErrorKind::Native
+                                    } else {
+                                        agent_code_mode::ErrorKind::Tool
+                                    },
+                                    &outcome.content,
+                                ))
                             };
                             let _ = call.reply.send(reply);
-                            (outcome, tool_name, tool_started)
+                            (outcome, tracked)
                         }.boxed());
                     }
                 }
@@ -1082,6 +1121,7 @@ impl HostCodeModeHandler {
             let mut user_cancelled = ctx.io.cancel.load(Ordering::Acquire);
             if !user_cancelled {
                 emit_stage(
+                    accounting.audit.as_deref(),
                     &ctx,
                     &execution_id,
                     self.session_id,
@@ -1100,16 +1140,22 @@ impl HostCodeModeHandler {
                         observer.cancel();
                         user_cancelled = true;
                     }
-                    Some((outcome, tool_name, tool_started)) = jobs.next() => {
+                    Some((outcome, tracked)) = jobs.next() => {
+                        record_completed_operation(
+                            accounting.audit.as_deref(),
+                            &outcome,
+                            &tracked,
+                        )?;
                         emit_stage(
+                            accounting.audit.as_deref(),
                             &ctx,
                             &execution_id,
                             self.session_id,
                             CodeModePhase::Progress,
                             "tool.completed",
-                            &tool_name,
+                            &tracked.operation,
                             &expected,
-                            tool_started.elapsed().as_millis(),
+                            tracked.started.elapsed().as_millis(),
                             None,
                         );
                         count_outcome(&outcome, accounting, &observer);
@@ -1133,6 +1179,7 @@ impl HostCodeModeHandler {
         let mut state = self.state.lock().await;
         if timed_out {
             emit_stage(
+                accounting.audit.as_deref(),
                 &ctx,
                 &execution_id,
                 self.session_id,
@@ -1154,22 +1201,35 @@ impl HostCodeModeHandler {
         }
         if close.is_err() || !reaped.load(Ordering::Acquire) || audit.error().is_some() {
             self.retain_for_user_decision(&mut state);
+            let mut replay = json!({"execution_id": execution_id, "invocation": "drain_pending",
+                "publication": "retained", "audit_error": audit.error().is_some(),
+                "worker_reaped": reaped.load(Ordering::Acquire), "attempted_calls": attempted});
+            attach_replay(&mut replay, &audit);
             return Ok(CodeModeOutcome {
-                model_result: json!({"execution_id": execution_id, "invocation": "drain_pending",
-                    "publication": "retained", "audit_error": audit.error().is_some(),
-                    "worker_reaped": reaped.load(Ordering::Acquire), "attempted_calls": attempted})
-                .to_string(),
+                model_result: replay.to_string(),
                 is_error: true,
                 attempted_calls: attempted,
                 stop_reason,
             });
         }
-        let artifact = audit.artifact("runtime_response", &response)?;
+        let artifact = if let Some(response) = &response {
+            Some(audit.artifact("response", response)?)
+        } else {
+            let kind = if timed_out {
+                "timeout"
+            } else if cause == Some(ControllerStopCause::ParentCancelled) {
+                "cancelled"
+            } else {
+                "worker_crash"
+            };
+            audit.set_error(json!({"kind": kind, "message": kind}));
+            None
+        };
         // Drop every invocation context before asking the actual lease owner to seal.
         state.pending.as_mut().unwrap().scope.take();
         drop(scope);
         if let Some(borrowed) = &self.borrowed {
-            let result = json!({
+            let mut result = json!({
                 "execution_id": execution_id,
                 "agent_id": audit.agent_id,
                 "summary": summary,
@@ -1188,8 +1248,10 @@ impl HostCodeModeHandler {
                 ExecutionStatus::Failed
             };
             audit.finish(status, &result)?;
+            attach_replay(&mut result, &audit);
             state.pending.take();
             emit_stage(
+                accounting.audit.as_deref(),
                 &ctx,
                 &execution_id,
                 self.session_id,
@@ -1246,7 +1308,7 @@ impl HostCodeModeHandler {
             }
         };
         state.publication = Some(publication.clone());
-        let result = json!({
+        let mut result = json!({
             "execution_id": execution_id,
             "summary": summary,
             "expected_effect": expected,
@@ -1269,6 +1331,7 @@ impl HostCodeModeHandler {
             state.view.as_mut().unwrap().retain_for_user_decision();
             return Err(error);
         }
+        attach_replay(&mut result, &audit);
         let view = state.view.as_ref().unwrap();
         let published = view.state() == SnapshotState::Published;
         let phase = if published {
@@ -1300,6 +1363,7 @@ impl HostCodeModeHandler {
         }
         state.pending.take();
         emit_stage(
+            accounting.audit.as_deref(),
             &ctx,
             &execution_id,
             self.session_id,
@@ -1360,6 +1424,7 @@ impl HostCodeModeHandler {
         stage: &str,
     ) -> Result<CodeModeOutcome> {
         emit_stage(
+            None,
             ctx,
             execution_id,
             self.session_id,
@@ -1916,7 +1981,18 @@ impl CodeModeHandler for HostCodeModeHandler {
                         .as_ref()
                         .map(|audit| audit.execution_id.as_str())
                 }) {
-                    emit_failed(&ui, execution_id, &call_id, request_id, stage);
+                    emit_failed(
+                        &ui,
+                        execution_id,
+                        &call_id,
+                        request_id,
+                        self.session_id,
+                        accounting
+                            .audit
+                            .as_ref()
+                            .map_or("main", |audit| audit.agent_id.as_str()),
+                        stage,
+                    );
                 }
                 let mut state = self.state.lock().await;
                 let cleaned = self.clean_pending(&mut state).await;
@@ -2097,7 +2173,18 @@ fn count_outcome(
 
 struct BridgeCall {
     request: InvocationRequest,
+    native: Option<agent_code_mode::NativeRequest>,
+    operation_id: u64,
     reply: oneshot::Sender<Result<Value, CodeModeError>>,
+}
+
+struct TrackedCall {
+    operation_id: u64,
+    operation: String,
+    name: Option<String>,
+    tool_call_id: String,
+    started: Instant,
+    native: bool,
 }
 
 struct GatewayBridge<'a, 'engine> {
@@ -2166,6 +2253,44 @@ impl ToolBridge for GatewayBridge<'_, '_> {
                     observation_only: false,
                     rejection: None,
                 },
+                native: None,
+                operation_id: context.request_id(),
+                reply: tx,
+            })
+            .map_err(|_| tool_error("execution admission is closed"))?;
+        rx.await
+            .map_err(|_| tool_error("gateway drain remains pending"))?
+    }
+
+    async fn native(
+        &self,
+        context: &BridgeRequestContext,
+        request: agent_code_mode::NativeRequest,
+    ) -> Result<Value, CodeModeError> {
+        request.validate()?;
+        if !self.observer.accepting.load(Ordering::Acquire) {
+            return Err(tool_error("execution admission is closed"));
+        }
+        let (spec, _, args) = native::spec(&request);
+        let id = format!("{}:{}", self.observer.execution_id, context.request_id());
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCall {
+                request: InvocationRequest {
+                    call: ToolCall {
+                        id: id.clone(),
+                        name: spec.name.into(),
+                        arguments: args.to_string(),
+                    },
+                    metadata: InvocationMetadata {
+                        invocation_id: id,
+                        ..Default::default()
+                    },
+                    observation_only: false,
+                    rejection: None,
+                },
+                native: Some(request),
+                operation_id: context.request_id(),
                 reply: tx,
             })
             .map_err(|_| tool_error("execution admission is closed"))?;
@@ -2191,7 +2316,55 @@ impl StopObserver {
     }
 }
 
+fn accepted_operation(tracked: &TrackedCall) -> Value {
+    json!({
+        "id": tracked.operation_id,
+        "operation": tracked.operation,
+        "name": tracked.name,
+        "state": "accepted",
+        "tool_call_id": tracked.tool_call_id,
+    })
+}
+
+fn note_operation(audit: Option<&ExecutionAudit>, operation: Value) {
+    if let Some(audit) = audit {
+        audit.set_operation(operation);
+    }
+}
+
+fn record_completed_operation(
+    audit: Option<&ExecutionAudit>,
+    outcome: &InvocationOutcome,
+    tracked: &TrackedCall,
+) -> Result<()> {
+    let result = if let Some(audit) = audit {
+        let parsed = serde_json::from_str::<Value>(&outcome.content)
+            .unwrap_or_else(|_| json!({"text": clip_text(&outcome.content, 4_000)}));
+        Some(audit.artifact("operation_result", &parsed)?)
+    } else {
+        None
+    };
+    let mut operation = accepted_operation(tracked);
+    operation["state"] = json!("completed");
+    operation["duration_ms"] = json!(tracked.started.elapsed().as_millis() as u64);
+    if !outcome.ok() {
+        operation["error_kind"] = json!(if tracked.native { "native" } else { "tool" });
+    }
+    if let Some(result) = result {
+        operation["result"] = result;
+    }
+    note_operation(audit, operation);
+    Ok(())
+}
+
+fn attach_replay(result: &mut Value, audit: &ExecutionAudit) {
+    if let Some(ui) = audit.last_payload() {
+        result["ui"] = ui;
+    }
+}
+
 fn emit_stage(
+    audit: Option<&ExecutionAudit>,
     ctx: &CodeModeContext<'_>,
     execution_id: &str,
     session_id: i64,
@@ -2212,36 +2385,71 @@ fn emit_stage(
         "code_mode"
     );
     let tool_stage = stage.starts_with("tool.");
-    let console = json!({
-        "stage": stage,
-        "summary": if tool_stage { String::new() } else { clip_text(summary, 500) },
-        "expected_effect": clip_text(expected_effect, 500),
-        "tool": if tool_stage { clip_text(summary, 80) } else { String::new() },
-        "elapsed_ms": elapsed_ms as u64,
-    })
-    .to_string();
-    if let Ok(event) = (CodeModeEvent {
+    let mut display = audit
+        .map(|audit| {
+            audit
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .display
+                .clone()
+        })
+        .unwrap_or_else(
+            || json!({"version":1,"program":null,"response":null,"error":null,"view_id":null}),
+        );
+    display["stage"] = json!(stage);
+    if !tool_stage {
+        display["summary"] = json!(clip_text(summary, 500));
+        display["expected_effect"] = json!(clip_text(expected_effect, 500));
+    }
+    display["elapsed_ms"] = json!(elapsed_ms as u64);
+    let event = CodeModeEvent {
         identity: CodeModeIdentity {
             execution_id: execution_id.into(),
             call_id: ctx.control_call.id.clone(),
             control_request_id: ctx.request_id,
             parent_call_id: ctx.parent_identity.and_then(|i| i.parent_call_id.clone()),
-            session_id: ctx
-                .parent_identity
-                .map_or_else(|| "host".into(), |i| i.session_id.clone()),
-            agent_id: ctx
-                .parent_identity
-                .map_or_else(|| "main".into(), |i| i.agent_id.clone()),
+            session_id: session_id.to_string(),
+            agent_id: audit
+                .map(|audit| audit.agent_id.clone())
+                .unwrap_or_else(|| {
+                    ctx.parent_identity
+                        .map_or_else(|| "main".into(), |i| i.agent_id.clone())
+                }),
             trace_id: ctx.parent_identity.and_then(|i| i.trace_id.clone()),
         },
         phase,
         request_id: None,
         summary: stage.into(),
-        console: Some(console),
+        display: Some(display.clone()),
         ok,
-    })
-    .into_ui_event()
-    {
+    };
+    if let Ok(mut event) = event.into_ui_event() {
+        if let Some(audit) = audit {
+            if let agent_ipc::events::UiEvent::Custom { payload, .. } = &mut event {
+                if audit.finished() {
+                    if let Some(saved) = audit
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_payload
+                        .clone()
+                    {
+                        *payload = saved;
+                    }
+                } else {
+                    if audit
+                        .event(&json!({"kind":"display","payload":payload}))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut state = audit.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.display = display;
+                    state.last_payload = Some(payload.clone());
+                }
+            }
+        }
         let _ = ctx.io.ui_tx.send(event);
     }
 }
@@ -2304,30 +2512,33 @@ fn emit_failed(
     execution_id: &str,
     call_id: &str,
     request_id: u64,
+    session_id: i64,
+    agent_id: &str,
     stage: &str,
 ) {
     use agent_ipc::code_mode::{CodeModeEvent, CodeModeIdentity, CodeModePhase};
-    let console = json!({
+    let display = json!({
+        "version":1, "program":null,"response":null,"view_id":null,
         "stage": "execution.failed",
         "summary": "",
         "expected_effect": "",
-        "error": stage,
-    })
-    .to_string();
+        "elapsed_ms":0,
+        "error": {"kind":"host","message":stage},
+    });
     if let Ok(event) = (CodeModeEvent {
         identity: CodeModeIdentity {
             execution_id: execution_id.into(),
             call_id: call_id.into(),
             control_request_id: request_id,
             parent_call_id: None,
-            session_id: "host".into(),
-            agent_id: "main".into(),
+            session_id: session_id.to_string(),
+            agent_id: agent_id.into(),
             trace_id: None,
         },
         phase: CodeModePhase::Finished,
         request_id: None,
         summary: "execution.failed".into(),
-        console: Some(console),
+        display: Some(display),
         ok: Some(false),
     })
     .into_ui_event()
@@ -2768,6 +2979,8 @@ impl WorkerProcess for IsolatedWorker {
 struct AuditState {
     error: Option<String>,
     finished: bool,
+    display: Value,
+    last_payload: Option<Value>,
 }
 
 struct ExecutionAudit {
@@ -2794,6 +3007,8 @@ impl ExecutionAudit {
             state: Mutex::new(AuditState {
                 error: None,
                 finished: false,
+                display: json!({"version":1,"stage":"execution.started","summary":"","expected_effect":"","elapsed_ms":0,"program":null,"response":null,"error":null,"view_id":null}),
+                last_payload: None,
             }),
         };
         audit.store.begin_execution(audit.scope(), limits)?;
@@ -2834,8 +3049,36 @@ impl ExecutionAudit {
             Ok(())
         })
     }
+    fn set_operation(&self, operation: Value) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.finished {
+            return;
+        }
+        state.display["operation"] = operation;
+    }
+    fn set_error(&self, error: Value) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.finished || !state.display["error"].is_null() {
+            return;
+        }
+        state.display["error"] = error;
+    }
+    fn set_view_id(&self, view_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.finished {
+            return;
+        }
+        state.display["view_id"] = json!(view_id);
+    }
+    fn last_payload(&self) -> Option<Value> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_payload
+            .clone()
+    }
     fn artifact(&self, phase: &str, value: &impl serde::Serialize) -> Result<Value> {
-        self.write(|| {
+        let output = self.write(|| {
             let output = self.store.retain_execution_output(
                 self.scope(),
                 "application/json",
@@ -2844,13 +3087,43 @@ impl ExecutionAudit {
             self.store
                 .append_execution_event(self.scope(), &json!({"phase":phase,"output":output}))?;
             Ok(serde_json::to_value(output)?)
-        })
+        })?;
+        if matches!(phase, "program" | "response") {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.display[phase] = output.clone();
+            if phase == "response" {
+                state.display["error"] = serde_json::to_value(value)?
+                    .get("error")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+            }
+        }
+        Ok(output)
     }
     fn finish(&self, status: ExecutionStatus, value: &Value) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut terminal = value.clone();
         if let Some(error) = &state.error {
             terminal["audit_error"] = json!(error);
+        }
+        if let Some(mut payload) = state.last_payload.clone() {
+            let ok = status == ExecutionStatus::Completed;
+            payload["phase"] = json!("finished");
+            payload["ok"] = json!(ok);
+            payload["summary"] = json!(if ok {
+                "execution.completed"
+            } else if status == ExecutionStatus::Cancelled {
+                "execution.cancelled"
+            } else {
+                "execution.failed"
+            });
+            state.display["stage"] = payload["summary"].clone();
+            payload["display"] = state.display.clone();
+            self.store.append_execution_event(
+                self.scope(),
+                &json!({"kind":"display","payload":payload}),
+            )?;
+            state.last_payload = Some(payload);
         }
         if let Err(error) = self
             .store

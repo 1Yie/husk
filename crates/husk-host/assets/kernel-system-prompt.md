@@ -50,8 +50,17 @@ Routing:
 | `screenshot`, `computer` | Look at the desktop; drive it |
 | `blueprint`, `blueprint_edit` | Find the module that owns a change; update its architecture node |
 | `remember` | Store one durable user preference |
+| `code_mode` | Execute workspace operations as JavaScript programs with native filesystem and process APIs |
 
-Modes add tools of their own (`submit_plan`, `goal_*`, `office_*`) — the current session state supplied with each model request names their contract.
+Modes add tools of their own (`submit_plan`, `goal_*`, `office_*`). The current session state supplied with each model request names their contract.
+
+## Code Mode
+
+When `code_mode` is available, use it as the entry point for workspace operations, including individual reads, edits, and commands. Follow its schema for native APIs and program inputs.
+
+Perform filesystem and process work through the native APIs. Use JavaScript for traversal, filtering, and data transformation. Use the tool bridge for external services, interaction, and specialized capabilities without a native equivalent.
+
+Await effects before returning. Treat program completion and workspace publication as separate states, and follow the host's publication result.
 
 ## Background work
 

@@ -42,7 +42,6 @@ dependencies = [
 [[package]]
 name = "agent-code-mode"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=5ce42e40ed551d9ac711a1276ff72c8c409cf1b9#5ce42e40ed551d9ac711a1276ff72c8c409cf1b9"
 dependencies = [
  "agent-tool",
  "async-trait",

@@ -649,7 +649,7 @@ async fn parent_cancel_at_real_gateway_approval_drains_worker_and_audits_termina
 async fn real_engine_worker_gateway_publishes_and_audits_without_raw_history() {
     let mut h = Harness::new();
     let result = h.run(
-        "if (typeof process !== 'undefined' || typeof require !== 'undefined' || typeof fetch !== 'undefined') throw Error('ambient authority'); await tools.call('write_private', {text:params.text}); return params;",
+        "if (typeof process.run !== 'function' || typeof require !== 'undefined' || typeof fetch !== 'undefined') throw Error('ambient authority'); await tools.call('write_private', {text:params.text}); return params;",
         json!({"text":"private-success","quote":"\"; throw Error('injected'); //"}),
     ).await;
     assert_eq!(result["invocation"], "completed", "{result}");
@@ -679,6 +679,87 @@ async fn real_engine_worker_gateway_publishes_and_audits_without_raw_history() {
         .as_str()
         .unwrap()
         .contains("private-success"));
+}
+
+#[tokio::test]
+async fn native_files_and_process_use_private_view_without_basic_tool_registration() {
+    let mut h = Harness::new();
+    let result = h.run(
+        "await fs.writeText('file', 'native-private'); const text=await fs.readText('file'); const names=await fs.readDir('.'); const run=await process.run({program:'/bin/cat',args:['file']}); if(text!=='native-private'||!names.includes('file')||run.stdout!==text||run.exitCode!==0) throw Error(JSON.stringify({text,names,run})); return 'native ok';",
+        Value::Null,
+    ).await;
+    assert_eq!(result["invocation"], "completed", "{result}");
+    assert_eq!(result["attempted_calls"], 4);
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("file")).unwrap(),
+        "native-private"
+    );
+    let scope = ExecutionScope {
+        session_id: 1,
+        agent_id: "main",
+        execution_id: result["execution_id"].as_str().unwrap(),
+    };
+    let page = h.store.execution_events(scope, 0, 128, 256 * 1024).unwrap();
+    let audit = serde_json::to_string(&page.events).unwrap();
+    for operation in ["fs.writeText", "fs.readText", "fs.readDir", "process.run"] {
+        assert!(audit.contains(operation), "{audit}");
+    }
+    assert!(
+        audit.contains("\"state\":\"completed\"") || audit.contains("\"state\": \"completed\""),
+        "{audit}"
+    );
+    let ui = &result["ui"];
+    assert_eq!(ui["identity"]["execution_id"], result["execution_id"]);
+    assert_eq!(ui["identity"]["session_id"], "1");
+    assert!(ui["identity"]["trace_id"].is_null(), "{ui}");
+    assert_eq!(ui["phase"], "finished");
+    assert_eq!(ui["ok"], true);
+    let response_id = ui["display"]["response"]["output_id"]
+        .as_str()
+        .expect("response artifact");
+    assert!(!ui.to_string().contains("native-private"), "{ui}");
+    let response = h
+        .store
+        .execution_output(scope, response_id, 0, 256 * 1024)
+        .unwrap();
+    let response_body = String::from_utf8(response.bytes).unwrap();
+    assert!(response_body.contains("native ok"), "{response_body}");
+    let foreign = ExecutionScope {
+        session_id: 1,
+        agent_id: "other",
+        execution_id: result["execution_id"].as_str().unwrap(),
+    };
+    assert!(h.store.execution_info(foreign).is_err());
+    assert!(h.store.execution_events(foreign, 0, 16, 4096).is_err());
+    assert!(h
+        .store
+        .execution_output(foreign, response_id, 0, 4096)
+        .is_err());
+}
+
+#[tokio::test]
+async fn native_failure_keeps_private_bytes_and_nonzero_exit_is_data() {
+    let mut h = Harness::new();
+    let result = h.run(
+        "await fs.writeText('file','unpublished'); const r=await process.run({program:'/usr/bin/false'}); if(r.exitCode!==1) throw Error('wrong exit'); throw Error('keep private');",
+        Value::Null,
+    ).await;
+    assert_eq!(result["invocation"], "failed", "{result}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("file")).unwrap(),
+        "original"
+    );
+    assert!(
+        h.host.status(&h.ctx).await.unwrap()["requires_user_decision"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(result["ui"]["ok"], false, "{result}");
+    assert!(result["ui"]["display"]["error"].is_object(), "{result}");
+    assert!(
+        result["ui"]["display"]["response"]["output_id"].is_string(),
+        "{result}"
+    );
 }
 
 #[tokio::test]
@@ -1272,8 +1353,7 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
     provider.push_script(vec![
         StreamChunk::ToolCallDelta {
             slot: 0, id: Some("actor-control".into()), name: Some("code_mode".into()),
-            args_delta: json!({"code":"await tools.call('apply_patch', {patch:params.patch}); throw Error('retain');",
-                "params":{"patch":"*** Begin Patch\n*** Update File: file\n@@\n-original\n+actor-private\n*** End Patch\n"}}).to_string(),
+            args_delta: json!({"code":"await fs.writeText('file','actor-private'); throw Error('retain');","params":{}}).to_string(),
         },
         StreamChunk::Done { prompt_tokens: None, completion_tokens: None, cached_tokens: None },
     ]);

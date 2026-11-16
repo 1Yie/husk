@@ -655,7 +655,14 @@ fn parent_only_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
 pub fn base_registries() -> (ToolRegistry, ToolRegistry) {
     let mut full = ToolRegistry::with_builtins();
     for spec in host_tools() {
-        full.register(spec);
+        use agent_kernel::tools::registry::NativeReplacement;
+        match spec.name {
+            "list_dir" | "smart_grep" | "fuzzy_patch" | "apply_patch" => {
+                full.register_native_replaced(spec, NativeReplacement::All)
+            }
+            "bash" => full.register_native_replaced(spec, NativeReplacement::ExceptPersistent),
+            _ => full.register(spec),
+        }
     }
     let child = full.filtered(|s| {
         !agent_kernel::tools::delegate::PARENT_ONLY_TOOLS.contains(&s.name)
