@@ -55,6 +55,11 @@ impl SessionExecutionView {
         }
         let storage_root = storage_root.canonicalize()?;
         let snapshot = WorkspaceSnapshot::prepare(&sources, &storage_root, budget, preference)?;
+        Self::from_snapshot(workspace, snapshot)
+    }
+
+    /// Install a snapshot that was prepared outside the session lock.
+    pub fn from_snapshot(workspace: PathBuf, snapshot: WorkspaceSnapshot) -> Result<Self> {
         let lease = snapshot.lease()?;
         let roots = lease
             .roots()

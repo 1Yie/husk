@@ -1,6 +1,7 @@
 //! Host-owned Code Mode execution, durable audit and session publication.
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -31,8 +32,8 @@ use agent_llm::types::ToolCall;
 use agent_sandbox::{
     process::ManagedChild,
     snapshot::{
-        RetainedRoot, RetainedSnapshot, SnapshotBudget, SnapshotPreference, SnapshotState,
-        WorkerScope,
+        RetainedEntry, RetainedRoot, RetainedSnapshot, SnapshotBudget, SnapshotPreference,
+        SnapshotState, WorkerScope, WorkspaceSnapshot,
     },
     spawn::{spawn_isolated, ExecutionKind, IsolatedSpawn, MemoryEnforcement},
 };
@@ -236,12 +237,68 @@ struct SessionState {
     pending: Option<PendingExecution>,
     view_id: Option<String>,
     revision: u64,
+    publication: Option<Value>,
+}
+
+#[derive(Clone)]
+struct CachedRun {
+    model_result: String,
+    is_error: bool,
+    attempted_calls: usize,
+    stop_reason: Option<InvocationStopReason>,
+}
+
+impl CachedRun {
+    fn from_outcome(outcome: &CodeModeOutcome) -> Self {
+        Self {
+            model_result: outcome.model_result.clone(),
+            is_error: outcome.is_error,
+            attempted_calls: outcome.attempted_calls,
+            stop_reason: outcome.stop_reason.clone(),
+        }
+    }
+
+    fn into_outcome(self) -> CodeModeOutcome {
+        CodeModeOutcome {
+            model_result: self.model_result,
+            is_error: self.is_error,
+            attempted_calls: self.attempted_calls,
+            stop_reason: self.stop_reason,
+        }
+    }
+}
+
+struct InflightRun {
+    call_id: String,
+    waiters: Vec<oneshot::Sender<CachedRun>>,
+}
+
+struct RunBook {
+    inflight: Option<InflightRun>,
+    done: VecDeque<(String, CachedRun)>,
+}
+
+impl RunBook {
+    fn new() -> Self {
+        Self {
+            inflight: None,
+            done: VecDeque::new(),
+        }
+    }
+}
+
+enum Admit {
+    Start,
+    Busy,
+    Cached(CachedRun),
+    Wait(oneshot::Receiver<CachedRun>),
 }
 
 struct PendingExecution {
     scope: Option<Arc<InvocationScope>>,
     audit: Arc<ExecutionAudit>,
     worker: Option<Arc<AsyncMutex<ManagedChild>>>,
+    worker_scope: Option<WorkerScope>,
     reaped: Arc<AtomicBool>,
 }
 
@@ -313,6 +370,7 @@ pub struct HostCodeModeHandler {
     plugins: Option<PluginHandle>,
     schema_budget: SchemaBudget,
     state: AsyncMutex<SessionState>,
+    runs: AsyncMutex<RunBook>,
     borrowed: Option<Arc<BorrowedView>>,
 }
 
@@ -364,11 +422,13 @@ impl HostCodeModeHandler {
             plugins,
             schema_budget,
             borrowed: None,
+            runs: AsyncMutex::new(RunBook::new()),
             state: AsyncMutex::new(SessionState {
                 view: restored.view,
                 pending: None,
                 view_id: restored.view_id,
                 revision: restored.revision,
+                publication: None,
             }),
         })
     }
@@ -384,15 +444,45 @@ impl HostCodeModeHandler {
     }
 
     pub async fn status(&self, ctx: &ToolCtx) -> Result<Value> {
-        let state = self.state.lock().await;
-        let blockers = match &state.view {
+        let mut state = self.state.lock().await;
+        let control = self.store.execution_view_control(self.session_id)?;
+        if let Some(control) = control
+            .as_ref()
+            .filter(|control| state.view_id.as_deref() == Some(control.view_id.as_str()))
+        {
+            state.revision = control.revision;
+        }
+        let manifest = control
+            .as_ref()
+            .and_then(|c| c.manifest.as_deref())
+            .map(|name| self.store.execution_view_manifest(self.session_id, name))
+            .transpose()?;
+        let mut blockers = match &state.view {
             Some(view) => pending_publication(view, ctx).await?,
+            None if control
+                .as_ref()
+                .is_some_and(|control| control.needs_user_decision) =>
+            {
+                json!({"publication":"recovery_required","reason":"retained_view_unavailable"})
+            }
             None => json!({"publication":"none"}),
         };
+        if control.as_ref().is_some_and(|control| {
+            matches!(
+                control.phase,
+                ExecutionViewPhase::RecoveryRequired | ExecutionViewPhase::Publishing
+            )
+        }) {
+            blockers["publication"] = json!("recovery_required");
+            blockers["reason"] = json!("host_reconciliation");
+        }
         Ok(json!({"session_id":self.session_id,"root":ctx.root()?,
             "view_id":state.view_id,"revision":state.revision,"view":blockers,
-            "requires_user_decision":state.view.as_ref().is_some_and(|v|v.requires_publication_decision()),
+            "requires_user_decision":state.view.as_ref().is_some_and(|v|v.requires_publication_decision())
+                || control.as_ref().is_some_and(|control|control.needs_user_decision),
             "drain_pending":state.pending.is_some(),
+            "control":control,
+            "publication_report":state.publication.as_ref().or_else(||manifest.as_ref().and_then(|m|m.get("publication"))),
             "audit_error":state.pending.as_ref().and_then(|p|p.audit.error()),
             "worker_reaped":state.pending.as_ref().map(|p|p.reaped.load(Ordering::Acquire))}))
     }
@@ -412,30 +502,107 @@ impl HostCodeModeHandler {
         if state.pending.is_some() {
             bail!("execution drain or durable audit remains pending");
         }
+        let control = self.store.execution_view_control(self.session_id)?;
+        if control
+            .as_ref()
+            .is_some_and(|control| control.view_id != view_id || control.revision != revision)
+        {
+            bail!("private view changed; refresh its identity and revision");
+        }
+        if control.as_ref().is_some_and(|c| {
+            matches!(
+                c.phase,
+                ExecutionViewPhase::RecoveryRequired | ExecutionViewPhase::Publishing
+            )
+        }) {
+            bail!(
+                "workspace publication requires recovery; inspect publication_report and control"
+            );
+        }
         let Some(view) = state.view.as_mut() else {
             return Ok(json!({"publication": "none"}));
         };
-        if view.try_seal()?.is_none() {
+        if view.state() == SnapshotState::RecoveryRequired {
+            bail!("workspace publication requires recovery; inspect publication_report");
+        }
+        if view.state() == SnapshotState::Prepared && view.try_seal()?.is_none() {
             return pending_publication(view, ctx).await;
         }
+        self.persist_view(
+            &mut state,
+            None,
+            ExecutionViewPhase::Publishing,
+            ExecutionViewAuthority::UserDecision,
+        )?;
         match decision {
             UserPublicationDecision::Publish => {
-                let report = view.publish(ctx, PublicationApproval::UserDecision, || false)?;
+                let view = state.view.as_mut().unwrap();
+                let report = match view.publish(ctx, PublicationApproval::UserDecision, || false) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        self.persist_view(&mut state,
+                            Some(&json!({"publication":"awaiting_user_decision","reason":error.to_string()})),
+                            ExecutionViewPhase::AwaitingDecision, ExecutionViewAuthority::UserDecision)?;
+                        return Err(error);
+                    }
+                };
                 let result = publication_report(view, &report);
-                if view.state() == SnapshotState::Published {
+                let phase = match view.state() {
+                    SnapshotState::Published => ExecutionViewPhase::Closed,
+                    SnapshotState::RecoveryRequired => ExecutionViewPhase::RecoveryRequired,
+                    _ => ExecutionViewPhase::AwaitingDecision,
+                };
+                self.persist_view(
+                    &mut state,
+                    Some(&result),
+                    phase.clone(),
+                    ExecutionViewAuthority::UserDecision,
+                )?;
+                if phase == ExecutionViewPhase::Closed {
                     state.view.take();
                     state.view_id.take();
                 }
-                state.revision += 1;
                 Ok(result)
             }
             UserPublicationDecision::Discard => {
+                let result = json!({"publication":"discarded"});
+                self.persist_view(
+                    &mut state,
+                    Some(&result),
+                    ExecutionViewPhase::Closed,
+                    ExecutionViewAuthority::UserDecision,
+                )?;
                 state.view.take().unwrap().rollback()?;
                 state.view_id.take();
-                state.revision += 1;
-                Ok(json!({"publication": "discarded"}))
+                Ok(result)
             }
         }
+    }
+
+    fn persist_view(
+        &self,
+        state: &mut SessionState,
+        publication: Option<&Value>,
+        phase: ExecutionViewPhase,
+        authority: ExecutionViewAuthority,
+    ) -> Result<()> {
+        if let Some(publication) = publication {
+            state.publication = Some(publication.clone());
+        }
+        let view = state.view.as_ref().context("private view is unavailable")?;
+        let record = view.retain_private()?;
+        state.revision = persist_retained_view(
+            &self.store,
+            self.session_id,
+            state.view_id.as_deref(),
+            view.workspace(),
+            view.requires_publication_decision(),
+            &record,
+            state.publication.as_ref(),
+            Some(phase),
+            authority,
+        )?;
+        Ok(())
     }
 
     async fn execute_inner(
@@ -445,9 +612,49 @@ impl HostCodeModeHandler {
         accounting: &mut Accounting,
     ) -> Result<CodeModeOutcome> {
         use agent_ipc::code_mode::CodeModePhase;
+        let summary = intent_text(&request.summary, "执行 Code Mode 程序");
+        let expected = intent_text(&request.expected_effect, "返回程序的执行结果");
+        let opened = Instant::now();
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).context(stage_context("request", "unassigned"))?;
+        let execution_id = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        emit_stage(
+            &ctx,
+            &execution_id,
+            self.session_id,
+            CodeModePhase::Started,
+            "execution.started",
+            &summary,
+            &expected,
+            0,
+            None,
+        );
         let mut state = self.state.lock().await;
         if state.pending.is_some() {
-            bail!("Code Mode is blocked by pending execution drain or durable audit");
+            return Err(anyhow::anyhow!(
+                "Code Mode is blocked by pending execution drain or durable audit"
+            )
+            .context(stage_context("queued", &execution_id)));
+        }
+        if self.borrowed.is_none() {
+            let _ = settle_open_launches(&self.store, self.session_id);
+            if self
+                .store
+                .execution_view_control(self.session_id)?
+                .as_ref()
+                .is_some_and(|c| {
+                    matches!(
+                        c.phase,
+                        ExecutionViewPhase::RecoveryRequired | ExecutionViewPhase::Publishing
+                    )
+                })
+            {
+                bail!("private view requires recovery before further execution");
+            }
+            release_finished_view(&self.store, self.session_id)?;
         }
         self.config.validate(ctx.tool_ctx)?;
         let limits = self
@@ -457,14 +664,19 @@ impl HostCodeModeHandler {
         let encoded = serde_json::to_string(&serde_json::to_string(&request.params)?)?;
         let source = format!("const params = JSON.parse({encoded});\n{}", request.code);
         if source.len() > limits.max_source_bytes {
-            bail!("Code Mode source and serialized params exceed the source budget");
+            return Err(anyhow::anyhow!(
+                "Code Mode source and serialized params exceed the source budget"
+            )
+            .context(stage_context("request", &execution_id)));
         }
-        let mut random = [0; 16];
-        getrandom::fill(&mut random).context("allocate execution identity")?;
-        let execution_id = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        tracing::info!(
+            execution_id,
+            tool_call_id = %ctx.control_call.id,
+            session_id = self.session_id,
+            source_hash = %program_hash(&source),
+            source_bytes = source.len(),
+            "code_mode source"
+        );
         let audit = Arc::new(ExecutionAudit::begin(
             self.store.clone(),
             self.session_id,
@@ -474,6 +686,7 @@ impl HostCodeModeHandler {
                 .to_owned(),
             &self.config.audit_limits,
         )?);
+        accounting.audit = Some(audit.clone());
         if let Some(borrowed) = &self.borrowed {
             borrowed.check(ctx.tool_ctx)?;
             audit.event(&json!({
@@ -483,13 +696,113 @@ impl HostCodeModeHandler {
                 "control_call_id": ctx.control_call.id,
             }))?;
         } else if state.view.is_none() {
-            state.view = Some(SessionExecutionView::prepare(
-                ctx.tool_ctx,
-                &self.config.storage_root,
-                self.config.snapshot_budget,
-                self.config.snapshot_preference,
-            )?);
-            state.view_id = Some(execution_id.clone());
+            let workspace = ctx
+                .tool_ctx
+                .root()
+                .context(stage_context("snapshot_preparation", &execution_id))?
+                .canonicalize()
+                .context(stage_context("snapshot_preparation", &execution_id))?;
+            let mut sources = vec![workspace.clone()];
+            for linked in ctx.tool_ctx.linked_roots().iter() {
+                let path = linked
+                    .path
+                    .canonicalize()
+                    .context(stage_context("snapshot_preparation", &execution_id))?;
+                if !sources.contains(&path) {
+                    sources.push(path);
+                }
+            }
+            let storage = self.config.storage_root.clone();
+            let budget = self.config.snapshot_budget;
+            let preference = self.config.snapshot_preference;
+            drop(state);
+            emit_stage(
+                &ctx,
+                &execution_id,
+                self.session_id,
+                CodeModePhase::Progress,
+                "snapshot.preparing",
+                &summary,
+                &expected,
+                opened.elapsed().as_millis(),
+                None,
+            );
+            let prepare_started = Instant::now();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_copy = stop.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                WorkspaceSnapshot::prepare_cancellable(
+                    &sources,
+                    &storage,
+                    budget,
+                    preference,
+                    &stop_for_copy,
+                )
+            });
+            tokio::pin!(prepared);
+            let snapshot = tokio::select! {
+                biased;
+                _ = wait_cancel(Some(ctx.io.cancel.clone())) => {
+                    stop.store(true, Ordering::Release);
+                    let _ = (&mut prepared).await;
+                    return self.cancelled_outcome(&ctx, &execution_id, &summary, &expected, opened, "snapshot_preparation").await;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(180)) => {
+                    stop.store(true, Ordering::Release);
+                    let _ = (&mut prepared).await;
+                    return Err(anyhow::anyhow!("snapshot preparation timed out").context(
+                        stage_context("snapshot_preparation", &execution_id),
+                    ));
+                }
+                finished = &mut prepared => match finished {
+                    Ok(Ok(snapshot)) => snapshot,
+                    Ok(Err(error)) if error.to_string().contains("snapshot preparation cancelled") => {
+                        return self.cancelled_outcome(&ctx, &execution_id, &summary, &expected, opened, "snapshot_preparation").await;
+                    }
+                    Ok(Err(error)) => {
+                        return Err(error.context(stage_context("snapshot_preparation", &execution_id)));
+                    }
+                    Err(error) => {
+                        return Err(anyhow::anyhow!(error)
+                            .context(stage_context("snapshot_preparation", &execution_id)));
+                    }
+                },
+            };
+            let prepare_ms = prepare_started.elapsed().as_millis();
+            tracing::info!(
+                execution_id,
+                source_entries = snapshot.stats().prepared_entries,
+                source_bytes = snapshot.stats().prepared_bytes,
+                duration_ms = prepare_ms as u64,
+                "code_mode snapshot_committed"
+            );
+            emit_stage(
+                &ctx,
+                &execution_id,
+                self.session_id,
+                CodeModePhase::Progress,
+                "snapshot.committed",
+                &summary,
+                &expected,
+                opened.elapsed().as_millis(),
+                None,
+            );
+            state = self.state.lock().await;
+            if state.pending.is_some() {
+                return Err(anyhow::anyhow!(
+                    "Code Mode is blocked by pending execution drain or durable audit"
+                )
+                .context(stage_context("queued", &execution_id)));
+            }
+            if state.view.is_none() {
+                state.view = Some(
+                    SessionExecutionView::from_snapshot(workspace, snapshot)
+                        .context(stage_context("snapshot_preparation", &execution_id))?,
+                );
+                state.view_id = Some(execution_id.clone());
+                state.publication = None;
+                accounting.created_view = true;
+            }
         }
         if self.borrowed.is_none() {
             state
@@ -500,7 +813,20 @@ impl HostCodeModeHandler {
         }
         state.revision += 1;
         let scope = if self.borrowed.is_some() {
-            None
+            Some(Arc::new(InvocationScope::new(
+                ctx.tool_ctx.clone(),
+                InvocationIdentity {
+                    execution_id: execution_id.clone(),
+                    agent_id: audit.agent_id.clone(),
+                    session_id: self.session_id.to_string(),
+                    trace_id: None,
+                    parent_call_id: Some(ctx.control_call.id.clone()),
+                },
+                self.hooks.read().unwrap_or_else(|e| e.into_inner()).clone(),
+                self.plugins.clone(),
+                Some(audit.clone()),
+                ctx.parent_deadline,
+            )))
         } else {
             let view = state.view.as_ref().unwrap();
             let mut bound =
@@ -541,6 +867,7 @@ impl HostCodeModeHandler {
             scope: scope.clone(),
             audit: audit.clone(),
             worker: None,
+            worker_scope: None,
             reaped: reaped.clone(),
         });
         audit.artifact(
@@ -552,25 +879,30 @@ impl HostCodeModeHandler {
         } else {
             state.view_id.clone()
         };
+        let private_worker = WorkerScope::prepare(&self.config.storage_root)
+            .context(stage_context("runtime_initialization", &execution_id))?;
+        state.pending.as_mut().unwrap().worker_scope = Some(private_worker.clone());
         if let Some(view_id) = &launch_view {
             begin_launch_intent(&self.store, self.session_id, view_id, &execution_id)?;
         } else if self.borrowed.is_none() {
             bail!("cannot start Code Mode without a recorded view");
         }
-        let private_worker = WorkerScope::prepare(&self.config.storage_root)?;
+        emit_stage(
+            &ctx,
+            &execution_id,
+            self.session_id,
+            CodeModePhase::Progress,
+            "runtime.initializing",
+            &summary,
+            &expected,
+            opened.elapsed().as_millis(),
+            None,
+        );
+        let runtime_started = Instant::now();
         let child = match spawn_isolated(private_worker, &self.config.worker) {
             Ok(child) => child,
             Err(error) => {
-                self.retain_for_user_decision(&mut state);
-                if let Some(scope) = &scope {
-                    scope.close().await.map_err(anyhow::Error::msg)?;
-                }
-                audit.finish(
-                    ExecutionStatus::Failed,
-                    &json!({"reason": "worker_start_failed"}),
-                )?;
-                state.pending.take();
-                return Err(error.context("Code Mode isolated worker could not start"));
+                return Err(error.context(stage_context("runtime_initialization", &execution_id)));
             }
         };
         if let Some(view_id) = &launch_view {
@@ -593,15 +925,18 @@ impl HostCodeModeHandler {
             view_id,
             execution_id: execution_id.clone(),
         });
-        let mut child = ManagedChild::from(child);
-        let stdin = child.stdin.take().context("worker stdin missing")?;
-        let stdout = child.stdout.take().context("worker stdout missing")?;
-        let stderr = child.stderr.take().context("worker stderr missing")?;
-        let child = Arc::new(AsyncMutex::new(child));
+        let child = Arc::new(AsyncMutex::new(ManagedChild::from(child)));
         state.pending.as_mut().unwrap().worker = Some(child.clone());
+        let mut owner = child.lock().await;
+        let stdin = owner.stdin.take().context("worker stdin missing")?;
+        let stdout = owner.stdout.take().context("worker stdout missing")?;
+        let stderr = owner.stderr.take().context("worker stderr missing")?;
+        let kill = owner.cancellation();
+        drop(owner);
         let endpoint = ProcessEndpoint {
             process: Box::new(IsolatedWorker {
                 child,
+                kill,
                 reaped: reaped.clone(),
                 exit_check,
             }),
@@ -609,14 +944,24 @@ impl HostCodeModeHandler {
             stdout,
             stderr,
         };
-        emit_progress(
+        tracing::info!(
+            execution_id,
+            duration_ms = runtime_started.elapsed().as_millis() as u64,
+            "code_mode runtime_initializing"
+        );
+        emit_stage(
             &ctx,
             &execution_id,
-            CodeModePhase::Started,
-            "isolated worker running",
+            self.session_id,
+            CodeModePhase::Progress,
+            "execution.running",
+            &summary,
+            &expected,
+            opened.elapsed().as_millis(),
             None,
         );
-        let (response, cause, close) = {
+        drop(state);
+        let (response, cause, close, timed_out) = {
             let local_cancel = Arc::new(AtomicBool::new(false));
             let gateway_io = EngineIo {
                 ui_tx: ctx.io.ui_tx.clone(),
@@ -627,6 +972,7 @@ impl HostCodeModeHandler {
             let gateway = ctx
                 .engine
                 .invocation_gateway(&gateway_io, ctx.turn, None)
+                .with_parent(agent_kernel::code_mode::CONTROL_TOOL_NAME)
                 .with_deadline(ctx.parent_deadline.map_or(
                     Instant::now() + Duration::from_millis(limits.deadline_ms),
                     |parent| parent.min(Instant::now() + Duration::from_millis(limits.deadline_ms)),
@@ -673,7 +1019,23 @@ impl HostCodeModeHandler {
                 tokio::select! {
                     biased;
                     response = &mut runtime => break response,
-                    Some(outcome) = jobs.next(), if !jobs.is_empty() => {
+                    Some(job) = jobs.next(), if !jobs.is_empty() => {
+                        let (outcome, tool_name, tool_started): (
+                            InvocationOutcome,
+                            String,
+                            Instant,
+                        ) = job;
+                        emit_stage(
+                            &ctx,
+                            &execution_id,
+                            self.session_id,
+                            CodeModePhase::Progress,
+                            "tool.completed",
+                            &tool_name,
+                            &expected,
+                            tool_started.elapsed().as_millis(),
+                            None,
+                        );
                         count_outcome(&outcome, accounting, &observer);
                     }
                     Some(call) = rx.recv() => {
@@ -682,6 +1044,19 @@ impl HostCodeModeHandler {
                             continue;
                         }
                         reserved += 1;
+                        let tool_name = call.request.call.name.clone();
+                        let tool_started = Instant::now();
+                        emit_stage(
+                            &ctx,
+                            &execution_id,
+                            self.session_id,
+                            CodeModePhase::Progress,
+                            "tool.started",
+                            &tool_name,
+                            &expected,
+                            opened.elapsed().as_millis(),
+                            None,
+                        );
                         let gateway = &gateway;
                         jobs.push(async move {
                             let outcome = gateway.invoke(call.request).await;
@@ -691,7 +1066,7 @@ impl HostCodeModeHandler {
                                 Err(tool_error("authorized tool invocation failed; consult execution audit"))
                             };
                             let _ = call.reply.send(reply);
-                            outcome
+                            (outcome, tool_name, tool_started)
                         }.boxed());
                     }
                 }
@@ -704,31 +1079,71 @@ impl HostCodeModeHandler {
                     .reply
                     .send(Err(tool_error("execution admission is closed")));
             }
-            emit_progress(
-                &ctx,
-                &execution_id,
-                CodeModePhase::Progress,
-                "draining gateway calls and durable audit",
-                None,
-            );
-            // These futures live outside the guest controller: stopping the guest never
-            // drops an admitted gateway call or its authoritative outcome.
-            while let Some(outcome) = jobs.next().await {
-                count_outcome(&outcome, accounting, &observer);
+            let mut user_cancelled = ctx.io.cancel.load(Ordering::Acquire);
+            if !user_cancelled {
+                emit_stage(
+                    &ctx,
+                    &execution_id,
+                    self.session_id,
+                    CodeModePhase::Progress,
+                    "collecting.results",
+                    &summary,
+                    &expected,
+                    opened.elapsed().as_millis(),
+                    None,
+                );
             }
+            while !jobs.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel(Some(ctx.io.cancel.clone())), if !user_cancelled => {
+                        observer.cancel();
+                        user_cancelled = true;
+                    }
+                    Some((outcome, tool_name, tool_started)) = jobs.next() => {
+                        emit_stage(
+                            &ctx,
+                            &execution_id,
+                            self.session_id,
+                            CodeModePhase::Progress,
+                            "tool.completed",
+                            &tool_name,
+                            &expected,
+                            tool_started.elapsed().as_millis(),
+                            None,
+                        );
+                        count_outcome(&outcome, accounting, &observer);
+                    }
+                }
+            }
+            drop(jobs);
             let close = match &scope {
                 Some(scope) => scope.close().await,
                 None => Ok(()),
             };
-            drop(jobs);
 
             let cause = observer
                 .cause
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            (response.ok(), cause, close)
+            let timed_out = response.is_err();
+            (response.ok(), cause, close, timed_out)
         };
+        let mut state = self.state.lock().await;
+        if timed_out {
+            emit_stage(
+                &ctx,
+                &execution_id,
+                self.session_id,
+                CodeModePhase::Progress,
+                "execution.timed_out",
+                &summary,
+                &expected,
+                opened.elapsed().as_millis(),
+                None,
+            );
+        }
         let attempted = accounting.attempted;
         let stop_reason = accounting.stop_reason.clone();
         let success = response.as_ref().is_some_and(|r| r.error.is_none())
@@ -757,8 +1172,12 @@ impl HostCodeModeHandler {
             let result = json!({
                 "execution_id": execution_id,
                 "agent_id": audit.agent_id,
+                "summary": summary,
+                "expected_effect": expected,
                 "invocation": if success { "completed" } else { "failed" },
-                "attempted_calls": attempted, "output": artifact,
+                "attempted_calls": attempted,
+                "result": program_result(response.as_ref().and_then(|r| r.output.as_ref())),
+                "output": artifact,
                 "view": {"publication": "parent_owned", "view_id": borrowed.view_id},
             });
             let status = if success {
@@ -770,6 +1189,23 @@ impl HostCodeModeHandler {
             };
             audit.finish(status, &result)?;
             state.pending.take();
+            emit_stage(
+                &ctx,
+                &execution_id,
+                self.session_id,
+                CodeModePhase::Finished,
+                if success {
+                    "execution.completed"
+                } else if cause == Some(ControllerStopCause::ParentCancelled) {
+                    "execution.cancelled"
+                } else {
+                    "execution.failed"
+                },
+                &summary,
+                &expected,
+                opened.elapsed().as_millis(),
+                Some(success),
+            );
             return Ok(CodeModeOutcome {
                 model_result: result.to_string(),
                 is_error: !success,
@@ -780,28 +1216,47 @@ impl HostCodeModeHandler {
         let view = state.view.as_mut().unwrap();
         let publication = if !success || view.requires_publication_decision() {
             json!({"publication": "awaiting_user_decision"})
-        } else if view.try_seal()?.is_none() {
+        } else if view.state() == SnapshotState::Prepared && view.try_seal()?.is_none() {
             pending_publication(view, ctx.tool_ctx).await?
         } else {
             audit.event(&json!({"phase": "pre_publication", "approval": "tool_approvals"}))?;
+            self.persist_view(
+                &mut state,
+                None,
+                ExecutionViewPhase::Publishing,
+                ExecutionViewAuthority::Execution,
+            )?;
+            let view = state.view.as_mut().unwrap();
             match view.publish(ctx.tool_ctx, PublicationApproval::ToolApprovals, || {
                 ctx.tool_ctx
                     .cancel
                     .as_ref()
                     .is_some_and(|c| c.load(Ordering::Acquire))
             }) {
-                Ok(report) => publication_report(view, &report),
+                Ok(report) => {
+                    if view.state() != SnapshotState::Published {
+                        view.retain_for_user_decision();
+                    }
+                    publication_report(view, &report)
+                }
                 Err(_) => {
                     view.retain_for_user_decision();
                     json!({"publication": "awaiting_user_decision", "reason": "permission_or_conflict"})
                 }
             }
         };
+        state.publication = Some(publication.clone());
         let result = json!({
-            "execution_id": execution_id, "invocation": if success { "completed" } else { "failed" },
+            "execution_id": execution_id,
+            "summary": summary,
+            "expected_effect": expected,
+            "invocation": if success { "completed" } else { "failed" },
             "error_kind": response.as_ref().and_then(|r| r.error.as_ref()).map(|e| e.kind),
             "controller_stop": format!("{cause:?}"),
-            "attempted_calls": attempted, "output": artifact, "view": publication,
+            "attempted_calls": attempted,
+            "result": program_result(response.as_ref().and_then(|r| r.output.as_ref())),
+            "output": artifact,
+            "view": publication,
         });
         let status = if success {
             ExecutionStatus::Completed
@@ -811,20 +1266,61 @@ impl HostCodeModeHandler {
             ExecutionStatus::Failed
         };
         if let Err(error) = audit.finish(status, &result) {
-            view.retain_for_user_decision();
+            state.view.as_mut().unwrap().retain_for_user_decision();
             return Err(error);
         }
-        if view.state() == SnapshotState::Published {
+        let view = state.view.as_ref().unwrap();
+        let published = view.state() == SnapshotState::Published;
+        let phase = if published {
+            ExecutionViewPhase::Closed
+        } else if view.state() == SnapshotState::RecoveryRequired {
+            ExecutionViewPhase::RecoveryRequired
+        } else {
+            ExecutionViewPhase::AwaitingDecision
+        };
+        // Active services keep the snapshot open; their manifest is recorded at quiescence.
+        if view.state() != SnapshotState::Prepared {
+            self.persist_view(
+                &mut state,
+                Some(&publication),
+                phase,
+                ExecutionViewAuthority::Execution,
+            )?;
+        } else if view.requires_publication_decision() && view.retain_private().is_ok() {
+            self.persist_view(
+                &mut state,
+                Some(&publication),
+                phase,
+                ExecutionViewAuthority::Execution,
+            )?;
+        }
+        if published {
             state.view.take();
             state.view_id.take();
         }
         state.pending.take();
-        emit_progress(
+        emit_stage(
             &ctx,
             &execution_id,
+            self.session_id,
             CodeModePhase::Finished,
-            "gateway and durable audit finalized",
+            if success {
+                "execution.completed"
+            } else if cause == Some(ControllerStopCause::ParentCancelled) {
+                "execution.cancelled"
+            } else {
+                "execution.failed"
+            },
+            &summary,
+            &expected,
+            opened.elapsed().as_millis(),
             Some(success),
+        );
+        tracing::info!(
+            execution_id,
+            duration_ms = opened.elapsed().as_millis() as u64,
+            success,
+            "code_mode execution_completed"
         );
         Ok(CodeModeOutcome {
             model_result: result.to_string(),
@@ -834,6 +1330,88 @@ impl HostCodeModeHandler {
         })
     }
 
+    async fn admit(&self, call_id: &str) -> Admit {
+        let mut book = self.runs.lock().await;
+        if let Some((_, run)) = book.done.iter().rev().find(|(id, _)| id == call_id) {
+            return Admit::Cached(run.clone());
+        }
+        if let Some(run) = book.inflight.as_mut() {
+            if run.call_id == call_id {
+                let (tx, rx) = oneshot::channel();
+                run.waiters.push(tx);
+                return Admit::Wait(rx);
+            }
+            return Admit::Busy;
+        }
+        book.inflight = Some(InflightRun {
+            call_id: call_id.to_owned(),
+            waiters: Vec::new(),
+        });
+        Admit::Start
+    }
+
+    async fn cancelled_outcome(
+        &self,
+        ctx: &CodeModeContext<'_>,
+        execution_id: &str,
+        summary: &str,
+        expected: &str,
+        opened: Instant,
+        stage: &str,
+    ) -> Result<CodeModeOutcome> {
+        emit_stage(
+            ctx,
+            execution_id,
+            self.session_id,
+            agent_ipc::code_mode::CodeModePhase::Finished,
+            "execution.cancelled",
+            summary,
+            expected,
+            opened.elapsed().as_millis(),
+            Some(false),
+        );
+        tracing::info!(
+            execution_id,
+            stage,
+            duration_ms = opened.elapsed().as_millis() as u64,
+            "code_mode execution_cancelled"
+        );
+        Ok(CodeModeOutcome {
+            model_result: json!({
+                "invocation": "failed",
+                "stage": stage,
+                "error_code": "CANCELLED",
+                "reason": "cancelled by user",
+                "summary": summary,
+                "expected_effect": expected,
+            })
+            .to_string(),
+            is_error: true,
+            attempted_calls: 0,
+            stop_reason: Some(InvocationStopReason::Cancelled),
+        })
+    }
+
+    async fn finish_run(&self, call_id: &str, outcome: &CodeModeOutcome) {
+        let cached = CachedRun::from_outcome(outcome);
+        let mut book = self.runs.lock().await;
+        if book
+            .inflight
+            .as_ref()
+            .is_some_and(|run| run.call_id == call_id)
+        {
+            if let Some(run) = book.inflight.take() {
+                for waiter in run.waiters {
+                    let _ = waiter.send(cached.clone());
+                }
+            }
+        }
+        book.done.push_back((call_id.to_owned(), cached));
+        while book.done.len() > 16 {
+            book.done.pop_front();
+        }
+    }
+
     fn retain_for_user_decision(&self, state: &mut SessionState) {
         if let Some(borrowed) = &self.borrowed {
             borrowed.decision.store(true, Ordering::Release);
@@ -841,11 +1419,88 @@ impl HostCodeModeHandler {
         if let Some(view) = state.view.as_mut() {
             view.retain_for_user_decision();
         }
+        if let Ok(Some(current)) = self.store.execution_view_control(self.session_id) {
+            if !current.needs_user_decision {
+                if let Some(revision) = current.revision.checked_add(1) {
+                    let next = ExecutionViewControl {
+                        revision,
+                        needs_user_decision: true,
+                        ..current.clone()
+                    };
+                    if let Err(error) = self.store.compare_exchange_execution_view(
+                        self.session_id,
+                        current.revision,
+                        &next,
+                        ExecutionViewAuthority::Execution,
+                    ) {
+                        tracing::error!("Code Mode decision latch was not recorded: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn clean_pending(&self, state: &mut SessionState) -> bool {
+        let Some(pending) = &state.pending else {
+            return true;
+        };
+        let scope_closed = match &pending.scope {
+            Some(scope) => scope.close().await.is_ok(),
+            None => true,
+        };
+        if let Some(worker) = &pending.worker {
+            if !pending.reaped.load(Ordering::Acquire) {
+                let settled = tokio::time::timeout(self.config.drain_timeout, async {
+                    let mut worker = worker.lock().await;
+                    worker.start_kill()?;
+                    worker.wait().await
+                })
+                .await;
+                if matches!(settled, Ok(Ok(_))) {
+                    pending.reaped.store(true, Ordering::Release);
+                }
+            }
+        }
+        let reaped = (pending.worker.is_none() || pending.reaped.load(Ordering::Acquire))
+            && pending.worker_scope.as_ref().is_none_or(|scope| {
+                scope
+                    .effective_grants()
+                    .iter()
+                    .all(|grants| grants.is_quiescent())
+            });
+        if scope_closed && reaped {
+            let view_id = self
+                .borrowed
+                .as_ref()
+                .map(|v| v.view_id.as_str())
+                .or(state.view_id.as_deref());
+            if let Some(view_id) = view_id {
+                if update_launches(&self.store, self.session_id, view_id, |entries| {
+                    entries.retain(|entry| entry.execution_id != pending.audit.execution_id)
+                })
+                .is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        } else {
+            let _ = pending
+                .audit
+                .event(&json!({"phase":"drain_pending","worker_reaped":reaped}));
+            if let Ok(Some(control)) = self.store.execution_view_control(self.session_id) {
+                let _ = mark_view_recovery(&self.store, self.session_id, &control);
+            }
+            false
+        }
     }
 }
 
 impl Drop for HostCodeModeHandler {
     fn drop(&mut self) {
+        if self.borrowed.is_some() {
+            return;
+        }
         let _ = settle_open_launches(&self.store, self.session_id);
         let state = self.state.get_mut();
         let Some(view) = state.view.take() else {
@@ -862,6 +1517,9 @@ impl Drop for HostCodeModeHandler {
                     &workspace,
                     decision,
                     &record,
+                    state.publication.as_ref(),
+                    None,
+                    ExecutionViewAuthority::Execution,
                 ) {
                     tracing::error!("Code Mode retained view was kept but not recorded: {error:#}");
                 }
@@ -883,13 +1541,19 @@ struct RestoredView {
 
 fn restore_retained_view(store: &SessionStore, session_id: i64) -> RestoredView {
     let _ = settle_open_launches(store, session_id);
-    let Ok(Some(control)) = store.execution_view_control(session_id) else {
+    let Ok(Some(mut control)) = store.execution_view_control(session_id) else {
         return RestoredView {
             view: None,
             view_id: None,
             revision: 0,
         };
     };
+    if control.phase == ExecutionViewPhase::Publishing {
+        let _ = mark_view_recovery(store, session_id, &control);
+        if let Ok(Some(updated)) = store.execution_view_control(session_id) {
+            control = updated;
+        }
+    }
     if !control.needs_user_decision {
         return RestoredView {
             view: None,
@@ -910,11 +1574,14 @@ fn restore_retained_view(store: &SessionStore, session_id: i64) -> RestoredView 
             decode_retained_view(&value)
                 .map_err(|error| agent_store::ExecutionError::Corrupt(error.to_string()))
         }) {
-        Ok(view) => RestoredView {
-            view: Some(view),
-            view_id: Some(control.view_id),
-            revision: control.revision,
-        },
+        Ok(mut view) => {
+            view.retain_for_user_decision();
+            RestoredView {
+                view: Some(view),
+                view_id: Some(control.view_id),
+                revision: control.revision,
+            }
+        }
         Err(error) => {
             tracing::error!("Code Mode retained view needs recovery: {error}");
             let _ = mark_view_recovery(store, session_id, &control);
@@ -934,31 +1601,52 @@ fn persist_retained_view(
     workspace: &std::path::Path,
     decision: bool,
     record: &RetainedSnapshot,
-) -> Result<()> {
+    publication: Option<&Value>,
+    phase: Option<ExecutionViewPhase>,
+    authority: ExecutionViewAuthority,
+) -> Result<u64> {
     let Some(view_id) = view_id else {
         bail!("retained view has no identity");
     };
-    let manifest = retained_manifest(workspace, decision, record);
-    let name = store
-        .retain_execution_view_manifest(session_id, view_id, &manifest)
-        .map_err(|error| anyhow::anyhow!(error))?;
     let current = store
         .execution_view_control(session_id)
         .map_err(|error| anyhow::anyhow!(error))?;
+    let previous = current
+        .as_ref()
+        .filter(|control| control.view_id == view_id)
+        .and_then(|control| control.manifest.as_deref())
+        .map(|name| store.execution_view_manifest(session_id, name))
+        .transpose()
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let mut manifest = retained_manifest(workspace, decision, record);
+    if let Some(report) =
+        publication.or_else(|| previous.as_ref().and_then(|v| v.get("publication")))
+    {
+        manifest["publication"] = report.clone();
+    }
+    let name = store
+        .retain_execution_view_manifest(session_id, view_id, &manifest)
+        .map_err(|error| anyhow::anyhow!(error))?;
     let expected = current.as_ref().map_or(0, |control| control.revision);
     let blocked = current.as_ref().is_some_and(|control| {
-        control.phase == ExecutionViewPhase::RecoveryRequired
-            || control.in_flight_execution.is_some()
+        matches!(
+            control.phase,
+            ExecutionViewPhase::RecoveryRequired | ExecutionViewPhase::Publishing
+        ) || control.in_flight_execution.is_some()
+    });
+    let needs_user_decision = phase
+        .as_ref()
+        .is_none_or(|phase| *phase != ExecutionViewPhase::Closed && (decision || blocked));
+    let phase = phase.unwrap_or(if blocked {
+        ExecutionViewPhase::RecoveryRequired
+    } else {
+        ExecutionViewPhase::AwaitingDecision
     });
     let next = ExecutionViewControl {
         view_id: view_id.to_owned(),
         revision: expected.checked_add(1).context("view revision overflow")?,
-        phase: if blocked {
-            ExecutionViewPhase::RecoveryRequired
-        } else {
-            ExecutionViewPhase::AwaitingDecision
-        },
-        needs_user_decision: true,
+        phase,
+        needs_user_decision,
         manifest: Some(name),
         in_flight_execution: current
             .as_ref()
@@ -969,13 +1657,9 @@ fn persist_retained_view(
             .unwrap_or_default(),
     };
     store
-        .compare_exchange_execution_view(
-            session_id,
-            expected,
-            &next,
-            ExecutionViewAuthority::Execution,
-        )
-        .map_err(|error| anyhow::anyhow!(error))
+        .compare_exchange_execution_view(session_id, expected, &next, authority)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(next.revision)
 }
 
 fn mark_view_recovery(
@@ -988,6 +1672,7 @@ fn mark_view_recovery(
     }
     let next = ExecutionViewControl {
         phase: ExecutionViewPhase::RecoveryRequired,
+        needs_user_decision: true,
         revision: current
             .revision
             .checked_add(1)
@@ -1008,7 +1693,7 @@ fn retained_manifest(
     record: &RetainedSnapshot,
 ) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "workspace": NativePath::from_path(workspace),
         "needs_user_decision": decision,
         "container": NativePath::from_path(&record.container),
@@ -1040,12 +1725,17 @@ fn retained_root_json(root: &RetainedRoot) -> Value {
         "baseline_identity": [root.baseline_identity.0, root.baseline_identity.1],
         "working": NativePath::from_path(&root.working),
         "working_identity": [root.working_identity.0, root.working_identity.1],
+        "source_mode":root.source_mode,
+        "original":root.original.iter().map(|entry|json!({
+            "path":NativePath::from_path(&entry.path),"directory":entry.directory,
+            "identity":[entry.identity.0,entry.identity.1],"mode":entry.mode,
+        })).collect::<Vec<_>>(),
     })
 }
 
 fn decode_retained_view(value: &Value) -> Result<SessionExecutionView> {
-    if value.get("version").and_then(Value::as_u64) != Some(1) {
-        bail!("unsupported retained view manifest");
+    if value.get("version").and_then(Value::as_u64) != Some(2) {
+        bail!("retained view lacks a supported original-identity inventory; recovery is required");
     }
     let workspace = native_path(value.get("workspace").context("missing workspace")?)?;
     let decision = value
@@ -1127,6 +1817,36 @@ fn decode_root(value: &Value) -> Result<RetainedRoot> {
                 .get("working_identity")
                 .context("missing working identity")?,
         )?,
+        source_mode: u32::try_from(
+            value
+                .get("source_mode")
+                .and_then(Value::as_u64)
+                .context("missing source permissions")?,
+        )?,
+        original: value
+            .get("original")
+            .and_then(Value::as_array)
+            .context("missing original identity inventory")?
+            .iter()
+            .map(|entry| {
+                Ok(RetainedEntry {
+                    path: native_path(entry.get("path").context("missing original path")?)?,
+                    directory: entry
+                        .get("directory")
+                        .and_then(Value::as_bool)
+                        .context("missing entry type")?,
+                    identity: identity_pair(
+                        entry.get("identity").context("missing original identity")?,
+                    )?,
+                    mode: u32::try_from(
+                        entry
+                            .get("mode")
+                            .and_then(Value::as_u64)
+                            .context("missing original permissions")?,
+                    )?,
+                })
+            })
+            .collect::<Result<_>>()?,
     })
 }
 
@@ -1150,19 +1870,162 @@ fn identity_pair(value: &Value) -> Result<(u64, u64)> {
 #[async_trait]
 impl CodeModeHandler for HostCodeModeHandler {
     async fn execute(&self, request: CodeModeRequest, ctx: CodeModeContext<'_>) -> CodeModeOutcome {
+        let call_id = ctx.control_call.id.clone();
+        let request_id = ctx.request_id;
+        let ui = ctx.io.ui_tx.clone();
+        match self.admit(&call_id).await {
+            Admit::Cached(run) => return run.into_outcome(),
+            Admit::Wait(rx) => {
+                return match rx.await {
+                    Ok(run) => run.into_outcome(),
+                    Err(_) => host_failure(
+                        "queued",
+                        "CODE_MODE_RETRY_LOST",
+                        "code mode execution ended before this retry",
+                    ),
+                };
+            }
+            Admit::Busy => {
+                return host_failure(
+                    "queued",
+                    "CODE_MODE_BUSY",
+                    "this session is already running a code mode program",
+                );
+            }
+            Admit::Start => {}
+        }
+        let started = Instant::now();
         let mut accounting = Accounting::default();
-        match self.execute_inner(ctx, request, &mut accounting).await {
+        let outcome = match self.execute_inner(ctx, request, &mut accounting).await {
             Ok(outcome) => outcome,
             Err(error) => {
-                tracing::error!("Code Mode host execution failed: {error:#}");
-                self.retain_for_user_decision(&mut *self.state.lock().await);
+                let detail = format!("{error:#}");
+                let stage = stage_of(&detail);
+                let code = error_code(&detail);
+                tracing::error!(
+                    tool_call_id = %call_id,
+                    session_id = self.session_id,
+                    stage,
+                    error_code = code,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "code_mode execution_failed"
+                );
+                if let Some(execution_id) = execution_id_of(&detail).or_else(|| {
+                    accounting
+                        .audit
+                        .as_ref()
+                        .map(|audit| audit.execution_id.as_str())
+                }) {
+                    emit_failed(&ui, execution_id, &call_id, request_id, stage);
+                }
+                let mut state = self.state.lock().await;
+                let cleaned = self.clean_pending(&mut state).await;
+                let started = state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.worker.is_some());
+                let keep = state.view.is_some()
+                    && (!cleaned
+                        || !accounting.created_view
+                        || started
+                        || state
+                            .view
+                            .as_ref()
+                            .is_some_and(|view| view.requires_publication_decision()));
+                let publication = if keep {
+                    self.retain_for_user_decision(&mut state);
+                    "retained"
+                } else {
+                    let view_id = state.view_id.take();
+                    if let Some(view) = state.view.take() {
+                        if let Err(rollback_error) = view.rollback() {
+                            tracing::error!(
+                                "Code Mode abandoned view could not roll back: {rollback_error:#}"
+                            );
+                        }
+                    }
+                    state.pending.take();
+                    if let Some(view_id) = view_id.as_deref() {
+                        if let Err(close_error) =
+                            close_execution_view(&self.store, self.session_id, view_id)
+                        {
+                            tracing::error!(
+                                "Code Mode abandoned view was not closed: {close_error:#}"
+                            );
+                        }
+                    }
+                    "none"
+                };
+                let mut reason = format!("{error:#}").replace('\n', " ");
+                if reason.chars().count() > 300 {
+                    reason = reason.chars().take(300).collect();
+                }
                 CodeModeOutcome {
-                    model_result: json!({"invocation":"failed","publication":"retained",
-                        "reason":"host setup, durable audit or publication failed; inspect host status"}).to_string(),
-                    is_error: true, attempted_calls: accounting.attempted, stop_reason: accounting.stop_reason,
+                    model_result: json!({
+                        "execution_id":accounting.audit.as_ref().map(|audit|audit.execution_id.as_str()),
+                        "invocation": "failed",
+                        "publication": publication,
+                        "stage": stage,
+                        "error_code": code,
+                        "reason": reason
+                    })
+                    .to_string(),
+                    is_error: true,
+                    attempted_calls: accounting.attempted,
+                    stop_reason: accounting.stop_reason,
+                }
+            }
+        };
+        if let Some(audit) = &accounting.audit {
+            let mut state = self.state.lock().await;
+            if state.pending.is_some() && self.clean_pending(&mut state).await {
+                state.pending.take();
+            }
+            if !audit.finished() && state.pending.is_none() {
+                let status = if outcome.stop_reason == Some(InvocationStopReason::Cancelled) {
+                    ExecutionStatus::Cancelled
+                } else {
+                    ExecutionStatus::Failed
+                };
+                if let Err(error) = audit.finish(status, &json!({"result":outcome.model_result})) {
+                    self.retain_for_user_decision(&mut state);
+                    state.pending = Some(PendingExecution {
+                        scope: None,
+                        audit: audit.clone(),
+                        worker: None,
+                        worker_scope: None,
+                        reaped: Arc::new(AtomicBool::new(true)),
+                    });
+                    tracing::error!("Code Mode preparation terminal audit failed: {error:#}");
+                }
+            }
+            if self.borrowed.is_none()
+                && state.view.as_ref().is_some_and(|view| {
+                    view.requires_publication_decision() && view.retain_private().is_ok()
+                })
+            {
+                let phase = self
+                    .store
+                    .execution_view_control(self.session_id)
+                    .ok()
+                    .flatten()
+                    .filter(|control| {
+                        matches!(
+                            control.phase,
+                            ExecutionViewPhase::RecoveryRequired | ExecutionViewPhase::Publishing
+                        )
+                    })
+                    .map(|_| ExecutionViewPhase::RecoveryRequired)
+                    .unwrap_or(ExecutionViewPhase::AwaitingDecision);
+                if let Err(error) =
+                    self.persist_view(&mut state, None, phase, ExecutionViewAuthority::Execution)
+                {
+                    tracing::error!("Code Mode decision view was not retained: {error:#}");
                 }
             }
         }
+        self.finish_run(&call_id, &outcome).await;
+        outcome
     }
 }
 
@@ -1179,8 +2042,26 @@ fn publication_report(
     view: &SessionExecutionView,
     report: &agent_sandbox::snapshot::PublishReport,
 ) -> Value {
-    json!({"publication": if view.state() == SnapshotState::Published { "published" } else { "pending" },
-        "applied": report.applied.len(), "conflicts": report.conflicts.len(), "cancelled": report.cancelled})
+    let change = |change: &agent_sandbox::snapshot::SnapshotChange| {
+        json!({
+        "root":format!("{:?}",change.root), "path":change.path.to_string_lossy(),
+            "native_path":NativePath::from_path(&change.path), "kind":format!("{:?}",change.kind)
+        })
+    };
+    json!({"publication": match view.state() {
+            SnapshotState::Published => "published",
+            SnapshotState::RecoveryRequired => "recovery_required",
+            _ => "pending",
+        },
+        "applied": report.applied.iter().map(change).collect::<Vec<_>>(),
+        "conflicts": report.conflicts.iter().map(|c|json!({"change":change(&c.change),"reason":c.reason})).collect::<Vec<_>>(),
+        "cancelled": report.cancelled,
+        "recovery_required":report.recovery_required.iter().map(|r|json!({
+            "root":format!("{:?}",r.root),"target":r.target.to_string_lossy(),"directory":r.directory.to_string_lossy(),
+            "native_target":NativePath::from_path(&r.target),
+            "native_directory":NativePath::from_path(&r.directory),"reason":r.reason})).collect::<Vec<_>>(),
+        "recovery_material":report.recovery_material.iter().map(|p|json!({
+            "path":p.to_string_lossy(),"native_path":NativePath::from_path(p)})).collect::<Vec<_>>()})
 }
 
 async fn pending_publication(view: &SessionExecutionView, ctx: &ToolCtx) -> Result<Value> {
@@ -1197,6 +2078,8 @@ fn tool_error(message: &str) -> CodeModeError {
 struct Accounting {
     attempted: usize,
     stop_reason: Option<InvocationStopReason>,
+    audit: Option<Arc<ExecutionAudit>>,
+    created_view: bool,
 }
 
 fn count_outcome(
@@ -1308,14 +2191,35 @@ impl StopObserver {
     }
 }
 
-fn emit_progress(
+fn emit_stage(
     ctx: &CodeModeContext<'_>,
     execution_id: &str,
+    session_id: i64,
     phase: agent_ipc::code_mode::CodeModePhase,
+    stage: &str,
     summary: &str,
+    expected_effect: &str,
+    elapsed_ms: u128,
     ok: Option<bool>,
 ) {
     use agent_ipc::code_mode::{CodeModeEvent, CodeModeIdentity};
+    tracing::info!(
+        execution_id,
+        tool_call_id = %ctx.control_call.id,
+        session_id,
+        stage,
+        elapsed_ms = elapsed_ms as u64,
+        "code_mode"
+    );
+    let tool_stage = stage.starts_with("tool.");
+    let console = json!({
+        "stage": stage,
+        "summary": if tool_stage { String::new() } else { clip_text(summary, 500) },
+        "expected_effect": clip_text(expected_effect, 500),
+        "tool": if tool_stage { clip_text(summary, 80) } else { String::new() },
+        "elapsed_ms": elapsed_ms as u64,
+    })
+    .to_string();
     if let Ok(event) = (CodeModeEvent {
         identity: CodeModeIdentity {
             execution_id: execution_id.into(),
@@ -1332,13 +2236,199 @@ fn emit_progress(
         },
         phase,
         request_id: None,
-        summary: summary.into(),
-        console: None,
+        summary: stage.into(),
+        console: Some(console),
         ok,
     })
     .into_ui_event()
     {
         let _ = ctx.io.ui_tx.send(event);
+    }
+}
+
+fn intent_text(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        clip_text(trimmed, 500)
+    }
+}
+
+fn clip_text(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn program_result(output: Option<&Value>) -> String {
+    let Some(value) = output else {
+        return String::new();
+    };
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Null => return String::new(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        clip_text(trimmed, 2000)
+    }
+}
+
+fn program_hash(source: &str) -> String {
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(source.as_bytes()))
+}
+
+fn stage_context(stage: &str, execution_id: &str) -> String {
+    format!("stage={stage} execution_id={execution_id}")
+}
+
+fn execution_id_of(detail: &str) -> Option<&str> {
+    detail
+        .split("execution_id=")
+        .nth(1)
+        .and_then(|rest| rest.split([' ', '\n']).next())
+        .filter(|id| !id.is_empty() && *id != "unassigned")
+}
+
+fn emit_failed(
+    ui: &agent_kernel::channels::UiSink,
+    execution_id: &str,
+    call_id: &str,
+    request_id: u64,
+    stage: &str,
+) {
+    use agent_ipc::code_mode::{CodeModeEvent, CodeModeIdentity, CodeModePhase};
+    let console = json!({
+        "stage": "execution.failed",
+        "summary": "",
+        "expected_effect": "",
+        "error": stage,
+    })
+    .to_string();
+    if let Ok(event) = (CodeModeEvent {
+        identity: CodeModeIdentity {
+            execution_id: execution_id.into(),
+            call_id: call_id.into(),
+            control_request_id: request_id,
+            parent_call_id: None,
+            session_id: "host".into(),
+            agent_id: "main".into(),
+            trace_id: None,
+        },
+        phase: CodeModePhase::Finished,
+        request_id: None,
+        summary: "execution.failed".into(),
+        console: Some(console),
+        ok: Some(false),
+    })
+    .into_ui_event()
+    {
+        let _ = ui.send(event);
+    }
+}
+
+fn stage_of(detail: &str) -> &str {
+    detail
+        .split("stage=")
+        .nth(1)
+        .and_then(|rest| rest.split([' ', '\n']).next())
+        .unwrap_or("execution")
+}
+
+fn error_code(detail: &str) -> &'static str {
+    if detail.contains("source changed during snapshot") {
+        "SOURCE_CHANGED_DURING_SNAPSHOT"
+    } else if detail.contains("source changed during copy")
+        || detail.contains("source file identity changed")
+    {
+        "SOURCE_CHANGED_DURING_COPY"
+    } else if detail.contains("snapshot preparation timed out") {
+        "SNAPSHOT_PREPARATION_TIMED_OUT"
+    } else if detail.contains("timed out") {
+        "EXECUTION_TIMED_OUT"
+    } else if stage_of(detail) == "queued" {
+        "CODE_MODE_BUSY"
+    } else {
+        "CODE_MODE_FAILED"
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn failure_detail_keeps_the_stage_and_error_code() {
+        let detail = "stage=snapshot_preparation execution_id=abc\nsource changed during snapshot preparation";
+        assert_eq!(stage_of(detail), "snapshot_preparation");
+        assert_eq!(error_code(detail), "SOURCE_CHANGED_DURING_SNAPSHOT");
+        assert_eq!(
+            error_code("stage=snapshot_preparation snapshot preparation timed out"),
+            "SNAPSHOT_PREPARATION_TIMED_OUT"
+        );
+        assert_eq!(stage_of("worker_start_failed"), "execution");
+        assert_eq!(error_code("worker_start_failed"), "CODE_MODE_FAILED");
+    }
+
+    #[test]
+    fn new_view_launch_does_not_inherit_a_closed_views_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open_at(temp.path(), &temp.path().join("store")).unwrap();
+        store
+            .upsert_meta(agent_store::SessionMeta {
+                id: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let manifest = store
+            .retain_execution_view_manifest(1, "old", &json!({"old":true}))
+            .unwrap();
+        store
+            .compare_exchange_execution_view(
+                1,
+                0,
+                &ExecutionViewControl {
+                    view_id: "old".into(),
+                    revision: 1,
+                    phase: ExecutionViewPhase::Closed,
+                    needs_user_decision: false,
+                    manifest: Some(manifest),
+                    in_flight_execution: None,
+                    recovery_refs: vec![],
+                },
+                ExecutionViewAuthority::UserDecision,
+            )
+            .unwrap();
+        begin_launch_intent(&store, 1, "new", "execution").unwrap();
+        let control = store.execution_view_control(1).unwrap().unwrap();
+        assert_eq!(control.view_id, "new");
+        assert!(control.manifest.is_none());
+        assert!(!control.needs_user_decision);
+        assert_eq!(control.in_flight_execution.as_deref(), Some("execution"));
+    }
+}
+
+fn host_failure(stage: &str, code: &str, reason: &str) -> CodeModeOutcome {
+    CodeModeOutcome {
+        model_result: json!({
+            "invocation": "failed",
+            "stage": stage,
+            "error_code": code,
+            "reason": reason,
+        })
+        .to_string(),
+        is_error: true,
+        attempted_calls: 0,
+        stop_reason: None,
     }
 }
 
@@ -1356,6 +2446,58 @@ struct LaunchEntry {
     execution_id: String,
     identity: Option<agent_sandbox::exit_proof::ProcessIdentity>,
     unprovable: bool,
+}
+
+fn release_finished_view(store: &SessionStore, session_id: i64) -> Result<()> {
+    let Some(control) = store
+        .execution_view_control(session_id)
+        .map_err(|error| anyhow::anyhow!(error))?
+    else {
+        return Ok(());
+    };
+    if control.needs_user_decision
+        || control.phase == ExecutionViewPhase::RecoveryRequired
+        || control.in_flight_execution.is_some()
+        || control.phase == ExecutionViewPhase::Closed
+    {
+        return Ok(());
+    }
+    close_execution_view(store, session_id, &control.view_id)
+}
+
+fn close_execution_view(store: &SessionStore, session_id: i64, view_id: &str) -> Result<()> {
+    let Some(current) = store
+        .execution_view_control(session_id)
+        .map_err(|error| anyhow::anyhow!(error))?
+    else {
+        return Ok(());
+    };
+    if current.view_id != view_id || current.phase == ExecutionViewPhase::Closed {
+        return Ok(());
+    }
+    if current.needs_user_decision || current.phase == ExecutionViewPhase::RecoveryRequired {
+        bail!("private view still needs a decision");
+    }
+    let next = ExecutionViewControl {
+        view_id: current.view_id.clone(),
+        revision: current
+            .revision
+            .checked_add(1)
+            .context("view revision overflow")?,
+        phase: ExecutionViewPhase::Closed,
+        needs_user_decision: false,
+        manifest: None,
+        in_flight_execution: None,
+        recovery_refs: Vec::new(),
+    };
+    store
+        .compare_exchange_execution_view(
+            session_id,
+            current.revision,
+            &next,
+            ExecutionViewAuthority::Execution,
+        )
+        .map_err(|error| anyhow::anyhow!(error))
 }
 
 fn begin_launch_intent(
@@ -1447,8 +2589,10 @@ fn update_launches(
         .execution_view_control(session_id)
         .map_err(|error| anyhow::anyhow!(error))?;
     let expected = current.as_ref().map_or(0, |control| control.revision);
-    let mut entries = current
-        .as_ref()
+    let owner = current.as_ref().filter(|control| {
+        control.view_id == view_id && control.phase != ExecutionViewPhase::Closed
+    });
+    let mut entries = owner
         .map(|control| load_launch_entries(store, session_id, control))
         .transpose()?
         .unwrap_or_default();
@@ -1460,12 +2604,16 @@ fn update_launches(
     let name = store
         .retain_execution_view_manifest(session_id, view_id, &manifest)
         .map_err(|error| anyhow::anyhow!(error))?;
-    let needs = current
-        .as_ref()
-        .is_some_and(|control| control.needs_user_decision);
-    let snapshot = current.and_then(|control| control.manifest);
+    let needs = owner.is_some_and(|control| control.needs_user_decision);
     let blocked = entries.iter().any(|entry| entry.unprovable);
-    let phase = if blocked {
+    let recovering = owner.is_some_and(|control| {
+        matches!(
+            control.phase,
+            ExecutionViewPhase::RecoveryRequired | ExecutionViewPhase::Publishing
+        )
+    });
+    let snapshot = owner.and_then(|control| control.manifest.clone());
+    let phase = if blocked || recovering {
         ExecutionViewPhase::RecoveryRequired
     } else if !entries.is_empty() {
         ExecutionViewPhase::InFlight
@@ -1479,7 +2627,7 @@ fn update_launches(
         view_id: view_id.to_owned(),
         revision: expected.checked_add(1).context("view revision overflow")?,
         phase,
-        needs_user_decision: needs || blocked,
+        needs_user_decision: needs || blocked || recovering,
         manifest: snapshot,
         in_flight_execution: entries
             .iter()
@@ -1575,6 +2723,10 @@ struct LaunchCheck {
 
 struct IsolatedWorker {
     child: Arc<AsyncMutex<ManagedChild>>,
+    /// Set without the child mutex. `wait` holds that mutex for the whole
+    /// run, so `try_lock` in `start_kill` always failed and the process lived
+    /// on after the turn was marked interrupted.
+    kill: Option<Arc<AtomicBool>>,
     reaped: Arc<AtomicBool>,
     exit_check: Option<LaunchCheck>,
 }
@@ -1602,6 +2754,10 @@ impl WorkerProcess for IsolatedWorker {
     }
 
     fn start_kill(&mut self) -> std::io::Result<()> {
+        if let Some(kill) = &self.kill {
+            kill.store(true, Ordering::Release);
+            return Ok(());
+        }
         self.child
             .try_lock()
             .map_err(|_| std::io::Error::other("worker supervisor is still active"))?
@@ -1611,6 +2767,7 @@ impl WorkerProcess for IsolatedWorker {
 
 struct AuditState {
     error: Option<String>,
+    finished: bool,
 }
 
 struct ExecutionAudit {
@@ -1634,7 +2791,10 @@ impl ExecutionAudit {
             session_id,
             execution_id,
             agent_id,
-            state: Mutex::new(AuditState { error: None }),
+            state: Mutex::new(AuditState {
+                error: None,
+                finished: false,
+            }),
         };
         audit.store.begin_execution(audit.scope(), limits)?;
         Ok(audit)
@@ -1687,11 +2847,26 @@ impl ExecutionAudit {
         })
     }
     fn finish(&self, status: ExecutionStatus, value: &Value) -> Result<()> {
-        self.write(|| {
-            self.store
-                .finish_execution(self.scope(), status, Some(value))?;
-            Ok(())
-        })
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut terminal = value.clone();
+        if let Some(error) = &state.error {
+            terminal["audit_error"] = json!(error);
+        }
+        if let Err(error) = self
+            .store
+            .finish_execution(self.scope(), status, Some(&terminal))
+        {
+            state.error = Some(error.to_string());
+            return Err(error.into());
+        }
+        state.finished = true;
+        Ok(())
+    }
+    fn finished(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finished
     }
 }
 

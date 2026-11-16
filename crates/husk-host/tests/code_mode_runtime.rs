@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use agent_capabilities::{SandboxCtx, WorkspaceCtx};
+use agent_capabilities::{LinkedRoots, SandboxCtx, WorkspaceCtx};
 use agent_kernel::{
     code_mode::EngineStrategy,
     engine::{Engine, EngineIo},
@@ -73,9 +73,26 @@ struct Harness {
     events: agent_kernel::channels::UiReceiver,
     history: Vec<ChatMessage>,
     child_results: Vec<Value>,
+    grants: Arc<LinkedRoots>,
 }
 
 impl Harness {
+    fn restart_handler(&mut self) {
+        let host = Arc::new(
+            HostCodeModeHandler::new(
+                config(self.root.parent().unwrap().join("private")),
+                self.store.clone(),
+                1,
+                &self.ctx,
+                HookChain::new(),
+                None,
+            )
+            .unwrap(),
+        );
+        self.engine.set_code_mode_handler(host.clone());
+        self.host = host;
+    }
+
     fn new() -> Self {
         Self::with_child(None)
     }
@@ -103,18 +120,20 @@ impl Harness {
             .with_workspace(&root)
             .with_cancel(cancel.clone());
         ctx.install_sandbox(Arc::new(agent_sandbox::MacSandboxExec));
+        let grants = Arc::new(LinkedRoots::default());
+        ctx.install_linked_roots(grants.clone());
         agent_tools_shell::services::install_registry(&mut ctx);
         ctx.install_ui(ui_tx.clone());
         let mut registry = ToolRegistry::new();
         registry.register(ToolSpec {
             name: "write_private",
             schema: json!({"description":"Write the test file","parameters":{"type":"object",
-                "properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}),
+                "properties":{"text":{"type":"string"},"path":{"type":"string"}},"required":["text"],"additionalProperties":false}}),
             readonly: false, class: ToolClass::WorkspaceMutation, network: false, staged: false,
             review: None, cancel_aware: false,
             exec: Arc::new(|args, ctx| Box::pin(async move {
                 let io = ctx.workspace_io()?;
-                io.stage_write(std::path::Path::new("file"))?
+                io.stage_write(std::path::Path::new(args["path"].as_str().unwrap_or("file")))?
                     .apply(Some(args["text"].as_str().unwrap().as_bytes()), true)?;
                 Ok(ToolResult::text("RAW_CAPABILITY_OUTPUT"))
             })),
@@ -141,6 +160,22 @@ impl Harness {
                     Ok(ToolResult::text(text))
                 })
             }),
+        });
+        registry.register(ToolSpec {
+            name: "prepare_partial",
+            schema: json!({"parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+            readonly: false, class: ToolClass::WorkspaceMutation, network: false, staged: false,
+            review: None, cancel_aware: false,
+            exec: Arc::new(|_, ctx| Box::pin(async move {
+                let lease = ctx.workspace_lease().unwrap();
+                let private = lease.working_root(lease.roots().next().unwrap()).unwrap();
+                std::fs::set_permissions(private.join("nested"),
+                    std::fs::Permissions::from_mode(0o755)).unwrap();
+                for (path, bytes) in [("a", b"published-a".as_slice()), ("nested/b", b"unpublished-b".as_slice())] {
+                    ctx.workspace_io()?.stage_write(std::path::Path::new(path))?.apply(Some(bytes), true)?;
+                }
+                Ok(ToolResult::text("prepared"))
+            })),
         });
         registry.register(agent_tools_shell::bash::spec::<ToolCtx>());
         registry.register(agent_tools_shell::services::spec::<ToolCtx>());
@@ -210,6 +245,7 @@ impl Harness {
             events,
             history: Vec::new(),
             child_results: Vec::new(),
+            grants,
         }
     }
 
@@ -218,7 +254,7 @@ impl Harness {
             StreamChunk::ToolCallDelta {
                 slot: 0,
                 id: Some(format!("control-{}", self.history.len())),
-                name: Some("execute_code".into()),
+                name: Some("code_mode".into()),
                 args_delta: json!({"code":code,"params":params}).to_string(),
             },
             StreamChunk::Done {
@@ -249,7 +285,7 @@ impl Harness {
                 ..
             } = event
             {
-                if name == "execute_code" {
+                if name == "code_mode" {
                     let value = serde_json::from_str(&content).unwrap_or_else(|error| {
                         panic!("Code Mode result ({child_id:?}): {content}; {error}")
                     });
@@ -271,7 +307,7 @@ fn child_program(code: &str) -> Arc<ScriptedProvider> {
         StreamChunk::ToolCallDelta {
             slot: 0,
             id: Some("child-control".into()),
-            name: Some("execute_code".into()),
+            name: Some("code_mode".into()),
             args_delta: json!({"code":code,"params":null}).to_string(),
         },
         StreamChunk::Done {
@@ -463,7 +499,7 @@ async fn parent_cancel_drains_delegated_worker_and_keeps_both_terminal_audits() 
             ..
         } = event
         {
-            if name == "execute_code" {
+            if name == "code_mode" {
                 results.push((child_id, serde_json::from_str::<Value>(&content).unwrap()));
             }
         }
@@ -492,6 +528,17 @@ async fn parent_cancel_drains_delegated_worker_and_keeps_both_terminal_audits() 
             audit.contains("finish") || audit.contains("Cancelled"),
             "{audit}"
         );
+        if child_id.is_some() {
+            for phase in ["begin", "pre_effect", "invocation_finished"] {
+                assert!(audit.contains(phase), "{phase}: {audit}");
+            }
+            assert!(
+                audit.contains("write_private") && audit.contains("bash"),
+                "{audit}"
+            );
+        } else {
+            assert!(!audit.contains("write_private"), "{audit}");
+        }
     }
     let status = h.host.status(&h.ctx).await.unwrap();
     assert_eq!(status["drain_pending"], false, "{status}");
@@ -550,7 +597,7 @@ async fn parent_cancel_at_real_gateway_approval_drains_worker_and_audits_termina
     let mut result = None;
     while let Some(event) = h.events.try_recv() {
         if let agent_ipc::UiEvent::ToolCallFinished { name, content, .. } = event {
-            if name == "execute_code" {
+            if name == "code_mode" {
                 result = Some(serde_json::from_str::<Value>(&content).unwrap());
             }
         }
@@ -628,7 +675,10 @@ async fn real_engine_worker_gateway_publishes_and_audits_without_raw_history() {
         .contains("pre_effect"));
     let history = serde_json::to_string(&h.history).unwrap();
     assert!(!history.contains("RAW_CAPABILITY_OUTPUT"));
-    assert!(!result.to_string().contains("private-success"));
+    assert!(result["result"]
+        .as_str()
+        .unwrap()
+        .contains("private-success"));
 }
 
 #[tokio::test]
@@ -694,6 +744,349 @@ async fn failure_retains_shared_private_view_until_explicit_host_decision() {
 }
 
 #[tokio::test]
+async fn sealed_conflict_can_be_retried_and_decisions_survive_handler_restart() {
+    for decision in [
+        UserPublicationDecision::Publish,
+        UserPublicationDecision::Discard,
+    ] {
+        let mut h = Harness::new();
+        let failed = h
+            .run(
+                "await tools.call('write_private', {text:'retained'}); throw Error('retain');",
+                Value::Null,
+            )
+            .await;
+        assert_eq!(failed["invocation"], "failed", "{failed}");
+        h.restart_handler();
+        let status = h.host.status(&h.ctx).await.unwrap();
+        assert_eq!(status["requires_user_decision"], true, "{status}");
+        std::fs::write(h.root.join("file"), "host-change").unwrap();
+        let conflict = h
+            .host
+            .resolve(
+                &h.ctx,
+                status["view_id"].as_str().unwrap(),
+                status["revision"].as_u64().unwrap(),
+                UserPublicationDecision::Publish,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict["conflicts"].as_array().unwrap().len(),
+            1,
+            "{conflict}"
+        );
+        assert_eq!(conflict["conflicts"][0]["change"]["path"], "file");
+        let status = h.host.status(&h.ctx).await.unwrap();
+        assert_eq!(status["publication_report"], conflict);
+        std::fs::write(h.root.join("file"), "original").unwrap();
+        let result = h
+            .host
+            .resolve(
+                &h.ctx,
+                status["view_id"].as_str().unwrap(),
+                status["revision"].as_u64().unwrap(),
+                decision,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result["publication"],
+            match decision {
+                UserPublicationDecision::Publish => "published",
+                UserPublicationDecision::Discard => "discarded",
+            },
+            "{result}"
+        );
+        assert_eq!(
+            h.store.execution_view_control(1).unwrap().unwrap().phase,
+            agent_store::ExecutionViewPhase::Closed
+        );
+        h.restart_handler();
+        let next = h.run("return 42;", Value::Null).await;
+        assert_eq!(next["invocation"], "completed", "{next}");
+        assert_eq!(next["view"]["publication"], "published", "{next}");
+        h.restart_handler();
+        assert!(!h.host.has_unresolved_view());
+    }
+}
+
+#[tokio::test]
+async fn partial_publication_report_survives_restart_and_keeps_recovery_material() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new();
+    std::fs::write(h.root.join("a"), "original-a").unwrap();
+    std::fs::create_dir(h.root.join("nested")).unwrap();
+    std::fs::write(h.root.join("nested/b"), "original-b").unwrap();
+    std::fs::set_permissions(
+        h.root.join("nested"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    let result = h
+        .run(
+            "return await tools.call('prepare_partial',{});",
+            Value::Null,
+        )
+        .await;
+    let report = &result["view"];
+    assert_eq!(report["publication"], "recovery_required", "{result}");
+    assert_eq!(report["applied"].as_array().unwrap().len(), 1, "{result}");
+    assert!(
+        !report["conflicts"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+    let recovery = report["recovery_required"][0]["directory"]
+        .as_str()
+        .unwrap();
+    let backup = PathBuf::from(recovery).join("original");
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original-a");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("a")).unwrap(),
+        "published-a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("nested/b")).unwrap(),
+        "original-b"
+    );
+    h.restart_handler();
+    let status = h.host.status(&h.ctx).await.unwrap();
+    assert_eq!(status["publication_report"], *report, "{status}");
+    assert_eq!(status["control"]["phase"], "recovery_required", "{status}");
+    assert_eq!(
+        status["view"]["publication"], "recovery_required",
+        "{status}"
+    );
+    assert!(h
+        .host
+        .resolve(
+            &h.ctx,
+            status["view_id"].as_str().unwrap(),
+            status["revision"].as_u64().unwrap(),
+            UserPublicationDecision::Discard
+        )
+        .await
+        .is_err());
+    assert!(backup.exists());
+    std::fs::set_permissions(
+        h.root.join("nested"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn linked_admission_failure_preserves_live_service_and_existing_private_bytes() {
+    use agent_capabilities::{LinkedRoot, RootAccess};
+    let mut h = Harness::new();
+    let result = h.run(
+        "await tools.call('write_private',{text:'kept'}); return await tools.call('bash',{command:'while :; do :; done',persistent:true});",
+        Value::Null,
+    ).await;
+    assert_eq!(result["invocation"], "completed", "{result}");
+    let before = h.host.status(&h.ctx).await.unwrap();
+    let linked = h.root.parent().unwrap().join("oversized");
+    std::fs::create_dir(&linked).unwrap();
+    std::fs::write(linked.join("large"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+    h.grants.set(vec![LinkedRoot {
+        path: linked,
+        access: RootAccess::ReadWrite,
+    }]);
+    let failed = h.run("return 0;", Value::Null).await;
+    assert_eq!(failed["invocation"], "failed", "{failed}");
+    assert!(
+        failed["reason"].as_str().unwrap().contains("admission"),
+        "{failed}"
+    );
+    assert_eq!(
+        h.store
+            .execution_info(ExecutionScope {
+                session_id: 1,
+                agent_id: "main",
+                execution_id: failed["execution_id"].as_str().unwrap(),
+            })
+            .unwrap()
+            .status,
+        ExecutionStatus::Failed
+    );
+    let after = h.host.status(&h.ctx).await.unwrap();
+    assert_eq!(after["view_id"], before["view_id"], "{after}");
+    assert_eq!(after["requires_user_decision"], true, "{after}");
+    assert!(
+        !after["view"]["stop_operations"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{after}"
+    );
+    h.grants.set(Vec::new());
+    let stop = before["view"]["stop_operations"][0]["args"].clone();
+    let stopped = h
+        .run("return await tools.call('service',params);", stop)
+        .await;
+    assert_eq!(
+        stopped["view"]["publication"], "awaiting_user_decision",
+        "{stopped}"
+    );
+    let status = h.host.status(&h.ctx).await.unwrap();
+    let published = h
+        .host
+        .resolve(
+            &h.ctx,
+            status["view_id"].as_str().unwrap(),
+            status["revision"].as_u64().unwrap(),
+            UserPublicationDecision::Publish,
+        )
+        .await
+        .unwrap();
+    assert_eq!(published["publication"], "published", "{published}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("file")).unwrap(),
+        "kept"
+    );
+}
+
+#[tokio::test]
+async fn sealed_permission_denial_can_be_retried_with_current_grants() {
+    use agent_capabilities::{LinkedRoot, RootAccess};
+    let mut h = Harness::new();
+    let linked = h.root.parent().unwrap().join("linked");
+    std::fs::create_dir(&linked).unwrap();
+    std::fs::write(linked.join("file"), "original").unwrap();
+    h.grants.set(vec![LinkedRoot {
+        path: linked.clone(),
+        access: RootAccess::ReadWrite,
+    }]);
+    let failed = h.run("await tools.call('write_private',{path:params.path,text:'linked-private'}); throw Error('retain');",
+        json!({"path":linked.join("file")})).await;
+    assert_eq!(failed["invocation"], "failed", "{failed}");
+    h.grants.set(Vec::new());
+    let status = h.host.status(&h.ctx).await.unwrap();
+    assert!(h
+        .host
+        .resolve(
+            &h.ctx,
+            status["view_id"].as_str().unwrap(),
+            status["revision"].as_u64().unwrap(),
+            UserPublicationDecision::Publish
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(linked.join("file")).unwrap(),
+        "original"
+    );
+    h.grants.set(vec![LinkedRoot {
+        path: linked.clone(),
+        access: RootAccess::ReadWrite,
+    }]);
+    let status = h.host.status(&h.ctx).await.unwrap();
+    let result = h
+        .host
+        .resolve(
+            &h.ctx,
+            status["view_id"].as_str().unwrap(),
+            status["revision"].as_u64().unwrap(),
+            UserPublicationDecision::Publish,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["publication"], "published", "{result}");
+    assert_eq!(
+        std::fs::read_to_string(linked.join("file")).unwrap(),
+        "linked-private"
+    );
+}
+
+#[tokio::test]
+async fn worker_start_failure_keeps_existing_bytes_and_finishes_new_audit() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new();
+    let failed = h
+        .run(
+            "await tools.call('write_private',{text:'kept'}); throw Error('retain');",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(failed["invocation"], "failed", "{failed}");
+    let before = h.host.status(&h.ctx).await.unwrap();
+    let base = h.root.parent().unwrap();
+    let executable = base.join("invalid-worker");
+    std::fs::write(&executable, "#!/no-such-code-mode-interpreter\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut invalid = config(base.join("private"));
+    invalid.worker.executable = executable;
+    let host = Arc::new(
+        HostCodeModeHandler::new(invalid, h.store.clone(), 1, &h.ctx, HookChain::new(), None)
+            .unwrap(),
+    );
+    h.engine.set_code_mode_handler(host.clone());
+    h.host = host;
+    let failed = h.run("return 0;", Value::Null).await;
+    assert_eq!(failed["invocation"], "failed", "{failed}");
+    assert_eq!(
+        h.store
+            .execution_info(ExecutionScope {
+                session_id: 1,
+                agent_id: "main",
+                execution_id: failed["execution_id"].as_str().unwrap(),
+            })
+            .unwrap()
+            .status,
+        ExecutionStatus::Failed
+    );
+    let after = h.host.status(&h.ctx).await.unwrap();
+    assert_eq!(after["view_id"], before["view_id"], "{after}");
+    assert_eq!(after["drain_pending"], false, "{after}");
+    let result = h
+        .host
+        .resolve(
+            &h.ctx,
+            after["view_id"].as_str().unwrap(),
+            after["revision"].as_u64().unwrap(),
+            UserPublicationDecision::Publish,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["publication"], "published", "{result}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("file")).unwrap(),
+        "kept"
+    );
+}
+
+#[tokio::test]
+async fn program_artifact_failure_uses_reserved_terminal_audit_and_releases_new_view() {
+    let mut h = Harness::new();
+    let mut limited = config(h.root.parent().unwrap().join("private"));
+    limited.audit_limits.execution_artifact_bytes = 1;
+    let host = Arc::new(
+        HostCodeModeHandler::new(limited, h.store.clone(), 1, &h.ctx, HookChain::new(), None)
+            .unwrap(),
+    );
+    h.engine.set_code_mode_handler(host.clone());
+    h.host = host;
+    let failed = h.run("return 0;", Value::Null).await;
+    assert_eq!(failed["invocation"], "failed", "{failed}");
+    let info = h
+        .store
+        .execution_info(ExecutionScope {
+            session_id: 1,
+            agent_id: "main",
+            execution_id: failed["execution_id"].as_str().unwrap(),
+        })
+        .unwrap();
+    assert_eq!(info.status, ExecutionStatus::Failed, "{info:?}");
+    let status = h.host.status(&h.ctx).await.unwrap();
+    assert_eq!(status["drain_pending"], false, "{status}");
+    assert!(!h.host.has_unresolved_view(), "{status}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("file")).unwrap(),
+        "original"
+    );
+}
+
+#[tokio::test]
 async fn real_worker_human_refusal_is_audited_without_effect_or_global_cancel() {
     use agent_kernel::tools::registry::ToolVerdict;
     let mut h = Harness::new();
@@ -729,7 +1122,7 @@ async fn real_worker_human_refusal_is_audited_without_effect_or_global_cancel() 
     let mut result = None;
     while let Some(event) = h.events.try_recv() {
         if let agent_ipc::UiEvent::ToolCallFinished { name, content, .. } = event {
-            if name == "execute_code" {
+            if name == "code_mode" {
                 result = Some(serde_json::from_str::<Value>(&content).unwrap());
             }
         }
@@ -878,7 +1271,7 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         .is_err());
     provider.push_script(vec![
         StreamChunk::ToolCallDelta {
-            slot: 0, id: Some("actor-control".into()), name: Some("execute_code".into()),
+            slot: 0, id: Some("actor-control".into()), name: Some("code_mode".into()),
             args_delta: json!({"code":"await tools.call('apply_patch', {patch:params.patch}); throw Error('retain');",
                 "params":{"patch":"*** Begin Patch\n*** Update File: file\n@@\n-original\n+actor-private\n*** End Patch\n"}}).to_string(),
         },
@@ -934,6 +1327,14 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
     .await
     .unwrap();
     assert_eq!(resolved["view"]["publication"], "none", "{resolved}");
+    assert_eq!(
+        resolved["resolution"]["publication"], "published",
+        "{resolved}"
+    );
+    assert_eq!(
+        resolved["resolution"]["applied"][0]["path"], "file",
+        "{resolved}"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("file")).unwrap(),
         "actor-private"

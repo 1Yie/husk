@@ -69,11 +69,14 @@ agent-skills = { git = "https://github.com/1Yie/korei-ext.git", rev = "5ce42e40e
 agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "5ce42e40ed551d9ac711a1276ff72c8c409cf1b9" }
 
 [patch."https://github.com/1Yie/korei.git"]
-agent-ipc = { git = "ssh://git@github.com/1Yie/korei.git", rev = "274f2d00daa49b38ce9048a27007d55111ece4e2" }
-agent-llm-core = { git = "ssh://git@github.com/1Yie/korei.git", rev = "274f2d00daa49b38ce9048a27007d55111ece4e2" }
-agent-tool = { git = "ssh://git@github.com/1Yie/korei.git", rev = "274f2d00daa49b38ce9048a27007d55111ece4e2" }
-agent-kernel = { git = "ssh://git@github.com/1Yie/korei.git", rev = "274f2d00daa49b38ce9048a27007d55111ece4e2" }
-agent-testkit = { git = "ssh://git@github.com/1Yie/korei.git", rev = "274f2d00daa49b38ce9048a27007d55111ece4e2" }
+agent-ipc = { path = "../korei/crates/agent-ipc" }
+agent-llm-core = { path = "../korei/crates/agent-llm-core" }
+agent-tool = { path = "../korei/crates/agent-tool" }
+agent-kernel = { path = "../korei/crates/agent-kernel" }
+agent-testkit = { path = "../korei/crates/agent-testkit" }
+
+[patch."https://github.com/1Yie/korei-ext.git"]
+agent-sandbox = { path = "../korei-ext/crates/agent-sandbox" }
 
 [profile.dev]
 panic = "unwind"       # tests need unwinding; debug UX needs backtraces

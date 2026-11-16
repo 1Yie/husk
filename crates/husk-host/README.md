@@ -84,6 +84,9 @@ policy; child cleanup drains its admitted calls without closing the parent scope
 The parent alone seals and publishes the view. Child failure, timeout or
 cancellation retains the decision flag even when the parent program succeeds.
 The marker weakly references the lease; the factory retains no program context.
+Each child's tool begin, pre-effect and finish records belong to that child's
+execution audit. Cancellation stops admission, drains admitted calls and awaits
+worker cleanup before terminal audit. Unconfirmed cleanup remains pending.
 
 `SessionActor::install_code_mode` installs this handler without choosing a
 strategy by itself. A programming session (anything other than `office`) uses
@@ -99,6 +102,11 @@ decisions also match the view identity and revision. Host-only command messages
 have no deserializable `UiCommand` representation. `code_mode.publication`
 and `execution_strategy.changed` carry Host state independently of program
 `code_mode.finished`.
+Resolve results include the full publication report in `resolution`; status
+exposes the durable `publication_report` and control phase. Applied paths,
+conflicts, cancellation and native recovery locations remain available after
+handler restart. Recovery-required publication keeps its effects and recovery
+material until host reconciliation.
 
 `cargo tauri dev` compiles `husk-code-mode-worker` beside `husk`. Startup
 copies that file under the app data directory before installing the runtime,
@@ -115,6 +123,11 @@ starts, its execution is recorded. After it exits, a read-only process-table
 query must show that the recorded identity is gone. An unprovable result,
 including another platform or a changed boot session, stays a recovery record
 and is not signalled. Orphaned directories are not deleted automatically.
+Retained manifests include the original file identities and permissions.
+Manifests without that inventory require recovery. User publish/discard actions
+use the store's user-decision authority and close the durable control before a
+new view can take ownership. A sealed conflict or permission refusal permits a
+new user decision; an interrupted publication remains recovery required.
 
 The [runtime tests](tests/code_mode_runtime.rs) exercise real macOS isolation,
 Engine gateway dispatch, successful publication, failure retention, real human

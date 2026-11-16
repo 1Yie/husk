@@ -1084,6 +1084,7 @@ impl SessionActor {
         {
             anyhow::bail!("execution request does not match the owning workspace and session");
         }
+        let mut resolution = None;
         match &request.action {
             HostExecutionAction::Status => {}
             HostExecutionAction::InstallRuntime(config) => {
@@ -1101,12 +1102,17 @@ impl SessionActor {
                     .code_mode
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Code Mode runtime unavailable"))?;
-                handler
-                    .resolve(&self.ctx, view_id, *revision, *decision)
-                    .await?;
+                resolution = Some(
+                    handler
+                        .resolve(&self.ctx, view_id, *revision, *decision)
+                        .await?,
+                );
             }
         }
-        let status = self.execution_status().await?;
+        let mut status = self.execution_status().await?;
+        if let Some(result) = resolution {
+            status["resolution"] = result;
+        }
         let kind = match &request.action {
             HostExecutionAction::SetStrategy(_) => "execution_strategy.changed",
             _ => "code_mode.publication",
