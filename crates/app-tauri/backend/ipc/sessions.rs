@@ -36,7 +36,9 @@ fn code_mode_execution_read(
     if session_id <= 0 {
         return Err("invalid session ID".into());
     }
-    store.meta(session_id).map_err(|error| error.to_string())?;
+    store
+        .meta(session_id)
+        .ok_or_else(|| "unknown session".to_string())?;
     let scope = ExecutionScope {
         session_id,
         agent_id: &request.agent_id,
