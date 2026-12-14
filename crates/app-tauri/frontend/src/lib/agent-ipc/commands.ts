@@ -6,30 +6,38 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { UiCommand } from '@/types';
 
-function send(cmd: UiCommand) {
-	return invoke('agent_cmd', { cmd });
+export type SessionTarget = { root: string; id: number };
+
+function send(cmd: UiCommand, target?: SessionTarget) {
+	return invoke('agent_cmd', target ? { cmd, target } : { cmd });
 }
 
 /** A fresh user prompt — starts a turn. */
-export const sendPrompt = (text: string) => send({ Prompt: { text } });
+export const sendPrompt = (text: string, target: SessionTarget) =>
+	send({ Prompt: { text } }, target);
 
 /** Mid-turn steering text — injected into the running turn. */
-export const steer = (text: string) => send({ Steer: { text } });
+export const steer = (text: string, target: SessionTarget) =>
+	send({ Steer: { text } }, target);
 
-/** Mid-run steering for one delegated subagent. The kernel routes it to the
- * active session's child; the client names the child only. */
-export const steerChild = (childId: number, text: string) =>
-	send({ SteerChild: { child_id: childId, text } });
+/** Mid-run steering for one child of the addressed session. */
+export const steerChild = (
+	childId: number,
+	text: string,
+	target: SessionTarget
+) => send({ SteerChild: { child_id: childId, text } }, target);
 
 /** Replace the session's parked queue — every list op (enqueue, edit,
  * remove, reorder) resolves to this one write; the kernel echoes the new
  * list back via `QueuedPrompts`. */
-export const setQueued = (items: string[]) => send({ SetQueued: { items } });
+export const setQueued = (items: string[], target: SessionTarget) =>
+	send({ SetQueued: { items } }, target);
 
 /** Park one follow-up prompt — the kernel appends and, if the session is
  * already idle, drains it immediately (closes the "turn ended between the
  * user's keystroke and this command" race). */
-export const enqueue = (text: string) => send({ Enqueue: { text } });
+export const enqueue = (text: string, target: SessionTarget) =>
+	send({ Enqueue: { text } }, target);
 
 /** Resolve a pending approval card. `action` names one of the grants the card
  *  offered (`actions` on `ApprovalRequested`): the kernel hands it to the host,

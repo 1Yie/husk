@@ -439,9 +439,9 @@ export function useAgentSession() {
 		return { id, rows };
 	}, [invalidate, refresh]);
 	const openSession = useCallback(
-		async (id: number) => {
+		async (root: string, id: number) => {
 			invalidate();
-			const result = await agent.openSession(id);
+			const result = await agent.openSession(root, id);
 			invalidate();
 			await refresh({ force: Boolean(summaryError.current) });
 			return result;

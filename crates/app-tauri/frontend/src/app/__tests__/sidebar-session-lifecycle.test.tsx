@@ -1,5 +1,11 @@
 import type { ComponentProps, ReactNode } from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import {
+	act,
+	fireEvent,
+	render,
+	screen,
+	waitFor,
+} from '@testing-library/react';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { App } from '../App';
 import { useAgentStore } from '@/stores/agent-store';
@@ -38,6 +44,10 @@ vi.mock(
 				<>
 					<button onClick={props.onNew}>new session</button>
 					<button onClick={() => props.onOpenSession('/a', 70)}>open 70</button>
+					<button onClick={() => props.onOpenSession('/b', 41)}>
+						open b 41
+					</button>
+					<button onClick={() => props.onOpenSession('/b', 2)}>open b 2</button>
 					<actual.SessionSidebar {...props} />
 				</>
 			),
@@ -92,7 +102,7 @@ function install() {
 	const state = { active: 2, generation: '1' };
 	mockCommand(
 		'agent_session',
-		() => ({ root: '/a', name: 'a', recents: [] }),
+		() => ({ root: '/a', name: 'a', active: state.active, recents: [] }),
 		'workspace_info'
 	);
 	const summary = (): SidebarSummary => ({
@@ -151,6 +161,113 @@ const flush = async () => {
 		await Promise.resolve();
 	});
 };
+
+test('a rejected cross-project switch keeps both parts of the confirmed selection', async () => {
+	const { state, open } = install();
+	mockCommand(
+		'agent_session',
+		() => Promise.reject('switch failed'),
+		'switch_workspace'
+	);
+	render(<App />);
+	await flush();
+	fireEvent.click(screen.getByText('open b 41'));
+	await flush();
+	expect(open).toHaveBeenCalledTimes(1);
+	expect(useAgentStore.getState()).toMatchObject({
+		workspaceRoot: '/a',
+		activeId: state.active,
+	});
+	expect(state.active).toBe(2);
+	await waitFor(() =>
+		expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+			'data-loading',
+			'false'
+		)
+	);
+});
+
+test('when open fails after a switch, recover the actual selection from the host', async () => {
+	install();
+	render(<App />);
+	await flush();
+	mockCommand(
+		'agent_session',
+		() => ({ root: '/b', name: 'b', active: 3, history: [] }),
+		'switch_workspace'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({ root: '/b', name: 'b', active: 3, recents: [] }),
+		'workspace_info'
+	);
+	mockCommand('agent_session', () => Promise.reject('open failed'), 'open');
+	fireEvent.click(screen.getByText('open b 41'));
+	await flush();
+	expect(useAgentStore.getState()).toMatchObject({
+		workspaceRoot: '/b',
+		activeId: 3,
+	});
+});
+
+test('a later click back into the first project wins an in-flight switch', async () => {
+	const { state, open } = install();
+	const pending = deferred<void>();
+	let host = '/a';
+	const opened: string[] = [];
+	mockCommand(
+		'agent_session',
+		async (args) => {
+			const root = String(args?.path);
+			if (root === '/b') await pending.promise;
+			host = root;
+			return { root, name: root, active: 2, history: [] };
+		},
+		'switch_workspace'
+	);
+	mockCommand(
+		'agent_session',
+		(args) => {
+			opened.push(host + ':' + args?.id);
+			return open(args);
+		},
+		'open'
+	);
+	render(<App />);
+	await flush();
+	fireEvent.click(screen.getByText('open b 41'));
+	await flush();
+	fireEvent.click(screen.getByText('open 70'));
+	await act(async () => pending.resolve());
+	await flush();
+	expect(opened.at(-1)).toBe('/a:70');
+	expect(host).toBe('/a');
+	expect(state.active).toBe(70);
+	expect(useAgentStore.getState()).toMatchObject({
+		workspaceRoot: '/a',
+		activeId: 70,
+	});
+});
+
+test('opening the same numeric id in another project addresses the new root', async () => {
+	const { open } = install();
+	mockCommand(
+		'agent_session',
+		() => ({ root: '/b', name: 'b', active: 1, history: [] }),
+		'switch_workspace'
+	);
+	render(<App />);
+	await flush();
+	fireEvent.click(screen.getByText('open b 2'));
+	await flush();
+	expect(open).toHaveBeenLastCalledWith(
+		expect.objectContaining({ id: 2, path: '/b' })
+	);
+	expect(useAgentStore.getState()).toMatchObject({
+		workspaceRoot: '/b',
+		activeId: 2,
+	});
+});
 
 test('boot restores the independently returned older active row, not the first visible recent', async () => {
 	const { open } = install();

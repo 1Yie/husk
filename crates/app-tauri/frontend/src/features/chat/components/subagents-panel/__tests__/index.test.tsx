@@ -126,6 +126,7 @@ describe('子代理 view', () => {
 		await user.type(box, '先看中间件{Enter}');
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SteerChild: { child_id: 3, text: '先看中间件' } },
+			target: { root: '/project', id: 1 },
 		});
 		// The kernel echoes the steer back as a `subagent:steer` custom event, so
 		// the box empties and nothing is drawn locally.

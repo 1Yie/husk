@@ -163,13 +163,72 @@ pub async fn get_ui_stats(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(serde::Deserialize)]
+pub struct SessionTarget {
+    root: String,
+    id: i64,
+}
+
+fn check_recipient(
+    cmd: &UiCommand,
+    target: Option<&SessionTarget>,
+    root: &std::path::Path,
+    id: i64,
+) -> Result<(), String> {
+    if matches!(
+        cmd,
+        UiCommand::Prompt { .. }
+            | UiCommand::Steer { .. }
+            | UiCommand::SteerChild { .. }
+            | UiCommand::Enqueue { .. }
+            | UiCommand::SetQueued { .. }
+    ) && !target.is_some_and(|t| {
+        id > 0 && t.id == id && super::sessions::workspace_paths_match(&t.root, root)
+    }) {
+        return Err("当前会话已切换，请确认目标会话后重新发送".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn submissions_require_the_active_workspace_and_session() {
+    let root = std::path::Path::new("/project-a");
+    let target = SessionTarget {
+        root: "/project-a".into(),
+        id: 7,
+    };
+    for cmd in [
+        UiCommand::Prompt { text: "p".into() },
+        UiCommand::Steer { text: "s".into() },
+        UiCommand::SteerChild {
+            child_id: 2,
+            text: "c".into(),
+        },
+        UiCommand::Enqueue { text: "q".into() },
+        UiCommand::SetQueued { items: vec![] },
+    ] {
+        assert!(check_recipient(&cmd, None, root, 7).is_err());
+        assert!(check_recipient(&cmd, Some(&target), root, 8).is_err());
+        assert!(
+            check_recipient(&cmd, Some(&target), std::path::Path::new("/project-b"), 7).is_err()
+        );
+        check_recipient(&cmd, Some(&target), root, 7).unwrap();
+    }
+    check_recipient(&UiCommand::Cancel, None, root, 7).unwrap();
+}
+
 #[tauri::command]
-pub async fn agent_cmd(state: State<'_, KernelState>, cmd: UiCommand) -> Result<(), String> {
+pub async fn agent_cmd(
+    state: State<'_, KernelState>,
+    cmd: UiCommand,
+    target: Option<SessionTarget>,
+) -> Result<(), String> {
     // Sync commands run on the main thread — locking the manager here while a
     // spawn_blocking worker holds it through an MCP handshake freezes the UI.
     // Forward off-thread instead; the mutex keeps per-sender ordering.
     let kernel = state.inner().0.clone();
-    tauri::async_runtime::spawn_blocking(move || agent_cmd_inner(kernel, cmd))
+    tauri::async_runtime::spawn_blocking(move || agent_cmd_inner(kernel, cmd, target))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -177,8 +236,10 @@ pub async fn agent_cmd(state: State<'_, KernelState>, cmd: UiCommand) -> Result<
 fn agent_cmd_inner(
     kernel: std::sync::Arc<std::sync::Mutex<husk_host::session_manager::SessionManager>>,
     cmd: UiCommand,
+    target: Option<SessionTarget>,
 ) -> Result<(), String> {
     let mut mgr = kernel.lock().map_err(|e| e.to_string())?;
+    check_recipient(&cmd, target.as_ref(), &mgr.workspace_root, mgr.active_id)?;
     let (
         cancel,
         background_cancel,

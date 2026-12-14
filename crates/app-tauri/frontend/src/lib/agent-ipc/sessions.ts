@@ -95,7 +95,7 @@ export interface SessionUsage {
 /** Switch to an existing session — returns the active id plus the
  * persisted history so the caller can rebuild the stream view when it
  * has no in-memory events for that session yet. */
-export async function openSession(id: number) {
+export async function openSession(root: string, id: number) {
 	const r = await invoke<{
 		execution_strategy?: string | null;
 		active: number;
@@ -107,7 +107,7 @@ export async function openSession(id: number) {
 		task_total?: number;
 		usage?: SessionUsage | null;
 		queued_prompts?: string[];
-	}>('agent_session', { op: 'open', id });
+	}>('agent_session', { op: 'open', path: root, id });
 	return r;
 }
 
@@ -393,6 +393,7 @@ export async function exportSession(root: string, id: number) {
 
 export interface WorkspaceInfo {
 	root: string;
+	active?: number;
 	name: string;
 	/** `~/.local/share/husk/office` — the office pseudo-workspace root; the
 	 *  composer/sidebar compare `root` against it to detect office mode. */

@@ -137,6 +137,7 @@ describe('conversation lifecycle through the event subscription', () => {
 		fireEvent.click(screen.getByRole('button', { name: '发送' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { Prompt: { text: '请分析问题' } },
+			target: { root: '/project', id: 1 },
 		});
 		await deliver(
 			{ UserPrompt: '请分析问题' },

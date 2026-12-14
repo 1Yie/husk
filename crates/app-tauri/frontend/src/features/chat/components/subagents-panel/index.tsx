@@ -151,7 +151,17 @@ function glanceOf(row: ToolChipRow): string {
 	return '';
 }
 
-function ChildCard({ child, row }: { child: SessionChild; row?: ToolChipRow }) {
+function ChildCard({
+	child,
+	row,
+	root,
+	session,
+}: {
+	child: SessionChild;
+	row?: ToolChipRow;
+	root: string;
+	session: number;
+}) {
 	const live = childIsLive(child);
 	const [workOpen, setWorkOpen] = useState(false);
 	// A child the page holds a card for shows its whole working transcript; one
@@ -229,7 +239,10 @@ function ChildCard({ child, row }: { child: SessionChild; row?: ToolChipRow }) {
 			)}
 			{live && child.childId != null && (
 				<div className="ml-6">
-					<ChildSteerInput childId={child.childId} />
+					<ChildSteerInput
+						childId={child.childId}
+						target={{ root, id: session }}
+					/>
 				</div>
 			)}
 			{(row || hasReport) && (
@@ -334,7 +347,13 @@ export function SubagentsList({
 				</div>
 			)}
 			{live.map((c, i) => (
-				<ChildCard key={c.childId ?? `live-${i}`} child={c} row={rowOf(c)} />
+				<ChildCard
+					key={c.childId ?? `live-${i}`}
+					child={c}
+					row={rowOf(c)}
+					root={root}
+					session={session}
+				/>
 			))}
 			{ended.length > 0 && live.length > 0 && (
 				<div className="px-1 pt-1 text-[11px] font-medium text-neutral-400">
@@ -342,7 +361,13 @@ export function SubagentsList({
 				</div>
 			)}
 			{ended.map((c, i) => (
-				<ChildCard key={c.childId ?? `ended-${i}`} child={c} row={rowOf(c)} />
+				<ChildCard
+					key={c.childId ?? `ended-${i}`}
+					child={c}
+					row={rowOf(c)}
+					root={root}
+					session={session}
+				/>
 			))}
 		</div>
 	);

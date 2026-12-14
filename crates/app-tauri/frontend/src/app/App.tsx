@@ -322,14 +322,13 @@ export function App() {
 	// commit, and if the veil lifts inside that same commit the app shows
 	// a frozen half-frame instead of "loading → ready". Two rAFs carries
 	// the flag past the next paint boundary.
+	const navigation = useRef({
+		seq: 0,
+		tail: Promise.resolve(),
+		hostRoot: undefined as string | undefined,
+	});
 	const releaseLoading = useCallback(() => {
-		// Every caller reaches here after its backend call has settled, so the
-		// backend's ACTIVE session is final — the first moment the header chips
-		// (the active model's window and price) can be read for it. `setActiveId`
-		// flips the frontend pointer BEFORE that IPC, so the refresh it triggers
-		// reads the PREVIOUS session's model, and nothing re-read afterwards: the
-		// header kept those numbers until the next turn. Failed flows land here
-		// too; re-reading whatever is active then is still correct.
+		const seq = navigation.current.seq;
 		refreshAgentChips();
 		requestAnimationFrame(() =>
 			// The reveal commit mounts the real turn tree (Streamdown/Streamdown
@@ -338,6 +337,7 @@ export function App() {
 			// goes dead to clicks while a long session opens.
 			requestAnimationFrame(() =>
 				startTransition(() => {
+					if (seq !== navigation.current.seq) return;
 					setViewLoading(false);
 					setSwitchVeil(false);
 				})
@@ -361,9 +361,7 @@ export function App() {
 				usage?: Parameters<typeof viewFromHistory>[1];
 				queued_prompts?: string[];
 			},
-			// Runs in the same synchronous block as `loadView`, so state it sets
-			// lands in the same commit as the chat view (see handleSwitchWorkspace).
-			alsoCommit?: () => void
+			seq = navigation.current.seq
 		) => {
 			// A subagent still running when the webview reloaded lost every event
 			// that drew its card, and history keeps no row for a child that has not
@@ -414,7 +412,7 @@ export function App() {
 			// still holds (live updates continue via QueuedPrompts events).
 			folded.queuedPrompts = r.queued_prompts ?? [];
 			loadStamp('fold');
-			alsoCommit?.();
+			if (seq !== navigation.current.seq) return;
 			loadView(root, id, folded, {
 				historyStart,
 				historyTotal: r.history_total,
@@ -508,9 +506,11 @@ export function App() {
 	}, [activeId, workspace.root]);
 
 	useEffect(() => {
-		void getWorkspaceInfo().then((ws) => {
-			if (ws) setWorkspace(ws);
-		});
+		void getWorkspaceInfo()
+			.then((ws) => {
+				if (ws && navigation.current.seq === 0) setWorkspace(ws);
+			})
+			.catch((e) => console.error('workspace_info failed:', e));
 	}, []);
 	// Hold the skeleton until boot resume resolves — no empty-pane flash.
 	const [wsReady, setWsReady] = useState(false);
@@ -528,113 +528,117 @@ export function App() {
 			.catch(() => setWsReady(true));
 	}, []);
 
-	const handlePickWorkspace = async () => {
+	// The manager has one active workspace. Order the mutating calls as well
+	// as their UI commits: dropping a late reply cannot undo a host switch.
+	const navigate = (
+		request:
+			| {
+					root: string;
+					id?: number;
+					veil?: boolean;
+					create?: boolean;
+					boot?: boolean;
+			  }
+			| 'pick'
+	) => {
+		const nav = navigation.current;
+		const seq = ++nav.seq;
+		const current = () => seq === nav.seq;
+		bootLoaded.current = true;
 		invalidate();
 		setViewLoading(true);
-		// A rejected IPC must still lower the veil — otherwise it blocks the
-		// whole window with no way out.
-		const res = await pickWorkspace().catch(() => null);
-		if (res) {
-			setWorkspace((prev) => ({ ...prev, root: res.root, name: res.name }));
-			// Views are keyed `root:id` — the outgoing workspace's buffers stay
-			// cached (and keep streaming while a turn is live there), so
-			// switching back restores the live stream, not a store snapshot.
-			setActiveId(res.active);
-			if (res.history.length > 0) {
-				mountLoadedView(res.root, res.active, res);
-			}
-			void refresh({ force: true });
-			void getWorkspaceInfo().then((ws) => {
+		setSwitchVeil(request !== 'pick' && !!request.veil);
+		const run = async () => {
+			if (!current()) return;
+			const { workspaceRoot: previousRoot, activeId: previousId } =
+				useAgentStore.getState();
+			const root = nav.hostRoot ?? previousRoot;
+			try {
+				const picked = request === 'pick';
+				const switched = picked
+					? await pickWorkspace()
+					: request.root && request.root !== root
+						? await switchWorkspace(request.root)
+						: null;
+				if (switched) nav.hostRoot = switched.root;
+				if (!current()) return;
+				if (picked && !switched) {
+					if (nav.hostRoot && nav.hostRoot !== previousRoot)
+						throw new Error('工作区已切换');
+					releaseLoading();
+					return;
+				}
+
+				const selected = switched?.root ?? root;
+				const id = picked ? undefined : request.id;
+				const result =
+					id !== undefined
+						? await openSession(selected, id)
+						: !picked && request.create
+							? { active: (await newSession()).id, history: [] }
+							: switched;
+				if (!current()) return;
+				if (!result || (id !== undefined && result.active !== id)) {
+					throw new Error('未能打开所选会话');
+				}
+				if (id !== undefined && !picked && !request.boot) {
+					loadStamp('ipc:openSession');
+					markSessionRead(selected, id);
+				}
+				if (previousRoot !== selected || previousId !== result.active) {
+					evictDiscarded(previousRoot, previousId);
+				}
+				nav.hostRoot = undefined;
+				useAgentStore.setState({
+					workspaceRoot: selected,
+					activeId: result.active,
+				});
+				if (selected !== previousRoot || switched) {
+					setWorkspace((prev) => ({
+						...prev,
+						root: selected,
+						name: switched?.name ?? prev.name,
+					}));
+					void getWorkspaceInfo()
+						.then((ws) => {
+							if (current() && ws.root === selected) setWorkspace(ws);
+						})
+						.catch((e) => console.error('workspace_info failed:', e));
+				}
+				if (switched && id === undefined) void refresh({ force: true });
+				if (result.history.length)
+					await mountLoadedView(selected, result.active, result, seq);
+				else releaseLoading();
+			} catch (e) {
+				// Opening a conversation can fail after switching the workspace.
+				// Read both fields from one locked snapshot before enabling input.
+				const ws = await getWorkspaceInfo().catch(() => null);
+				nav.hostRoot = ws?.root;
+				if (!current()) return;
 				if (ws) setWorkspace(ws);
-			});
-		}
-		if (!res || res.history.length === 0) releaseLoading();
+				useAgentStore.setState({
+					workspaceRoot: ws?.root ?? previousRoot,
+					activeId: ws?.active ?? 0,
+				});
+				void refresh({ force: true });
+				toast.error(`切换会话失败：${e}`);
+				releaseLoading();
+			}
+		};
+		nav.tail = nav.tail.then(run, run);
+		return nav.tail;
 	};
 
-	// `veil` is set only by the 编程 ↔ 工作 mode tab. A plain workspace switch
-	// (project row, recents, folder picker) keeps to the sidebar and chat pane.
-	const handleSwitchWorkspace = async (path: string, { veil = false } = {}) => {
-		if (!path || path === workspace.root) return;
-		invalidate();
-		// Flip the mode NOW — the tab (and `officeMode`, which derives from the
-		// root) follows the click at once; only the content waits on the kernel
-		// load. Same pattern as `handleOpenSession`. Rolled back on failure so
-		// the tab never sits on a workspace that didn't open.
-		const previousRoot = workspace.root;
-		setWorkspace((prev) => ({ ...prev, root: path }));
-		setViewLoading(true);
-		if (veil) setSwitchVeil(true);
-		// Same guard: a rejected switch falls through to the failure branch,
-		// which restores the previous root and lowers the veil.
-		const res = await switchWorkspace(path).catch(() => null);
-		if (res) {
-			evictDiscarded(previousRoot, activeId);
-			// The new summary rebases only pages the user had already opened. A
-			// workspace switch must never request the legacy full conversation list.
-			await refresh({ force: true });
-			setWorkspace((prev) => ({ ...prev, root: res.root, name: res.name }));
-			setActiveId(res.active);
-			if (res.history.length > 0) {
-				await mountLoadedView(res.root, res.active, res);
-			}
-			void getWorkspaceInfo().then((ws) => {
-				if (ws) setWorkspace(ws);
-			});
-		} else {
-			setWorkspace((prev) => ({ ...prev, root: previousRoot }));
-			if (veil) setSwitchVeil(false);
-		}
-		if (!res || res.history.length === 0) releaseLoading();
+	const handlePickWorkspace = () => navigate('pick');
+	const handleSwitchWorkspace = (path: string, { veil = false } = {}) => {
+		if (!path || (path === workspace.root && !viewLoading)) return;
+		return navigate({ root: path, veil });
 	};
-
-	// The 编程 ↔ 工作 tab — the only entry that shows the full-window veil.
 	const handleSwitchMode = (path: string) =>
 		handleSwitchWorkspace(path, { veil: true });
-
-	// Open a conversation from anywhere in the sidebar tree. Ids are
-	// per-workspace, so a row belonging to another project switches the
-	// active workspace first — its actors get parked (kept alive), not
-	// killed, so a running turn survives the switch.
-	const handleOpenSession = async (root: string, id: number) => {
-		invalidate();
+	const handleOpenSession = (root: string, id: number) => {
 		loadReset();
-		// Opening the conversation is what "read" means — the bell counts what the
-		// user has not looked at, and the sidebar row is the other way in.
-		markSessionRead(root, id);
-		setViewLoading(true);
-		// Flip the pointer NOW — the clicked session's empty view +
-		// skeleton replace the old content in the same frame instead of
-		// the old conversation lingering through the whole kernel load.
-		const previousId = useAgentStore.getState().activeId;
-		const previousRoot = useAgentStore.getState().workspaceRoot;
-		setActiveId(id);
-		if (root && root !== useAgentStore.getState().workspaceRoot) {
-			const res = await switchWorkspace(root).catch(() => null);
-			if (!res) {
-				setViewLoading(false);
-				return;
-			}
-			useAgentStore.getState().setWorkspaceRoot(res.root);
-			setWorkspace((prev) => ({ ...prev, root: res.root, name: res.name }));
-			void getWorkspaceInfo().then((ws) => {
-				if (ws && ws.root === useAgentStore.getState().workspaceRoot)
-					setWorkspace(ws);
-			});
-		}
-		const r = await openSession(id).catch(() => null);
-		loadStamp('ipc:openSession');
-		evictDiscarded(previousRoot, previousId);
-		if (!r) {
-			// Failed open — nothing to mount; drop the veil and the skeleton.
-			setViewLoading(false);
-			setSwitchVeil(false);
-		} else if (r.history.length > 0) {
-			// `root` (the clicked row's project) is the canonical workspace
-			// after any switch above — key the rebuilt view under it.
-			await mountLoadedView(root || workspace.root, id, r);
-		} else {
-			releaseLoading();
-		}
+		return navigate({ root, id });
 	};
 
 	// A clicked desktop notification lands here once the shell has raised the
@@ -660,26 +664,8 @@ export function App() {
 		return () => controller.abort();
 	}, [wsReady, sessionsLoaded]);
 
-	const handleNewSession = async () => {
-		// A brand-new session has no history to mount, but `viewLoading` may still
-		// be up — it starts true at boot and only the boot effect lowers it. That
-		// effect is one-shot (`bootLoaded`), so a second session created later
-		// would otherwise sit on the skeleton forever.
-		const previousId = activeId;
-		const previousRoot = workspace.root;
-		// Skeleton first, then the greeting: the old turn tree stays up until the
-		// skeleton is showing, instead of being torn down in the click frame.
-		setViewLoading(true);
-		// A rejected IPC must still lower the veil — the skeleton can never stick.
-		const created = await newSession().catch(() => null);
-		if (created) {
-			if (typeof created.id === 'number') {
-				setActiveId(created.id);
-			}
-			evictDiscarded(previousRoot, previousId);
-		}
-		releaseLoading();
-	};
+	const handleNewSession = () =>
+		navigate({ root: workspace.root, create: true });
 
 	// Leaving an empty session discards it on the backend. Its cached view must
 	// go too, or a later mount of that key would resurface the dropped session.
@@ -776,15 +762,11 @@ export function App() {
 			workspace.root || projects.find((p) => p.current)?.root || '';
 		if (!currentRoot) return;
 		bootLoaded.current = true;
-		setViewLoading(true);
-		bootSessionLoad.current = openSession(current.id)
-			.then(async (r) => {
-				if (r && r.history.length > 0)
-					await mountLoadedView(currentRoot, current.id, r);
-				else releaseLoading();
-			})
-			.catch(() => releaseLoading());
-		setActiveId(current.id);
+		bootSessionLoad.current = navigate({
+			root: currentRoot,
+			id: current.id,
+			boot: true,
+		});
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [
 		sessions,

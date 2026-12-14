@@ -995,7 +995,7 @@ test('an idempotent boot open reuses the snapshot instead of forcing a second co
 	const { result } = renderHook(() => useAgentSession());
 	await flush();
 	await act(async () => {
-		await result.current.openSession(1);
+		await result.current.openSession('/a', 1);
 	});
 	expect(f.summaries).toHaveBeenCalledTimes(2);
 	const calls = tauri.invoke.mock.calls.filter(

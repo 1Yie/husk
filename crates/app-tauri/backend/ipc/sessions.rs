@@ -814,6 +814,11 @@ fn agent_session_inner(
         // actor is resumed separately — this is display-only data.
         "open" => {
             let id = id.ok_or("open needs id")?;
+            let root = path.as_deref().ok_or("open needs workspace")?;
+            if id <= 0 || !mgr.workspace_active || !workspace_paths_match(root, &mgr.workspace_root)
+            {
+                return Err("工作区已切换，请重新选择会话".into());
+            }
             let _sidebar_open_mutation =
                 super::sidebar::Mutation::for_op(if mgr.active_id != id { "open" } else { "" });
             mgr.open_session(id);
@@ -1014,6 +1019,7 @@ fn agent_session_inner(
             };
             Ok(serde_json::json!({
                 "root": if mgr.workspace_active { mgr.workspace_root.to_string_lossy().to_string() } else { String::new() },
+                "active": mgr.active_id,
                 "name": name,
                 // The office pseudo-workspace root — the sidebar's「办公」
                 // block and the composer compare against it to know when
@@ -2916,7 +2922,7 @@ fn new_mcp_manifest(id: &str, name: &str, entry: serde_json::Value) -> serde_jso
 
 /// Existing workspace paths may be aliases (symlinks or platform spelling).
 /// A missing path fails closed rather than becoming the current directory.
-fn workspace_paths_match(root: &str, expected: &std::path::Path) -> bool {
+pub(super) fn workspace_paths_match(root: &str, expected: &std::path::Path) -> bool {
     if root.is_empty() {
         return false;
     }

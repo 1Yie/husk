@@ -28,6 +28,8 @@
 
 已实施提案：
 
+- [`session-navigation`](./proposals/implemented/2026-12-14-session-navigation/proposal.md)：桌面端工作区切换、会话归属与消息投递一致性。
+
 - [`delegate-wait`](./proposals/implemented/2026-11-03-delegate-wait/proposal.md)：父代理通过显式等待动作接收后台子代理的问题或报告，避免重复读文件填充等待时间。
 
 新增指南、参考、ADR 或提案时，先按 `docs-engineering` 确认分类和位置，再扩展此索引。

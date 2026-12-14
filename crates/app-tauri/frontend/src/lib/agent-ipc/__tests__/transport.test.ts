@@ -25,15 +25,24 @@ import {
 } from '@/test/tauri';
 
 describe('Tauri command contract', () => {
+	const target = { root: '/project', id: 7 };
 	test.each([
-		[() => sendPrompt('问题\n第二行'), { Prompt: { text: '问题\n第二行' } }],
-		[() => steer('修正方向'), { Steer: { text: '修正方向' } }],
 		[
-			() => steerChild(3, '继续'),
+			() => sendPrompt('问题\n第二行', target),
+			{ Prompt: { text: '问题\n第二行' } },
+		],
+		[() => steer('修正方向', target), { Steer: { text: '修正方向' } }],
+		[
+			() => steerChild(3, '继续', target),
 			{ SteerChild: { child_id: 3, text: '继续' } },
 		],
-		[() => setQueued(['a', 'b']), { SetQueued: { items: ['a', 'b'] } }],
-		[() => enqueue('下一步'), { Enqueue: { text: '下一步' } }],
+		[() => setQueued(['a', 'b'], target), { SetQueued: { items: ['a', 'b'] } }],
+		[() => enqueue('下一步', target), { Enqueue: { text: '下一步' } }],
+	])('routes %j to its originating session', async (send, cmd) => {
+		await (send as () => Promise<unknown>)();
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', { cmd, target });
+	});
+	test.each([
 		[
 			() => decideTool(7, false),
 			{ ToolDecision: { request_id: 7, approved: false } },
@@ -61,7 +70,7 @@ describe('Tauri command contract', () => {
 		mockCommand('agent_cmd', () => {
 			throw new Error('会话已经关闭');
 		});
-		await expect(sendPrompt('hello')).rejects.toThrow('会话已经关闭');
+		await expect(sendPrompt('hello', target)).rejects.toThrow('会话已经关闭');
 	});
 
 	test('model-info response retains provider identity and capabilities', async () => {

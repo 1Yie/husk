@@ -4,9 +4,15 @@
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { Input } from '@/components/ui/input';
-import { steerChild } from '@/lib/agent-ipc/commands';
+import { steerChild, type SessionTarget } from '@/lib/agent-ipc/commands';
 
-export function ChildSteerInput({ childId }: { childId: number }) {
+export function ChildSteerInput({
+	childId,
+	target,
+}: {
+	childId: number;
+	target: SessionTarget;
+}) {
 	const [draft, setDraft] = useState('');
 	const [sending, setSending] = useState(false);
 
@@ -17,7 +23,7 @@ export function ChildSteerInput({ childId }: { childId: number }) {
 		if (!text || sending) return;
 		setSending(true);
 		try {
-			await steerChild(childId, text);
+			await steerChild(childId, text, target);
 			setDraft('');
 		} catch (e) {
 			toast.error(`插话失败：${e}`);

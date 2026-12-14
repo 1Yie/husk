@@ -437,8 +437,10 @@ export function ChatPage({
 	}, []);
 
 	const handleCompact = useCallback(() => {
-		sendPrompt('/compact').catch(() => toast.error('压缩失败——会话已不可用'));
-	}, []);
+		sendPrompt('/compact', { root: workspaceRoot, id: sessionId }).catch(() =>
+			toast.error('压缩失败——会话已不可用')
+		);
+	}, [workspaceRoot, sessionId]);
 
 	const seenArtifactsRef = useRef<Set<string>>(new Set());
 	useEffect(() => {

@@ -183,6 +183,7 @@ describe('composer message lifecycle', () => {
 		await user.click(screen.getByRole('button', { name: '发送' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { Prompt: { text: '检查代码' } },
+			target: { root: '/ws', id: 1 },
 		});
 		expect(input).toHaveValue('');
 		rerender(
@@ -192,6 +193,7 @@ describe('composer message lifecycle', () => {
 		await user.click(screen.getByRole('button', { name: '排队发送' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { Enqueue: { text: '完成后继续' } },
+			target: { root: '/ws', id: 1 },
 		});
 		await user.click(screen.getByRole('button', { name: '中断回复' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', { cmd: 'Cancel' });
@@ -236,6 +238,7 @@ describe('composer message lifecycle', () => {
 		expect(await screen.findByText('等待插入')).toBeInTheDocument();
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { Steer: { text: '先别改 config' } },
+			target: { root: '/ws', id: 1 },
 		});
 		// The host echoes the emptied queue: the panel must stay up for the
 		// pending row alone, not fold away with the last queued draft.
@@ -499,6 +502,7 @@ describe('composer IME keyboard handling', () => {
 			const payload = { text: '确认中文草稿' };
 			expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 				cmd: event.streaming ? { Enqueue: payload } : { Prompt: payload },
+				target: { root: '/ws', id: 1 },
 			});
 			expect(commands()).toHaveLength(1);
 			expect(input).toHaveValue('');

@@ -258,20 +258,30 @@ function ComposerBarContent({
 	// Steers already sent but not yet echoed — the host answers with `UserSteer`
 	// (injected mid-turn) or a late `UserPrompt`, so the row is client-owned.
 	const pendingSteers = view.pendingSteers ?? [];
-	// Where a pending steer is parked — the store's key is `root:id` of THIS
-	// session, and the view the row renders from is the store's copy.
+	// Capture the rendered recipient: the active store pointer can change during IPC.
 	const storeRoot = useAgentStore((s) => s.workspaceRoot);
 	const codeMode = useCodeMode(workspaceRoot || storeRoot, sessionId);
 	const steerSession = useMemo(
-		() =>
-			sessionId === undefined
-				? null
-				: { root: workspaceRoot || storeRoot, id: sessionId },
-		[workspaceRoot, storeRoot, sessionId]
+		() => ({
+			root:
+				workspaceRoot ||
+				sessionKey?.slice(0, sessionKey.lastIndexOf(':')) ||
+				'',
+			id: sessionId ?? 0,
+		}),
+		[workspaceRoot, sessionKey, sessionId]
 	);
-	const pushQueued = useCallback((items: string[]) => {
-		agent.setQueued(items).catch((e) => console.error('setQueued failed:', e));
-	}, []);
+	const pushQueued = useCallback(
+		(items: string[]) =>
+			agent
+				.setQueued(items, steerSession)
+				.then(() => true)
+				.catch((e) => {
+					toast.error(`更新队列失败：${e}`);
+					return false;
+				}),
+		[steerSession]
+	);
 	// Editing a queued row pulls it OUT of the kernel queue and into the composer
 	// (see `beginEditQueued`). `index` is where it sat, so a cancel or a steered
 	// resubmit puts it back in place; `stash` is the draft the composer held
@@ -815,45 +825,36 @@ function ComposerBarContent({
 		// Attachments ride inside the prompt text — see `buildPayload` for the markers.
 		const payload = buildPayload(text, attachments);
 		const edit = editing;
-		// Submitting ends an edit: the composer goes back to the draft it held
-		// before the edit (empty when there was none).
-		setText(edit?.stash?.text ?? '');
-		setAttachments(edit?.stash?.attachments ?? []);
-		if (edit) {
-			editSeq.current++;
-			setEditing(null);
-		}
-		if (streaming) {
-			if (edit) {
-				// Back at its own slot — an edit never moves the row to the end.
-				pushQueued(insertAt(shown, edit.index, payload));
-				return;
-			}
-			// Queue it — delivered as a fresh Prompt the moment this turn ends.
-			// Mid-turn steering is still one click away on the queued row.
-			// `Enqueue` (not a whole-list write): the actor's deque is the source
-			// of truth — appending there sidesteps the stale-view race where this
-			// render's `queued` lags an in-flight echo.
-			agent.enqueue(payload).catch((e) => {
-				console.error('enqueue failed:', e);
-				// Same silent-death guard as sendPrompt — a failed enqueue leaves
-				// the message invisible and unprocessed.
-				toast.error('入队失败——会话已不可用');
-				setText(trimmed);
-				setAttachments(attachments);
-			});
-			return;
+		if (!edit) {
+			setText('');
+			setAttachments([]);
 		}
 		try {
-			await agent.sendPrompt(payload);
+			if (streaming && edit) {
+				if (!(await pushQueued(insertAt(shown, edit.index, payload)))) return;
+			} else if (streaming) {
+				await agent.enqueue(payload, steerSession);
+			} else {
+				await agent.sendPrompt(payload, steerSession);
+			}
 		} catch (e) {
 			console.error('agent_cmd failed:', e);
-			// Silent-death guard: when the actor's command channel is gone
-			// (actor crash / session closed), every send fails here — without a
-			// visible notice the message looks sent and the app looks wedged.
-			toast.error('发送失败——会话已不可用，请重启会话');
-			setText(trimmed);
-			setAttachments(attachments);
+			toast.error(
+				streaming
+					? '入队失败——会话已不可用'
+					: '发送失败——会话已不可用，请重启会话'
+			);
+			if (!edit) {
+				setText((current) => (current ? `${text}\n${current}` : text));
+				setAttachments((current) => [...attachments, ...current]);
+			}
+			return;
+		}
+		if (edit && sessionKeyRef.current === sessionKey) {
+			editSeq.current++;
+			setEditing(null);
+			setText(edit.stash?.text ?? '');
+			setAttachments(edit.stash?.attachments ?? []);
 		}
 	};
 
@@ -861,18 +862,14 @@ function ComposerBarContent({
 	const steerNow = async (i: number) => {
 		const item = shown[i];
 		const store = useAgentStore.getState();
-		pushQueued(shown.filter((_, j) => j !== i));
-		// The row appears at once: a steer can be injected after the IPC call
-		// returns, and only the host's echo retires it.
-		if (steerSession)
-			store.addPendingSteer(steerSession.root, steerSession.id, item);
+		if (!(await pushQueued(shown.filter((_, j) => j !== i)))) return;
+		store.addPendingSteer(steerSession.root, steerSession.id, item);
 		try {
-			await agent.steer(item);
+			await agent.steer(item, steerSession);
 		} catch (e) {
-			console.error('steer failed:', e);
-			if (steerSession)
-				store.dropPendingSteer(steerSession.root, steerSession.id, item);
-			pushQueued([item, ...shown]);
+			store.dropPendingSteer(steerSession.root, steerSession.id, item);
+			toast.error(`插话失败：${e}`);
+			if (!(await pushQueued(shown))) setText((current) => current || item);
 		}
 	};
 
@@ -966,11 +963,14 @@ function ComposerBarContent({
 
 	/** 取消编辑 — the original payload goes back to its old slot (clamped by
 	 *  `insertAt`), and the composer returns to the pre-edit draft. */
-	const cancelEdit = () => {
+	const cancelEdit = async () => {
 		if (!editing) return;
+		const seq = editSeq.current;
+		if (!(await pushQueued(insertAt(shown, editing.index, editing.payload))))
+			return;
+		if (seq !== editSeq.current) return;
 		editSeq.current++;
 		setEditing(null);
-		pushQueued(insertAt(shown, editing.index, editing.payload));
 		setText(editing.stash?.text ?? '');
 		setAttachments(editing.stash?.attachments ?? []);
 	};
@@ -1161,7 +1161,8 @@ function ComposerBarContent({
 			// The serialized plan rides the approval prompt — the build turn gets
 			// the exact steps, not a pointer at scrollback.
 			await agent.sendPrompt(
-				`计划已批准 — 按以下方案执行：\n\n${planToMarkdown(lastPlan)}`
+				`计划已批准 — 按以下方案执行：\n\n${planToMarkdown(lastPlan)}`,
+				steerSession
 			);
 		} catch (e) {
 			console.error('approve-plan send failed:', e);
