@@ -721,7 +721,7 @@ impl SessionManager {
             crate::links::Layer::Session
         };
         self.links_hub(root)
-            .grant(id, &path.to_string_lossy(), access, layer)
+            .grant_directory(id, path, access, layer)
     }
 
     /// Drop a grant, whichever layer holds it. A path granted both ways is

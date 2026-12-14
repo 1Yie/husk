@@ -1,7 +1,7 @@
 +++
 owns = ["crates/agent-store/**"]
 forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-skills"]
-invariants = ["旧 redb 数据只经校验过的快照导入，不加锁、不改动原文件", "单字段修改只经 update_prefs / update_session_links：load+save 会丢并发写者"]
+invariants = ["旧 redb 数据只经校验过的快照导入，不加锁、不改动原文件", "单字段修改只经 update_prefs / update_session_links / update_link_layers：load+save 会丢并发写者"]
 +++
 
 会话持久化：基于文件的 JSONL 日志与原子索引。
@@ -23,9 +23,10 @@ invariants = ["旧 redb 数据只经校验过的快照导入，不加锁、不�
 ## 不做
 - 不知道引擎、工具与权限；只存取已序列化的会话记录与线类型。`tool_rows` / `tool_results` 只按调用者给的工具名筛选，不认识任何具体工具
 - 不校验关联路径是否合法：校验属于宿主
-- 不合并两层许可：谁该赢（工作区那份更宽）是宿主的规则，本层原样保存两份
+- 两层许可原样存储；同一路径的生效级别由宿主合并。
 - 不决定工具 effect、授权、模型截断或进程存活；执行中断由宿主确认后显式写入。存储不依赖 Kernel/Runtime 类型
 
 ## 对外契约
+- `read_link_layers` 区分文件缺失与读取失败。`update_link_layers` 依次持有工作区锁、会话锁，先读取两份数据、只写有变化的层，第二层写失败时恢复第一层并返回错误。该恢复针对操作失败，不提供跨文件的崩溃原子性。
 - `SessionStore::{load_prefs, save_prefs, update_prefs}`、`{load_session_links, save_session_links, update_session_links}`：改一个字段用 `update_*`，它持锁完成读改写；`save_*` 是整份替换
 - `SessionStore::tool_rows(id, tools) -> Vec<ToolRow>`：`ToolRow { tool, args, content, is_error, index }`，`index` 与 `load_history_page` 切页用的是同一套可见历史行号

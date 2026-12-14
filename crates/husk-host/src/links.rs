@@ -59,6 +59,14 @@ struct Live {
     notices: tokio::sync::mpsc::Sender<String>,
 }
 
+/// An unavailable stored path remains removable and has no effective access.
+#[derive(Debug, serde::Serialize)]
+pub struct LinkEntry {
+    pub path: PathBuf,
+    pub access: Option<&'static str>,
+    pub scope: &'static str,
+}
+
 /// The grants of one workspace, and the sessions reaching through them.
 pub struct LinkHub {
     root: PathBuf,
@@ -109,6 +117,7 @@ impl LinkHub {
     ) {
         let mut live = self.lock();
         live.retain(|l| l.id != id && l.roots.strong_count() > 0);
+        roots.set(self.effective(id));
         live.push(Live {
             id,
             roots: Arc::downgrade(roots),
@@ -126,8 +135,47 @@ impl LinkHub {
         link_policy::normalize(all)
     }
 
-    /// The two layers as the composer lists them, each already validated and
-    /// normalized — what the pane shows is exactly what the tools reach.
+    /// Include unavailable paths in the management view only.
+    pub fn listing(&self, id: i64) -> Result<Vec<LinkEntry>, String> {
+        let _guard = self.lock();
+        let store = self.store().ok_or("会话存储不可用")?;
+        let (workspace, session) = store.read_link_layers(id).map_err(|e| e.to_string())?;
+        let mut rows = Vec::<LinkEntry>::new();
+        let mut valid = Vec::new();
+        for (scope, prefs) in [("workspace", workspace), ("session", session)] {
+            for pref in prefs {
+                let path = match link_policy::validate(&pref.path, &self.root, &self.paths) {
+                    Ok(path) => {
+                        valid.push(LinkedRoot {
+                            path: path.clone(),
+                            access: link_policy::access_from_label(&pref.access),
+                        });
+                        path
+                    }
+                    Err(_) => pref.path,
+                };
+                if let Some(row) = rows.iter_mut().find(|r| r.path == path) {
+                    if row.scope != scope {
+                        row.scope = "both";
+                    }
+                } else {
+                    rows.push(LinkEntry {
+                        path,
+                        scope,
+                        access: None,
+                    });
+                }
+            }
+        }
+        for root in link_policy::normalize(valid) {
+            if let Some(row) = rows.iter_mut().find(|r| r.path == root.path) {
+                row.access = Some(root.access.as_str());
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The two layers of validated, reachable roots.
     pub fn layers(&self, id: i64) -> (Vec<LinkedRoot>, Vec<LinkedRoot>) {
         let Some(store) = self.store() else {
             return (Vec::new(), Vec::new());
@@ -149,8 +197,24 @@ impl LinkHub {
         access: &str,
         layer: Layer,
     ) -> Result<Vec<LinkedRoot>, String> {
-        let target = link_policy::grant_target(Path::new(path));
-        let canon = link_policy::validate(&target, &self.root, &self.paths)?;
+        self.grant_directory(
+            id,
+            &link_policy::grant_target(Path::new(path)),
+            access,
+            layer,
+        )
+    }
+
+    /// Grant the exact directory selected by the desktop picker.
+    pub fn grant_directory(
+        &self,
+        id: i64,
+        path: &Path,
+        access: &str,
+        layer: Layer,
+    ) -> Result<Vec<LinkedRoot>, String> {
+        let mut live = self.lock();
+        let canon = link_policy::validate(path, &self.root, &self.paths)?;
         let access = link_policy::access_from_label(access);
         let store = self.store().ok_or("会话存储不可用")?;
         match layer {
@@ -165,76 +229,57 @@ impl LinkHub {
                     .map_err(|e| e.to_string())?;
             }
         }
-        self.refresh();
+        self.publish(&store, &mut live);
         Ok(self.effective(id))
     }
 
-    /// Drop `path` from **both** layers — "取消关联" means this session no
-    /// longer reaches it, whichever layer granted it.
+    /// Remove matching grants in both layers, including a directory that disappeared.
     pub fn revoke(&self, id: i64, path: &Path) -> Result<Vec<LinkedRoot>, String> {
-        let store = self.store().ok_or("会话存储不可用")?;
-        // Counted from the stored rows, not from the reachable list: an entry
-        // that stopped validating is still a row the user is entitled to
-        // remove, and removing it must not look like "nothing happened".
-        let mut removed = 0usize;
-        store
-            .update_prefs(|prefs| {
-                let before = prefs.linked_roots.len();
-                prefs
-                    .linked_roots
-                    .retain(|l| !link_policy::same_path(&l.path, path));
-                removed += before - prefs.linked_roots.len();
-            })
-            .map_err(|e| e.to_string())?;
-        store
-            .update_session_links(id, |links| {
-                let before = links.len();
-                links.retain(|l| !link_policy::same_path(&l.path, path));
-                removed += before - links.len();
-            })
-            .map_err(|e| e.to_string())?;
-        if removed == 0 {
-            return Err(format!("{} 不是已关联的工作区", path.display()));
-        }
-        self.refresh();
-        Ok(self.effective(id))
+        self.edit_existing(id, path, None)
     }
 
-    /// Switch one link between read and read-write, in whichever layer holds
-    /// it (both, when both do — they are the same directory).
+    /// Change both matching grants together.
     pub fn set_access(
         &self,
         id: i64,
         path: &Path,
         access: &str,
     ) -> Result<Vec<LinkedRoot>, String> {
+        let canon = link_policy::validate(path, &self.root, &self.paths)?;
+        self.edit_existing(id, &canon, Some(link_policy::access_from_label(access)))
+    }
+
+    fn edit_existing(
+        &self,
+        id: i64,
+        path: &Path,
+        access: Option<RootAccess>,
+    ) -> Result<Vec<LinkedRoot>, String> {
+        let mut live = self.lock();
         let store = self.store().ok_or("会话存储不可用")?;
-        let access = link_policy::access_from_label(access);
-        let mut touched = 0usize;
-        store
-            .update_prefs(|prefs| {
-                for l in prefs.linked_roots.iter_mut() {
-                    if link_policy::same_path(&l.path, path) {
-                        l.access = access.as_str().to_string();
-                        touched += 1;
+        let result = store.update_link_layers(id, |workspace, session| {
+            let mut found = false;
+            for links in [workspace, session] {
+                links.retain_mut(|link| {
+                    if !link_policy::same_path(&link.path, path) {
+                        return true;
                     }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        store
-            .update_session_links(id, |links| {
-                for l in links.iter_mut() {
-                    if link_policy::same_path(&l.path, path) {
-                        l.access = access.as_str().to_string();
-                        touched += 1;
+                    found = true;
+                    if let Some(value) = access {
+                        link.access = value.as_str().to_string();
+                        true
+                    } else {
+                        false
                     }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        if touched == 0 {
+                });
+            }
+            found
+        });
+        // A failed restoration also needs to publish the actual stored state.
+        self.publish(&store, &mut live);
+        if !result.map_err(|e| e.to_string())? {
             return Err(format!("{} 不是已关联的工作区", path.display()));
         }
-        self.refresh();
         Ok(self.effective(id))
     }
 
@@ -242,26 +287,27 @@ impl LinkHub {
     /// tools (through the shared handle, at once) and the model (a notice it
     /// reads on its next turn) learn about it here.
     pub fn refresh(&self) {
+        let mut live = self.lock();
         let Some(store) = self.store() else { return };
-        // One read of the workspace layer for the whole sweep; only the
-        // session layer differs per session.
+        self.publish(&store, &mut live);
+    }
+
+    fn publish(&self, store: &SessionStore, live: &mut Vec<Live>) {
         let workspace = link_policy::normalize(self.kept(store.load_prefs().linked_roots.iter()));
-        let live: Vec<(i64, Arc<LinkedRoots>, tokio::sync::mpsc::Sender<String>)> = {
-            let mut guard = self.lock();
-            guard.retain(|l| l.roots.strong_count() > 0);
-            guard
-                .iter()
-                .filter_map(|l| Some((l.id, l.roots.upgrade()?, l.notices.clone())))
-                .collect()
-        };
-        for (id, roots, notices) in live {
+        live.retain(|l| l.roots.strong_count() > 0);
+        for entry in live {
+            let Some(roots) = entry.roots.upgrade() else {
+                continue;
+            };
             let mut all = workspace.clone();
-            all.extend(self.kept(store.load_session_links(id).iter()));
+            all.extend(self.kept(store.load_session_links(entry.id).iter()));
             let list = link_policy::normalize(all);
             let before = roots.snapshot();
             if list[..] != before[..] {
                 roots.set(list.clone());
-                let _ = notices.try_send(crate::session_manager::links_notice(&list));
+                let _ = entry
+                    .notices
+                    .try_send(crate::session_manager::links_notice(&list));
             }
         }
     }

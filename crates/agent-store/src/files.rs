@@ -1298,18 +1298,59 @@ impl SessionStore {
         f: impl FnOnce(&mut Vec<crate::LinkedRootPref>) -> T,
     ) -> std::io::Result<T> {
         locked(&self.lock(id), || {
-            let path = self.session_links(id);
-            let mut links = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Vec<crate::LinkedRootPref>>(&b).ok())
-                .unwrap_or_default();
+            let mut links: Vec<LinkedRootPref> =
+                read_json(&self.session_links(id))?.unwrap_or_default();
             let out = f(&mut links);
-            if links.is_empty() {
-                remove_file_if_exists(&path)?;
-            } else {
-                atomic_json(&path, &links)?;
-            }
+            self.save_session_links(id, &links)?;
             Ok(out)
+        })
+    }
+
+    /// Read both files strictly so a failed read cannot erase a stored grant.
+    pub fn read_link_layers(
+        &self,
+        id: i64,
+    ) -> std::io::Result<(Vec<LinkedRootPref>, Vec<LinkedRootPref>)> {
+        let prefs: WorkspacePrefs =
+            read_json(&self.directory().join("prefs.json"))?.unwrap_or_default();
+        let session = read_json(&self.session_links(id))?.unwrap_or_default();
+        Ok((prefs.linked_roots, session))
+    }
+
+    /// Hold the workspace lock before the session lock through both writes and recovery.
+    pub fn update_link_layers<T>(
+        &self,
+        id: i64,
+        edit: impl FnOnce(&mut Vec<LinkedRootPref>, &mut Vec<LinkedRootPref>) -> T,
+    ) -> std::io::Result<T> {
+        locked(&self.directory().join("prefs.lock"), || {
+            locked(&self.lock(id), || {
+                let path = self.directory().join("prefs.json");
+                let mut prefs: WorkspacePrefs = read_json(&path)?.unwrap_or_default();
+                let mut session: Vec<LinkedRootPref> =
+                    read_json(&self.session_links(id))?.unwrap_or_default();
+                let workspace_before = prefs.linked_roots.clone();
+                let session_before = session.clone();
+                let out = edit(&mut prefs.linked_roots, &mut session);
+                let workspace_changed = prefs.linked_roots != workspace_before;
+                if workspace_changed {
+                    atomic_json(&path, &prefs)?;
+                }
+                if session != session_before {
+                    if let Err(error) = self.save_session_links(id, &session) {
+                        if workspace_changed {
+                            prefs.linked_roots = workspace_before;
+                            atomic_json(&path, &prefs).map_err(|rollback| {
+                                io_err(format!(
+                                    "session links: {error}, restoring workspace links: {rollback}"
+                                ))
+                            })?;
+                        }
+                        return Err(error);
+                    }
+                }
+                Ok(out)
+            })
         })
     }
 
@@ -1623,6 +1664,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open_at(dir.path(), &dir.path().join("conversations")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn failed_second_links_write_restores_workspace_prefs() {
+        let (_dir, store) = store();
+        let row = LinkedRootPref {
+            path: "/project".into(),
+            access: "read".into(),
+        };
+        store
+            .update_prefs(|p| p.linked_roots.push(row.clone()))
+            .unwrap();
+        let session_path = store.session_links(1);
+        let result = store.update_link_layers(1, |workspace, session| {
+            workspace.clear();
+            session.push(row.clone());
+            // The target becomes unwritable after the locked read.
+            std::fs::create_dir(&session_path).unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(store.load_prefs().linked_roots, [row]);
+    }
+
+    #[test]
+    fn malformed_session_links_abort_both_writes() {
+        let (_dir, store) = store();
+        let row = LinkedRootPref {
+            path: "/project".into(),
+            access: "read".into(),
+        };
+        store
+            .update_prefs(|p| p.linked_roots.push(row.clone()))
+            .unwrap();
+        std::fs::write(store.session_links(1), b"{invalid").unwrap();
+        assert!(store
+            .update_link_layers(1, |w, s| {
+                w.clear();
+                s.clear();
+            })
+            .is_err());
+        assert_eq!(store.load_prefs().linked_roots, [row]);
+    }
+
+    #[test]
+    fn updating_corrupt_session_links_preserves_the_original_file() {
+        let (_dir, store) = store();
+        let path = store.session_links(1);
+        std::fs::write(&path, b"{invalid").unwrap();
+        assert!(store
+            .update_session_links(1, |links| links.clear())
+            .is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"{invalid");
     }
 
     #[test]

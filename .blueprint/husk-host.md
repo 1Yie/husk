@@ -15,8 +15,8 @@ Husk 宿主层：把内核装配成产品——会话、命令面、模式表、
 - 回合检查点（checkpoint.rs）：派发 hook 记录真实调用，结束事件按 `ToolCallFinished.call_id` 取回对应记录；未派发的排队取消不占用别的记录，同名调用乱序完成仍按各自身份落盘。
 - 命令面（command.rs 的 `UiCommand`、commands.rs 的斜杠命令）与模式表（mode.rs 的 `AgentMode`）；文件引用相对规范化的工作区根解析，缺失文件保留未找到分类。
 - 沙盒偏好（sandbox_prefs.rs）、插件适配（plugins.rs）、子代理宿主（subagents.rs）
-- 关联工作区的策略（link_policy.rs）：`validate` 是唯一的准入判断（拒绝 `/`、`$HOME`、系统目录及其祖先、包含工作区的祖先、应用数据与凭据目录及其祖先；系统目录按 canonical 路径比较，包含 macOS 符号链接别名），`normalize` 让列表 canonical、按路径去重（同一路径取更宽的那份，嵌套路径**保留**——`scope_of` 取最具体根，所以只读父 + 读写子必须两条都在，否则等于把父级整棵树放开），`grant_target` 把「卡片上的文件」折成「要授予的目录」（项目根 → 目录本身 → 父目录），`same_path` 让已消失的目录仍能被取消关联
-- 关联工作区的唯一写路径（links.rs）：`LinkHub` 一个工作区一份，经 `hub_for` 按 canonical 根共享——IPC 菜单、`link_workspace` 工具、越界卡片三处都调它，所以规则不会分叉。grant / revoke / set_access 各自是**带锁的读改写**（`SessionStore::update_prefs` / `update_session_links`），并发的授权不会互相覆盖；读回时逐条再跑 `validate`（手改的 prefs、旧版本写入、被换成指向 `~/.ssh` 的目录都不算数）；一次改动 `refresh` **该工作区所有活会话**的句柄并推 notice——否则「取消关联」只对当前窗口生效，别的窗口还能写
+- 关联工作区的策略（link_policy.rs）：`validate` 是唯一的准入判断（拒绝 `/`、`$HOME`、系统目录及其祖先、包含工作区的祖先、应用数据与凭据目录及其祖先；系统目录按 canonical 路径比较，包含 macOS 符号链接别名），`normalize` 让列表 canonical、按路径去重（同一路径取更宽的那份，嵌套路径**保留**——`scope_of` 取最具体根，所以只读父 + 读写子必须两条都在，否则等于把父级整棵树放开），桌面目录选择器通过 `grant_directory` 精确关联选中的目录，`grant_target` 保留显式目录，仅对文件推断项目根或父目录，`same_path` 让已消失的目录仍能被取消关联
+- 关联工作区的唯一写路径（links.rs）：`LinkHub` 经 `hub_for` 按 canonical 根共享。添加按作用域持锁读改写；切换读写和取消关联经 `update_link_layers` 一并编辑匹配的两层。注册与发布在同一个锁内读取最新状态，跨层写入报错也按实际存储刷新。`listing` 只为管理界面列出两个来源和生效权限，失效路径可移除，工具和提示词仅接收验证通过的目录。
 - 子代理的授权范围：装配时建一份 `PermissionGate`，**同一个 `Arc`** 既交给引擎（`set_permissions_shared`）也交给 `SubagentSpawner::with_parent_gate`，所以子代理按本会话的模式与规则跑，中途切模式连已派发的子代理一起生效；`with_child_approvals(true)` 声明这里有人能点卡——没人看的运行（CLI、测试）不声明，子代理就越界即拒。子代理的 instructions 里带本会话的关联根清单，否则它会以为别的仓库根本不存在
 - 授权槽 `ScopeGrantSlot`（session.rs 装配）：内核问「这个路径能给吗」时，actor 把它转给同一个 `LinkHub`，所以引擎的重试立刻能看到新范围。它和 `link_workspace` 工具、以及「拒绝即提问」共用同一段逻辑——一条授权路径，不是三条
 - 判决透传：`UiCommand::ToolDecision { request_id, approved, action }` 由 IPC 直接写进引擎的判决槽（不经命令泵），`action` 原样带到 `ToolVerdict`——卡上的「关联（本会话）」靠它变成一次真实授权。写之前先问内核 `deliver_child_decision`：这张卡可能是某个子代理画的，那一下属于它的引擎，而不是本会话的回合
@@ -58,7 +58,7 @@ Husk 宿主层：把内核装配成产品——会话、命令面、模式表、
 ## 对外契约
 
 - `SessionManager` / `SessionActor` 以 `UiCommand` 驱动、`UiEvent` 回流；`base_registries()` 组装完整工具集（patch 工具与 `serena` 元工具在此经 `agent_coding::blueprint::guard_patch` 包装，`.blueprint/` 只能由 `blueprint_edit` 写入；观察工具经 `agent_coding::observe::{read, grep, list, bash}` 包装以追加注记；记忆读写工具 `remember` / `memory_search` 同在这里注册）。观察包装**不得**把 `ToolError::OutOfScope` 拍平成 `Failed`——那会把授权卡吞掉
-- 关联工作区：`links::hub_for(root, paths)` 交出该工作区唯一的 `LinkHub`；`LinkHub::{effective, layers, grant, revoke, set_access, register, refresh}`。`Layer::{Session, Workspace}` 由卡片 action id 决定（`link:session` / `link:workspace`，未知 id 一律拒绝）。`persist: true` 写工作区偏好（该工作区的每个会话都继承），`false` 只写本会话文件。取消关联会把两层里同一路径都删掉——「取消」的意思是这个会话不再能到达它
+- 关联工作区：`links::hub_for(root, paths)` 交出该工作区唯一的 `LinkHub`；`LinkHub::{effective, layers, listing, grant, grant_directory, revoke, set_access, register, refresh}`。`Layer::{Session, Workspace}` 由卡片 action id 决定（`link:session` / `link:workspace`，未知 id 一律拒绝）。`persist: true` 写工作区偏好（该工作区的每个会话都继承），`false` 只写本会话文件。取消关联会把两层里同一路径都删掉——「取消」的意思是这个会话不再能到达它
 - 斜杠命令 `/remember`（全局作用域）、`/forget`（两个作用域）、`/memory`（列出 persona 并标注作用域，`/memory purge` 走 `MemoryStore::purge_polluted` 迁移旧库）
 - 子代理默认：`SessionManager::set_subagent_model` / `set_subagent_thinking_level` 各写一份全局偏好，并一起经 `broadcast_subagent_defaults` 推给每个活/挂起 actor（`UiCommand::SetSubagentModel` / `UiCommand::SetSubagentThinking`）；空值表示「跟随父会话」
 - 子代理清单：`subagents::render_manifest` 写 `model:` 与 `thinking:` 两行；编辑器拥有的 key 先从 `existing` 里剔除，其余原样保留，所以保存不会丢手写的 `tools:` / `readonly:`。`read_subagent` 回读两者

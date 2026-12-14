@@ -13,7 +13,7 @@
 //!   list lives here so the settings page, the composer and the IPC layer all
 //!   give the same answer;
 //! - [`normalize`] turns whatever the store and the session accumulated into
-//!   the list the tools use: canonical, deduplicated, outermost-wins.
+//!   the list the tools use: canonical, deduplicated, with nested roots preserved.
 
 use std::path::{Path, PathBuf};
 
@@ -141,15 +141,13 @@ pub fn suggest_root(path: &Path) -> Option<PathBuf> {
     agent_capabilities::suggest_root(path)
 }
 
-/// What a grant should point at for `path`: the project root above it when one
-/// is detectable, otherwise the directory itself. A card names the *file* the
-/// tool tried; a grant is always a directory.
+/// A directory is explicit. A file can suggest the project it belongs to.
 pub fn grant_target(path: &Path) -> PathBuf {
-    if let Some(root) = agent_capabilities::suggest_root(path) {
-        return root;
-    }
     if path.is_dir() {
         return path.to_path_buf();
+    }
+    if let Some(root) = agent_capabilities::suggest_root(path) {
+        return root;
     }
     path.parent()
         .map(Path::to_path_buf)

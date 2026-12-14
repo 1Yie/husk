@@ -179,6 +179,76 @@ fn handle_and_hub(
     (hub, one, two)
 }
 
+#[test]
+fn picking_a_nested_folder_keeps_its_exact_path() {
+    let f = fixture();
+    std::fs::create_dir(f.linked.join(".git")).unwrap();
+    let docs = f.linked.join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let (hub, one, two) = handle_and_hub(&f);
+    hub.grant(
+        1,
+        docs.to_str().unwrap(),
+        "read",
+        husk_host::links::Layer::Session,
+    )
+    .unwrap();
+    assert_eq!(one.snapshot()[0].path, docs.canonicalize().unwrap());
+    assert!(hub
+        .grant_directory(
+            1,
+            &docs.join("missing"),
+            "readwrite",
+            husk_host::links::Layer::Session,
+        )
+        .is_err());
+    assert_eq!(one.snapshot().len(), 1);
+    assert_eq!(one.snapshot()[0].access, RootAccess::Read);
+    assert!(two.snapshot().is_empty());
+}
+
+#[test]
+fn effective_access_and_both_sources_match_the_live_session() {
+    use husk_host::links::Layer;
+    let f = fixture();
+    let (hub, one, two) = handle_and_hub(&f);
+    for (workspace, session) in [("read", "readwrite"), ("readwrite", "read")] {
+        hub.grant_directory(1, &f.linked, workspace, Layer::Workspace)
+            .unwrap();
+        hub.grant_directory(1, &f.linked, session, Layer::Session)
+            .unwrap();
+        let rows = hub.listing(1).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].scope, "both");
+        assert_eq!(rows[0].access, Some("readwrite"));
+        assert_eq!(one.snapshot()[0].access, RootAccess::ReadWrite);
+        assert_eq!(two.snapshot()[0].access.as_str(), workspace);
+        hub.set_access(1, &f.linked, "read").unwrap();
+        assert_eq!(one.snapshot()[0].access, RootAccess::Read);
+        assert_eq!(two.snapshot()[0].access, RootAccess::Read);
+        hub.revoke(1, &f.linked).unwrap();
+        assert!(one.snapshot().is_empty());
+        assert!(two.snapshot().is_empty());
+    }
+}
+
+#[test]
+fn registering_a_live_session_includes_changes_during_startup() {
+    let f = fixture();
+    let (hub, _, _) = handle_and_hub(&f);
+    let late = Arc::new(LinkedRoots::default());
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    hub.grant(
+        1,
+        f.linked.to_str().unwrap(),
+        "read",
+        husk_host::links::Layer::Workspace,
+    )
+    .unwrap();
+    hub.register(3, &late, &tx);
+    assert_eq!(&*late.snapshot(), &hub.effective(3));
+}
+
 /// A grant reaches every session of the workspace, not only the one that made
 /// it — and so does a revocation. A window that kept reaching a directory the
 /// user just unlinked would be a permission the user believes they removed.
@@ -282,7 +352,14 @@ fn a_stale_row_can_still_be_unlinked() {
     let hub = husk_host::links::hub_for(&f.ws, &app_paths(&f));
     assert!(hub.effective(1).is_empty(), "it grants nothing");
 
+    let rows = hub.listing(1).unwrap();
+    assert_eq!(rows[0].path, gone);
+    assert_eq!(rows[0].access, None);
+    assert!(hub.set_access(1, &gone, "readwrite").is_err());
     hub.revoke(1, &gone).expect("removing the row succeeds");
+    std::fs::create_dir(&gone).unwrap();
+    assert!(hub.listing(1).unwrap().is_empty());
+    assert!(hub.effective(1).is_empty());
     assert!(store.load_prefs().linked_roots.is_empty());
     // A path that was never granted is still an error, not a silent success.
     assert!(hub.revoke(1, &f.other).is_err());
