@@ -5,7 +5,7 @@
  *  (and every mutation) lives in `lib/linked-roots`. */
 import { X } from '@keyline-icons/react';
 import { linkedName } from '@/lib/linked-roots';
-import type { LinkedRoot } from '@/lib/agent-ipc/index';
+import type { LinkAccess, LinkedRoot } from '@/lib/agent-ipc/index';
 import { cn } from '@/lib/utils';
 import { INK_OVERLAY_SECONDARY, SURFACE_OVERLAY_HOVER } from '@/lib/theme';
 
@@ -17,10 +17,9 @@ export function LinkedRootRow({
 }: {
 	root: LinkedRoot;
 	busy?: boolean;
-	onAccess: (root: LinkedRoot, access: LinkedRoot['access']) => void;
+	onAccess: (root: LinkedRoot, access: LinkAccess) => void;
 	onRemove: (path: string) => void;
 }) {
-	const writable = root.access === 'readwrite';
 	return (
 		<div
 			className={cn(
@@ -39,7 +38,11 @@ export function LinkedRootRow({
 					bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)] px-1
 					text-[10px] text-neutral-800"
 			>
-				{root.scope === 'workspace' ? '本工作区' : '本会话'}
+				{root.scope === 'both'
+					? '工作区和会话'
+					: root.scope === 'workspace'
+						? '本工作区'
+						: '本会话'}
 			</span>
 			<span
 				className={cn(
@@ -50,39 +53,41 @@ export function LinkedRootRow({
 			>
 				{root.path}
 			</span>
-			{/* Two tabs, one of them lit — the same segmented shape as the scope
-          control below. A switch would hide what the other position means;
-          spelling both out makes the grant readable and changeable in one
-          click. */}
-			<div
-				className="flex shrink-0 items-center gap-0.5 rounded-full
-					bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)] p-0.5"
-			>
-				{(['read', 'readwrite'] as const).map((access) => {
-					const active = root.access === access;
-					return (
-						<button
-							key={access}
-							type="button"
-							aria-disabled={busy}
-							aria-pressed={active}
-							onClick={() => onAccess(root, access)}
-							className={cn(
-								`cursor-pointer rounded-full px-1.5 py-0.5 text-[10px]
-								transition-colors`,
-								active
-									? 'shadow-2xs bg-white text-neutral-900'
-									: 'text-neutral-800 hover:text-neutral-900'
-							)}
-						>
-							{access === 'read' ? '只读' : '读写'}
-						</button>
-					);
-				})}
-			</div>
+			{root.access === null ? (
+				<span className={cn('shrink-0 text-[11px]', INK_OVERLAY_SECONDARY)}>
+					已失效
+				</span>
+			) : (
+				<div
+					className="flex shrink-0 items-center gap-0.5 rounded-full
+						bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)] p-0.5"
+				>
+					{(['read', 'readwrite'] as const).map((access) => {
+						const active = root.access === access;
+						return (
+							<button
+								key={access}
+								type="button"
+								disabled={busy}
+								aria-pressed={active}
+								onClick={() => onAccess(root, access)}
+								className={cn(
+									`cursor-pointer rounded-full px-1.5 py-0.5 text-[10px]
+										transition-colors`,
+									active
+										? 'shadow-2xs bg-white text-neutral-900'
+										: 'text-neutral-800 hover:text-neutral-900'
+								)}
+							>
+								{access === 'read' ? '只读' : '读写'}
+							</button>
+						);
+					})}
+				</div>
+			)}
 			<button
 				type="button"
-				aria-disabled={busy}
+				disabled={busy}
 				aria-label="取消关联"
 				onClick={() => onRemove(root.path)}
 				className={cn(

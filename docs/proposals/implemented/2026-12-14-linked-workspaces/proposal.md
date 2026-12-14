@@ -82,5 +82,19 @@ avoid granting a parent when the selected folder disappears.
 ## Checklist
 
 - [x] Reproduce and fix exact selection, effective access and partial writes.
-- [ ] Reproduce and fix stale results, unavailable rows and failed mutations.
-- [ ] Verify the menu and host together, update current contracts and record results.
+- [x] Reproduce and fix stale results, unavailable rows and failed mutations.
+- [x] Verify the menu and host together, update current contracts and record results.
+
+## Result
+
+Explicit folder picks keep the selected directory. The host reports the
+effective access and contributing scopes once per path. Unavailable paths
+remain removable without granting access. Edits coordinate both files and
+publish the stored state to live sessions. The menu keeps confirmed rows
+through failures and discards responses from superseded operations.
+
+The combined checks passed 35 targeted Rust tests, 163 frontend tests
+(including five menu regressions) and TypeScript checking. Chromium with the
+real App and simulated IPC covered both scopes, unavailable paths, delayed
+reads, failed edits and removals, reopening, keyboard focus and a narrow
+dark window. Native desktop interaction was not exercised.

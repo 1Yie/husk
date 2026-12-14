@@ -17,7 +17,7 @@ Husk 桌面端 Tauri 2 后端：内核之上的适配层与打包配置。
 - 会话历史分页：`open` / `history_page` 只回最新一页（`HISTORY_PAGE`），长会话靠滚动续读
 - 会话变更摘要 `changes_feed`：经 `SessionStore::tool_results` 从**整份**持久日志里取出 `payload.tools` 所列工具的成功结果，连同工具名与调用参数；按索引只读这些行，不读整份日志。工具清单由前端传入——它是解析这些结果的一方，清单只存在一处。改动面板与产物栏必须是会话级摘要，只按页重建会让重开的长会话少文件
 - 工作区 Git 改动 `workspace_changes`：仅 `GitError::NotARepo` 返回 `repo:false`；扫描/读取失败以 `workspace_changes_failed: ...` 拒绝 IPC，没有活动工作区也明确拒绝，不能把失败当作空仓库成功结果。成功行与子目录投影保持旧契约；仍调用旧 Git 扫描路径，不保证消除 gix status 阻塞或提升文件读取安全性
-- 关联工作区 ops（`linked_roots` / `link_root` / `unlink_root` / `set_link_access` / `pick_link_dir`）：全部经 `SessionManager` 的方法，由它在存储（工作区偏好 + 会话文件）与活 actor 的 `LinkedRoots` 句柄之间保持同步，所以授予对下一次工具调用立即生效；`pick_link_dir` 只跑系统目录选择器、不持内核锁，取消则什么都不改。返回的是两层（`workspace` 持久 / `session` 只限本会话），界面据此区分
+- 关联工作区：`linked_roots`、`link_root`、`unlink_root`、`set_link_access` 以工作区路径和正会话 id 为目标。成功返回 `SessionManager::linked_entries` 的管理列表，路径只出现一次：`workspace` 包含工作区独有及双层记录，`session` 只含本会话独有记录。每行的 `scope` 为 `workspace`、`session` 或 `both`，`access` 为实际生效的 `read`、`readwrite` 或失效时的 `null`。修改权限和移除同时作用于匹配的两层；宿主同步运行中会话的授权句柄。读取失败返回错误。`pick_link_dir` 只打开系统目录选择器，不持内核锁，取消返回 `null`。
 - 后台任务操作（`bg_list` / `bg_logs` / `bg_control`）：列表与操作结果都是宿主的完整列表（恢复的记录 + 活任务）；`remove` 先尝试记录条目，未命中再交给活注册表
 - 偏好透传：`get_default_prefs` / `set_default_prefs` 承载语义召回开关（`semantic_recall`）；`memory_overview` 另外报 `semantic_ready`（开着但模型还在加载），设置页据此把描述从「下载中」换成「已就绪」
 - 窗口、托盘、单实例、系统通知投递（`notify` op）与打包配置

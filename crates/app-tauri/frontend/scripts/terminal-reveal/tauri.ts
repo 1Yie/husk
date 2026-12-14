@@ -13,6 +13,19 @@ let fixtureModels: ModelInfo = {
 };
 let fixtureLinks: LinkedRootLayers = { workspace: [], session: [] };
 let fixturePickedDir: string | null = null;
+
+function fixtureListing(): LinkedRootLayers {
+	const { workspace, session } = structuredClone(fixtureLinks);
+	const unique = session.filter((row) => {
+		const shared = workspace.find((other) => other.path === row.path);
+		if (!shared) return true;
+		shared.scope = 'both';
+		if (row.access === 'readwrite') shared.access = row.access;
+		return false;
+	});
+	return { workspace, session: unique };
+}
+
 Object.assign(window, {
 	popupBackendFixture: {
 		configure: (data: {
@@ -400,7 +413,7 @@ export async function invoke(command: string, args: Args = {}) {
 		}
 		if (args.op === 'git_info') return { repo: true, branch: 'main', dirty: 0 };
 		if (args.op === 'workspace_changes') return { repo: false, files: [] };
-		if (args.op === 'linked_roots') return structuredClone(fixtureLinks);
+		if (args.op === 'linked_roots') return fixtureListing();
 		if (args.op === 'pick_link_dir') return fixturePickedDir;
 		if (
 			args.op === 'set_link_access' ||
@@ -435,7 +448,7 @@ export async function invoke(command: string, args: Args = {}) {
 					];
 				}
 			}
-			return structuredClone(fixtureLinks);
+			return fixtureListing();
 		}
 		if (
 			args.op?.startsWith('list_') ||

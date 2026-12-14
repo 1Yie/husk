@@ -153,20 +153,6 @@ pub fn grant_target(path: &Path) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| path.to_path_buf())
 }
-/// Access label for the wire (`"read"` / `"readwrite"`).
-pub fn access_label(access: RootAccess) -> &'static str {
-    access.as_str()
-}
-
-/// One grant as the frontends read it: absolute path, access label, and which
-/// layer granted it (`workspace` survives the session, `session` does not).
-pub fn root_json(root: &LinkedRoot, scope: &str) -> serde_json::Value {
-    serde_json::json!({
-        "path": root.path.to_string_lossy(),
-        "access": access_label(root.access),
-        "scope": scope,
-    })
-}
 
 /// The access a stored label names. Anything unknown is read-only: a value
 /// written by a future version must not silently grant writes.

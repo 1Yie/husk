@@ -657,12 +657,13 @@ fn agent_session_inner(
                 .map(|p| serde_json::json!(p.to_string_lossy()))
                 .unwrap_or(serde_json::Value::Null));
         }
-        let id = id.ok_or_else(|| format!("{op} needs id"))?;
-        let given = path.as_deref().filter(|root| !root.is_empty());
+        let id = id
+            .filter(|id| *id > 0)
+            .ok_or_else(|| format!("{op} needs id"))?;
+        let root = path
+            .filter(|root| !root.is_empty())
+            .ok_or_else(|| format!("{op} needs workspace"))?;
         let mut mgr = state.lock().map_err(|e| e.to_string())?;
-        let root = given
-            .map(str::to_string)
-            .unwrap_or_else(|| mgr.workspace_root.to_string_lossy().into_owned());
         let field = |name: &str| payload.as_ref().and_then(|p| p.get(name));
         let target = match op.as_str() {
             "link_root" => {
@@ -693,11 +694,11 @@ fn agent_session_inner(
             // own data) reaches the caller as the reason to show.
             result?;
         }
-        let (workspace, session) = mgr.link_layers(&root, id);
-        return Ok(serde_json::json!({
-            "workspace": workspace.iter().map(|r| husk_host::link_policy::root_json(r, "workspace")).collect::<Vec<_>>(),
-            "session": session.iter().map(|r| husk_host::link_policy::root_json(r, "session")).collect::<Vec<_>>(),
-        }));
+        let (workspace, session): (Vec<_>, Vec<_>) = mgr
+            .linked_entries(&root, id)?
+            .into_iter()
+            .partition(|entry| entry.scope != "session");
+        return Ok(serde_json::json!({ "workspace": workspace, "session": session }));
     }
     // Background jobs: only the registry handle is taken under the kernel
     // lock. `bg_control kill` waits for the monitor to reap the job (up to a

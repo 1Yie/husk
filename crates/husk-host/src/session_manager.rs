@@ -690,18 +690,13 @@ impl SessionManager {
         self.links_hub(root).effective(id)
     }
 
-    /// The two grant layers for a session, each already normalized:
-    /// `(workspace-level, session-level)`. The UI shows them apart because
-    /// only one of them survives the session.
-    pub fn link_layers(
+    /// Management rows report both contributing scopes and the effective access.
+    pub fn linked_entries(
         &self,
         root: &str,
         id: i64,
-    ) -> (
-        Vec<agent_capabilities::LinkedRoot>,
-        Vec<agent_capabilities::LinkedRoot>,
-    ) {
-        self.links_hub(root).layers(id)
+    ) -> Result<Vec<crate::links::LinkEntry>, String> {
+        self.links_hub(root).listing(id)
     }
 
     /// Grant `path` to session `id`. `persist` remembers it for every session
@@ -735,8 +730,7 @@ impl SessionManager {
         self.links_hub(root).revoke(id, path)
     }
 
-    /// Switch one link between read and read-write, in whichever layer holds
-    /// it (persistent first: that is the broader grant).
+    /// Set the access of every matching grant in both layers.
     pub fn set_link_access(
         &mut self,
         root: &str,

@@ -37,6 +37,7 @@ import {
 	Folders,
 	SlidersHorizontal,
 } from '@keyline-icons/react';
+import { Skeleton } from '@/components/ui/skeleton';
 import { useLinkedRoots } from '@/lib/linked-roots';
 import { LinkedRootRow } from '@/components/linked-roots';
 import { cn } from '@/lib/utils';
@@ -257,6 +258,7 @@ export function ModePicker({
 	const agentModes = AGENT_MODES.filter((m) => m.value !== 'office');
 	const labelled = density === 'full';
 	const collapsedTrigger = useRef<HTMLButtonElement>(null);
+	const linksTrigger = useRef<HTMLButtonElement>(null);
 	const restoreKeyboardFocus = useRef(false);
 	const trackKeyboardClose = (event: React.KeyboardEvent) => {
 		if (['Escape', 'Enter', ' '].includes(event.key))
@@ -392,10 +394,7 @@ export function ModePicker({
 				</DropdownMenu>
 			)}
 
-			{/* Re-read on open: a grant can land without this menu touching it — the
-          model's `link_workspace` call, or another window's change. The hook
-          only refetches on mount, so opening is the refresh point (and nothing
-          is fetched while the menu stays closed). */}
+			{/* Other sessions and tools can grant access while the menu is closed. */}
 			{!officeMode && links.ready && (
 				<DropdownMenu
 					onOpenChange={(open) => {
@@ -404,6 +403,7 @@ export function ModePicker({
 				>
 					<PickerTrigger
 						labelled={labelled}
+						buttonRef={linksTrigger}
 						ariaLabel="关联工作区"
 						iconLabel="关联工作区"
 						label="关联工作区"
@@ -413,17 +413,42 @@ export function ModePicker({
 						align="start"
 						side="top"
 						className="w-[22rem] p-1"
+						onEscapeKeyDown={() => {
+							restoreKeyboardFocus.current = true;
+						}}
+						onCloseAutoFocus={() => restoreFocus(linksTrigger.current)}
 					>
 						<DropdownMenuLabel className={OVERLAY_HEADING}>
 							关联工作区
 						</DropdownMenuLabel>
 						<DropdownMenuSeparator />
-						{links.all.length === 0 ? (
+						{links.failed && (
 							<p
+								role="alert"
 								className={cn('px-2 py-1.5 text-[11px]', INK_OVERLAY_SECONDARY)}
 							>
-								还没有关联目录。跨仓库的项目可以在这里把另一个仓库加进来。
+								关联目录读取失败，请重新打开菜单
 							</p>
+						)}
+						{links.loading ? (
+							<div
+								role="status"
+								aria-label="正在读取关联目录"
+								className="px-2 py-1.5"
+							>
+								<Skeleton className="h-4 w-full" />
+							</div>
+						) : links.all.length === 0 ? (
+							!links.failed && (
+								<p
+									className={cn(
+										'px-2 py-1.5 text-[11px]',
+										INK_OVERLAY_SECONDARY
+									)}
+								>
+									还没有关联目录。跨仓库的项目可以在这里把另一个仓库加进来。
+								</p>
+							)
 						) : (
 							links.all.map((r) => (
 								<LinkedRootRow
@@ -443,7 +468,7 @@ export function ModePicker({
 						<div className="flex items-center justify-between gap-2 px-2 py-1.5">
 							<button
 								type="button"
-								aria-disabled={links.busy}
+								disabled={links.busy}
 								onClick={() =>
 									void links.pickAndAdd('readwrite', addScope === 'workspace')
 								}

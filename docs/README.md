@@ -20,8 +20,6 @@
 
 当前提案：
 
-- [`linked-workspaces`](./proposals/proposed/2026-12-14-linked-workspaces/proposal.md)：关联目录选择、两层存储与菜单同步。
-
 - [`code-mode`](./proposals/proposed/2026-11-12-code-mode/proposal.md)：受限 JavaScript 执行策略、共享内核调用入口与安全前置范围；[调查报告](./research/code-mode/README.md)记录执行链路与 Runtime 比较。
 - [`code-mode-session-view`](./proposals/proposed/2026-11-13-code-mode-session-view/proposal.md)：会话共享执行视图保留跨调用服务，服务停止后进入工作区发布流程。
 - [`windows-native-backdrop`](./proposals/proposed/2026-11-01-windows-native-backdrop/proposal.md)：在 Windows 11 上启用内嵌外框与原生窗外材质。
@@ -30,6 +28,7 @@
 
 已实施提案：
 
+- [`linked-workspaces`](./proposals/implemented/2026-12-14-linked-workspaces/proposal.md)：关联目录选择、两层存储与菜单同步。
 - [`session-navigation`](./proposals/implemented/2026-12-14-session-navigation/proposal.md)：桌面端工作区切换、会话归属与消息投递一致性。
 
 - [`delegate-wait`](./proposals/implemented/2026-11-03-delegate-wait/proposal.md)：父代理通过显式等待动作接收后台子代理的问题或报告，避免重复读文件填充等待时间。

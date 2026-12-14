@@ -113,6 +113,11 @@ export function resetTauri() {
 	mockCommand('agent_session', () => modelInfo(), 'model_info');
 	mockCommand(
 		'agent_session',
+		() => ({ workspace: [], session: [] }),
+		'linked_roots'
+	);
+	mockCommand(
+		'agent_session',
 		() => ({ repo: true, branch: 'main', dirty: 0 }),
 		'git_info'
 	);

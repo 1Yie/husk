@@ -422,15 +422,16 @@ export function getWorkspaceInfo() {
 	return invoke<WorkspaceInfo>('agent_session', { op: 'workspace_info' });
 }
 
-/** A directory outside the workspace a session may reach. `scope` says which
- *  grant it came from: a `workspace` link outlives the session, a `session`
- *  link dies with it. */
+export type LinkAccess = 'read' | 'readwrite';
+
+/** A management row. Unavailable paths can only be removed. */
 export interface LinkedRoot {
 	path: string;
-	access: 'read' | 'readwrite';
-	scope: 'workspace' | 'session';
+	access: LinkAccess | null;
+	scope: 'workspace' | 'session' | 'both';
 }
 
+/** Each path occurs once. Workspace includes rows shared with this session. */
 export interface LinkedRootLayers {
 	workspace: LinkedRoot[];
 	session: LinkedRoot[];
@@ -451,7 +452,7 @@ export function linkRoot(
 	root: string,
 	id: number,
 	path: string,
-	access: LinkedRoot['access'],
+	access: LinkAccess,
 	persist: boolean
 ) {
 	return invoke<LinkedRootLayers>('agent_session', {
@@ -475,7 +476,7 @@ export function setLinkAccess(
 	root: string,
 	id: number,
 	path: string,
-	access: LinkedRoot['access']
+	access: LinkAccess
 ) {
 	return invoke<LinkedRootLayers>('agent_session', {
 		op: 'set_link_access',
