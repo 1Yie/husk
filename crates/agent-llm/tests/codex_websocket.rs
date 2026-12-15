@@ -63,6 +63,10 @@ impl Server {
     }
 
     async fn with_http(connections: Vec<Vec<Step>>, replies: Vec<(u16, String)>) -> Self {
+        let replies = replies
+            .into_iter()
+            .map(|(status, body)| http_reply(status, &body))
+            .collect();
         Self::start(connections, replies, None).await
     }
 
@@ -71,7 +75,7 @@ impl Server {
     #[allow(clippy::result_large_err)]
     async fn start(
         connections: Vec<Vec<Step>>,
-        replies: Vec<(u16, String)>,
+        replies: Vec<String>,
         stalled_http: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -106,8 +110,10 @@ impl Server {
                         });
                         continue;
                     }
-                    let (status, body) = replies.next().unwrap_or((400, "unexpected retry".into()));
-                    socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    let reply = replies
+                        .next()
+                        .unwrap_or_else(|| http_reply(400, "unexpected retry"));
+                    socket.write_all(reply.as_bytes()).await.unwrap();
                     continue;
                 }
                 let turns = connections
@@ -365,6 +371,13 @@ async fn read_http(socket: &mut tokio::net::TcpStream) -> (HeaderMap, Value) {
     )
 }
 
+fn http_reply(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 fn sse_response(id: &str, text: &str) -> String {
     let event = json!({"type":"response.completed","sequence_number":2,"response":response(id, output(text))});
     format!("data: {}\n\ndata: {event}\n\ndata: [DONE]\n\n", delta(text))
@@ -527,6 +540,41 @@ async fn sampler_started_close_preserves_partial_without_reason_based_replay() {
             )));
         }
     }
+}
+
+#[tokio::test]
+async fn interrupted_response_body_retries_only_on_direct_sse() {
+    // End the connection before Content-Length, without emitting a model event.
+    let mut truncated = http_reply(200, ": ping\n\n");
+    truncated.pop();
+    let complete = http_reply(200, &sse_response("resp_sse", "recovered"));
+    let server = Server::start(vec![], vec![truncated.clone(), complete], None).await;
+    let mut config = server.config();
+    config.kind = ProviderKind::OpenaiResponses;
+    let provider = ProviderFactory::build(&config).unwrap();
+    let (result, chunks, events) = sample(&provider, &history(), &ModelParams::EMPTY).await;
+    result.unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [SamplerEvent::Retrying { attempt: 1, .. }]
+    ));
+    assert_eq!(server.http.lock().unwrap().len(), 2);
+    assert_eq!(assistant(&chunks).content.as_deref(), Some("recovered"));
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|c| matches!(c, StreamChunk::Done { .. }))
+            .count(),
+        1
+    );
+
+    let recovery =
+        Server::start(vec![vec![Step::CloseWith(1000, "")]], vec![truncated], None).await;
+    let (result, _, events) = sample(&recovery.provider(), &history(), &ModelParams::EMPTY).await;
+    assert!(result.unwrap_err().contains("fatal:"));
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(recovery.frames().len(), 1);
+    assert_eq!(recovery.http.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

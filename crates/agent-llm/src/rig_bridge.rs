@@ -395,8 +395,25 @@ impl Pulse {
 fn pulse_stream(inner: BoxedStream, pulse: Pulse) -> BoxedStream {
     Box::pin(inner.map(move |item| {
         pulse.beat();
-        item
+        item.map_err(mark_body_interruption)
     }))
+}
+
+fn mark_body_interruption(error: http_client::Error) -> http_client::Error {
+    // Reqwest can wrap a body read failure in Decode. Rig keeps only Display
+    // for SSE errors, so tag the transport failure while its source is typed.
+    if anyhow::Chain::new(&error)
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(reqwest::Error::is_body)
+    {
+        http_client::Error::Instance(
+            anyhow::Error::new(error)
+                .context("transport error: HTTP response body interrupted")
+                .into(),
+        )
+    } else {
+        error
+    }
 }
 
 /// Feeds the stream pulse and supplies missing Responses `created_at` fields

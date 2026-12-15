@@ -27,7 +27,7 @@ LLM provider 层：把各家协议归一为 StreamChunk。
 ## 对外契约
 
 - `LlmProvider` trait 与归一化的 `StreamChunk`；kernel 与前端不得见到厂商原始 JSON
-- 流成功以协议完成事件为准；输入结束但缺少完成事件、JSON 解析失败和响应协议错误均向调用方返回失败。协议错误保留部分输出并停止本次请求，不触发传输重试。
+- 流成功以协议完成事件为准。HTTP 响应体读取中断属于传输错误，允许重放时按采样器的重试策略处理。HTTP 正常结束但缺少完成事件、JSON 解析失败和响应协议错误均保留部分输出并停止本次请求，不触发传输重试。
 - Codex WS 的普通响应事件（含 `response.created`）构成 started 边界。首事件前的传输失败可在同一请求内用完整历史、原生状态、参数及 HTTP 头进行一次 SSE 恢复；started 后、恢复再次失败、协议或显式服务错误均结束该请求并保留已有输出。取消通过丢弃流释放 socket 与会话锁；每个独立请求按原 transport 政策重新选择。分类与有限恢复由 `codex_transport` 和 `rig_bridge` 管理，request-local 状态经 Responses exchange 跨过 Rig 错误格式化边界，向 Sampler 返回 `NonRetryableProviderError`；其余 provider 保留各自重试策略。
 - Gemini 工具调用签名通过 `ProviderState` 随 assistant 消息持久化；`rig_bridge` 校验来源、模型和对应调用后回放。签名只用于协议回放，不进入可见输出。
 - Gemini 原生请求与原生流读取使用局部空 subscriber，保护 payload 中的签名；Husk 的错误、用量和 Sampler 日志保持原有路径，其他协议的日志保持启用。
