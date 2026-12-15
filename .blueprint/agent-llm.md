@@ -18,6 +18,7 @@ LLM provider 层：把各家协议归一为 StreamChunk。
 - 推理摘要：思考开启且不是严格回放后端时，三条线路请求可见的推理摘要（Responses `reasoning.summary`、Anthropic `thinking.display`、Gemini `includeThoughts`）；请求在流开始前被 400/422 拒绝，就去掉摘要字段重发一次。完整推理块只取 `Text` 与 `Summary`——加密与 redacted 载荷是回放令牌，不是给用户看的文字
 - 存活信号：四条线路的响应体都经同一个包装客户端，每收到一段字节记一次脉搏；上游静默超过一个周期、而这期间仍有字节到达（保活 ping、SSE 注释、不外显的事件），就向调用方送一个 `StreamChunk::Keepalive`。采样器据此重置空闲计时，不外显的长思考不会被当成卡死而整段重发；上游真的一个字节都不发时，空闲计时照旧生效
 
+- 入站修补：同一个包装客户端在 Rig 解码前逐帧修补网关偏差——给缺 `created_at` 的 `response.*` 帧补 0，给缺 `arguments` 的 `function_call` 起始项补空串；其余行逐字节原样透传，工具参数仍由后续 delta 帧给出
 - 模型消息投影：`to_rig_messages_with_plan` 在四种协议转换前跳过 `NoticeKind::System` 反馈和 UI-only 元数据；真实 system 指令、用户任务、assistant 回复和 host 结果仍进入模型上下文。旧记录的 UI 反馈由展示层独立处理。
 
 ## 不做

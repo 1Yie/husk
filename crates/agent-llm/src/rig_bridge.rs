@@ -981,9 +981,19 @@ fn observe_sse_stream(inner: BoxedStream, exchange: Option<Arc<ResponsesExchange
     Box::pin(s)
 }
 
-/// Inject `"created_at": 0` into the `response` object of a `response.*`
-/// `data:` frame that lacks it. Any other line (including unparseable
-/// payloads — let rig classify them itself) is returned byte-identical.
+/// Inbound wire repairs, applied per `data:` frame before rig decodes it:
+///
+/// 1. give the `response` object of a `response.*` frame the `created_at` it
+///    lacks;
+/// 2. give a `response.output_item.added` `function_call` item the `arguments`
+///    it lacks. The opening item names the call before any argument exists and
+///    rig requires the field on every `OutputFunctionCall`, so a gateway that
+///    omits it would turn the whole stream into a protocol error. The empty
+///    string is the wire's "arguments not started yet" (rig parses it as
+///    `{}`), and the real payload still arrives on the argument deltas.
+///
+/// Any other line (including unparseable payloads — let rig classify them
+/// itself) is returned byte-identical.
 fn patch_sse_line(line: &[u8]) -> Vec<u8> {
     let (body, eol): (&[u8], &[u8]) = match line.strip_suffix(b"\n") {
         Some(rest) => match rest.strip_suffix(b"\r") {
@@ -1004,18 +1014,36 @@ fn patch_sse_line(line: &[u8]) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<Value>(json_bytes) else {
         return line.to_vec();
     };
-    let patchable = value
+    let kind = value
         .get("type")
         .and_then(Value::as_str)
-        .is_some_and(|t| t.starts_with("response."))
+        .unwrap_or_default()
+        .to_owned();
+    let mut patched = false;
+    let missing_created_at = kind.starts_with("response.")
         && value
             .get("response")
             .and_then(Value::as_object)
             .is_some_and(|o| !o.contains_key("created_at"));
-    if !patchable {
+    if missing_created_at {
+        value["response"]["created_at"] = Value::from(0);
+        patched = true;
+    }
+    if kind == "response.output_item.added" {
+        let item = value.get_mut("item").and_then(Value::as_object_mut);
+        if let Some(item) = item {
+            let bare_function_call = item.get("type").and_then(Value::as_str)
+                == Some("function_call")
+                && !item.contains_key("arguments");
+            if bare_function_call {
+                item.insert("arguments".into(), Value::String(String::new()));
+                patched = true;
+            }
+        }
+    }
+    if !patched {
         return line.to_vec();
     }
-    value["response"]["created_at"] = Value::from(0);
     let mut out = Vec::with_capacity(line.len() + 20);
     out.extend_from_slice(b"data: ");
     out.extend_from_slice(&serde_json::to_vec(&value).unwrap_or_default());
@@ -1286,8 +1314,8 @@ impl RigProvider {
                 let b = openai::Client::builder()
                     .base_url(&self.base_url)
                     .http_headers(headers)
-                    // Repairs out-of-contract terminal frames on the byte
-                    // stream before rig's SSE decoder sees them — see
+                    // Repairs out-of-contract frames on the byte stream
+                    // before rig's SSE decoder sees them — see
                     // `SsePatchClient`. `send`/`send_multipart` delegate as-is.
                     .http_client(wire(true, reasoning_replay));
                 let client = if self.auth_header && !self.api_key.is_empty() {
@@ -4079,7 +4107,8 @@ mod tests {
     }
 
     /// Conformant frames pass through byte-identical — the patch never
-    /// rewrites a `created_at` the provider actually sent.
+    /// rewrites a `created_at` the provider actually sent, and never touches an
+    /// item that already carries what rig requires.
     #[test]
     fn patch_sse_line_leaves_conformant_frames_alone() {
         let line = br#"data: {"type":"response.completed","response":{"created_at":1771482906}}
@@ -4142,3 +4171,42 @@ mod tests {
         assert!(String::from_utf8_lossy(&all).contains("\"created_at\":0"));
     }
 }
+            // A `function_call` item that already spells out its arguments.
+            b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"\",\"status\":\"in_progress\"},\"sequence_number\":1}\n",
+            // Other item types legitimately carry no arguments.
+            b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[]},\"sequence_number\":1}\n",
+            b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"content\":[]},\"sequence_number\":1}\n",
+    /// The opening `function_call` item a Responses gateway actually sent: it
+    /// names the call but carries no `arguments`, which rig's
+    /// `OutputFunctionCall` requires. The frame fails to decode until the
+    /// repair fills the field, and decodes afterwards with every other field
+    /// intact.
+    #[test]
+    fn patch_sse_line_fills_missing_function_call_arguments() {
+        use rig_core::providers::openai::responses_api::streaming::StreamingCompletionChunk;
+
+        let line = br#"data: {"type":"response.output_item.added","output_index":1,"item":{"call_id":"call_00_ac28tl25ado6tg4h6zdezhum","name":"shell","type":"function_call","id":"84c9b408-f2eb-3f0d-abee-d9dbf5b45ba6","status":"in_progress"},"sequence_number":12}
+"#;
+        let payload = |frame: &[u8]| {
+            String::from_utf8(frame.to_vec())
+                .unwrap()
+                .trim_start_matches("data: ")
+                .trim()
+                .to_owned()
+        };
+
+        assert!(serde_json::from_str::<StreamingCompletionChunk>(&payload(line)).is_err());
+
+        let out = patch_sse_line(line);
+        let text = payload(&out);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["item"]["arguments"], Value::from(""));
+        assert_eq!(v["item"]["name"], Value::from("shell"));
+        assert_eq!(
+            v["item"]["call_id"],
+            Value::from("call_00_ac28tl25ado6tg4h6zdezhum")
+        );
+        assert_eq!(v["sequence_number"], Value::from(12));
+        assert!(serde_json::from_str::<StreamingCompletionChunk>(&text).is_ok());
+    }
+
