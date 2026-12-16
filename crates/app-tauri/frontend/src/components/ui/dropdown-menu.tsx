@@ -70,8 +70,8 @@ const DropdownMenuSubTrigger = React.forwardRef<
 		ref={ref}
 		className={cn(
 			cn(
-				`flex cursor-default select-none items-center rounded-lg px-2 py-1.5
-				text-sm outline-none`,
+				`flex cursor-pointer select-none items-center rounded-lg px-2 py-1.5
+				text-sm outline-none data-[disabled]:cursor-default`,
 				SURFACE_OVERLAY_FOCUS,
 				SURFACE_OVERLAY_OPEN
 			),
@@ -199,9 +199,10 @@ const DropdownMenuItem = React.forwardRef<
 	<DropdownMenuPrimitive.Item
 		ref={ref}
 		className={cn(
-			`relative flex cursor-default select-none items-center rounded-lg text-sm
+			`relative flex cursor-pointer select-none items-center rounded-lg text-sm
 			outline-none transition-colors focus:text-neutral-900
-			data-[disabled]:pointer-events-none data-[disabled]:opacity-50`,
+			data-[disabled]:pointer-events-none data-[disabled]:cursor-default
+			data-[disabled]:opacity-50`,
 			density === 'compact' ? 'p-0' : 'px-2 py-1.5',
 			SURFACE_OVERLAY_FOCUS,
 			inset && 'pl-8',
@@ -219,9 +220,10 @@ const DropdownMenuCheckboxItem = React.forwardRef<
 	<DropdownMenuPrimitive.CheckboxItem
 		ref={ref}
 		className={cn(
-			`relative flex cursor-default select-none items-center rounded-lg py-1.5
+			`relative flex cursor-pointer select-none items-center rounded-lg py-1.5
 			pl-8 pr-2 text-sm outline-none transition-colors focus:text-neutral-900
-			data-[disabled]:pointer-events-none data-[disabled]:opacity-50`,
+			data-[disabled]:pointer-events-none data-[disabled]:cursor-default
+			data-[disabled]:opacity-50`,
 			SURFACE_OVERLAY_FOCUS,
 			className
 		)}
@@ -248,9 +250,10 @@ const DropdownMenuRadioItem = React.forwardRef<
 	<DropdownMenuPrimitive.RadioItem
 		ref={ref}
 		className={cn(
-			`relative flex cursor-default select-none items-center rounded-lg py-1.5
+			`relative flex cursor-pointer select-none items-center rounded-lg py-1.5
 			pl-8 pr-2 text-sm outline-none transition-colors focus:text-neutral-900
-			data-[disabled]:pointer-events-none data-[disabled]:opacity-50`,
+			data-[disabled]:pointer-events-none data-[disabled]:cursor-default
+			data-[disabled]:opacity-50`,
 			SURFACE_OVERLAY_FOCUS,
 			className
 		)}

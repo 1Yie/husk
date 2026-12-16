@@ -57,9 +57,9 @@ describe('reasoning effort tier colour', () => {
 					label="Claude Opus 5.5"
 				/>
 			);
-			expect(screen.getByText(stops[value])).toHaveStyle({
-				color: thinkingTone(values[value]),
-			});
+			expect(screen.getByText(stops[value]).style.color).toBe(
+				thinkingTone(values[value])
+			);
 			// The model name stays the caption colour — only the tier is toned.
 			expect(
 				screen.getByText('Claude Opus 5.5').getAttribute('style')

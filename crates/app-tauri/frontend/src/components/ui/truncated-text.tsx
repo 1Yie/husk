@@ -14,9 +14,11 @@ export function TruncatedText({
 	text,
 	className,
 	side = 'left',
+	wrapTooltip = false,
 }: {
 	text: string;
 	className?: string;
+	wrapTooltip?: boolean;
 	side?: 'top' | 'right' | 'bottom' | 'left';
 }) {
 	const [clipped, setClipped] = useState(false);
@@ -50,7 +52,18 @@ export function TruncatedText({
 	// rows below the pointer. Radix flips it automatically (avoidCollisions defaults true)
 	// when the left edge runs out of room.
 	return (
-		<TooltipSimple content={text} side={side}>
+		<TooltipSimple
+			content={text}
+			side={side}
+			className={
+				wrapTooltip
+					? `max-h-[min(20rem,var(--radix-tooltip-content-available-height))]
+						max-w-[min(24rem,var(--radix-tooltip-content-available-width))]
+						select-text overflow-y-auto overscroll-contain whitespace-pre-wrap
+						[overflow-wrap:anywhere]`
+					: undefined
+			}
+		>
 			{line}
 		</TooltipSimple>
 	);

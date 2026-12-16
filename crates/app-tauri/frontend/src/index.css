@@ -1,6 +1,25 @@
 @import 'streamdown/styles.css';
 /* KaTeX's stylesheet for @streamdown/math — the plugin advertises the path via `getStyles()` but does not load it itself. */
 @import 'katex/dist/katex.min.css';
+@import 'tailwindcss';
+@config '../tailwind.config.js';
+
+/* Sweep a highlight across the bar while progress is indeterminate. */
+@keyframes progress-scan {
+	from {
+		transform: translateX(-100%);
+	}
+	to {
+		transform: translateX(300%);
+	}
+}
+
+/* Preserve the pre-v4 default border color for controls without a color utility. */
+@layer base {
+	*, ::before, ::after, ::backdrop, ::file-selector-button {
+		border-color: var(--color-gray-200, currentColor);
+	}
+}
 
 @font-face {
 	font-family: 'MiSans';
@@ -28,10 +47,6 @@
 	font-display: swap;
 }
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
 /* ---------------------------------------------------------------------------
    Theme tokens — `:root` holds the light set, `.dark` the dark set. The
    appearance config writes `--husk-bg`/`--husk-fg`/`--husk-accent` directly;
@@ -57,7 +72,6 @@
 	--husk-overlay-warning: #78350f;
 	--husk-overlay-success: #065f46;
 	--husk-overlay-error: #991b1b;
-	--husk-bubble-user: #e3e3e8;
 	/* 活跃度（统计热力图）— the one place the app needs a "more is better"
      ramp; kept out of the neutral ramp so it reads as data, not chrome. */
 	--husk-activity: #10b981;
@@ -71,7 +85,7 @@
 	--husk-think-xhigh: #97199f;
 	--husk-think-max: #b0103a;
 	--husk-contrast: 0;
-	--husk-ui-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+	--husk-ui-font: 'MiSans';
 	--husk-code-font: ui-monospace, 'SFMono-Regular', monospace;
 	/* Neutral ramp — light theme. Zinc-based, matching the design's existing
      neutrals so non-themed screens keep their exact look. */
@@ -88,6 +102,19 @@
 	--husk-n950: #09090b;
 	--husk-white: #ffffff;
 	--husk-black: #09090b;
+	--husk-scroll-shadow: color-mix(in srgb, var(--husk-black) 14%, transparent);
+	/* Inline code pill (see the `code:not(pre code)` rule below) — a surface
+     overrides `--inline-code-size` / `--inline-code-fg` on the element itself. */
+	--inline-code-fg-base: #27272a;
+	--inline-code-bg-base: rgba(0, 0, 0, 0.05);
+	--inline-code-border-base: rgba(0, 0, 0, 0.08);
+	/* Diff rows — the +/- inks, the gutter beside them and the row tints. */
+	--husk-diff-gutter: #a1a1a1;
+	--husk-diff-gutter-line: #e6e8eb;
+	--husk-diff-add-fg: #15a06a;
+	--husk-diff-del-fg: #dc2626;
+	--husk-diff-add-tint: rgba(26, 127, 55, 0.09);
+	--husk-diff-del-tint: rgba(207, 34, 46, 0.09);
 }
 
 .dark {
@@ -110,7 +137,6 @@
 	--husk-overlay-warning: #fcd34d;
 	--husk-overlay-success: #6ee7b7;
 	--husk-overlay-error: #fecaca;
-	--husk-bubble-user: #2c2c34;
 	--husk-activity: #34d399;
 	--husk-think-off: #e4e4e7;
 	--husk-think-minimal: #e2e8f0;
@@ -136,6 +162,16 @@
 	--husk-n950: #fafafa;
 	--husk-white: #232329;
 	--husk-black: #fafafa;
+	--husk-scroll-shadow: rgb(0 0 0 / 46%);
+	--inline-code-fg-base: #e4e4e7;
+	--inline-code-bg-base: rgba(255, 255, 255, 0.08);
+	--inline-code-border-base: rgba(255, 255, 255, 0.1);
+	--husk-diff-gutter: #a1a1a1;
+	--husk-diff-gutter-line: #303030;
+	--husk-diff-add-fg: #34d399;
+	--husk-diff-del-fg: #f87171;
+	--husk-diff-add-tint: rgba(63, 185, 80, 0.15);
+	--husk-diff-del-tint: rgba(248, 81, 73, 0.15);
 }
 
 html,
@@ -147,7 +183,7 @@ body,
 	color: var(--husk-fg);
 	font-family:
 		var(--husk-ui-font),
-		'MiSans',
+		'Inter',
 		-apple-system,
 		BlinkMacSystemFont,
 		'Segoe UI',
@@ -156,7 +192,7 @@ body,
 }
 
 body {
-	@apply select-none overflow-hidden bg-workspace font-sans text-sm
+	@apply select-none overflow-hidden bg-workspace text-sm
 		text-text-primary antialiased;
 }
 
@@ -176,6 +212,142 @@ html[data-sidebar-glass] #session-navigation .session-navigation-panel,
 html[data-sidebar-glass] .settings-layout,
 html[data-sidebar-glass] .main-workspace-frame {
 	background-color: var(--husk-shell-surface);
+}
+
+/* Anchor the shadows to the frame so only the content rubber-bands. */
+[data-scroll-shadow]::before,
+[data-scroll-shadow='both']::after {
+	content: '';
+	position: absolute;
+	inset-inline: 0;
+	z-index: 15;
+	height: 1rem;
+	pointer-events: none;
+	opacity: 0;
+	background: linear-gradient(
+		to bottom,
+		var(--husk-scroll-shadow),
+		transparent
+	);
+}
+[data-scroll-shadow]::before {
+	top: 0;
+}
+[data-scroll-shadow='both']::after {
+	bottom: 0;
+	transform: scaleY(-1);
+}
+[data-shadow-top]::before,
+[data-shadow-bottom]::after {
+	opacity: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+	[data-scroll-shadow]::before,
+	[data-scroll-shadow='both']::after {
+		transition: opacity 200ms;
+	}
+}
+
+/* Horizontal twin of the shadows above. `data-scroll-shadow` spends both pseudo
+   elements on the top and bottom edges, so a box that also scrolls sideways
+   draws its sides as two strips (`ScrollShadowsX` sets `data-on`). */
+[data-x-shadow] {
+	position: absolute;
+	inset-block: 0;
+	z-index: 15;
+	width: 1rem;
+	opacity: 0;
+	pointer-events: none;
+	background: linear-gradient(
+		to right,
+		var(--husk-scroll-shadow),
+		transparent
+	);
+}
+[data-x-shadow='left'] {
+	left: 0;
+}
+[data-x-shadow='right'] {
+	right: 0;
+	transform: scaleX(-1);
+}
+[data-x-shadow][data-on='true'] {
+	opacity: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+	[data-x-shadow] {
+		transition: opacity 200ms;
+	}
+}
+
+/* Keep both edges on the viewport through sticky group handoffs. */
+[data-fade-top] {
+	--fade-top: 10px;
+}
+[data-fade-bottom] {
+	--fade-bottom: 14px;
+}
+[data-fade-top],
+[data-fade-bottom] {
+	--edge-mask: linear-gradient(
+		to bottom,
+		transparent,
+		#000 var(--fade-top, 0px),
+		#000 calc(100% - var(--fade-bottom, 0px)),
+		transparent
+	);
+	-webkit-mask-image: var(--edge-mask);
+	mask-image: var(--edge-mask);
+}
+
+/* Tie each list's mask to its own passage behind the sticky heading.
+   The mask is twice the list height. Moving it from bottom to top hides
+   one pixel per pixel scrolled, without waiting for a scroll callback. */
+@keyframes sidebar-cover {
+	from,
+	to {
+		mask-image: linear-gradient(
+			to bottom,
+			transparent calc(50% + 4px),
+			#000 calc(50% + 16px)
+		);
+	}
+	from {
+		mask-position: 0 100%;
+	}
+	to {
+		mask-position: 0 0;
+	}
+}
+
+@supports (animation-timeline: view(block 1px 0px)) and
+	(animation-range: exit-crossing 0% exit-crossing 100%) {
+	.sidebar-heading,
+	.sidebar-heading + div {
+		--heading-height: 2.125rem;
+	}
+	.sidebar-heading {
+		height: var(--heading-height);
+	}
+	.sidebar-heading + div {
+		mask-size: 100% 200%;
+		mask-repeat: no-repeat;
+		animation: sidebar-cover linear forwards;
+		animation-timeline: view(block var(--heading-height) 0px);
+		animation-range: exit-crossing 0.5px exit-crossing 100%;
+	}
+}
+
+/* Older WebViews need a solid cover even in a translucent window. */
+@supports not (
+	(animation-timeline: view(block 1px 0px)) and
+		(animation-range: exit-crossing 0% exit-crossing 100%)
+) {
+	html[data-sidebar-glass]
+		#session-navigation
+		.sidebar-heading.session-navigation-surface {
+		background-color: var(--husk-panel);
+	}
 }
 
 html[data-sidebar-glass] .main-layout:has(~ div > .settings-layout) {
@@ -253,8 +425,18 @@ section[data-resizing] > .layout-resize-grip::after {
 	}
 }
 
-.chat-workspace-card--inset {
+.chat-workspace-card--inset,
+.chat-workspace-card--activity {
 	container-type: size;
+}
+
+.chat-workspace-card--activity {
+	--activity-width: clamp(16rem, 25cqi, 23rem);
+}
+
+/* The stream controls visibility, but the top edge spans the activity lane too. */
+.chat-workspace-card--activity [data-scroll-shadow='top']::before {
+	inline-size: 100cqi;
 }
 
 .chat-workspace-card--inset
@@ -313,35 +495,33 @@ section[data-resizing] > .layout-resize-grip::after {
    Chat Markdown & Streamdown Theming
    ========================================================================== */
 
-code:not(pre code),
-[data-streamdown='inline-code'] {
+/* The pill, declared once for every `<code>` in the app — chat markdown, the
+   error boundary and the file preview all render a bare one. Its colours are
+   `*-base` properties in the palette above, so a surface can tune the pill from
+   its component map (`--inline-code-size`, `--inline-code-fg` on the element)
+   without fighting a `.dark` rule of equal specificity. The font is the bundled
+   JetBrains Mono on purpose: `--husk-code-font` belongs to the terminal and the
+   file preview, and the old `var(--font-mono, …)` here resolved to this same
+   stack because that variable is never defined. */
+code:not(pre code) {
 	display: inline-block !important;
 	padding: 1px 5px !important;
 	margin: 0 2px !important;
-	font-size: 12px !important;
-	font-family: var(
-		--font-mono,
-		'JetBrains Mono',
-		ui-monospace,
-		SFMono-Regular,
-		monospace
-	) !important;
+	font-size: var(--inline-code-size, 12px) !important;
+	font-family:
+		'JetBrains Mono', ui-monospace, SFMono-Regular, monospace !important;
 	font-weight: 450 !important;
 	line-height: 1.35 !important;
 	border-radius: 4px !important;
-	background-color: rgba(0, 0, 0, 0.05) !important;
-	border: 1px solid rgba(0, 0, 0, 0.08) !important;
-	color: #27272a !important;
+	background-color: var(
+		--inline-code-bg,
+		var(--inline-code-bg-base)
+	) !important;
+	border: 1px solid var(--inline-code-border, var(--inline-code-border-base)) !important;
+	color: var(--inline-code-fg, var(--inline-code-fg-base)) !important;
 	vertical-align: baseline !important;
 	box-decoration-break: clone !important;
 	-webkit-box-decoration-break: clone !important;
-}
-
-.dark code:not(pre code),
-.dark [data-streamdown='inline-code'] {
-	background-color: rgba(255, 255, 255, 0.08) !important;
-	border-color: rgba(255, 255, 255, 0.1) !important;
-	color: #e4e4e7 !important;
 }
 
 /* Twemoji unified styling */
@@ -585,12 +765,6 @@ img.emoji {
 	background-color: rgba(46, 160, 67, 0.15) !important;
 }
 
-[data-streamdown='code-block-body'] [data-line-number] {
-	color: #52525b !important;
-	user-select: none !important;
-	padding-right: 1.25rem !important;
-}
-
 [data-streamdown='code-block-body'] code > span::before {
 	color: #52525b !important;
 	user-select: none !important;
@@ -651,118 +825,11 @@ img.emoji {
 	height: auto !important;
 }
 
-[data-streamdown='table-wrapper'] table,
-[data-streamdown='table'] {
-	min-width: 100% !important;
-	width: max-content !important;
-	border-collapse: collapse !important;
-	text-align: left !important;
-	font-size: 13px !important;
-	margin: 0 !important;
-}
-
-[data-streamdown='table-header'] {
-	background-color: #f8fafc !important;
-	border-bottom: 1px solid #e4e4e7 !important;
-	user-select: none !important;
-}
-
-.dark [data-streamdown='table-header'] {
-	background-color: #26262c !important;
-	border-bottom-color: #34343d !important;
-}
-
-[data-streamdown='table-header-cell'] {
-	padding: 0.625rem 1rem !important;
-	font-size: 11.5px !important;
-	font-weight: 600 !important;
-	text-transform: uppercase !important;
-	letter-spacing: 0.05em !important;
-	color: #3f3f46 !important;
-	white-space: nowrap !important;
-}
-
-.dark [data-streamdown='table-header-cell'] {
-	color: #d4d4d8 !important;
-}
-
-[data-streamdown='table-row'] {
-	border-bottom: 1px solid #f1f5f9 !important;
-	transition: background-color 0.15s ease !important;
-}
-
-.dark [data-streamdown='table-row'] {
-	border-bottom-color: #2d2d35 !important;
-}
-
-[data-streamdown='table-row']:last-child {
-	border-bottom: none !important;
-}
-
-[data-streamdown='table-row']:hover {
-	background-color: #f8fafc !important;
-}
-
-.dark [data-streamdown='table-row']:hover {
-	background-color: #2a2a31 !important;
-}
-
-[data-streamdown='table-cell'] {
-	padding: 0.5rem 1rem !important;
-	color: #334155 !important;
-	vertical-align: top !important;
-	line-height: 1.5 !important;
-	white-space: nowrap !important;
-}
-
-.dark [data-streamdown='table-cell'] {
-	color: #d4d4d8 !important;
-}
-
-[data-streamdown='image-wrapper'] {
-	margin: 1rem 0 !important;
-	display: flex !important;
-	flex-direction: column !important;
-	align-items: center !important;
-	max-width: 100% !important;
-}
-
-[data-streamdown='image'] {
-	max-width: 100% !important;
-	height: auto !important;
-	border-radius: 0.75rem !important;
-	border: 1px solid #e4e4e7 !important;
-	box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.05) !important;
-	cursor: zoom-in !important;
-	transition: box-shadow 0.2s ease !important;
-}
-
-[data-streamdown='image']:hover {
-	box-shadow:
-		0 4px 6px -1px rgba(0, 0, 0, 0.1),
-		0 2px 4px -2px rgba(0, 0, 0, 0.1) !important;
-}
-
-[data-streamdown='image-fallback'] {
-	padding: 1.5rem !important;
-	background-color: #f4f4f5 !important;
-	border-radius: 0.5rem !important;
-	color: #71717a !important;
-	font-size: 12px !important;
-	font-style: italic !important;
-}
-
-[data-streamdown='blockquote'] {
-	margin: 0.75rem 0 !important;
-	border-left: 3px solid #cbd5e1 !important;
-	background-color: #f8fafc !important;
-	border-radius: 0 0.375rem 0.375rem 0 !important;
-	padding: 0.5rem 1rem !important;
-	color: #475569 !important;
-	font-style: italic !important;
-	font-size: 13.5px !important;
-	line-height: 1.6 !important;
-}
+/* Tables, images and blockquotes have no CSS here on purpose: the markdown map
+   in `chatMarkdownComponents` replaces streamdown's defaults for every one of
+   them, so no `data-streamdown="table|image|blockquote"` node is ever rendered
+   and styling those attributes could not match anything. Their look lives in
+   `markdown-components.tsx`. */
 
 /* ==========================================================================
    Syntax Highlighting — token classes the twinkleplop adapter emits
@@ -921,8 +988,23 @@ img.emoji {
 }
 
 /* ==========================================================================
-   Unified Collapsible & Accordion Animations
+   Dialog, Collapsible & Accordion Animations
    ========================================================================== */
+
+@keyframes dialog-enter {
+	from {
+		opacity: 0;
+		transform: scale(0.94);
+	}
+	to {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
+.dialog-content[data-state='open'] {
+	animation: dialog-enter 220ms ease-out backwards;
+}
 
 @keyframes collapsible-down {
 	from {
