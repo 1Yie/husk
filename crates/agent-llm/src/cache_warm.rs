@@ -310,7 +310,14 @@ impl LlmProvider for WarmingProvider {
             st.disarm();
             st.in_flight = true;
             st.settled = false;
-            if model == shared.model {
+            // Request-only memory must be reauthorized and rebuilt for each send.
+            if model == shared.model
+                && !messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("<memory-context>"))
+                })
+            {
                 st.armed = Some(Armed {
                     model: model.to_string(),
                     messages: messages.to_vec(),

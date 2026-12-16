@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use agent_llm::sampler::{SampleRequest, Sampler, SamplerEvent};
 use agent_llm::{
-    ChatMessage, LlmProvider, ModelParams, ProviderConfig, ProviderFactory, ProviderKind,
+    ChatMessage, FastTier, LlmProvider, ModelParams, ProviderConfig, ProviderFactory, ProviderKind,
     StreamChunk,
 };
 use futures::{SinkExt, StreamExt};
@@ -229,7 +229,7 @@ impl Server {
                             ws.send(Message::text(json!({"type":"error","status":400,"error":{"code":code,"message":"fixture rejection"}}).to_string())).await.unwrap();
                         }
                         Step::ServiceError => {
-                            ws.send(Message::text(json!({"type":"error","status":400,"error":{"code":"invalid_request_error","message":"connection reset is an invalid parameter"}}).to_string())).await.unwrap();
+                            ws.send(Message::text(json!({"type":"error","status":400,"error":{"code":"invalid_request_error","message":"connection reset is an invalid parameter fixture-access-token"}}).to_string())).await.unwrap();
                             break;
                         }
                         Step::PartialClose | Step::PartialError | Step::Cancel(_) => {
@@ -812,9 +812,13 @@ async fn fast_priority_and_custom_overlays_survive_responses_websocket_conversio
     }))
     .unwrap()
     .into()];
-    let provider =
-        ProviderFactory::build_with_fast_mode(&cfg, None, Some("fixture-conversation"), true)
-            .unwrap();
+    let provider = ProviderFactory::build_with_fast_mode(
+        &cfg,
+        None,
+        Some("fixture-conversation"),
+        FastTier::Fast,
+    )
+    .unwrap();
     let params = ProviderFactory::model_params(&cfg, "fixture-gpt");
     let chunks = run(&provider, &history(), &params).await.unwrap();
     assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
@@ -826,6 +830,36 @@ async fn fast_priority_and_custom_overlays_survive_responses_websocket_conversio
     assert!(frame.get("fast_mode").is_none());
     assert!(frame.get("fastMode").is_none());
     assert_eq!(server.headers.lock().unwrap()[0]["x-fast"], "enabled");
+}
+
+#[tokio::test]
+async fn ultra_fast_service_tier_survives_responses_websocket_conversion() {
+    let server = Server::new(vec![vec![Step::Complete(response(
+        "resp_ultra",
+        output("ultra answer"),
+    ))]])
+    .await;
+    let mut cfg = server.config();
+    cfg.models = vec![serde_json::from_value::<agent_llm::ModelConfig>(json!({
+        "id":"fixture-gpt",
+        "samplingParams":{"service_tier":"auto"},
+        "ultraFastMode":{"mode":"ultrafast"}
+    }))
+    .unwrap()
+    .into()];
+    let provider = ProviderFactory::build_with_fast_mode(
+        &cfg,
+        None,
+        Some("fixture-conversation"),
+        FastTier::UltraFast,
+    )
+    .unwrap();
+    let params = ProviderFactory::model_params(&cfg, "fixture-gpt");
+    let chunks = run(&provider, &history(), &params).await.unwrap();
+    assert!(chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
+    let frame = &server.frames()[0];
+    assert_eq!(frame["service_tier"], "ultrafast");
+    assert_eq!(frame["model"], "fixture-gpt");
 }
 
 #[tokio::test]
@@ -861,9 +895,13 @@ async fn assert_fast_replay_isolation(profile: Value, fast_model: &str) {
     }))
     .unwrap()
     .into()];
-    let provider =
-        ProviderFactory::build_with_fast_mode(&cfg, None, Some("fixture-conversation"), true)
-            .unwrap();
+    let provider = ProviderFactory::build_with_fast_mode(
+        &cfg,
+        None,
+        Some("fixture-conversation"),
+        FastTier::Fast,
+    )
+    .unwrap();
     let mut h = history();
     let first = assistant(&run(&provider, &h, &ModelParams::EMPTY).await.unwrap());
     assert_eq!(first.provider_state.as_ref().unwrap().model, fast_model);
@@ -873,9 +911,13 @@ async fn assert_fast_replay_isolation(profile: Value, fast_model: &str) {
     assert_eq!(second.provider_state.as_ref().unwrap().model, fast_model);
     h.push(second);
     h.push(ChatMessage::user("now use normal"));
-    let off =
-        ProviderFactory::build_with_fast_mode(&cfg, None, Some("fixture-conversation"), false)
-            .unwrap();
+    let off = ProviderFactory::build_with_fast_mode(
+        &cfg,
+        None,
+        Some("fixture-conversation"),
+        FastTier::Off,
+    )
+    .unwrap();
     let normal = assistant(&run(&off, &h, &ModelParams::EMPTY).await.unwrap());
     assert_eq!(normal.provider_state.as_ref().unwrap().model, "fixture-gpt");
     let frames = server.frames();
@@ -1558,5 +1600,314 @@ async fn late_prior_terminal_after_new_created_cannot_finish_new_turn() {
     assert_eq!(
         serde_json::from_str::<Value>(&state.data).unwrap()["response_id"],
         "resp_2"
+    );
+}
+
+#[tokio::test]
+async fn responses_finalize_only_authoritative_calls() {
+    let done = json!({"type":"function_call","id":"fc_x","call_id":"call_x","name":"read","arguments":"{\"path\":\"ok\"}","status":"completed"});
+    let mut added = done.clone();
+    added["status"] = "in_progress".into();
+    added["arguments"] = "".into();
+    for case in [
+        "whole",
+        "differs",
+        "incomplete",
+        "truncated",
+        "preview_only",
+        "failed",
+        "terminal_only",
+        "tail",
+    ] {
+        let mut parts = vec![];
+        let mut item = done.clone();
+        if case == "truncated" {
+            item["arguments"] = "{\"path\":".into();
+            item["status"] = "incomplete".into();
+        }
+        let mut res = response("resp_x", vec![item.clone()]);
+        if case != "terminal_only" && case != "tail" && case != "failed" {
+            parts.push(json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":added}));
+            if case == "differs" || case == "preview_only" {
+                parts.push(json!({"type":"response.function_call_arguments.delta","sequence_number":2,"item_id":"fc_x","output_index":0,"delta":"{\"path\":\"old\"}"}));
+            }
+            if case == "preview_only" {
+                res["output"] = json!([]);
+            } else {
+                parts.push(json!({"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":item}));
+            }
+        }
+        if case == "failed" {
+            res["status"] = "failed".into();
+            res["output"] = json!([]);
+            parts.push(delta("partial"));
+        }
+        if case == "tail" {
+            res["output"] = json!(output("text [ca"));
+            parts.push(delta("text [ca"));
+        }
+        let mut kind = "response.completed";
+        if case == "incomplete" || case == "truncated" {
+            kind = "response.incomplete";
+            res["status"] = "incomplete".into();
+            res["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        parts.push(json!({"type":kind,"sequence_number":4,"response":res}));
+        let body = parts
+            .iter()
+            .map(|v| format!("data: {v}\n\n"))
+            .collect::<String>()
+            + "data: [DONE]\n\n";
+        let server = Server::start(vec![], vec![http_reply(200, &body)], None).await;
+        let mut cfg = server.config();
+        cfg.kind = ProviderKind::OpenaiResponses;
+        let (result, chunks, events) = sample(
+            &ProviderFactory::build(&cfg).unwrap(),
+            &history(),
+            &ModelParams::EMPTY,
+        )
+        .await;
+        let calls = assistant(&chunks).tool_calls.unwrap_or_default();
+        match case {
+            "whole" | "differs" | "terminal_only" => {
+                assert!(result.is_ok(), "{case}: {result:?}");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].arguments, r#"{"path":"ok"}"#);
+            }
+            "tail" => {
+                assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+                assert_eq!(assistant(&chunks).content.as_deref(), Some("text [ca"));
+            }
+            _ => {
+                assert!(result.is_err(), "{case}");
+                if case == "incomplete" {
+                    assert!(matches!(
+                        chunks.last(),
+                        Some(StreamChunk::Interrupted {
+                            prompt_tokens: Some(100),
+                            completion_tokens: Some(10),
+                            ..
+                        })
+                    ));
+                }
+                assert!(calls.is_empty());
+                assert!(!chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
+                assert!(events.is_empty());
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn ws_doom_loop_never_replays() {
+    let server = Server::new(vec![
+        vec![Step::Complete(response(
+            "one",
+            output(&"abcdefgh".repeat(100)),
+        ))],
+        vec![Step::Complete(response("two", output("again")))],
+    ])
+    .await;
+    let (result, chunks, events) =
+        sample(&server.provider(), &history(), &ModelParams::EMPTY).await;
+    assert!(result.is_err(), "{chunks:?}");
+    assert!(events.is_empty());
+    assert_eq!(server.frames().len(), 1);
+}
+#[tokio::test]
+async fn ws_contended_provider_opens_independent_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = ProviderConfig {
+        kind: ProviderKind::OpenaiCodexResponses,
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        api_key: "fixture".into(),
+        ..Default::default()
+    };
+    let provider =
+        ProviderFactory::build_with_conversation(&config, None, Some("fixture")).unwrap();
+    let ask = |p: Arc<dyn LlmProvider>| {
+        tokio::spawn(async move { run(&p, &history(), &ModelParams::EMPTY).await })
+    };
+    let first = ask(provider.clone());
+    let (sock, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+    let _request = ws.next().await.unwrap().unwrap();
+    ws.send(Message::text(delta("partial").to_string()))
+        .await
+        .unwrap();
+    let second = ask(provider);
+    let (sock, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut other = tokio_tungstenite::accept_async(sock).await.unwrap();
+    let request: Value =
+        serde_json::from_str(other.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(request.get("previous_response_id").is_none());
+    assert!(!request["input"].as_array().unwrap().is_empty());
+    first.abort();
+    second.abort();
+}
+#[tokio::test]
+async fn ws_idle_does_not_resubmit() {
+    idle_after_first_event(false).await;
+    idle_after_first_event(true).await;
+}
+
+async fn idle_after_first_event(visible: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = ProviderConfig {
+        kind: ProviderKind::OpenaiCodexResponses,
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        api_key: "fixture".into(),
+        ..Default::default()
+    };
+    let provider =
+        ProviderFactory::build_with_conversation(&config, None, Some("fixture")).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let notice = tx.clone();
+    let job = tokio::spawn(async move {
+        Sampler::new(provider)
+            .sample(
+                SampleRequest {
+                    model: "m",
+                    temperature: 0.0,
+                    tools: None,
+                    reasoning_effort: None,
+                    params: &ModelParams::EMPTY,
+                },
+                &history(),
+                |c| {
+                    let _ = tx.send(format!("chunk {c:?}"));
+                },
+                |e| {
+                    let _ = notice.send(format!("event {e:?}"));
+                },
+                || {},
+            )
+            .await
+    });
+    let (sock, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+    let _request = ws.next().await.unwrap().unwrap();
+    if visible {
+        ws.send(Message::text(delta("partial").to_string()))
+            .await
+            .unwrap();
+        assert!(rx.recv().await.unwrap().contains("partial"));
+    } else {
+        let mut created = response("silent", vec![]);
+        created["status"] = "in_progress".into();
+        ws.send(Message::text(
+            json!({"type":"response.created", "sequence_number":0, "response":created}).to_string(),
+        ))
+        .await
+        .unwrap();
+        // A pong confirms the hidden creation event has reached the reader.
+        ws.send(Message::Ping(vec![4].into())).await.unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong, Message::Pong(vec![4].into()));
+    }
+    tokio::time::pause();
+    for _ in 0..365 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    let result = tokio::time::timeout(Duration::from_secs(2), job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(agent_llm::sampler::SampleError::IdleTimeout)),
+        "{result:?}"
+    );
+    assert!(rx.try_recv().is_err());
+}
+#[tokio::test]
+async fn responses_repair_multiline_sse() {
+    for split in [false, true] {
+        let mut resp = response("resp", output("test"));
+        resp.as_object_mut().unwrap().remove("created_at");
+        let mut terminal =
+            json!({"type":"response.completed","sequence_number":2,"response":resp}).to_string();
+        if split {
+            terminal = terminal.replacen(",", " ,\ndata: ", 1);
+        }
+        let body = format!(
+            "data: {}\n\ndata: {terminal}\n\ndata: [DONE]\n\n",
+            delta("test")
+        );
+        let server = Server::start(vec![], vec![http_reply(200, &body)], None).await;
+        let mut cfg = server.config();
+        cfg.kind = ProviderKind::OpenaiResponses;
+        let (result, _, _) = sample(
+            &ProviderFactory::build(&cfg).unwrap(),
+            &history(),
+            &ModelParams::EMPTY,
+        )
+        .await;
+        assert!(result.is_ok(), "{split} {result:?}");
+    }
+}
+#[tokio::test]
+async fn service_errors_redact_secrets() {
+    let server = Server::new(vec![vec![Step::ServiceError]]).await;
+    let (res, _, _) = sample(&server.provider(), &history(), &ModelParams::EMPTY).await;
+    let msg = res.unwrap_err().to_string();
+    assert!(!msg.contains("fixture-access-token"));
+    assert!(msg.contains("REDACTED"), "{msg}");
+    let server = Server::start(
+        vec![],
+        vec![http_reply(400, "fixture-access-token fixture-account")],
+        None,
+    )
+    .await;
+    let mut cfg = server.config();
+    cfg.kind = ProviderKind::OpenaiResponses;
+    let (res, _, _) = sample(
+        &ProviderFactory::build(&cfg).unwrap(),
+        &history(),
+        &ModelParams::EMPTY,
+    )
+    .await;
+    let msg = res.unwrap_err().to_string();
+    assert!(!msg.contains("fixture-"), "{msg}");
+}
+
+#[tokio::test]
+async fn ws_incomplete_preserves_usage_and_text_without_calls_or_replay() {
+    let call = json!({"type":"function_call","id":"fc_x","call_id":"call_x","name":"read","arguments":"{}","status":"completed"});
+    let mut items = output("partial");
+    items.push(call);
+    let mut reply = response("resp_incomplete", items);
+    reply["status"] = "incomplete".into();
+    reply["incomplete_details"] = json!({"reason":"max_output_tokens"});
+    let server = Server::new(vec![vec![Step::Done(reply)]]).await;
+    let (result, chunks, events) =
+        sample(&server.provider(), &history(), &ModelParams::EMPTY).await;
+    assert!(result.is_err());
+    assert!(events.is_empty());
+    assert_eq!(server.frames().len(), 1);
+    assert_eq!(assistant(&chunks).content.as_deref(), Some("partial"));
+    assert!(!chunks.iter().any(|chunk| matches!(
+        chunk,
+        StreamChunk::ToolCallDelta { .. }
+            | StreamChunk::Done { .. }
+            | StreamChunk::ProviderState(_)
+    )));
+    assert!(
+        matches!(
+            chunks.last(),
+            Some(StreamChunk::Interrupted {
+                prompt_tokens: Some(100),
+                completion_tokens: Some(10),
+                ..
+            })
+        ),
+        "{chunks:?}"
     );
 }

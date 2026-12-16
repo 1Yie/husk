@@ -158,13 +158,18 @@ fn text_reply() -> String {
     }}))
 }
 
+// Rig validates base64 before sending a signature back to Gemini.
+fn signature(label: &str) -> String {
+    format!("fixtureSignature{}", hex::encode(format!("{label:08}")))
+}
+
 fn tool_reply(round: &str) -> String {
     sse(json!({"candidates":[{
         "content":{"role":"model","parts":[
             {"functionCall":{"name":"read","args":{"path":format!("{round}-a")}},
-             "thoughtSignature":format!("fixture-signature-{round}-a")},
+             "thoughtSignature":signature(&format!("{round}-a"))},
             {"functionCall":{"id":format!("wire-{round}"),"name":"read","args":{"path":format!("{round}-b")}},
-             "thoughtSignature":format!("fixture-signature-{round}-b")}
+             "thoughtSignature":signature(&format!("{round}-b"))}
         ]},
         "finishReason":"STOP","index":0
     }]}))
@@ -253,14 +258,14 @@ async fn signed_calls_survive_serde_and_two_assistant_rounds() {
             assert_eq!(saved[index]["arguments"], call.arguments);
             assert_eq!(
                 saved[index]["signature"],
-                format!("fixture-signature-{round}-{suffix}")
+                signature(&format!("{round}-{suffix}"))
             );
         }
         assert!(
             assistant.content.as_deref().unwrap_or_default().is_empty(),
             "opaque state must not become visible text"
         );
-        assert!(!format!("{assistant:?}").contains("fixture-signature"));
+        assert!(!format!("{assistant:?}").contains("fixtureSignature"));
         assert_eq!(assistant.tool_calls.as_ref().unwrap().len(), 2);
         add_round(&mut history, assistant);
         if round == "two" {
@@ -273,10 +278,7 @@ async fn signed_calls_survive_serde_and_two_assistant_rounds() {
     assert_eq!(parts.len(), 4);
     for (part, expected) in parts.iter().zip(["one-a", "one-b", "two-a", "two-b"]) {
         assert_eq!(part["functionCall"]["args"]["path"], expected);
-        assert_eq!(
-            part["thoughtSignature"],
-            format!("fixture-signature-{expected}")
-        );
+        assert_eq!(part["thoughtSignature"], signature(&format!("{expected}")));
     }
 }
 
@@ -356,7 +358,7 @@ async fn unsigned_history_and_edited_calls_do_not_borrow_signatures() {
         if change == "unsigned" {
             assert!(parts[1].get("thoughtSignature").is_none());
         } else {
-            assert_eq!(parts[1]["thoughtSignature"], "fixture-signature-one-b");
+            assert_eq!(parts[1]["thoughtSignature"], signature("one-b"));
         }
     }
 }
@@ -487,8 +489,8 @@ async fn trace_hides_gemini_payloads_without_silencing_other_logs() {
     let body = gemini.last_request();
     let parts = model_parts(&body);
     assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0]["thoughtSignature"], "fixture-signature-trace-a");
-    assert_eq!(parts[1]["thoughtSignature"], "fixture-signature-trace-b");
+    assert_eq!(parts[0]["thoughtSignature"], signature("trace-a"));
+    assert_eq!(parts[1]["thoughtSignature"], signature("trace-b"));
 
     let logs = capture.entries.lock().unwrap().join("\n");
     assert!(logs.contains("husk-before-native-stream"));
@@ -497,7 +499,7 @@ async fn trace_hides_gemini_payloads_without_silencing_other_logs() {
     assert!(logs.contains("husk-provider-error"));
     assert!(logs.contains("husk-sampler-error"));
     assert!(
-        !logs.contains("fixture-signature"),
+        !logs.contains("fixtureSignature"),
         "signature leaked to TRACE"
     );
     assert!(

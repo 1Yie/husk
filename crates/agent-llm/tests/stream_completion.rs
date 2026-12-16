@@ -88,7 +88,12 @@ const FINISH: &str = r#"{"id":"c","object":"chat.completion.chunk","created":1,"
 
 #[tokio::test]
 async fn raw_provider_eof_requires_protocol_completion() {
-    for body in [String::new(), sse(&[TEXT]), sse(&[TOOL])] {
+    for body in [
+        String::new(),
+        sse(&[TEXT]),
+        sse(&[TOOL]),
+        sse(&[TEXT, "[DONE]"]),
+    ] {
         let (ok, chunks, events) = sample(body).await;
         assert!(!ok, "unterminated raw provider succeeded: {chunks:?}");
         assert!(!chunks.iter().any(|c| matches!(c, StreamChunk::Done { .. })));
@@ -205,4 +210,29 @@ async fn completed_tool_call_keeps_arguments_and_usage() {
         })
         .collect();
     assert_eq!(args, r#"{"action":"list"}"#);
+}
+
+#[tokio::test]
+async fn anthropic_prompt_includes_cache_reads_and_writes_exactly_once() {
+    let body = sse(&[
+        r#"{"type":"message_start","message":{"id":"msg_1","role":"assistant","model":"fixture","type":"message","content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":50,"output_tokens":0}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]);
+    let (ok, chunks, _) = sample_wire(ProviderKind::Anthropic, body).await;
+    assert!(ok, "{chunks:?}");
+    assert!(
+        chunks.iter().any(|chunk| matches!(
+            chunk,
+            StreamChunk::Done {
+                prompt_tokens: Some(1050),
+                completion_tokens: Some(20),
+                cached_tokens: Some(900)
+            }
+        )),
+        "{chunks:?}"
+    );
 }

@@ -10,6 +10,9 @@ use agent_llm::{
     StreamChunk,
 };
 use futures::StreamExt;
+use rig_core::providers::openai::responses_api::streaming::{
+    classify_responses_payload, ResponsesEvent,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -124,20 +127,20 @@ impl Gateway {
                         "sequence_number": sequence, "item": item,
                     });
                     sequence += 1;
-                    serde_json::from_value::<
-                        rig_core::providers::openai::responses_api::streaming::ItemChunk,
-                    >(event.clone())
-                    .expect("the fixture output item must be valid");
+                    assert!(matches!(
+                    classify_responses_payload(&event.to_string()),
+                    rig_core::wire::WireEvent::Known(ResponsesEvent::Frame {kind, frame, ..}) if kind == "response.output_item.done" && frame == event
+                    ));
                     data.push_str(&encode_event(&event, multiline));
                 }
                 let event = json!({
                     "type": "response.completed", "sequence_number": sequence,
                     "response": reply,
                 });
-                serde_json::from_value::<
-                    rig_core::providers::openai::responses_api::streaming::ResponseChunk,
-                >(event.clone())
-                .expect("the fixture must be a valid Responses SSE event");
+                assert!(matches!(
+                classify_responses_payload(&event.to_string()),
+                rig_core::wire::WireEvent::Known(ResponsesEvent::Frame {kind, frame, ..}) if kind == "response.completed" && frame == event
+                ));
                 data.push_str(&encode_event(&event, multiline));
                 data.push_str("data: [DONE]\n\n");
                 let response = format!(

@@ -30,15 +30,15 @@ struct TransportFailure {
 }
 
 pub(crate) fn can_fallback(error: &http_client::Error) -> bool {
-    matches!(error, http_client::Error::Instance(error)
+    matches!(error, http_client::Error::Transient(error)
         if error.downcast_ref::<TransportFailure>().is_some_and(|failure| failure.before_event))
 }
 
 fn transport(source: http_client::Error, before_event: bool) -> http_client::Error {
-    instance(TransportFailure {
+    http_client::Error::Transient(Box::new(TransportFailure {
         source,
         before_event,
-    })
+    }))
 }
 
 fn socket_error(
@@ -51,9 +51,9 @@ fn socket_error(
         | Error::ConnectionClosed
         | Error::AlreadyClosed
         | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
-            transport(instance(cause), before_event)
+            transport(permanent(cause), before_event)
         }
-        _ => instance(cause),
+        _ => permanent(cause),
     }
 }
 
@@ -225,7 +225,7 @@ struct Diagnostics {
 impl Reader {
     fn socket_failed(&self, cause: tokio_tungstenite::tungstenite::Error) -> http_client::Error {
         let failure = socket_error(cause, !self.received);
-        if matches!(&failure, http_client::Error::Instance(error) if error.is::<TransportFailure>())
+        if matches!(&failure, http_client::Error::Transient(error) if error.is::<TransportFailure>())
         {
             self.interrupted(&format!("transport failed: {failure}"), true)
         } else {
@@ -260,7 +260,7 @@ impl Reader {
     }
 }
 
-fn redact_diagnostic(message: &str, headers: &HeaderMap) -> String {
+pub(crate) fn redact_diagnostic(message: &str, headers: &HeaderMap) -> String {
     let mut redacted = message.to_owned();
     for (name, value) in headers {
         let name = name.as_str();
@@ -286,15 +286,17 @@ fn redact_diagnostic(message: &str, headers: &HeaderMap) -> String {
             }
         }
     }
-    redacted
+    agent_llm_core::EgressMasker::new(Vec::new())
+        .scrub(&redacted)
+        .0
 }
 
 fn error(message: impl Into<String>) -> http_client::Error {
-    http_client::Error::Instance(std::io::Error::other(message.into()).into())
+    http_client::Error::Permanent(std::io::Error::other(message.into()).into())
 }
 
-fn instance<E: std::error::Error + Send + Sync + 'static>(e: E) -> http_client::Error {
-    http_client::Error::Instance(Box::new(e))
+fn permanent<E: std::error::Error + Send + Sync + 'static>(e: E) -> http_client::Error {
+    http_client::Error::Permanent(Box::new(e))
 }
 
 impl CodexTransport {
@@ -324,7 +326,7 @@ impl CodexTransport {
         request: &Request<Bytes>,
         exchange: Arc<crate::responses_state::Exchange>,
     ) -> http_client::Result<Option<http_client::StreamingResponse>> {
-        let mut full: Value = serde_json::from_slice(request.body()).map_err(instance)?;
+        let mut full: Value = serde_json::from_slice(request.body()).map_err(permanent)?;
         let body = full
             .as_object_mut()
             .ok_or_else(|| error("Codex request is not an object"))?;
@@ -343,7 +345,13 @@ impl CodexTransport {
         body.remove("stream");
         body.insert("type".into(), Value::String("response.create".into()));
         let handshake = self.handshake(request)?;
-        let mut guard = self.slot.clone().lock_owned().await;
+        // A shared background provider can drive multiple children. Only
+        // the primary lease owns continuation state. Contenders use a fresh
+        // socket with full input and discard it at the end of their turn.
+        let mut guard = match self.slot.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => Arc::new(Mutex::new(Slot::default())).lock_owned().await,
+        };
         if guard.sse_fallback {
             return Ok(None);
         }
@@ -453,7 +461,7 @@ impl CodexTransport {
                     }
                     Message::Frame(_) => continue,
                 };
-                let mut event: Value = serde_json::from_slice(&bytes).map_err(instance)?;
+                let mut event: Value = serde_json::from_slice(&bytes).map_err(permanent)?;
                 let kind = event
                     .get("type")
                     .and_then(Value::as_str)
@@ -517,39 +525,44 @@ impl CodexTransport {
                         .pointer("/error/message")
                         .and_then(Value::as_str)
                         .unwrap_or("request failed");
-                    return Err(error(format!("Codex WebSocket {code}: {message}")));
+                    return Err(error(redact_diagnostic(
+                        &format!("Codex WebSocket {code}: {message}"),
+                        &state.handshake.headers,
+                    )));
                 }
                 state.received = true;
                 state.exchange.forbid_replay();
-                let terminal = match kind.as_str() {
-                    "response.completed" => true,
-                    "response.done" => {
-                        match event.pointer("/response/status").and_then(Value::as_str) {
-                            Some("completed") => {
-                                event["type"] = "response.completed".into();
-                                true
-                            }
-                            Some("incomplete") => {
-                                event["type"] = "response.incomplete".into();
-                                true
-                            }
-                            _ => {
-                                return Err(error(
+                let terminal =
+                    match kind.as_str() {
+                        "response.completed" => true,
+                        "response.done" => {
+                            match event.pointer("/response/status").and_then(Value::as_str) {
+                                Some("completed") => {
+                                    event["type"] = "response.completed".into();
+                                    true
+                                }
+                                Some("incomplete") => {
+                                    event["type"] = "response.incomplete".into();
+                                    true
+                                }
+                                _ => return Err(error(
                                     "Codex response.done did not contain a completed response body",
-                                ))
+                                )),
                             }
                         }
-                    }
-                    "response.incomplete" => true,
-                    "response.failed" => {
-                        let message = event
-                            .pointer("/response/error/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("response failed");
-                        return Err(error(format!("Codex WebSocket response.failed: {message}")));
-                    }
-                    _ => false,
-                };
+                        "response.incomplete" => true,
+                        "response.failed" => {
+                            let message = event
+                                .pointer("/response/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("response failed");
+                            return Err(error(redact_diagnostic(
+                                &format!("Codex WebSocket response.failed: {message}"),
+                                &state.handshake.headers,
+                            )));
+                        }
+                        _ => false,
+                    };
                 if terminal {
                     let response = &event["response"];
                     let expected_status = if event["type"] == "response.completed" {
@@ -594,7 +607,7 @@ impl CodexTransport {
                 return Ok(Some((Bytes::from(data), state)));
             }
         });
-        let stream: http_client::sse::BoxedStream = Box::pin(stream);
+        let stream: http_client::BoxedStream = Box::pin(stream);
         Ok(Some(
             Response::builder()
                 .status(200)
@@ -604,7 +617,7 @@ impl CodexTransport {
     }
 
     fn handshake(&self, request: &Request<Bytes>) -> http_client::Result<Handshake> {
-        let mut url = reqwest::Url::parse(&request.uri().to_string()).map_err(instance)?;
+        let mut url = reqwest::Url::parse(&request.uri().to_string()).map_err(permanent)?;
         let scheme = match url.scheme() {
             "ws" | "http" => "http",
             "wss" | "https" => "https",
@@ -640,7 +653,7 @@ impl CodexTransport {
         headers
             .entry("originator")
             .or_insert(HeaderValue::from_static("husk"));
-        let session = HeaderValue::from_str(&self.session_id)?;
+        let session = HeaderValue::from_str(&self.session_id).map_err(permanent)?;
         headers.entry("session_id").or_insert(session.clone());
         headers.entry("session-id").or_insert(session);
         Ok(Handshake {
@@ -683,9 +696,9 @@ async fn connect(
         .await
         .map_err(|cause| {
             if cause.is_connect() || cause.is_timeout() || cause.is_body() {
-                transport(instance(cause), true)
+                transport(permanent(cause), true)
             } else {
-                instance(cause)
+                permanent(cause)
             }
         })?;
     let status = response.status();
@@ -693,20 +706,20 @@ async fn connect(
         return Ok(None);
     }
     if status.as_u16() != 101 {
-        let headers = Box::new(response.headers().clone());
+        let headers = response.headers().clone();
         // An unexpected 200 can itself be an unbounded streaming body.
         // Keep diagnostics bounded while the outer handshake deadline applies.
         let mut chunks = response.bytes_stream();
         let mut bytes = Vec::new();
         while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(instance)?;
+            let chunk = chunk.map_err(|e| http_client::Error::Transient(Box::new(e)))?;
             let remaining = 16_384_usize.saturating_sub(bytes.len());
             bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
             if bytes.len() == 16_384 {
                 break;
             }
         }
-        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let body = redact_diagnostic(&String::from_utf8_lossy(&bytes), &handshake.headers);
         return Err(http_client::Error::InvalidStatusCodeWithDetails {
             status,
             body,
@@ -734,7 +747,7 @@ async fn connect(
     let upgraded = response
         .upgrade()
         .await
-        .map_err(|cause| transport(instance(cause), true))?;
+        .map_err(|cause| transport(permanent(cause), true))?;
     let socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await;
     Ok(Some(Connection {
         socket,

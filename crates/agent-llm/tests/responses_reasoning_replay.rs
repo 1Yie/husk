@@ -160,6 +160,7 @@ fn item_types(body: &serde_json::Value) -> Vec<String> {
 #[tokio::test]
 async fn a_declared_backend_gets_reasoning_in_front_of_every_tool_step() {
     let body = request_body("any-thinking-model", Some(true), Some("max"), true).await;
+    assert!(body.get("tools").is_none(), "{body}");
     let kinds = item_types(&body);
     assert_eq!(
         kinds,
@@ -223,4 +224,43 @@ async fn a_conversation_without_tools_is_left_alone() {
         vec!["message:user", "message:assistant"],
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn compat_replays_reasoning_without_enabling_tools_or_exposing_it_as_text() {
+    let (base, seen) = capture_server().await;
+    let mut cfg = config(base, Some(true));
+    cfg.kind = ProviderKind::OpenaiCompat;
+    let provider = ProviderFactory::build(&cfg).unwrap();
+    let mut turn = ChatMessage::assistant("visible");
+    turn.reasoning = Some("private reasoning".into());
+    turn.tool_calls = Some(vec![agent_llm::types::ToolCall {
+        id: "call_1".into(),
+        name: "read".into(),
+        arguments: "{}".into(),
+    }]);
+    let history = [
+        ChatMessage::user("inspect"),
+        turn,
+        ChatMessage::tool_result("call_1", "ok"),
+    ];
+    let mut stream = provider
+        .chat_stream(
+            "fixture",
+            &history,
+            None,
+            0.0,
+            Some("high"),
+            &ModelParams::EMPTY,
+        )
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+    let body = seen.lock().unwrap().last().cloned().unwrap();
+    assert!(body.get("tools").is_none(), "{body}");
+    let assistant = &body["messages"][1];
+    assert_eq!(assistant["content"], "visible");
+    assert_eq!(assistant["reasoning_content"], "private reasoning");
+    assert_eq!(assistant["tool_calls"][0]["id"], "call_1");
+    assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
 }

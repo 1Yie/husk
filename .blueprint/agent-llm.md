@@ -10,6 +10,8 @@ LLM provider 层：把各家协议归一为 StreamChunk。
 
 ## 职责
 
+- `AppConfig.orch` 保存浏览、推理、执行、调度的主备目标、推理等级和工具权限。`OrchConfig::validate` 校验目标及委派授权，`Target::resolve` 合并模型兼容配置并保护受控请求字段。`PromptCache::active_lifetime` 给出当前保留策略下的前缀有效期。
+- `FastTier` 在默认、Fast 和 Ultra Fast 中选择一档。`WireSettings::resolve` 只应用当前模型对应的[请求配置](../crates/agent-llm/FAST_MODE.md)，保留逻辑模型和思考等级。
 - `rig_bridge` 是唯一的 provider 实现，按 `ProviderKind`（openai_completions / openai_responses / openai_codex_responses / anthropic / gemini）分发，方言差异由 `ProviderCompat` 处理
 - 配置加载、密钥解析（env:/keyring:）、出站脱敏（`EgressMasker`）、重试与续写
 - 客户端标识：出站请求统一带前端在启动时声明的 `User-Agent`（`set_client_user_agent`，版本取发行二进制而非本 crate），单个 provider 可用 `userAgent` 覆盖——按客户端路由或计量的网关要求客户端自报名称，而非挂 SDK 名
@@ -17,8 +19,9 @@ LLM provider 层：把各家协议归一为 StreamChunk。
 - 会话亲缘头（`x-session-affinity` / `x-session-id` / `x-opencode-session`，方言由 `sessionAffinityFormat` 选择）：未设开关时对网关端点默认发送，对第一方厂商端点（api.openai.com / api.anthropic.com / generativelanguage.googleapis.com）默认不发；显式 `sendSessionAffinityHeaders = true` 或自报 `sessionAffinityHeaders` 则任何端点都发，显式 `false` 任何端点都不发；未知网关可用 `sessionAffinityHeaders` 自报头名（列表或逗号分隔字符串），优先于方言；与 `HUSK_CACHE_RETENTION` 解耦
 - 推理摘要：思考开启且不是严格回放后端时，三条线路请求可见的推理摘要（Responses `reasoning.summary`、Anthropic `thinking.display`、Gemini `includeThoughts`）；请求在流开始前被 400/422 拒绝，就去掉摘要字段重发一次。完整推理块只取 `Text` 与 `Summary`——加密与 redacted 载荷是回放令牌，不是给用户看的文字
 - 存活信号：四条线路的响应体都经同一个包装客户端，每收到一段字节记一次脉搏；上游静默超过一个周期、而这期间仍有字节到达（保活 ping、SSE 注释、不外显的事件），就向调用方送一个 `StreamChunk::Keepalive`。采样器据此重置空闲计时，不外显的长思考不会被当成卡死而整段重发；上游真的一个字节都不发时，空闲计时照旧生效
-
 - 入站修补：同一个包装客户端在 Rig 解码前逐帧修补网关偏差——给缺 `created_at` 的 `response.*` 帧补 0，给缺 `arguments` 的 `function_call` 起始项补空串；其余行逐字节原样透传，工具参数仍由后续 delta 帧给出
+
+- 推理来源由 `ProviderState` 随已完成的响应保存，按协议、端点、账户、实际请求头及生效模型核对。切回手选模型也走 `model_history`。跨来源请求去掉私有推理与原生回放数据，保留可见答复和工具组。Responses 原生状态与 Gemini 签名优先使用各自的回放格式。
 - 模型消息投影：`to_rig_messages_with_plan` 在四种协议转换前跳过 `NoticeKind::System` 反馈和 UI-only 元数据；真实 system 指令、用户任务、assistant 回复和 host 结果仍进入模型上下文。旧记录的 UI 反馈由展示层独立处理。
 
 ## 不做

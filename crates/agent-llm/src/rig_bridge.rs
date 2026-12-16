@@ -14,7 +14,7 @@
 //!   …), system-role spelling (`system` vs `developer`), and replay rules
 //!   (`reasoning_content`, tool-result `name`). Additive fields go through
 //!   `additional_params`; mutations of the assembled body happen inside
-//!   [`CompatExt`]'s `finalize_request_body` hook.
+//!   [`SsePatchClient::repair`] immediately before transport.
 //! - **Message pairing repair**: history can carry assistant `tool_calls`
 //!   whose results never landed (a killed stream) or orphaned results — both
 //!   are hard 400s on strict backends, so the converter drops orphans and
@@ -29,40 +29,35 @@
 //! - **Stream-layer shims**: `HarmonyStripper` (harmony/gpt-oss control
 //!   tokens leaking into text/reasoning) and `CallStripper` (`[call: …]`
 //!   text-protocol escape hatch) run on rig's normalized deltas, unchanged.
-//! - **ProviderCompat-driven usage**: `CompatUsage` reads both OpenAI's
-//!   `prompt_tokens_details.cached_tokens` and the DeepSeek-style
-//!   `prompt_cache_hit_tokens` dialect fields so `cached_tokens` keeps
-//!   working across gateways.
-
 use std::collections::{HashMap, HashSet};
-use std::fmt::Debug;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use rig_core::client::{self, BearerAuth, Capable, CompletionClient, Nothing};
-use rig_core::completion::request::CompletionError;
-use rig_core::completion::{CompletionModel, CompletionRequest, ToolDefinition};
-use rig_core::http_client::sse::BoxedStream;
+use rig_core::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
+use rig_core::driver::{DynModel, Model};
+use rig_core::error::ProviderError as CompletionError;
+use rig_core::http_client::BoxedStream;
 use rig_core::http_client::{self, HttpClientExt};
 use rig_core::message::{
-    AssistantContent, DocumentSourceKind, Image as RigImage, ImageMediaType, Message as RigMessage,
-    Reasoning, ReasoningContent, Text as RigText, ToolCall as RigToolCall, ToolCallId,
-    ToolFunction, ToolResult as RigToolResult, ToolResultContent, UserContent,
+    AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image as RigImage,
+    ImageMediaType, Message as RigMessage, Origin, Reasoning, Text as RigText,
+    ToolCall as RigToolCall, ToolFunction, ToolName, ToolResult as RigToolResult,
+    ToolResultContent, UserContent,
 };
+use rig_core::operation::Completion;
 use rig_core::providers::{anthropic, gemini, openai};
-use rig_core::streaming::{
-    StreamedAssistantContent, StreamingCompletionResponse, ToolCallDeltaContent,
-};
+use rig_core::streaming::{CompletionStream, Item, Part, PartKind, StreamEvent};
 use rig_core::wasm_compat::WasmCompatSend;
-use serde::Deserialize;
+use rig_reqwest::ReqwestClient;
 use serde_json::{json, Map, Value};
 use tracing::instrument::WithSubscriber;
 use tracing::subscriber::NoSubscriber;
 
 use crate::compat::ProviderCompat;
-use crate::config::{ModelConfig, ProviderConfig, ProviderKind};
+use crate::config::{FastTier, ModelConfig, ProviderConfig, ProviderKind};
 use crate::fast_mode::WireSettings;
 use crate::provider::{BoxStream, Capabilities, LlmProvider, ModelParams};
 use crate::responses_state::{
@@ -87,6 +82,17 @@ enum CacheRetention {
     None,
     Short,
     Long,
+}
+
+impl crate::config::PromptCache {
+    /// Lifetime of the retention tier the deployment would actually request.
+    pub fn active_lifetime(&self, compat: Option<&ProviderCompat>) -> Option<u64> {
+        let retention = CacheRetention::from_env();
+        if retention == CacheRetention::None {
+            return None;
+        }
+        self.lifetime(compat.is_some_and(|c| retention.long(c)))
+    }
 }
 
 impl CacheRetention {
@@ -233,114 +239,6 @@ fn custom_affinity_headers(names: &[String]) -> Vec<HeaderName> {
 }
 
 // ================================================================
-// OpenAI-compatible provider extension carrying `ProviderCompat`
-// ================================================================
-
-/// Extension type for the generic OpenAI chat-completions client. Carries the
-/// per-provider `ProviderCompat` so dialect hooks (`finalize_request_body`)
-/// can apply deployment-specific wire mutations rig knows nothing about.
-#[derive(Debug, Clone)]
-struct CompatExt {
-    compat: Option<ProviderCompat>,
-    retention: CacheRetention,
-}
-
-impl Default for CompatExt {
-    fn default() -> Self {
-        Self {
-            compat: None,
-            retention: CacheRetention::Short,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct CompatExtBuilder;
-
-impl client::Provider for CompatExt {
-    type Builder = CompatExtBuilder;
-    const VERIFY_PATH: &'static str = "/models";
-}
-
-impl client::DebugExt for CompatExt {}
-
-impl client::ProviderBuilder for CompatExtBuilder {
-    type Extension<H: HttpClientExt> = CompatExt;
-    // The provider's `api_key` travels as an `Authorization` header we insert
-    // ourselves (so `auth_header = false` can truly omit it); the builder's
-    // own key slot stays `Nothing`.
-    type ApiKey = Nothing;
-    const BASE_URL: &'static str = "https://api.openai.com/v1";
-
-    fn build<H: HttpClientExt>(
-        _builder: &client::ClientBuilder<Self, Self::ApiKey, H>,
-    ) -> http_client::Result<CompatExt> {
-        Ok(CompatExt::default())
-    }
-}
-
-impl<H> client::Capabilities<H> for CompatExt {
-    type Completion = Capable<openai::completion::GenericCompletionModel<CompatExt, H>>;
-    type Embeddings = Nothing;
-    type Transcription = Nothing;
-    type ModelListing = Nothing;
-    type Rerank = Nothing;
-}
-
-impl openai::completion::OpenAICompatibleProvider for CompatExt {
-    const PROVIDER_NAME: &'static str = "openai-compatible";
-    const REQUEST_ID_HEADER: Option<&'static str> = Some("x-request-id");
-
-    type StreamingUsage = CompatUsage;
-    type Response = openai::completion::CompletionResponse;
-
-    /// Wire-level dialect surgery: runs on the fully serialized request body
-    /// after rig merges streaming params, immediately before send.
-    fn finalize_request_body(&self, body: &mut Value) -> Result<(), CompletionError> {
-        compat_body_patches(body, self.compat.as_ref(), self.retention);
-        Ok(())
-    }
-}
-
-/// Streaming usage for OpenAI-compatible wires — OpenAI's standard shape plus
-/// the cache fields DeepSeek-style providers add (`prompt_cache_hit_tokens`
-/// / `prompt_cache_miss_tokens`), so cached-token accounting survives
-/// gateways that report it either way.
-#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
-struct CompatUsage {
-    prompt_tokens: u64,
-    completion_tokens: Option<u64>,
-    total_tokens: u64,
-    prompt_tokens_details: Option<CompatPromptDetails>,
-    prompt_cache_hit_tokens: Option<u64>,
-    prompt_cache_miss_tokens: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
-struct CompatPromptDetails {
-    cached_tokens: Option<u64>,
-}
-
-impl From<CompatUsage> for rig_core::completion::Usage {
-    fn from(u: CompatUsage) -> Self {
-        let cached = u
-            .prompt_tokens_details
-            .and_then(|d| d.cached_tokens)
-            .or(u.prompt_cache_hit_tokens)
-            .unwrap_or(0);
-        rig_core::completion::Usage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u
-                .completion_tokens
-                .unwrap_or_else(|| u.total_tokens.saturating_sub(u.prompt_tokens)),
-            total_tokens: u.total_tokens,
-            cached_input_tokens: cached,
-            ..Default::default()
-        }
-    }
-}
-
-// ================================================================
 // RigProvider
 // ================================================================
 
@@ -406,7 +304,7 @@ fn mark_body_interruption(error: http_client::Error) -> http_client::Error {
         .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
         .any(reqwest::Error::is_body)
     {
-        http_client::Error::Instance(
+        http_client::Error::Transient(
             anyhow::Error::new(error)
                 .context("transport error: HTTP response body interrupted")
                 .into(),
@@ -420,7 +318,11 @@ fn mark_body_interruption(error: http_client::Error) -> http_client::Error {
 /// before Rig decodes gateway frames. Conformant frames pass through untouched.
 #[derive(Clone, Debug)]
 struct SsePatchClient {
-    inner: reqwest::Client,
+    inner: ReqwestClient,
+    headers: HeaderMap,
+    auth_header: bool,
+    compat: Option<(ProviderCompat, CacheRetention)>,
+    history_only: bool,
     /// Outbound body repair for the Responses wire — see
     /// [`patch_responses_body`]. Off unless the provider's compat asks for
     /// reasoning replay: a backend that resolves item ids server-side (OpenAI
@@ -438,7 +340,11 @@ struct SsePatchClient {
 impl Default for SsePatchClient {
     fn default() -> Self {
         Self {
-            inner: reqwest::Client::new(),
+            inner: ReqwestClient::default(),
+            headers: HeaderMap::new(),
+            auth_header: true,
+            compat: None,
+            history_only: false,
             reasoning_replay: false,
             repair_sse: false,
             responses: None,
@@ -457,8 +363,24 @@ impl SsePatchClient {
         &self,
         req: http_client::Request<T>,
     ) -> http_client::Request<bytes::Bytes> {
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        if !self.auth_header {
+            for key in ["authorization", "x-api-key", "x-goog-api-key"] {
+                parts.headers.remove(key);
+            }
+        }
+        parts.headers.extend(self.headers.clone());
         let body: bytes::Bytes = body.into();
+        let body = if self.history_only {
+            let mut value: Value =
+                serde_json::from_slice(&body).expect("Rig serialized a JSON request");
+            if let Some(object) = value.as_object_mut() {
+                object.remove("tools");
+            }
+            bytes::Bytes::from(value.to_string())
+        } else {
+            body
+        };
         let mut body = match self.reasoning_replay {
             true => patch_responses_body(&body)
                 .map(bytes::Bytes::from)
@@ -474,6 +396,14 @@ impl SsePatchClient {
                 if self.websocket.is_some() {
                     crate::codex_transport::patch_request(&mut value);
                 }
+                if let Ok(patched) = serde_json::to_vec(&value) {
+                    body = patched.into();
+                }
+            }
+        }
+        if let Some((compat, retention)) = &self.compat {
+            if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
+                compat_body_patches(&mut value, Some(compat), *retention);
                 if let Ok(patched) = serde_json::to_vec(&value) {
                     body = patched.into();
                 }
@@ -514,47 +444,31 @@ impl SsePatchClient {
 }
 
 impl HttpClientExt for SsePatchClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: http_client::Request<T>,
+        req: http_client::Request<bytes::Bytes>,
     ) -> impl std::future::Future<
-        Output = http_client::Result<http_client::Response<http_client::LazyBody<U>>>,
+        Output = http_client::Result<http_client::Response<http_client::LazyBody>>,
     > + WasmCompatSend
-           + 'static
-    where
-        T: Into<bytes::Bytes>,
-        T: WasmCompatSend,
-        U: From<bytes::Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        let req = self.repair(req);
-        let inner = self.inner.clone();
-        async move { HttpClientExt::send(&inner, req).await }
+           + 'static {
+        self.inner.send(self.repair(req))
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         req: http_client::Request<http_client::MultipartForm>,
     ) -> impl std::future::Future<
-        Output = http_client::Result<http_client::Response<http_client::LazyBody<U>>>,
+        Output = http_client::Result<http_client::Response<http_client::LazyBody>>,
     > + WasmCompatSend
-           + 'static
-    where
-        U: From<bytes::Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        HttpClientExt::send_multipart(&self.inner, req)
+           + 'static {
+        self.inner.send_multipart(req)
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        req: http_client::Request<T>,
+        req: http_client::Request<bytes::Bytes>,
     ) -> impl std::future::Future<Output = http_client::Result<http_client::StreamingResponse>>
-           + WasmCompatSend
-    where
-        T: Into<bytes::Bytes>,
-        T: WasmCompatSend,
-    {
+           + WasmCompatSend {
         // The inference path — rig opens the SSE connection through this
         // method, so the reasoning repair has to run here as well as on `send`.
         let req = self.repair(req);
@@ -604,14 +518,14 @@ impl HttpClientExt for SsePatchClient {
 
 fn codex_fallback_response(
     response: http_client::StreamingResponse,
-    client: reqwest::Client,
+    client: ReqwestClient,
     request: http_client::Request<bytes::Bytes>,
     exchange: Arc<ResponsesExchange>,
 ) -> http_client::StreamingResponse {
     struct State {
         stream: Option<BoxedStream>,
         request: Option<http_client::Request<bytes::Bytes>>,
-        client: reqwest::Client,
+        client: ReqwestClient,
         exchange: Arc<ResponsesExchange>,
     }
     let (parts, stream) = response.into_parts();
@@ -656,10 +570,11 @@ fn codex_fallback_response(
                                 break;
                             }
                         }
-                        return Err(http_client::Error::InvalidStatusCodeWithMessage(
-                            parts.status,
-                            String::from_utf8_lossy(&bytes).into_owned(),
-                        ));
+                        return Err(http_client::Error::InvalidStatusCodeWithDetails {
+                            status: parts.status,
+                            headers: parts.headers,
+                            body: String::from_utf8_lossy(&bytes).into_owned(),
+                        });
                     }
                     let valid_sse = parts
                         .headers
@@ -691,6 +606,9 @@ fn patch_streaming_response(
     resp: http_client::StreamingResponse,
     exchange: Option<Arc<ResponsesExchange>>,
 ) -> http_client::StreamingResponse {
+    if !resp.status().is_success() {
+        return resp;
+    }
     let (parts, body) = resp.into_parts();
     http_client::Response::from_parts(parts, observe_sse_stream(body, exchange))
 }
@@ -916,69 +834,94 @@ fn lead_steps_with_reasoning(items: &mut Vec<Value>) -> bool {
     changed
 }
 
-/// One line at a time: complete lines are patched as they arrive, a partial
-/// tail stays buffered until its `\n` lands or the stream ends.
 #[cfg(test)]
 fn patch_sse_stream(inner: BoxedStream) -> BoxedStream {
     observe_sse_stream(inner, None)
 }
 
-fn observe_sse_stream(inner: BoxedStream, exchange: Option<Arc<ResponsesExchange>>) -> BoxedStream {
-    struct St {
-        inner: BoxedStream,
-        exchange: Option<Arc<ResponsesExchange>>,
-        buf: Vec<u8>,
-        pending: std::collections::VecDeque<http_client::Result<bytes::Bytes>>,
-        done: bool,
+// SSE dispatches one event per blank line. Repair the joined data, and
+// observe exactly the event handed to Rig (never read ahead to a later
+// terminal from the same HTTP chunk).
+fn patch_sse_event(event: &[u8], exchange: Option<&ResponsesExchange>) -> bytes::Bytes {
+    let mut fields = Vec::new();
+    let mut data = Vec::new();
+    for line in event.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(value) = line
+            .strip_prefix(b"data:")
+            .or_else(|| (line == b"data").then_some(&b""[..]))
+        {
+            if !data.is_empty() {
+                data.push(b'\n');
+            } else {
+                data.extend_from_slice(b"data: ");
+            }
+            data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+        } else {
+            fields.extend_from_slice(line);
+            fields.push(b'\n');
+        }
     }
-    let s = futures::stream::unfold(
-        St {
-            inner,
-            exchange,
-            buf: Vec::new(),
-            pending: std::collections::VecDeque::new(),
-            done: false,
-        },
-        |mut st| async move {
+    if !data.is_empty() {
+        let patched = repair_sse_data(&data, exchange);
+        fields.extend_from_slice(&patched);
+        fields.push(b'\n');
+    }
+    fields.push(b'\n');
+    fields.into()
+}
+
+fn observe_sse_stream(inner: BoxedStream, exchange: Option<Arc<ResponsesExchange>>) -> BoxedStream {
+    const MAX_EVENT: usize = 16 * 1024 * 1024;
+    let init = (
+        inner.fuse(),
+        exchange,
+        bytes::Bytes::new(),
+        Vec::new(),
+        false,
+    );
+    Box::pin(futures::stream::try_unfold(
+        init,
+        |(mut inner, exchange, mut chunk, mut event, mut cr)| async move {
             loop {
-                if let Some(item) = st.pending.pop_front() {
-                    return Some((item, st));
-                }
-                if st.done {
-                    return None;
-                }
-                match st.inner.next().await {
-                    Some(Ok(chunk)) => {
-                        st.buf.extend_from_slice(&chunk);
-                        while let Some(pos) = st.buf.iter().position(|&b| b == b'\n') {
-                            let line: Vec<u8> = st.buf.drain(..=pos).collect();
-                            if let Some(exchange) = &st.exchange {
-                                exchange.observe_line(&line);
-                            }
-                            st.pending
-                                .push_back(Ok(bytes::Bytes::from(patch_sse_line(&line))));
-                        }
-                    }
-                    Some(Err(e)) => st.pending.push_back(Err(e)),
-                    None => {
-                        st.done = true;
-                        if !st.buf.is_empty() {
-                            let tail = std::mem::take(&mut st.buf);
-                            if let Some(exchange) = &st.exchange {
-                                exchange.observe_line(&tail);
-                            }
-                            st.pending
-                                .push_back(Ok(bytes::Bytes::from(patch_sse_line(&tail))));
-                        }
-                        if let Some(exchange) = &st.exchange {
-                            exchange.observe_line(b"\n");
+                if chunk.is_empty() {
+                    match inner.next().await {
+                        Some(bytes) => chunk = bytes?,
+                        None if event.is_empty() => return Ok(None),
+                        None => {
+                            let tail = patch_sse_event(&event, exchange.as_deref());
+                            return Ok(Some((tail, (inner, exchange, chunk, Vec::new(), false))));
                         }
                     }
                 }
+                for (i, &byte) in chunk.iter().enumerate() {
+                    let skip = cr && byte == b'\n';
+                    cr = byte == b'\r';
+                    if skip {
+                        continue;
+                    }
+                    let byte = if cr { b'\n' } else { byte };
+                    if byte == b'\n' && (event.is_empty() || event.last() == Some(&b'\n')) {
+                        let frame = patch_sse_event(&event, exchange.as_deref());
+                        return Ok(Some((
+                            frame,
+                            (inner, exchange, chunk.slice(i + 1..), Vec::new(), cr),
+                        )));
+                    }
+                    if event.len() >= MAX_EVENT {
+                        return Err(http_client::Error::Transient(
+                            std::io::Error::other("SSE event exceeds 16 MiB").into(),
+                        ));
+                    }
+                    event.push(byte);
+                }
+                chunk = bytes::Bytes::new();
             }
         },
-    );
-    Box::pin(s)
+    ))
 }
 
 /// Inbound wire repairs, applied per `data:` frame before rig decodes it:
@@ -986,15 +929,16 @@ fn observe_sse_stream(inner: BoxedStream, exchange: Option<Arc<ResponsesExchange
 /// 1. give the `response` object of a `response.*` frame the `created_at` it
 ///    lacks;
 /// 2. give a `response.output_item.added` `function_call` item the `arguments`
-///    it lacks. The opening item names the call before any argument exists and
-///    rig requires the field on every `OutputFunctionCall`, so a gateway that
-///    omits it would turn the whole stream into a protocol error. The empty
-///    string is the wire's "arguments not started yet" (rig parses it as
-///    `{}`), and the real payload still arrives on the argument deltas.
+///    it lacks. An empty string precedes the first argument delta.
 ///
 /// Any other line (including unparseable payloads — let rig classify them
 /// itself) is returned byte-identical.
+#[cfg(test)]
 fn patch_sse_line(line: &[u8]) -> Vec<u8> {
+    repair_sse_data(line, None)
+}
+
+fn repair_sse_data(line: &[u8], exchange: Option<&ResponsesExchange>) -> Vec<u8> {
     let (body, eol): (&[u8], &[u8]) = match line.strip_suffix(b"\n") {
         Some(rest) => match rest.strip_suffix(b"\r") {
             Some(r) => (r, b"\r\n"),
@@ -1019,7 +963,7 @@ fn patch_sse_line(line: &[u8]) -> Vec<u8> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let mut patched = false;
+    let mut patched = json_bytes.contains(&b'\n');
     let missing_created_at = kind.starts_with("response.")
         && value
             .get("response")
@@ -1041,6 +985,9 @@ fn patch_sse_line(line: &[u8]) -> Vec<u8> {
             }
         }
     }
+    if let Some(exchange) = exchange {
+        patched |= exchange.observe_frame(&mut value);
+    }
     if !patched {
         return line.to_vec();
     }
@@ -1051,13 +998,7 @@ fn patch_sse_line(line: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A rig completion-model handle, one enum arm per wire.
-enum RigModel {
-    Compat(openai::completion::GenericCompletionModel<CompatExt, SsePatchClient>),
-    Responses(openai::responses_api::ResponsesCompletionModel<SsePatchClient>),
-    Anthropic(anthropic::completion::CompletionModel<SsePatchClient>),
-    Gemini(gemini::completion::CompletionModel<SsePatchClient>),
-}
+type RigModel = DynModel<Completion>;
 
 /// Provider backed by rig-core. Holds only client-construction inputs —
 /// the rig client is built per `chat_stream` call so session-affinity
@@ -1088,7 +1029,7 @@ pub struct RigProvider {
     auth_header: bool,
     headers: HashMap<String, String>,
     models: HashMap<String, ModelConfig>,
-    fast_mode: bool,
+    fast_mode: FastTier,
     kind: WireKind,
     compat: Option<ProviderCompat>,
     http: reqwest::Client,
@@ -1128,6 +1069,11 @@ impl RigProvider {
             if let Some(fast) = &model.fast_mode {
                 fast.validate()
                     .map_err(|error| anyhow::anyhow!("model {id:?}: {error}"))?;
+            }
+            if let Some(ultra) = &model.ultra_fast_mode {
+                ultra
+                    .validate()
+                    .map_err(|error| anyhow::anyhow!("model {id:?} ultraFastMode: {error}"))?;
             }
             models.insert(id.to_string(), model);
         }
@@ -1187,7 +1133,7 @@ impl RigProvider {
             auth_header: cfg.auth_header.unwrap_or(true),
             headers: cfg.headers.clone(),
             models,
-            fast_mode: false,
+            fast_mode: FastTier::Off,
             kind,
             compat: cfg.compat.clone(),
             http,
@@ -1196,10 +1142,9 @@ impl RigProvider {
         })
     }
 
-    /// Enable Fast only for models with explicit profiles. Thinking and the
-    /// underlying base configuration are unchanged.
-    pub fn with_fast_mode(mut self, enabled: bool) -> Self {
-        self.fast_mode = enabled;
+    /// Use the selected profile where configured, independently of thinking.
+    pub fn with_fast_mode(mut self, tier: FastTier) -> Self {
+        self.fast_mode = tier;
         self
     }
 
@@ -1236,9 +1181,8 @@ impl RigProvider {
         }
     }
 
-    /// Provider-level `ProviderCompat` is on the ext that goes through
-    /// `with_ext`, so dialect hooks see the model-merged values only if we
-    /// rebuild — which we do per call anyway.
+    /// Build a transport per request so model-specific headers and compatibility
+    /// options never leak into a different session using the shared HTTP pool.
     fn build_model(
         &self,
         settings: &WireSettings,
@@ -1247,7 +1191,8 @@ impl RigProvider {
         reasoning_replay: bool,
         pulse: &Pulse,
         responses: Option<&Arc<ResponsesContext>>,
-    ) -> anyhow::Result<RigModel> {
+        history_only: bool,
+    ) -> RigModel {
         let mut headers = HeaderMap::new();
         // Sticky routing so a multi-node gateway serves this conversation from
         // the node that already holds its prompt cache. These headers identify
@@ -1274,11 +1219,22 @@ impl RigProvider {
                 headers.insert(name, value);
             }
         }
-        let wire = |repair_sse: bool, reasoning_replay: bool| SsePatchClient {
-            inner: self.http.clone(),
+        let auth_header = self.auth_header && !self.api_key.is_empty();
+        let key = if auth_header {
+            self.api_key.clone()
+        } else {
+            String::new()
+        };
+        let repair_sse = self.kind == WireKind::Responses;
+        let transport = SsePatchClient {
+            inner: self.http.clone().into(),
+            headers,
+            auth_header,
+            history_only,
+            compat: (self.kind == WireKind::Compat).then(|| (compat.clone(), retention)),
             reasoning_replay,
             repair_sse,
-            responses: if repair_sse { responses.cloned() } else { None },
+            responses: responses.cloned(),
             websocket: self.websocket.clone(),
             pulse: pulse.clone(),
             fast_params: if repair_sse {
@@ -1287,102 +1243,108 @@ impl RigProvider {
                 settings.fast_params.clone()
             },
         };
-        let model = &settings.model;
-        Ok(match self.kind {
+        let model = settings.model.clone();
+        match self.kind {
             WireKind::Compat => {
-                if self.auth_header && !self.api_key.is_empty() {
-                    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", self.api_key)) {
-                        headers.entry(reqwest::header::AUTHORIZATION).or_insert(v);
-                    }
-                }
-                let b = client::Client::<CompatExt>::builder()
-                    .base_url(&self.base_url)
-                    .http_headers(headers)
-                    .http_client(wire(false, false));
-                let client = b
-                    .api_key(Nothing)
-                    .build()
-                    .map_err(|e| anyhow::anyhow!("openai-compatible client: {e}"))?
-                    .with_ext(CompatExt {
-                        compat: Some(compat.clone()),
-                        retention,
-                    });
-                let model = client.completion_model(model.to_string());
-                RigModel::Compat(model)
+                let mut dialect = openai::wire::OPENAI;
+                // Accept [DONE] alone only on gateways that omit finish_reason.
+                dialect.quirks.done_without_finish_reason =
+                    compat.supports_finish_reason == Some(false);
+                openai::OpenAIConfig::new(key)
+                    .with_dialect(&dialect)
+                    .with_base_url(&self.base_url)
+                    .connect(transport)
+                    .chat(model)
+                    .with_idle_timeout(None)
+                    .erase()
             }
             WireKind::Responses => {
-                let b = openai::Client::builder()
-                    .base_url(&self.base_url)
-                    .http_headers(headers)
-                    // Repairs out-of-contract frames on the byte stream
-                    // before rig's SSE decoder sees them — see
-                    // `SsePatchClient`. `send`/`send_multipart` delegate as-is.
-                    .http_client(wire(true, reasoning_replay));
-                let client = if self.auth_header && !self.api_key.is_empty() {
-                    b.api_key(BearerAuth::from(self.api_key.clone())).build()
-                } else {
-                    // rig requires an ApiKey type — an empty bearer still
-                    // emits an `Authorization: Bearer ` header.
-                    b.api_key(BearerAuth::from(String::new())).build()
+                // Husk restores ciphertext after serialization. Keep the replay
+                // anchors even when the provider does not store responses.
+                let mut dialect = openai::wire::OPENAI;
+                dialect.quirks.responses.reasoning_ciphertext = false;
+                let mut config = openai::OpenAIConfig::new(key)
+                    .with_dialect(&dialect)
+                    .with_base_url(&self.base_url);
+                if compat.supports_developer_role == Some(false) {
+                    config = config.with_system_instructions_as_messages();
                 }
-                .map_err(|e| anyhow::anyhow!("openai-responses client: {e}"))?;
-                // Shims that reject the top-level `instructions` field get
-                // system messages inside `input` instead.
-                let client = if compat.supports_developer_role.map(|v| !v).unwrap_or(false) {
-                    client.with_system_instructions_as_messages()
-                } else {
-                    client
-                };
-                let model = client.completion_model(model.to_string());
-                RigModel::Responses(model)
+                config
+                    .connect(transport)
+                    .responses(model)
+                    .with_idle_timeout(None)
+                    .erase()
             }
             WireKind::Anthropic => {
-                let b = anthropic::Client::builder()
-                    .base_url(&self.base_url)
-                    .http_headers(headers)
-                    .http_client(wire(false, false));
-                let b = if self.auth_header && !self.api_key.is_empty() {
-                    b.api_key(anthropic::client::AnthropicKey::from(self.api_key.clone()))
-                } else {
-                    b.api_key(anthropic::client::AnthropicKey::from(String::new()))
-                };
-                let client = b
-                    .build()
-                    .map_err(|e| anyhow::anyhow!("anthropic client: {e}"))?;
-                let mut model = client.completion_model(model.to_string());
-                // Block-level breakpoints on the last tool, the system prompt
-                // and the conversation tail. Explicit markers rather than the
-                // top-level automatic field: Anthropic-shaped proxies accept
-                // them far more widely.
+                let mut wire = anthropic::AnthropicConfig::new(key)
+                    .with_base_url(&self.base_url)
+                    .completion(model);
                 if retention != CacheRetention::None {
-                    model = model.with_prompt_caching();
+                    wire = wire.with_prompt_caching();
                     if retention.long(compat) {
-                        // The tools + system prefix outlives a coffee break;
-                        // the tail keeps the cheaper 5-minute write.
-                        model = model
+                        wire = wire
                             .with_static_prefix_cache_ttl(anthropic::completion::CacheTtl::OneHour);
                     }
                 }
-                RigModel::Anthropic(model)
+                Model::new(wire, transport).with_idle_timeout(None).erase()
             }
-            WireKind::Gemini => {
-                let b = gemini::Client::builder()
-                    .base_url(&self.base_url)
-                    .http_headers(headers)
-                    .http_client(wire(false, false));
-                let client = if self.auth_header && !self.api_key.is_empty() {
-                    b.api_key(gemini::client::GeminiApiKey::from(self.api_key.clone()))
-                        .build()
-                } else {
-                    b.api_key(gemini::client::GeminiApiKey::from(String::new()))
-                        .build()
-                }
-                .map_err(|e| anyhow::anyhow!("gemini client: {e}"))?;
-                let model = client.completion_model(model.to_string());
-                RigModel::Gemini(model)
-            }
-        })
+            WireKind::Gemini => gemini::GeminiConfig::new(key)
+                .with_base_url(&self.base_url)
+                .connect(transport)
+                .completion(model)
+                .with_idle_timeout(None)
+                .erase(),
+        }
     }
+}
+
+fn model_history<'a>(
+    messages: &'a [ChatMessage],
+    source: &ProviderState,
+) -> std::borrow::Cow<'a, [ChatMessage]> {
+    let foreign = |m: &ChatMessage| match &m.provider_state {
+        Some(state) => state.model != source.model || state.origin != source.origin,
+        // A partial stream can leave a trace without a verified deployment.
+        None => m.reasoning_model.is_some(),
+    };
+    if !messages.iter().any(foreign) {
+        return std::borrow::Cow::Borrowed(messages);
+    }
+    let mut view = messages.to_vec();
+    for m in &mut view {
+        if foreign(m) {
+            m.reasoning = None;
+            m.reasoning_model = None;
+            m.provider_state = None;
+        }
+    }
+    std::borrow::Cow::Owned(view)
+}
+
+#[test]
+fn routed_history_isolates_private_reasoning_and_preserves_shared_text() {
+    let messages = [ChatMessage::assistant("result")
+        .with_model_reasoning("a", "private".into())
+        .with_provider_state(Some(ProviderState {
+            model: "a".into(),
+            origin: "x".into(),
+            data: "opaque".into(),
+        }))];
+    let source = messages[0].provider_state.as_ref().unwrap();
+    let mut destination = source.clone();
+    destination.origin = "another account".into();
+    assert!(model_history(&messages, &destination)[0]
+        .reasoning
+        .is_none());
+    destination.origin = source.origin.clone();
+    destination.model = "b".into();
+    let other = model_history(&messages, &destination);
+    assert_eq!(other[0].content.as_deref(), Some("result"));
+    assert!(other[0].reasoning.is_none() && other[0].provider_state.is_none());
+    assert_eq!(
+        model_history(&messages, source)[0].reasoning.as_deref(),
+        Some("private")
+    );
 }
 
 #[async_trait]
@@ -1413,6 +1375,25 @@ impl LlmProvider for RigProvider {
             self.kind == WireKind::Anthropic,
         );
         let model = settings.model.as_str();
+        // Fast profiles can redirect an unchanged logical model to a different account.
+        let source = ProviderState {
+            origin: crate::responses_state::origin(
+                if self.kind == WireKind::Responses {
+                    "openai_responses"
+                } else {
+                    self.id
+                },
+                &self.base_url,
+                &self.api_key,
+                &settings.headers,
+                self.user_agent.as_deref(),
+                self.auth_header,
+            ),
+            model: model.to_owned(),
+            data: String::new(),
+        };
+        let projected = model_history(messages, &source);
+        let messages = projected.as_ref();
         // Model-level `compat` merged over the provider's — `maxTokensField`
         // and `supportsReasoningEffort` are commonly declared per model.
         let compat = params.compat_with(self.compat.as_ref());
@@ -1462,16 +1443,7 @@ impl LlmProvider for RigProvider {
                 None
             };
             Some(Arc::new(ResponsesContext::new(
-                // Fast headers may route to another gateway account without
-                // changing the model id. Opaque history cannot cross accounts.
-                crate::responses_state::origin(
-                    "openai_responses",
-                    &self.base_url,
-                    &self.api_key,
-                    &settings.headers,
-                    self.user_agent.as_deref(),
-                    self.auth_header,
-                ),
+                source.origin.clone(),
                 model,
                 replay_messages,
                 effective_effort.as_deref(),
@@ -1480,35 +1452,26 @@ impl LlmProvider for RigProvider {
                 ResponsesPolicy {
                     temperature: allow_temperature,
                     reasoning: compat.supports_reasoning_effort.unwrap_or(true),
+                    strict: compat.supports_strict_mode.unwrap_or(true),
                 },
             )))
         } else {
             None
         };
-        let gemini_state = (self.kind == WireKind::Gemini).then(|| ProviderState {
-            origin: crate::responses_state::origin(
-                "gemini",
-                &self.base_url,
-                &self.api_key,
-                &settings.headers,
-                self.user_agent.as_deref(),
-                self.auth_header,
-            ),
-            model: model.to_string(),
-            data: String::new(),
-        });
-        let chat_history = if responses.is_some() || gemini_state.is_some() {
-            to_rig_messages_with_plan(
-                messages,
-                self.kind,
-                &compat,
-                reasoning_replay,
-                responses.as_ref().map(|context| &context.replay),
-                gemini_state.as_ref(),
-            )
-        } else {
-            to_rig_messages(messages, self.kind, &compat, reasoning_replay)
-        };
+        let gemini_state = (self.kind == WireKind::Gemini).then_some(&source);
+        let chat_history =
+            if responses.is_some() || gemini_state.is_some() || self.kind == WireKind::Compat {
+                to_rig_messages_with_plan(
+                    messages,
+                    self.kind,
+                    &compat,
+                    reasoning_replay,
+                    responses.as_ref().map(|context| &context.replay),
+                    Some(&source),
+                )
+            } else {
+                to_rig_messages(messages, self.kind, &compat, reasoning_replay)
+            };
         let show_summary = effort.is_some() && !reasoning_replay;
 
         // ---------- request ----------
@@ -1548,8 +1511,6 @@ impl LlmProvider for RigProvider {
             }
             WireKind::Responses => {
                 // Rig maps CompletionRequest.max_tokens to max_output_tokens.
-                // Putting it in additional_params silently loses it when Rig
-                // deserializes its strongly typed AdditionalParameters.
                 // Preserve Husk's existing bool-as-policy semantics on both
                 // OpenAI APIs (this is not Pi's accepts-the-store-field flag).
                 if let Some(store) = compat.supports_store {
@@ -1622,9 +1583,8 @@ impl LlmProvider for RigProvider {
                 }
             }
         }
-        // Explicit overrides win. Responses applies them after Rig's typed
-        // conversion: valid API fields such as text.verbosity alone otherwise
-        // fail that conversion, and newer cache fields silently disappear.
+        // Responses applies overrides after serialization so null can remove
+        // generated fields as well as caller-supplied fields.
         if self.kind != WireKind::Responses {
             for (k, v) in &settings.sampling {
                 additional.insert(k.clone(), v.clone());
@@ -1641,41 +1601,33 @@ impl LlmProvider for RigProvider {
             }
         }
 
-        let request = CompletionRequest {
-            model: None,
-            preamble: None,
-            chat_history,
-            documents: Vec::new(),
-            tools: tool_defs(tools),
-            temperature,
-            max_tokens,
-            tool_choice: None,
-            additional_params: (!additional.is_empty()).then_some(Value::Object(additional)),
-            output_schema: None,
-            record_telemetry_content: false,
-        };
+        let mut request = CompletionRequest::from(chat_history);
+        request.tools = tool_defs(tools).into_iter().map(Arc::new).collect();
+        // Rig flattens historical calls into text when no tools are declared.
+        // Preserve the original pairs without enabling tools on this turn.
+        let history_only = request.tools.is_empty()
+            && !additional.contains_key("tools")
+            && request.chat_history.iter().any(|message| {
+                let RigMessage::Assistant(turn) = message.as_ref() else {
+                    return false;
+                };
+                turn.content
+                    .iter()
+                    .any(|block| matches!(block, AssistantContent::ToolCall(_)))
+            });
+        if history_only {
+            // This declaration is removed by SsePatchClient before dispatch.
+            additional.insert("tools".into(), json!([{"type":"husk_history_only"}]));
+        }
+        request.temperature = temperature;
+        request.max_tokens = max_tokens;
+        request.additional_params = (!additional.is_empty()).then_some(Value::Object(additional));
 
         if let Some(observer) = &self.usage_observer {
             observer.reset();
         }
         let pulse = Pulse::default();
-        let fallback: Option<SummaryFallback> = if show_summary {
-            let mut plain = request.clone();
-            drop_summary_params(&mut plain, self.kind);
-            let plain_model = self.build_model(
-                &settings,
-                &compat,
-                retention,
-                reasoning_replay,
-                &pulse,
-                responses.as_ref(),
-            )?;
-            Some(Box::pin(
-                async move { open_stream(&plain_model, plain).await },
-            ))
-        } else {
-            None
-        };
+        let kind = self.kind;
         let rig_model = self.build_model(
             &settings,
             &compat,
@@ -1683,9 +1635,38 @@ impl LlmProvider for RigProvider {
             reasoning_replay,
             &pulse,
             responses.as_ref(),
-        )?;
-        let rig_stream = open_stream(&rig_model, request).await.map_err(|e| {
-            completion_failure(e, responses.as_ref().map(|context| &*context.exchange))
+            history_only,
+        );
+        let fallback: Option<SummaryFallback> = if show_summary {
+            let mut plain = request.clone();
+            drop_summary_params(&mut plain, kind);
+            let plain_model = rig_model.clone();
+            Some(Box::pin(
+                async move { open_stream(&plain_model, plain, kind) },
+            ))
+        } else {
+            None
+        };
+        let mut sensitive = HeaderMap::new();
+        for (k, v) in &settings.headers {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                sensitive.insert(name, value);
+            }
+        }
+        if !self.api_key.is_empty() {
+            if let Ok(value) = HeaderValue::from_str(&self.api_key) {
+                sensitive.append("x-api-key", value);
+            }
+        }
+        let rig_stream = open_stream(&rig_model, request, kind).map_err(|e| {
+            completion_failure(
+                e,
+                responses.as_ref().map(|context| &*context.exchange),
+                &sensitive,
+            )
         })?;
 
         Ok(map_rig_stream(
@@ -1696,7 +1677,8 @@ impl LlmProvider for RigProvider {
             pulse,
             self.keepalive_every,
             responses,
-            gemini_state,
+            source,
+            sensitive,
         ))
     }
 }
@@ -2070,7 +2052,7 @@ fn to_rig_messages_with_plan(
     compat: &ProviderCompat,
     reasoning_replay: bool,
     replay: Option<&ResponsesReplayPlan>,
-    gemini_source: Option<&ProviderState>,
+    source: Option<&ProviderState>,
 ) -> Vec<RigMessage> {
     // Pairing ledger — assistant call ids that still need results. Orphan
     // results are dropped; dangling calls get a placeholder at the end.
@@ -2079,7 +2061,7 @@ fn to_rig_messages_with_plan(
     // was O(n²) over long tool-call histories).
     let mut pending: HashSet<String> = HashSet::new();
     let mut pending_order: Vec<String> = Vec::new();
-    let mut names: HashMap<String, String> = HashMap::new();
+    let mut names: HashMap<String, ToolName> = HashMap::new();
     let mut synth_seq = 0usize;
     let mut out: Vec<RigMessage> = Vec::new();
     let mut pending_tool_images: Vec<RigImage> = Vec::new();
@@ -2164,19 +2146,23 @@ fn to_rig_messages_with_plan(
                 let group = replay.and_then(|plan| plan.group(message_index));
                 let mut content: Vec<AssistantContent> = Vec::new();
                 // A real provider id anchors the raw output group at the final
-                // wire boundary. Never mint an id for ordinary GPT history.
+                // wire boundary. Synthetic message ids cannot anchor replay.
                 if let Some(id) = group.and_then(|group| group.reasoning_id()) {
-                    content.push(AssistantContent::Reasoning(Reasoning {
-                        id: Some(id.to_string()),
-                        content: vec![ReasoningContent::Text {
-                            text: REASONING_PLACEHOLDER.into(),
-                            signature: None,
-                        }],
-                    }));
+                    content.push(
+                        AssistantContent::Reasoning(Reasoning::new(REASONING_PLACEHOLDER))
+                            .with_native(json!({"type":"reasoning", "id":id,"summary":[]})),
+                    );
                 }
                 if let Some(t) = &m.content {
                     if !t.is_empty() {
-                        content.push(AssistantContent::Text(RigText::new(t.clone())));
+                        let mut block = AssistantContent::Text(RigText::new(t.clone()));
+                        if let Some(id) = group.and_then(|g| g.message_id()) {
+                            block = block.with_native(json!({
+                                "type": "message", "role": "assistant", "id": id,
+                                "content": [{"type":"output_text", "text":t, "annotations":[]}]
+                            }));
+                        }
+                        content.push(block);
                     }
                 }
                 if let Some(reasoning) = m.reasoning.as_ref().filter(|_| group.is_none()) {
@@ -2200,13 +2186,19 @@ fn to_rig_messages_with_plan(
                                     } else {
                                         None
                                     };
-                                    content.push(AssistantContent::Reasoning(Reasoning {
-                                        id,
-                                        content: vec![ReasoningContent::Text {
-                                            text: reasoning.clone(),
-                                            signature: None,
-                                        }],
-                                    }));
+                                    let mut block = AssistantContent::Reasoning(Reasoning::new(
+                                        reasoning.clone(),
+                                    ));
+                                    if kind == WireKind::Compat {
+                                        block = block
+                                            .with_native(json!({"reasoning_content":reasoning}));
+                                    }
+                                    if let Some(id) = id {
+                                        block = block
+                                            .with_native(json!({"type":"reasoning","id":id,
+                                            "summary":[{"type":"summary_text","text":reasoning}]}));
+                                    }
+                                    content.push(block);
                                 }
                             }
                             // Anthropic/Gemini replay dropped reasoning in
@@ -2215,16 +2207,18 @@ fn to_rig_messages_with_plan(
                         }
                     }
                 }
-                let gemini_calls = gemini_source.and_then(|source| {
-                    m.provider_state
-                        .as_ref()
-                        .filter(|state| {
-                            state.origin == source.origin && state.model == source.model
-                        })
-                        .and_then(|state| {
-                            serde_json::from_str::<Vec<GeminiSignedCall>>(&state.data).ok()
-                        })
-                });
+                let gemini_calls = source
+                    .filter(|_| kind == WireKind::Gemini)
+                    .and_then(|source| {
+                        m.provider_state
+                            .as_ref()
+                            .filter(|state| {
+                                state.origin == source.origin && state.model == source.model
+                            })
+                            .and_then(|state| {
+                                serde_json::from_str::<Vec<GeminiSignedCall>>(&state.data).ok()
+                            })
+                    });
                 for tc in m.tool_calls.iter().flatten() {
                     let id = if tc.id.is_empty() {
                         synth_seq += 1;
@@ -2232,37 +2226,60 @@ fn to_rig_messages_with_plan(
                     } else {
                         tc.id.clone()
                     };
-                    names.insert(id.clone(), tc.name.clone());
+                    let Ok(name) = ToolName::new(tc.name.clone()) else {
+                        continue;
+                    };
+                    names.insert(id.clone(), name.clone());
                     pending.insert(id.clone());
                     pending_order.push(id.clone());
-                    content.push(AssistantContent::ToolCall(RigToolCall {
-                        id: ToolCallId::new_or_mint(id),
-                        provider: None,
-                        function: ToolFunction {
-                            name: tc.name.clone(),
-                            arguments: serde_json::from_str(&tc.arguments)
-                                .unwrap_or_else(|_| Value::String(tc.arguments.clone())),
-                        },
-                        signature: gemini_calls
-                            .as_ref()
-                            .and_then(|calls| {
-                                calls.iter().find(|call| {
-                                    call.id == tc.id
-                                        && call.name == tc.name
-                                        && call.arguments == tc.arguments
-                                })
-                            })
-                            .map(|call| call.signature.clone()),
-                        additional_params: None,
-                    }));
+                    let arguments = serde_json::from_str(&tc.arguments)
+                        .unwrap_or_else(|_| Value::String(tc.arguments.clone()));
+                    let mut block = AssistantContent::ToolCall(RigToolCall::from_wire(
+                        id,
+                        ToolFunction::new(name, arguments.clone()),
+                    ));
+                    // A native reasoning item is paired with the next native
+                    // item. Keep that partner when replaying tool history.
+                    if kind == WireKind::Responses && (reasoning_replay || group.is_some()) {
+                        block = block.with_native(json!({"type":"function_call","call_id":tc.id,
+                            "name":tc.name,"arguments":arguments.to_string()}));
+                    }
+                    if let Some(call) = gemini_calls.as_ref().and_then(|calls| {
+                        calls.iter().find(|call| {
+                            call.id == tc.id
+                                && call.name == tc.name
+                                && call.arguments == tc.arguments
+                        })
+                    }) {
+                        block = block
+                            .with_native(json!({"functionCall":{"name":tc.name,"args":arguments},
+                            "thoughtSignature":call.signature}));
+                    }
+                    content.push(block);
                 }
                 if !content.is_empty() {
-                    out.push(RigMessage::Assistant {
-                        id: group
-                            .and_then(|group| group.message_id())
-                            .map(str::to_string),
-                        content,
-                    });
+                    let mut assistant = AssistantMessage::new(content);
+                    if let Some(source) = source {
+                        assistant.origin = match kind {
+                            WireKind::Compat => Some(Origin::new(
+                                "openai.chat",
+                                openai::PROVIDER_NAME,
+                                &source.model,
+                            )),
+                            WireKind::Responses => Some(Origin::new(
+                                "openai.responses",
+                                openai::PROVIDER_NAME,
+                                &source.model,
+                            )),
+                            WireKind::Gemini => Some(Origin::new(
+                                "gemini.generate_content",
+                                gemini::PROVIDER_NAME,
+                                &source.model,
+                            )),
+                            _ => None,
+                        };
+                    }
+                    out.push(RigMessage::Assistant(assistant));
                 }
             }
             Role::Tool => {
@@ -2295,20 +2312,17 @@ fn to_rig_messages_with_plan(
                     if parts.is_empty() {
                         parts.push(ToolResultContent::Text(RigText::new("")));
                     }
-                    let name = names.get(&call_id).cloned().unwrap_or_default();
+                    let name = names[&call_id].clone();
                     out.push(RigMessage::User {
                         content: vec![UserContent::ToolResult(RigToolResult {
-                            call: ToolCallId::new_or_mint(call_id),
-                            provider: None,
+                            call: CallId::from_wire(call_id),
+                            is_error: false,
                             name,
                             content: parts,
                         })],
                     });
                     if assistant_after_tool {
-                        out.push(RigMessage::Assistant {
-                            id: None,
-                            content: vec![AssistantContent::Text(RigText::new(""))],
-                        });
+                        out.push(RigMessage::assistant(""));
                     }
                 }
                 // Unknown / already-covered tool result ids — drop the orphan.
@@ -2327,9 +2341,9 @@ fn to_rig_messages_with_plan(
     {
         out.push(RigMessage::User {
             content: vec![UserContent::ToolResult(RigToolResult {
-                call: ToolCallId::new_or_mint(id.clone()),
-                provider: None,
-                name: names.get(id).cloned().unwrap_or_default(),
+                call: CallId::from_wire(id.clone()),
+                is_error: false,
+                name: names[id].clone(),
                 content: vec![ToolResultContent::Text(RigText::new(
                     "(missing tool result in replayed history — call interrupted)",
                 ))],
@@ -2356,10 +2370,9 @@ fn merge_consecutive(messages: Vec<RigMessage>) -> Vec<RigMessage> {
             (Some(RigMessage::User { content: prev }), RigMessage::User { content }) => {
                 prev.extend(content.iter().cloned())
             }
-            (
-                Some(RigMessage::Assistant { content: prev, .. }),
-                RigMessage::Assistant { content, .. },
-            ) => prev.extend(content.iter().cloned()),
+            (Some(RigMessage::Assistant(prev)), RigMessage::Assistant(next)) => {
+                prev.content.extend(next.content.iter().cloned())
+            }
             _ => out.push(m),
         }
     }
@@ -2378,7 +2391,7 @@ fn to_rig_image(img: &ImageRef, kind: WireKind) -> Option<RigImage> {
             data: DocumentSourceKind::url(&url),
             media_type,
             detail: None,
-            additional_params: None,
+            native: None,
         }),
         WireKind::Anthropic | WireKind::Gemini => {
             let (_, data) = url.split_once(";base64,")?;
@@ -2386,7 +2399,7 @@ fn to_rig_image(img: &ImageRef, kind: WireKind) -> Option<RigImage> {
                 data: DocumentSourceKind::base64(data),
                 media_type,
                 detail: None,
-                additional_params: None,
+                native: None,
             })
         }
     }
@@ -2424,8 +2437,12 @@ fn tool_defs(raw: Option<Value>) -> Vec<ToolDefinition> {
         if !params.is_object() {
             params = json!({"type": "object", "properties": {}});
         }
+        let Ok(name) = ToolName::new(name) else {
+            continue;
+        };
         out.push(ToolDefinition {
-            name: name.to_string(),
+            name,
+            annotations: Default::default(),
             description: f
                 .get("description")
                 .and_then(Value::as_str)
@@ -2441,7 +2458,7 @@ fn tool_defs(raw: Option<Value>) -> Vec<ToolDefinition> {
 }
 
 // ================================================================
-// Stream mapping — StreamedAssistantContent → StreamChunk
+// Stream mapping — BridgeEvent → StreamChunk
 // ================================================================
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -2454,6 +2471,13 @@ struct GeminiSignedCall {
 
 /// Per-stream mapping state: stripper pipelines and the rig `internal_call_id`
 /// → slot-index ledger the assembler counts on.
+enum BridgeEvent {
+    Part(StreamEvent),
+    Final(Box<CompletionResponse>),
+}
+
+type ReplyStream = futures::stream::BoxStream<'static, Result<BridgeEvent, CompletionError>>;
+
 struct MapState {
     /// Wire dialect — usage normalization differs (Anthropic reports cache
     /// reads/writes beside `input_tokens`; OpenAI folds them into it).
@@ -2466,19 +2490,23 @@ struct MapState {
     /// `[call: …]` text-protocol recovery (OpenAI wires only).
     call_stripper: Option<CallStripper>,
     /// internal_call_id → slot index, in first-seen order.
-    slots: HashMap<String, usize>,
-    slot_saw_deltas: HashSet<usize>,
+    slots: HashMap<Part, usize>,
+    final_calls: std::collections::BTreeMap<usize, crate::types::ToolCall>,
     next_slot: usize,
     /// reasoning delta correlator ids seen — a complete `Reasoning` block for
     /// a known id supersedes its deltas and must not double-emit.
-    reasoning_ids: HashSet<String>,
+    reasoning_ids: HashSet<Part>,
+    text_parts: HashSet<Part>,
     responses_exchange: Option<Arc<ResponsesExchange>>,
-    gemini_state: Option<ProviderState>,
+    source: Option<ProviderState>,
+    has_reasoning: bool,
     gemini_calls: Vec<GeminiSignedCall>,
     done: bool,
     /// Total streamed text chars — feeds CallStripper's detection heuristic
     /// on OpenAI wires.
     text_chars: usize,
+    saw_text: bool,
+    sensitive: HeaderMap,
 }
 
 impl MapState {
@@ -2496,35 +2524,37 @@ impl MapState {
             call_stripper: matches!(kind, WireKind::Compat | WireKind::Responses)
                 .then(CallStripper::new),
             slots: HashMap::new(),
-            slot_saw_deltas: HashSet::new(),
+            final_calls: Default::default(),
             next_slot: 0,
             reasoning_ids: HashSet::new(),
+            text_parts: HashSet::new(),
             responses_exchange: None,
-            gemini_state: None,
+            source: None,
+            has_reasoning: false,
             gemini_calls: Vec::new(),
             done: false,
             text_chars: 0,
+            saw_text: false,
+            sensitive: HeaderMap::new(),
         }
     }
 
-    fn slot_for(&mut self, internal: &str) -> usize {
-        if let Some(s) = self.slots.get(internal) {
+    fn slot_for(&mut self, internal: Part) -> usize {
+        if let Some(s) = self.slots.get(&internal) {
             return *s;
         }
         let s = self.next_slot;
         self.next_slot += 1;
-        self.slots.insert(internal.to_string(), s);
+        self.slots.insert(internal, s);
         s
     }
 
-    fn map_one(
-        &mut self,
-        item: Result<StreamedAssistantContent, CompletionError>,
-    ) -> Vec<StreamChunk> {
+    fn map_one(&mut self, item: Result<BridgeEvent, CompletionError>) -> Vec<StreamChunk> {
         let mut out = Vec::new();
         match item {
-            Ok(StreamedAssistantContent::Text(t)) => {
-                let delta = t.text;
+            Ok(BridgeEvent::Part(StreamEvent::Text { part, text: delta })) => {
+                self.text_parts.insert(part);
+                self.saw_text |= !delta.is_empty();
                 if delta.is_empty() {
                     return out;
                 }
@@ -2552,7 +2582,10 @@ impl MapState {
                     out.push(StreamChunk::ContentDelta(clean));
                 }
             }
-            Ok(StreamedAssistantContent::ReasoningDelta { id, reasoning, .. }) => {
+            Ok(BridgeEvent::Part(StreamEvent::Reasoning {
+                part: id,
+                text: reasoning,
+            })) => {
                 self.reasoning_ids.insert(id);
                 if let Some(clean) = self.reasoning.feed(&reasoning) {
                     if !clean.is_empty() {
@@ -2560,73 +2593,69 @@ impl MapState {
                     }
                 }
             }
-            Ok(StreamedAssistantContent::Reasoning { reasoning, id }) => {
-                // Complete block supersedes deltas on the same correlator —
-                // emit only when no deltas streamed for it.
-                if !self.reasoning_ids.contains(&id) {
-                    let text = visible_reasoning_text(&reasoning);
-                    if !text.is_empty() {
-                        out.push(StreamChunk::ReasoningDelta(text));
-                    }
+            Ok(BridgeEvent::Part(StreamEvent::End {
+                part,
+                content: AssistantContent::Text(t),
+            })) if !self.text_parts.contains(&part) => {
+                return self.map_one(Ok(BridgeEvent::Part(StreamEvent::Text {
+                    part,
+                    text: t.text,
+                })));
+            }
+            Ok(BridgeEvent::Part(StreamEvent::End {
+                part,
+                content: AssistantContent::Reasoning(reasoning),
+            })) => {
+                if !self.reasoning_ids.contains(&part)
+                    && !reasoning.redacted
+                    && !reasoning.text.is_empty()
+                {
+                    out.push(StreamChunk::ReasoningDelta(reasoning.text));
                 }
             }
-            Ok(StreamedAssistantContent::ToolCallDelta {
-                internal_call_id,
-                content,
-            }) => {
-                let slot = self.slot_for(&internal_call_id);
-                match content {
-                    ToolCallDeltaContent::Name(name) => {
-                        self.slot_saw_deltas.insert(slot);
-                        out.push(StreamChunk::ToolCallDelta {
-                            slot,
-                            id: None,
-                            name: Some(name),
-                            args_delta: String::new(),
-                        });
-                    }
-                    ToolCallDeltaContent::Delta(args) => {
-                        self.slot_saw_deltas.insert(slot);
-                        out.push(StreamChunk::ToolCallDelta {
-                            slot,
-                            id: None,
-                            name: None,
-                            args_delta: args,
-                        });
-                    }
-                }
+            Ok(BridgeEvent::Part(StreamEvent::Start {
+                part,
+                kind: PartKind::ToolCall,
+                ..
+            })) => {
+                self.slot_for(part);
+                out.push(StreamChunk::ToolCallPreview(String::new()));
             }
-            Ok(StreamedAssistantContent::ToolCall {
-                tool_call,
-                internal_call_id,
-            }) => {
-                let slot = self.slot_for(&internal_call_id);
-                let id = tool_call.id.to_string();
-                if self.gemini_state.is_some() {
-                    if let Some(signature) = tool_call.signature {
+            Ok(BridgeEvent::Part(StreamEvent::Arguments { part, json })) => {
+                self.slot_for(part);
+                out.push(StreamChunk::ToolCallPreview(json));
+            }
+            Ok(BridgeEvent::Part(StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(tool_call),
+            })) => {
+                let slot = self.slot_for(part);
+                let id = tool_call.id.wire().into_owned();
+                let arguments = tool_call.function.arguments_json();
+                let name = tool_call.function.name.to_string();
+                if self.kind == WireKind::Gemini {
+                    if let Some(signature) = tool_call
+                        .native
+                        .as_ref()
+                        .and_then(|native| native.item["thoughtSignature"].as_str())
+                    {
                         self.gemini_calls.push(GeminiSignedCall {
                             id: id.clone(),
-                            name: tool_call.function.name.clone(),
-                            arguments: tool_call.function.arguments.to_string(),
-                            signature,
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            signature: signature.to_owned(),
                         });
                     }
                 }
-                out.push(StreamChunk::ToolCallDelta {
-                    slot,
-                    id: Some(id),
-                    name: Some(tool_call.function.name),
-                    args_delta: String::new(),
-                });
-                if !self.slot_saw_deltas.contains(&slot) {
-                    // Whole-call wire (no fragments): feed the assembled
-                    // arguments as one delta.
-                    out.push(StreamChunk::ToolCallDelta {
+                if tool_call.function.invalid_arguments.is_none() {
+                    self.final_calls.insert(
                         slot,
-                        id: None,
-                        name: None,
-                        args_delta: tool_call.function.arguments.to_string(),
-                    });
+                        crate::types::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        },
+                    );
                 }
                 // A structured call means any held `[call:` fragment was the
                 // echo of this call — flush the stripper.
@@ -2634,62 +2663,203 @@ impl MapState {
                     stripper.flush_call_line();
                 }
             }
-            Ok(StreamedAssistantContent::Final(f)) => {
+            Ok(BridgeEvent::Final(f)) => {
                 if !self.done {
+                    use rig_core::completion::FinishReason;
                     self.done = true;
-                    if !self.gemini_calls.is_empty() {
-                        if let Some(mut state) = self.gemini_state.take() {
+                    if self.kind == WireKind::Compat
+                        && self.slots.len() != self.final_calls.len()
+                        && matches!(
+                            f.finish_reason(),
+                            Some(FinishReason::Stop | FinishReason::ToolCalls)
+                        )
+                    {
+                        return vec![StreamChunk::Error(
+                            "provider protocol error: invalid tool arguments".into(),
+                        )];
+                    }
+                    let mut failure = match f.finish_reason() {
+                        None | Some(FinishReason::Stop | FinishReason::ToolCalls) => None,
+                        Some(FinishReason::Length) => Some("响应达到输出上限，已停止工具调用"),
+                        Some(FinishReason::ContentFilter) => Some("响应被过滤，已停止工具调用"),
+                        Some(_) => Some("响应异常结束，已停止工具调用"),
+                    };
+                    if failure.is_none()
+                        && matches!(
+                            f.stop(),
+                            rig_core::message::StopReason::Aborted(_)
+                                | rig_core::message::StopReason::Error(_)
+                        )
+                    {
+                        failure = Some("响应异常结束，已停止工具调用");
+                    }
+                    if f.unfinished_calls().next().is_some() {
+                        failure = Some("工具参数未完整接收，已停止执行");
+                    }
+                    let mut native = None;
+                    if let Some(exchange) = &self.responses_exchange {
+                        match exchange.take_completed() {
+                            Some((items, state)) if failure.is_none() => {
+                                native = state;
+                                if self.reconcile_output(items, &mut out).is_err() {
+                                    failure = Some("工具调用未完整结束，已停止执行");
+                                }
+                            }
+                            None if failure.is_none() => {
+                                failure = Some("响应未完成，已停止工具调用")
+                            }
+                            _ => {}
+                        }
+                    } else if self.slots.len() != self.final_calls.len() {
+                        failure = Some("工具参数未完整接收，已停止执行");
+                    }
+                    out.extend(self.drain());
+                    let u = f.usage;
+                    // Rig already includes cache reads and writes in total input.
+                    let cached_tokens = u.cached_input_tokens.unwrap_or_default();
+                    let cache_write = if self.kind == WireKind::Anthropic {
+                        u.cache_creation_input_tokens.unwrap_or_default()
+                    } else {
+                        0
+                    };
+                    let prompt_tokens = u.input_tokens.unwrap_or_default();
+                    let output_tokens = u.output_tokens.unwrap_or_else(|| {
+                        u.total_tokens
+                            .unwrap_or_default()
+                            .saturating_sub(prompt_tokens)
+                    });
+                    if let Some(observer) = &self.usage_observer {
+                        observer.set_cache_write(cache_write as u32);
+                    }
+                    if let Some(reason) = failure {
+                        out.retain(|chunk| !matches!(chunk, StreamChunk::ToolCallDelta { .. }));
+                        out.push(StreamChunk::Interrupted {
+                            reason: reason.into(),
+                            prompt_tokens: Some(prompt_tokens as u32),
+                            completion_tokens: Some(output_tokens as u32),
+                            cached_tokens: Some(cached_tokens as u32),
+                        });
+                        return out;
+                    }
+                    for (slot, call) in std::mem::take(&mut self.final_calls) {
+                        out.push(StreamChunk::ToolCallDelta {
+                            slot,
+                            id: Some(call.id),
+                            name: Some(call.name),
+                            args_delta: call.arguments,
+                        });
+                    }
+                    if let Some(state) = native {
+                        out.push(StreamChunk::ProviderState(state));
+                    } else if let Some(mut state) = self.source.take() {
+                        if !self.gemini_calls.is_empty() {
                             state.data = serde_json::to_string(&self.gemini_calls)
                                 .expect("tool signature strings are serializable");
+                        }
+                        if self.has_reasoning || !state.data.is_empty() {
                             out.push(StreamChunk::ProviderState(state));
                         }
                     }
-                    let u = f.usage;
-                    // Anthropic reports cache reads/writes *beside*
-                    // `input_tokens` (which is uncached input only). The
-                    // meter's `prompt_tokens` is the whole context and
-                    // `cached_tokens` is cache *hits*, so fold reads/writes
-                    // into the prompt and keep only reads as cached. OpenAI
-                    // wires already include cached tokens in input_tokens;
-                    // adding them again would double-count.
-                    let (prompt_tokens, cached_tokens) = match self.kind {
-                        WireKind::Anthropic => (
-                            u.input_tokens + u.cached_input_tokens + u.cache_creation_input_tokens,
-                            u.cached_input_tokens,
-                        ),
-                        _ => (u.input_tokens, u.cached_input_tokens),
-                    };
-                    // Cache *writes* have no slot in the shared Done chunk;
-                    // publish them to the host's per-session observer. A
-                    // non-Anthropic round records 0 so a provider switch
-                    // cannot inherit the previous count.
-                    let cache_write = match self.kind {
-                        WireKind::Anthropic => u.cache_creation_input_tokens as u32,
-                        _ => 0,
-                    };
-                    if let Some(observer) = &self.usage_observer {
-                        observer.set_cache_write(cache_write);
-                    }
-                    if let Some(state) = self
-                        .responses_exchange
-                        .as_ref()
-                        .and_then(|exchange| exchange.state())
-                    {
-                        out.push(StreamChunk::ProviderState(state));
-                    }
                     out.push(StreamChunk::Done {
                         prompt_tokens: Some(prompt_tokens as u32),
-                        completion_tokens: Some(u.output_tokens as u32),
+                        completion_tokens: Some(output_tokens as u32),
                         cached_tokens: Some(cached_tokens as u32),
                     });
                 }
             }
             Ok(_) => {}
             Err(e) => {
-                out.push(StreamChunk::Error(map_completion_error(&e)));
+                self.done = true;
+                out.push(StreamChunk::Error(map_completion_error(
+                    &e,
+                    &self.sensitive,
+                )));
             }
         }
+        self.has_reasoning |= out
+            .iter()
+            .any(|c| matches!(c, StreamChunk::ReasoningDelta(_)));
         out
+    }
+
+    // Responses gateways may only send the final output, or correct a
+    // provisional argument stream there. Reject partial or conflicting sets.
+    fn reconcile_output(
+        &mut self,
+        items: Vec<Value>,
+        out: &mut Vec<StreamChunk>,
+    ) -> Result<(), ()> {
+        let mut calls = Vec::new();
+        let mut ids = HashSet::new();
+        let mut text = String::new();
+        for item in &items {
+            if item["type"] == "message" {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    if part["type"] == "output_text" {
+                        text.push_str(part["text"].as_str().unwrap_or_default());
+                    }
+                }
+            }
+            if item["type"] != "function_call" {
+                continue;
+            }
+            if item
+                .get("status")
+                .is_some_and(|s| !s.is_null() && s != "completed")
+            {
+                return Err(());
+            }
+            let id = item["call_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(())?;
+            let name = item["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or(())?;
+            let arguments = item["arguments"].as_str().ok_or(())?;
+            if !ids.insert(id)
+                || !serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object())
+            {
+                return Err(());
+            }
+            calls.push(crate::types::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: arguments.into(),
+            });
+        }
+        if !calls.is_empty() {
+            if calls.len() < self.slots.len()
+                || self
+                    .final_calls
+                    .values()
+                    .any(|c| !ids.contains(c.id.as_str()))
+            {
+                return Err(());
+            }
+            let mut slots: Vec<_> = self.slots.values().copied().collect();
+            slots.sort_unstable();
+            self.final_calls.clear();
+            for (idx, call) in calls.into_iter().enumerate() {
+                let slot = slots.get(idx).copied().unwrap_or_else(|| {
+                    self.next_slot += 1;
+                    self.next_slot - 1
+                });
+                self.final_calls.insert(slot, call);
+            }
+        } else if !self.slots.is_empty() {
+            // Rig can close a slot from parseable preview fragments at a
+            // terminal. Neither output_item.done nor final output confirmed it.
+            return Err(());
+        }
+        if !self.saw_text && !text.is_empty() {
+            out.extend(self.map_one(Ok(BridgeEvent::Part(StreamEvent::Text {
+                part: Part::new(0),
+                text,
+            }))));
+        }
+        Ok(())
     }
 
     fn drain(&mut self) -> Vec<StreamChunk> {
@@ -2734,27 +2904,46 @@ impl MapState {
 /// The same request without the ask for a visible reasoning summary; opened
 /// only if the backend refuses the request that carried it.
 type SummaryFallback = std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Result<StreamingCompletionResponse, CompletionError>>
-            + Send,
-    >,
+    Box<dyn std::future::Future<Output = Result<ReplyStream, CompletionError>> + Send>,
 >;
 
-async fn open_stream(
+fn open_stream(
     model: &RigModel,
     request: CompletionRequest,
-) -> Result<StreamingCompletionResponse, CompletionError> {
-    match model {
-        RigModel::Compat(m) => m.stream(request).await,
-        RigModel::Responses(m) => m.stream(request).await,
-        RigModel::Anthropic(m) => m.stream(request).await,
-        // Rig TRACE dumps provider payloads, including thought signatures.
-        RigModel::Gemini(m) => {
-            m.stream(request)
-                .with_subscriber(NoSubscriber::default())
-                .await
-        }
-    }
+    kind: WireKind,
+) -> Result<ReplyStream, CompletionError> {
+    // Request encoding itself can trace the entire signed Gemini history.
+    let stream = if kind == WireKind::Gemini {
+        tracing::subscriber::with_default(NoSubscriber::default(), || model.stream(request))
+    } else {
+        model.stream(request)
+    }?;
+    // Rig 0.47 emits per-part events. Only finish() confirms the entire reply,
+    // including usage and the reason the provider stopped.
+    Ok(Box::pin(futures::stream::unfold(
+        Some(stream),
+        |stream| async move {
+            let mut stream: CompletionStream = stream?;
+            loop {
+                match stream.next().await {
+                    Some(Ok(Item::Event(event))) => {
+                        return Some((Ok(BridgeEvent::Part(event)), Some(stream)))
+                    }
+                    Some(Ok(Item::Unknown(_))) => continue,
+                    Some(Err(error)) => return Some((Err(error), None)),
+                    None => {
+                        return Some((
+                            stream
+                                .finish()
+                                .await
+                                .map(|reply| BridgeEvent::Final(Box::new(reply))),
+                            None,
+                        ))
+                    }
+                }
+            }
+        },
+    )))
 }
 
 /// Remove the summary switches `chat_stream` adds, leaving effort/budget alone.
@@ -2808,26 +2997,11 @@ fn drop_summary_params(request: &mut CompletionRequest, kind: WireKind) {
 /// which is what an unsupported summary switch looks like. Anything else
 /// (auth, quota, outage) would fail the plain request the same way.
 fn is_rejected_request(e: &CompletionError) -> bool {
-    let msg = map_completion_error(e);
+    let msg = map_completion_error(e, &HeaderMap::new());
     msg.starts_with("provider HTTP 400") || msg.starts_with("provider HTTP 422")
 }
 
-/// The readable part of a finished reasoning block. Encrypted and redacted
-/// payloads are opaque replay tokens, not text for the user.
-fn visible_reasoning_text(reasoning: &Reasoning) -> String {
-    reasoning
-        .content
-        .iter()
-        .filter_map(|c| match c {
-            ReasoningContent::Text { text, .. } => Some(text.as_str()),
-            ReasoningContent::Summary(summary) => Some(summary.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// rig `StreamingCompletionResponse` → our `StreamChunk` stream.
+/// rig `ReplyStream` → our `StreamChunk` stream.
 ///
 /// While rig has nothing to hand over, the connection's [`Pulse`] tells a
 /// model that is thinking without showing it (bytes keep arriving — pings,
@@ -2835,20 +3009,20 @@ fn visible_reasoning_text(reasoning: &Reasoning) -> String {
 /// the first earns a `Keepalive`, the second earns nothing, and the sampler's
 /// idle ceiling takes it from there.
 fn map_rig_stream(
-    stream: StreamingCompletionResponse,
+    stream: ReplyStream,
     kind: WireKind,
     usage_observer: Option<Arc<UsageObserver>>,
     fallback: Option<SummaryFallback>,
     pulse: Pulse,
     keepalive_every: std::time::Duration,
     responses: Option<Arc<ResponsesContext>>,
-    gemini_state: Option<ProviderState>,
+    source: ProviderState,
+    sensitive: HeaderMap,
 ) -> BoxStream<StreamChunk> {
     struct S {
-        inner: StreamingCompletionResponse,
+        inner: ReplyStream,
         map: MapState,
         pending: std::collections::VecDeque<anyhow::Result<StreamChunk>>,
-        drained: bool,
         fallback: Option<SummaryFallback>,
         started: bool,
         pulse: Pulse,
@@ -2856,12 +3030,12 @@ fn map_rig_stream(
     }
     let mut map = MapState::with_observer(kind, usage_observer);
     map.responses_exchange = responses.map(|context| context.exchange.clone());
-    map.gemini_state = gemini_state;
+    map.source = Some(source);
+    map.sensitive = sensitive;
     let init = S {
         inner: stream,
         map,
         pending: std::collections::VecDeque::new(),
-        drained: false,
         fallback,
         started: false,
         pulse,
@@ -2871,6 +3045,9 @@ fn map_rig_stream(
         loop {
             if let Some(c) = s.pending.pop_front() {
                 return Some((c, s));
+            }
+            if s.map.done {
+                return None;
             }
             let next = if kind == WireKind::Gemini {
                 tokio::time::timeout(
@@ -2900,7 +3077,12 @@ fn map_rig_stream(
                         .as_ref()
                         .is_some_and(|exchange| exchange.replay_blocked()) =>
                 {
-                    let error = completion_failure(error, s.map.responses_exchange.as_deref());
+                    s.map.done = true;
+                    let error = completion_failure(
+                        error,
+                        s.map.responses_exchange.as_deref(),
+                        &s.map.sensitive,
+                    );
                     return Some((Err(error), s));
                 }
                 // SSE surfaces a refused request as the stream's first item.
@@ -2934,31 +3116,26 @@ fn map_rig_stream(
                         });
                     }
                 }
-                None if !s.drained => {
-                    s.drained = true;
-                    if !s.map.done {
-                        let message = "provider protocol error: stream ended without completion";
-                        let error =
-                            if s.map
-                                .responses_exchange
-                                .as_ref()
-                                .is_some_and(|exchange| exchange.replay_blocked())
-                            {
-                                Err(agent_llm_core::NonRetryableProviderError::new(
-                                    anyhow::anyhow!(message),
-                                )
-                                .into())
-                            } else {
-                                Ok(StreamChunk::Error(message.into()))
-                            };
-                        s.pending.push_back(error);
-                        continue;
-                    }
-                    for c in s.map.drain() {
-                        s.pending.push_back(Ok(c));
-                    }
+                None => {
+                    s.map.done = true;
+                    let message = "provider protocol error: stream ended without completion";
+                    let error = if s
+                        .map
+                        .responses_exchange
+                        .as_ref()
+                        .is_some_and(|e| e.replay_blocked())
+                    {
+                        Err(
+                            agent_llm_core::NonRetryableProviderError::new(anyhow::anyhow!(
+                                message
+                            ))
+                            .into(),
+                        )
+                    } else {
+                        Ok(StreamChunk::Error(message.into()))
+                    };
+                    return Some((error, s));
                 }
-                None => return None,
             }
         }
     }))
@@ -3011,7 +3188,7 @@ impl CallStripper {
                         Some(b'\n') | Some(b'\r') => {
                             // `]` + newline → call line ends. Parse + drop.
                             if let Some(mut c) = parse_call_line(&self.call_buf) {
-                                c.id = format!("textcall-{}-{}", c.name, self.recovered.len());
+                                c.id = recovered_call_id(&c.name);
                                 self.recovered.push(c);
                             }
                             self.call_buf.clear();
@@ -3072,7 +3249,7 @@ impl CallStripper {
     fn flush_call_line(&mut self) -> Option<()> {
         if self.in_call && !self.call_buf.is_empty() {
             if let Some(mut c) = parse_call_line(&self.call_buf) {
-                c.id = format!("textcall-{}-{}", c.name, self.recovered.len());
+                c.id = recovered_call_id(&c.name);
                 self.recovered.push(c);
             }
         }
@@ -3099,6 +3276,14 @@ fn utf8_len(b: u8) -> usize {
     } else {
         4
     }
+}
+
+fn recovered_call_id(name: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "textcall-{name}-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 /// Parse a `[call: name({json})]` body (the text inside the brackets, after
@@ -3135,13 +3320,13 @@ fn parse_call_line(body: &str) -> Option<crate::types::ToolCall> {
 // Error mapping
 // ================================================================
 
-/// Keep the source chain and the request's replay disposition across Rig.
+/// Retain replay disposition, never the unsanitized upstream source chain.
 fn completion_failure(
     error: CompletionError,
     exchange: Option<&ResponsesExchange>,
+    sensitive: &HeaderMap,
 ) -> anyhow::Error {
-    let message = map_completion_error(&error);
-    let error = anyhow::Error::new(error).context(message);
+    let error = anyhow::anyhow!(map_completion_error(&error, sensitive));
     if exchange.is_some_and(|exchange| exchange.replay_blocked()) {
         agent_llm_core::NonRetryableProviderError::new(error).into()
     } else {
@@ -3150,30 +3335,28 @@ fn completion_failure(
 }
 
 /// Format status and protocol categories for the sampler's text classifier.
-fn map_completion_error(e: &CompletionError) -> String {
-    match e {
-        CompletionError::JsonError(_) | CompletionError::ResponseError(_) => {
+fn map_completion_error(e: &CompletionError, sensitive: &HeaderMap) -> String {
+    let message = match e {
+        CompletionError::Json(_) | CompletionError::Response(_) | CompletionError::Truncated => {
             format!("provider protocol error: {e}")
         }
-        CompletionError::HttpError(http_client::Error::InvalidStatusCode(code)) => {
-            format!("provider HTTP {code}: (empty body)")
-        }
-        CompletionError::HttpError(http_client::Error::InvalidStatusCodeWithMessage(
-            code,
-            body,
-        )) => format!("provider HTTP {code}: {}", preview(body)),
-        CompletionError::HttpError(http_client::Error::InvalidStatusCodeWithDetails {
-            status,
-            body,
-            ..
-        }) => format!("provider HTTP {status}: {}", preview(body)),
-        CompletionError::HttpError(other) => format!("transport error: {other}"),
-        CompletionError::ProviderResponse(p) => match p.status {
-            Some(code) => format!("provider HTTP {code}: {}", preview(&p.body)),
-            None => format!("provider error: {}", preview(&p.body)),
+        CompletionError::Http(error) => match error.as_ref() {
+            http_client::Error::InvalidStatusCodeWithDetails { status, body, .. } => {
+                format!("provider HTTP {status}: {body}")
+            }
+            other => format!("transport error: {other}"),
         },
+        CompletionError::ProviderResponse(p) | CompletionError::InvalidAuthentication(p) => {
+            match p.status {
+                Some(code) => format!("provider HTTP {code}: {}", p.body),
+                None => format!("provider error: {}", p.body),
+            }
+        }
         other => other.to_string(),
-    }
+    };
+    preview(&crate::codex_transport::redact_diagnostic(
+        &message, sensitive,
+    ))
 }
 
 /// Error bodies can be arbitrarily large — keep the first lines for the UI.
@@ -3192,7 +3375,6 @@ fn preview(s: &str) -> String {
 mod tests {
     use super::*;
     use rig_core::completion::Usage;
-    use rig_core::streaming::{StreamFinal, StreamFinalKind};
 
     fn chat(role: Role, content: &str) -> ChatMessage {
         ChatMessage {
@@ -3206,44 +3388,34 @@ mod tests {
             images: Vec::new(),
             reasoning: None,
             duration_ms: None,
+            reasoning_model: None,
             provider_state: None,
         }
     }
 
     fn rig_tool_call(id: &str, name: &str, args: Value) -> rig_core::message::ToolCall {
-        rig_core::message::ToolCall {
-            id: ToolCallId::new_or_mint(id),
-            provider: None,
-            function: ToolFunction {
-                name: name.into(),
-                arguments: args,
-            },
-            signature: None,
-            additional_params: None,
-        }
+        RigToolCall::from_wire(id, ToolFunction::new(ToolName::new(name).unwrap(), args))
     }
 
-    fn rig_final_usage(usage: Usage) -> StreamedAssistantContent {
-        StreamedAssistantContent::Final(StreamFinal {
-            kind: StreamFinalKind::Final,
-            usage,
-            finish_reason: Some(rig_core::completion::FinishReason::Stop),
-            message_id: None,
-            response_id: None,
-            provider_request_id: None,
-            provider: "test".into(),
-            model: None,
-            raw: Value::Null,
-        })
+    fn rig_final_usage(usage: Usage) -> BridgeEvent {
+        BridgeEvent::Final(Box::new(
+            CompletionResponse::new(
+                Vec::new(),
+                usage,
+                Origin::new("test", "test", "test"),
+                Value::Null,
+            )
+            .with_finish_reason(rig_core::completion::FinishReason::Stop),
+        ))
     }
 
-    fn rig_final(input: u64, output: u64) -> StreamedAssistantContent {
-        rig_final_usage(Usage {
-            input_tokens: input,
-            output_tokens: output,
-            total_tokens: input + output,
-            ..Usage::default()
-        })
+    fn rig_final(input: u64, output: u64) -> BridgeEvent {
+        rig_final_usage(
+            Usage::new()
+                .input_tokens(input)
+                .output_tokens(output)
+                .total_tokens(input + output),
+        )
     }
 
     #[test]
@@ -3257,8 +3429,8 @@ mod tests {
             let mut state = MapState::new(kind);
             let json_error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
             for error in [
-                CompletionError::JsonError(json_error),
-                CompletionError::ResponseError("malformed response".into()),
+                CompletionError::Json(json_error.into()),
+                CompletionError::Response("malformed response".into()),
             ] {
                 let message = error.to_string();
                 let chunks = state.map_one(Err(error));
@@ -3269,7 +3441,7 @@ mod tests {
         }
     }
 
-    /// StreamedAssistantContent → StreamChunk: reasoning/text/call deltas,
+    /// BridgeEvent → StreamChunk: reasoning/text/call deltas,
     /// complete-call args-as-delta when no fragments streamed, usage → Done.
     #[test]
     fn map_state_maps_deltas_and_done() {
@@ -3280,53 +3452,50 @@ mod tests {
         };
         feed(
             &mut m,
-            Ok(StreamedAssistantContent::ReasoningDelta {
-                id: "r".into(),
-                provider_id: None,
-                reasoning: "r1".into(),
-            }),
+            Ok(BridgeEvent::Part(StreamEvent::Reasoning {
+                part: Part::new(0),
+                text: "r1".into(),
+            })),
         );
         feed(
             &mut m,
-            Ok(StreamedAssistantContent::Text(
-                rig_core::message::Text::new("a".to_string()),
-            )),
+            Ok(BridgeEvent::Part(StreamEvent::Text {
+                part: Part::new(1),
+                text: "a".into(),
+            })),
+        );
+        let part = Part::new(2);
+        feed(
+            &mut m,
+            Ok(BridgeEvent::Part(StreamEvent::Start {
+                part,
+                kind: PartKind::ToolCall,
+                name: Some(ToolName::new("f").unwrap()),
+            })),
         );
         feed(
             &mut m,
-            Ok(StreamedAssistantContent::ToolCallDelta {
-                internal_call_id: "c".into(),
-                content: ToolCallDeltaContent::Name("f".into()),
-            }),
+            Ok(BridgeEvent::Part(StreamEvent::Arguments {
+                part,
+                json: "{".into(),
+            })),
         );
         feed(
             &mut m,
-            Ok(StreamedAssistantContent::ToolCallDelta {
-                internal_call_id: "c".into(),
-                content: ToolCallDeltaContent::Delta("{".into()),
-            }),
-        );
-        // A complete ToolCall for the same slot: id+name emitted, args NOT
-        // duplicated (deltas already carried the payload).
-        feed(
-            &mut m,
-            Ok(StreamedAssistantContent::ToolCall {
-                internal_call_id: "c".into(),
-                tool_call: rig_tool_call("c", "f", json!({"x": 1})),
-            }),
+            Ok(BridgeEvent::Part(StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(rig_tool_call("c", "f", json!({"x":1}))),
+            })),
         );
         feed(&mut m, Ok(rig_final(1, 2)));
 
         assert!(matches!(&seen[0], StreamChunk::ReasoningDelta(t) if t == "r1"));
         assert!(matches!(&seen[1], StreamChunk::ContentDelta(t) if t == "a"));
-        assert!(matches!(&seen[2],
-            StreamChunk::ToolCallDelta { slot: 0, name: Some(n), .. } if n == "f"));
-        assert!(matches!(&seen[3],
-            StreamChunk::ToolCallDelta { args_delta, .. } if args_delta == "{"));
-        // complete call → id+name again (assembler dedups by slot)
+        assert!(matches!(&seen[2], StreamChunk::ToolCallPreview(t) if t.is_empty()));
+        assert!(matches!(&seen[3], StreamChunk::ToolCallPreview(t) if t == "{"));
         assert!(matches!(&seen[4],
             StreamChunk::ToolCallDelta { slot: 0, id: Some(i), name: Some(n), args_delta, .. }
-            if i == "c" && n == "f" && args_delta.is_empty()));
+            if i == "c" && n == "f" && args_delta == r#"{"x":1}"#));
         assert!(matches!(
             &seen[5],
             StreamChunk::Done {
@@ -3339,20 +3508,20 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_usage_adds_cache_counters_to_prompt_but_only_reads_to_hits() {
+    fn anthropic_usage_counts_cache_once_and_only_reads_as_hits() {
         // Anthropic: input_tokens is uncached input only; cache reads and
         // writes sit beside it. The context meter needs all three, while the
         // cache-hit chip must count reads only (writes are not hits).
         let observer = Arc::new(UsageObserver::default());
         let mut m = MapState::with_observer(WireKind::Anthropic, Some(observer.clone()));
-        let seen = m.map_one(Ok(rig_final_usage(Usage {
-            input_tokens: 100,
-            output_tokens: 20,
-            total_tokens: 1070,
-            cached_input_tokens: 900,
-            cache_creation_input_tokens: 50,
-            ..Usage::default()
-        })));
+        let seen = m.map_one(Ok(rig_final_usage(
+            Usage::new()
+                .input_tokens(1050u64)
+                .output_tokens(20u64)
+                .total_tokens(1070u64)
+                .cached_input_tokens(900u64)
+                .cache_creation_input_tokens(50u64),
+        )));
         assert!(matches!(
             &seen[0],
             StreamChunk::Done {
@@ -3369,13 +3538,13 @@ mod tests {
         // they report no cache writes.
         observer.set_cache_write(999);
         let mut m = MapState::with_observer(WireKind::Compat, Some(observer.clone()));
-        let seen = m.map_one(Ok(rig_final_usage(Usage {
-            input_tokens: 1000,
-            output_tokens: 20,
-            total_tokens: 1920,
-            cached_input_tokens: 900,
-            ..Usage::default()
-        })));
+        let seen = m.map_one(Ok(rig_final_usage(
+            Usage::new()
+                .input_tokens(1000u64)
+                .output_tokens(20u64)
+                .total_tokens(1920u64)
+                .cached_input_tokens(900u64),
+        )));
         assert!(matches!(
             &seen[0],
             StreamChunk::Done {
@@ -3387,30 +3556,21 @@ mod tests {
         assert_eq!(observer.cache_write(), 0);
     }
 
-    fn reasoning_block(content: Vec<ReasoningContent>) -> StreamedAssistantContent {
-        StreamedAssistantContent::Reasoning {
-            reasoning: Reasoning { id: None, content },
-            id: "r".into(),
-        }
-    }
-
-    /// A finished reasoning block shows its text and summaries; encrypted and
-    /// redacted payloads are replay tokens and never reach the user.
     #[test]
     fn opaque_reasoning_payloads_are_not_shown() {
         let mut m = MapState::new(WireKind::Anthropic);
-        let seen = m.map_one(Ok(reasoning_block(vec![
-            ReasoningContent::Redacted {
-                data: "c2VjcmV0LWJsb2I=".into(),
-            },
-            ReasoningContent::Encrypted("gAAAAAB-enc".into()),
-        ])));
+        let block = |text: &str, redacted: bool| {
+            let mut reasoning = Reasoning::new(text);
+            reasoning.redacted = redacted;
+            BridgeEvent::Part(StreamEvent::End {
+                part: Part::new(0),
+                content: AssistantContent::Reasoning(reasoning)
+                    .with_native(json!({"encrypted_content":"gAAAAAB-enc"})),
+            })
+        };
+        let seen = m.map_one(Ok(block("secret", true)));
         assert!(seen.is_empty(), "{seen:?}");
-
-        let seen = m.map_one(Ok(reasoning_block(vec![
-            ReasoningContent::Summary("looked at the tests".into()),
-            ReasoningContent::Encrypted("gAAAAAB-enc".into()),
-        ])));
+        let seen = m.map_one(Ok(block("looked at the tests", false)));
         assert_eq!(seen.len(), 1);
         assert!(matches!(&seen[0], StreamChunk::ReasoningDelta(t) if t == "looked at the tests"));
     }
@@ -3418,18 +3578,10 @@ mod tests {
     /// The fallback request keeps effort and budget and loses only the summary asks.
     #[test]
     fn dropping_summary_params_keeps_the_effort_settings() {
-        let request = |extra: Value| CompletionRequest {
-            model: None,
-            preamble: None,
-            chat_history: Vec::new(),
-            documents: Vec::new(),
-            tools: Vec::new(),
-            temperature: None,
-            max_tokens: None,
-            tool_choice: None,
-            additional_params: Some(extra),
-            output_schema: None,
-            record_telemetry_content: false,
+        let request = |extra: Value| {
+            let mut request = CompletionRequest::new("test");
+            request.additional_params = Some(extra);
+            request
         };
 
         let mut r = request(json!({"reasoning": {"effort": "high", "summary": "auto"}}));
@@ -3467,16 +3619,15 @@ mod tests {
     #[test]
     fn map_state_whole_call_emits_args_when_no_deltas() {
         let mut m = MapState::new(WireKind::Responses);
-        let seen = m.map_one(Ok(StreamedAssistantContent::ToolCall {
-            internal_call_id: "c1".into(),
-            tool_call: rig_tool_call("c1", "f1", json!({"x": 1})),
-        }));
+        let mut seen = m.map_one(Ok(BridgeEvent::Part(StreamEvent::End {
+            part: Part::new(0),
+            content: AssistantContent::ToolCall(rig_tool_call("c1", "f1", json!({"x":1}))),
+        })));
+        seen.extend(m.map_one(Ok(rig_final(1, 2))));
         assert_eq!(seen.len(), 2);
         assert!(matches!(&seen[0],
-            StreamChunk::ToolCallDelta { slot: 0, id: Some(i), name: Some(n), .. }
-            if i == "c1" && n == "f1"));
-        assert!(matches!(&seen[1],
-            StreamChunk::ToolCallDelta { args_delta, .. } if args_delta.contains("\"x\"")));
+            StreamChunk::ToolCallDelta { slot: 0, id: Some(i), name: Some(n), args_delta }
+            if i == "c1" && n == "f1" && args_delta == r#"{"x":1}"#));
     }
 
     /// Messages convert; tool pairing repair: orphan dropped, placeholder
@@ -3841,9 +3992,10 @@ mod tests {
     fn drain_emits_held_call_prefix_as_text() {
         let mut m = MapState::new(WireKind::Compat);
         // Feed text that ends exactly on a `[call:`-prefix fragment.
-        let mut seen = m.map_one(Ok(StreamedAssistantContent::Text(
-            rig_core::message::Text::new("answer ends with [ca".to_string()),
-        )));
+        let mut seen = m.map_one(Ok(BridgeEvent::Part(StreamEvent::Text {
+            part: Part::new(0),
+            text: "answer ends with [ca".to_string(),
+        })));
         seen.extend(m.drain());
         assert!(
             seen.iter()
@@ -3858,9 +4010,10 @@ mod tests {
     #[test]
     fn structured_call_drops_held_echo() {
         let mut m = MapState::new(WireKind::Compat);
-        let mut seen = m.map_one(Ok(StreamedAssistantContent::Text(
-            rig_core::message::Text::new(r#"calling [call: bash({"cmd":"ls"})]"#.to_string()),
-        )));
+        let mut seen = m.map_one(Ok(BridgeEvent::Part(StreamEvent::Text {
+            part: Part::new(0),
+            text: r#"calling [call: bash({"cmd":"ls"})]"#.to_string(),
+        })));
         seen.extend(m.drain());
         // The `[call: bash(...)]` echo recovers as a real call — NOT text.
         assert!(
@@ -4035,14 +4188,16 @@ mod tests {
             .iter()
             .find(|part| part["type"] == "reasoning")
             .expect("reasoning item must reach the rig message");
-        let id = reasoning["id"].as_str().expect("sentinel id");
+        let id = reasoning["native"]["item"]["id"]
+            .as_str()
+            .expect("sentinel id");
         assert!(id.starts_with(REASONING_ID_PREFIX), "{id}");
 
         // Without the replay the item is id-less (rig would drop it).
         assert!(parts(&render(false))
             .iter()
             .filter(|part| part["type"] == "reasoning")
-            .all(|part| part["id"].is_null()));
+            .all(|part| part["native"]["item"]["id"].is_null()));
 
         // And the outbound patch takes the sentinel back off.
         let body =
@@ -4121,12 +4276,57 @@ mod tests {
             b"data: [DONE]\n",
             b"data: {not json}\n",
             b"\r\n",
+            // A `function_call` item that already spells out its arguments.
+            b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"\",\"status\":\"in_progress\"},\"sequence_number\":1}\n",
+            // Other item types legitimately carry no arguments.
+            b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[]},\"sequence_number\":1}\n",
+            b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"content\":[]},\"sequence_number\":1}\n",
         ] {
             assert_eq!(patch_sse_line(other), other.to_vec());
         }
         // `response` present but not an object → no patch.
         let weird = b"data: {\"type\":\"response.completed\",\"response\":null}\n";
         assert_eq!(patch_sse_line(weird), weird.to_vec());
+    }
+
+    /// Some gateways omit arguments on opening a call. Normalize the field
+    /// to an empty string while preserving the event and call identifiers.
+    #[test]
+    fn patch_sse_line_fills_missing_function_call_arguments() {
+        use rig_core::providers::openai::responses_api::streaming::{
+            classify_responses_payload, ResponsesEvent,
+        };
+
+        let line = br#"data: {"type":"response.output_item.added","output_index":1,"item":{"call_id":"call_00_ac28tl25ado6tg4h6zdezhum","name":"shell","type":"function_call","id":"84c9b408-f2eb-3f0d-abee-d9dbf5b45ba6","status":"in_progress"},"sequence_number":12}
+"#;
+        let payload = |frame: &[u8]| {
+            String::from_utf8(frame.to_vec())
+                .unwrap()
+                .trim_start_matches("data: ")
+                .trim()
+                .to_owned()
+        };
+
+        assert!(
+            serde_json::from_str::<Value>(&payload(line)).unwrap()["item"]
+                .get("arguments")
+                .is_none()
+        );
+
+        let out = patch_sse_line(line);
+        let text = payload(&out);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["item"]["arguments"], Value::from(""));
+        assert_eq!(v["item"]["name"], Value::from("shell"));
+        assert_eq!(
+            v["item"]["call_id"],
+            Value::from("call_00_ac28tl25ado6tg4h6zdezhum")
+        );
+        assert_eq!(v["sequence_number"], Value::from(12));
+        assert!(matches!(
+            classify_responses_payload(&text),
+            rig_core::wire::WireEvent::Known(ResponsesEvent::Frame {kind,frame,..}) if kind == "response.output_item.added" && frame == v
+        ));
     }
 
     /// A frame split across transport chunks reassembles and patches — the
@@ -4170,43 +4370,20 @@ mod tests {
         }
         assert!(String::from_utf8_lossy(&all).contains("\"created_at\":0"));
     }
-}
-            // A `function_call` item that already spells out its arguments.
-            b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"\",\"status\":\"in_progress\"},\"sequence_number\":1}\n",
-            // Other item types legitimately carry no arguments.
-            b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[]},\"sequence_number\":1}\n",
-            b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"content\":[]},\"sequence_number\":1}\n",
-    /// The opening `function_call` item a Responses gateway actually sent: it
-    /// names the call but carries no `arguments`, which rig's
-    /// `OutputFunctionCall` requires. The frame fails to decode until the
-    /// repair fills the field, and decodes afterwards with every other field
-    /// intact.
-    #[test]
-    fn patch_sse_line_fills_missing_function_call_arguments() {
-        use rig_core::providers::openai::responses_api::streaming::StreamingCompletionChunk;
-
-        let line = br#"data: {"type":"response.output_item.added","output_index":1,"item":{"call_id":"call_00_ac28tl25ado6tg4h6zdezhum","name":"shell","type":"function_call","id":"84c9b408-f2eb-3f0d-abee-d9dbf5b45ba6","status":"in_progress"},"sequence_number":12}
-"#;
-        let payload = |frame: &[u8]| {
-            String::from_utf8(frame.to_vec())
-                .unwrap()
-                .trim_start_matches("data: ")
-                .trim()
-                .to_owned()
-        };
-
-        assert!(serde_json::from_str::<StreamingCompletionChunk>(&payload(line)).is_err());
-
-        let out = patch_sse_line(line);
-        let text = payload(&out);
-        let v: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["item"]["arguments"], Value::from(""));
-        assert_eq!(v["item"]["name"], Value::from("shell"));
-        assert_eq!(
-            v["item"]["call_id"],
-            Value::from("call_00_ac28tl25ado6tg4h6zdezhum")
-        );
-        assert_eq!(v["sequence_number"], Value::from(12));
-        assert!(serde_json::from_str::<StreamingCompletionChunk>(&text).is_ok());
+    #[tokio::test]
+    async fn multiline_sse_handles_comments_and_crlf_split_at_every_byte() {
+        let frame = b": beat\r\nevent: response.output_item.added\r\ndata: {\"type\":\"response.output_item.added\",\r\n: split\r\ndata: \"item\":{\"type\":\"function_call\"}}\r\n\r\n";
+        let inner: BoxedStream = Box::pin(futures::stream::iter(
+            frame
+                .iter()
+                .map(|byte| Ok(bytes::Bytes::copy_from_slice(&[*byte]))),
+        ));
+        let mut patched = patch_sse_stream(inner);
+        let event = patched.next().await.unwrap().unwrap();
+        let text = std::str::from_utf8(&event).unwrap();
+        assert!(text.contains(": beat\n"));
+        let json: Value = serde_json::from_str(text.split_once("data: ").unwrap().1).unwrap();
+        assert_eq!(json["item"]["arguments"], "");
+        assert!(patched.next().await.is_none());
     }
-
+}

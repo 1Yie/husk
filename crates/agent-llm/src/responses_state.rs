@@ -2,8 +2,8 @@
 //! original output items are replayed only for an unchanged assistant message
 //! from the same endpoint/account/model. No process-local transcript cache.
 
+use agent_llm_core::sampler::ReplayGuard;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_llm_core::{ChatMessage, ProviderState, Role};
@@ -28,12 +28,13 @@ pub(crate) fn origin(
         auth_header,
     ))
     .expect("strings and headers are serializable");
-    format!("{protocol}:{:x}", Sha256::digest(bytes))
+    format!("{protocol}:{}", hex::encode(Sha256::digest(bytes)))
 }
 
 pub(crate) struct RequestPolicy {
     pub(crate) temperature: bool,
     pub(crate) reasoning: bool,
+    pub(crate) strict: bool,
 }
 
 pub(crate) struct RequestContext {
@@ -72,7 +73,6 @@ impl RequestContext {
 
     pub(crate) fn patch(&self, body: &mut Value) {
         self.replay.apply(body);
-        // Rig's typed AdditionalParameters drops fields it does not model.
         // Apply explicit model/request overrides at the actual wire boundary.
         // Null means omit: unsupported parameters must not be sent as null.
         if let Some(body) = body.as_object_mut() {
@@ -90,6 +90,17 @@ impl RequestContext {
                 .is_some_and(|v| !v.is_null())
             {
                 body.remove("prompt_cache_retention");
+            }
+            if !self.policy.strict {
+                for tool in body
+                    .get_mut("tools")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_object_mut)
+                {
+                    tool.remove("strict");
+                }
             }
             if !self.policy.temperature {
                 body.remove("temperature");
@@ -111,7 +122,6 @@ struct ReplayData {
 
 #[derive(Default)]
 struct Captured {
-    event_data: Vec<u8>,
     items: BTreeMap<u64, Value>,
     completed: Option<ReplayData>,
 }
@@ -121,7 +131,7 @@ pub(crate) struct Exchange {
     model: String,
     effort: Option<String>,
     captured: Mutex<Captured>,
-    replay_blocked: AtomicBool,
+    replay_blocked: ReplayGuard,
 }
 
 impl Exchange {
@@ -131,43 +141,43 @@ impl Exchange {
             model: model.to_string(),
             effort: effort.map(str::to_string),
             captured: Mutex::new(Captured::default()),
-            replay_blocked: AtomicBool::new(false),
+            replay_blocked: ReplayGuard::current(),
         }
     }
 
     pub(crate) fn forbid_replay(&self) {
-        self.replay_blocked.store(true, Ordering::Relaxed);
+        self.replay_blocked.forbid();
     }
 
     pub(crate) fn replay_blocked(&self) -> bool {
-        self.replay_blocked.load(Ordering::Relaxed)
+        self.replay_blocked.blocked()
     }
 
     /// Only completed items are authoritative. In particular, never save the
     /// incomplete encrypted_content from response.output_item.added.
-    pub(crate) fn observe_line(&self, line: &[u8]) {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+    pub(crate) fn observe_frame(&self, frame: &mut Value) -> bool {
         let mut captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(data) = line.strip_prefix(b"data:") {
-            if !captured.event_data.is_empty() {
-                captured.event_data.push(b'\n');
-            }
-            captured
-                .event_data
-                .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
-            return;
-        }
-        if !line.is_empty() {
-            return;
-        }
-        // SSE joins multiple data fields with newlines and dispatches on a
-        // blank line. Parsing each line alone silently lost valid pretty JSON.
-        let data = std::mem::take(&mut captured.event_data);
-        let Ok(frame) = serde_json::from_slice::<Value>(&data) else {
-            return;
-        };
         match frame["type"].as_str() {
+            // Some gateways index text deltas without counting reasoning.
+            // A delta cannot belong to an already completed reasoning item.
+            Some("response.output_text.delta") => {
+                if let Some(mut index) = frame["output_index"].as_u64() {
+                    while captured
+                        .items
+                        .get(&index)
+                        .is_some_and(|item| item["type"] == "reasoning")
+                    {
+                        let Some(next) = index.checked_add(1) else {
+                            return false;
+                        };
+                        index = next;
+                    }
+                    if frame["output_index"] != index {
+                        frame["output_index"] = json!(index);
+                        return true;
+                    }
+                }
+            }
             Some("response.output_item.done") => {
                 if let (Some(index), Some(item)) =
                     (frame["output_index"].as_u64(), frame.get("item"))
@@ -175,7 +185,15 @@ impl Exchange {
                     captured.items.insert(index, item.clone());
                 }
             }
-            Some("response.completed") if frame["response"]["status"] == "completed" => {
+            Some("response.completed")
+                if frame["response"]["status"] == "completed"
+                    && frame["response"]["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                    && frame["response"]["output"].is_array()
+                    && frame["response"]["error"].is_null()
+                    && frame["response"]["incomplete_details"].is_null() =>
+            {
                 let mut output = frame["response"]["output"]
                     .as_array()
                     .filter(|items| !items.is_empty())
@@ -213,19 +231,28 @@ impl Exchange {
             }
             _ => {}
         }
+        false
     }
 
-    pub(crate) fn state(&self) -> Option<ProviderState> {
-        let captured = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-        let data = captured
+    /// Consume the terminal once, using the same output for validation
+    /// and replay. Never clone a potentially large encrypted transcript.
+    pub(crate) fn take_completed(&self) -> Option<(Vec<Value>, Option<ProviderState>)> {
+        let data = self
+            .captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .completed
-            .as_ref()
-            .filter(|d| !d.output.is_empty())?;
-        Some(ProviderState {
-            origin: self.origin.clone(),
-            model: self.model.clone(),
-            data: serde_json::to_string(data).ok()?,
-        })
+            .take()?;
+        let state = if data.output.is_empty() {
+            None
+        } else {
+            Some(ProviderState {
+                origin: self.origin.clone(),
+                model: self.model.clone(),
+                data: serde_json::to_string(&data).ok()?,
+            })
+        };
+        Some((data.output, state))
     }
 }
 

@@ -64,10 +64,8 @@ const HELPER_READERS: &[(&str, &str)] = &[
 /// Declared-but-unwired surface — accepted debt, not invisible debt. Each
 /// entry means the field has zero readers anywhere in the workspace.
 const KNOWN_DEAD: &[&str] = &[
-    "supports_finish_reason",
     "thinking_token_budget_field",
     "supports_thinking_token_budget",
-    "supports_strict_mode",
     "supports_openai_grammar_tools",
     "supports_eager_tool_input_streaming",
     "allow_empty_signature",
