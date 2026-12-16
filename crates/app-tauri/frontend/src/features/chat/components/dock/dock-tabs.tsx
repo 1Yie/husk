@@ -26,9 +26,9 @@ const META = {
 	subagents: { Icon: Bot, label: '子代理', unit: '个' },
 };
 const TAB =
-	'flex h-9 flex-none items-center gap-1 whitespace-nowrap px-2 text-[12px]';
+	'flex h-7 flex-none items-center gap-1 whitespace-nowrap rounded-md border border-transparent px-2 text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-focus motion-reduce:transition-none';
 const CONTROL =
-	'flex h-6 w-6 flex-none items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-[var(--husk-hover)] hover:text-neutral-800 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--husk-focus)] motion-reduce:transition-none';
+	'flex h-7 w-7 flex-none items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:bg-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-focus motion-reduce:transition-none';
 const labelFor = (tab: DockTab, count: number) =>
 	count > 0
 		? `${META[tab].label}（${count} ${META[tab].unit}）`
@@ -67,7 +67,12 @@ function Caption({ tab, count }: { tab: DockTab; count: number }) {
 			<Icon className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
 			<span>{label}</span>
 			{count > 0 && (
-				<span className="font-mono text-[10.5px] tabular-nums text-neutral-400">
+				<span
+					className="flex min-w-4 flex-none items-center justify-center
+						rounded-full
+						bg-[color-mix(in_srgb,var(--husk-n300)_45%,transparent)] px-1
+						font-mono text-[10px] tabular-nums leading-4 text-text-secondary"
+				>
 					{count}
 				</span>
 			)}
@@ -123,10 +128,7 @@ export function DockTabs({
 	const shown = tabs.filter((tab) => !visible || visible.includes(tab));
 	const hidden = tabs.filter((tab) => visible && !visible.includes(tab));
 	return (
-		<div
-			className="relative flex h-9 w-full flex-none items-center gap-1 border-b
-				border-hairline px-2"
-		>
+		<div className="relative flex h-10 w-full flex-none items-center gap-1 px-2">
 			{/* Intrinsic widths remain measurable even when their real tabs are in the menu. */}
 			<div
 				aria-hidden="true"
@@ -165,13 +167,10 @@ export function DockTabs({
 							onClick={() => onSelect(tab)}
 							className={cn(
 								TAB,
-								`transition-colors focus-visible:outline-none
-								focus-visible:ring-1 focus-visible:ring-inset
-								focus-visible:ring-[var(--husk-focus)]
-								motion-reduce:transition-none`,
 								active === tab
-									? 'font-medium text-neutral-800'
-									: 'text-neutral-500 hover:text-neutral-800'
+									? `border-hairline bg-card font-medium text-text-primary
+										shadow-sidebar-active`
+									: 'text-text-secondary hover:bg-hover hover:text-text-primary'
 							)}
 						>
 							<Caption tab={tab} count={counts[tab]} />
@@ -247,7 +246,11 @@ export function DockTabs({
 				aria-label="工作区工具"
 				aria-pressed={active === 'tools'}
 				title="工作区工具"
-				className={cn(CONTROL, active === 'tools' && 'text-neutral-800')}
+				className={cn(
+					CONTROL,
+					active === 'tools' &&
+						'border-hairline bg-card text-text-primary shadow-sidebar-active'
+				)}
 			>
 				<House className="h-3.5 w-3.5" aria-hidden="true" />
 			</button>

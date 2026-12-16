@@ -1,21 +1,31 @@
 // ArtifactsList — the 产物 tab body of the unified session dock: every file
 // the session produced (office docs, downloaded assets), with open / save-as
 // / reveal actions per row. Fed by `SessionView.artifacts` (applyEvent live,
-// viewFromHistory on open). The dock owns the frame; this renders rows.
+// viewFromHistory on open). The dock owns the frame; this renders a toolbar
+// and rows.
 
 import {
 	FileText,
 	FileSpreadsheet,
 	FileImage,
 	FileArchive,
-	File,
+	File as FileIcon,
 	ExternalLink,
 	Download,
 	FolderOpen,
+	Package,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 import { openPath, revealPath, saveArtifact } from '@/lib/agent-ipc/index';
+import {
+	DOCK_GLYPH_LANE,
+	DOCK_ICON_BUTTON,
+	DOCK_ROW,
+	DockEmpty,
+	DockSummary,
+	DockToolbar,
+} from '@/features/chat/components/dock/panel-ui';
 import type { Artifact } from '@/features/chat/hooks/stream-view';
 
 export function ExtIcon({ ext }: { ext: string }) {
@@ -54,9 +64,9 @@ export function ExtIcon({ ext }: { ext: string }) {
 		case 'zip':
 		case 'tar':
 		case 'gz':
-			return <FileArchive className={cn(cls, 'text-neutral-500')} />;
+			return <FileArchive className={cn(cls, 'text-text-muted')} />;
 		default:
-			return <File className={cn(cls, 'text-neutral-500')} />;
+			return <FileIcon className={cn(cls, 'text-text-muted')} />;
 	}
 }
 
@@ -86,10 +96,7 @@ function ActionButton({
 				e.stopPropagation();
 				onClick();
 			}}
-			className="flex h-5 w-5 flex-none items-center justify-center rounded-full
-				text-neutral-500 transition-colors
-				hover:bg-[color-mix(in_srgb,var(--husk-n300)_60%,transparent)]
-				hover:text-neutral-700 dark:hover:text-neutral-200"
+			className={cn(DOCK_ICON_BUTTON, 'h-5 w-5')}
 		>
 			<Icon className="h-3 w-3" />
 		</button>
@@ -112,28 +119,29 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
 						open();
 					}
 				}}
-				className="group relative flex h-8 w-full cursor-pointer items-center
-					gap-1.5 rounded-md px-2 text-left transition-colors
-					hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]"
+				className={cn(DOCK_ROW, 'relative')}
 			>
-				<span className="flex-none">
+				<span className={DOCK_GLYPH_LANE}>
 					<ExtIcon ext={artifact.ext} />
 				</span>
-				<span className="min-w-0 flex-1 truncate text-[12px] text-neutral-700">
-					<span className="font-medium">{base}</span>
+				<span className="min-w-0 flex-1 truncate text-[12px]">
+					<span className="font-medium text-text-primary">{base}</span>
 					{dir && (
-						<span className="ml-1 text-[10.5px] text-neutral-400">{dir}</span>
+						<span className="ml-1.5 text-[10.5px] text-text-muted">{dir}</span>
 					)}
 				</span>
 				{/* Actions float over the row's right edge — absolute + hidden, so
             nothing reflows when they appear (inline reveal twitched the
-            whole list). The panel-toned backdrop keeps the name/dir text
+            whole list). The card-toned backdrop keeps the name/dir text
             readable underneath. */}
 				<span
 					className="absolute right-1 top-1/2 hidden -translate-y-1/2
-						items-center gap-0.5 rounded-full
-						bg-[color-mix(in_srgb,var(--husk-panel)_85%,transparent)] p-0.5
-						backdrop-blur-sm group-hover:flex"
+						items-center gap-0.5 rounded-lg border border-hairline p-0.5
+						shadow-sidebar-active backdrop-blur-sm group-focus-within:flex
+						group-hover:flex"
+					style={{
+						background: 'color-mix(in srgb, var(--husk-card) 92%, transparent)',
+					}}
 				>
 					<ActionButton label="打开" icon={ExternalLink} onClick={open} />
 					<ActionButton
@@ -165,10 +173,26 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
 /** The 产物 view's body — one row per file. The dock owns the frame. */
 export function ArtifactsList({ artifacts }: { artifacts: Artifact[] }) {
 	return (
-		<div className="w-full">
-			{artifacts.map((a) => (
-				<ArtifactRow key={a.path} artifact={a} />
-			))}
+		<div className="flex min-h-0 w-full flex-1 flex-col">
+			<DockToolbar>
+				<DockSummary count={artifacts.length} unit="个产物" />
+			</DockToolbar>
+			<div
+				data-dock-scroll=""
+				className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+			>
+				<div className="flex w-full flex-col gap-0.5 px-2 pb-3 pt-1.5">
+					{artifacts.length === 0 ? (
+						<DockEmpty
+							icon={Package}
+							title="还没有产物"
+							hint="会话生成文档或下载文件后，这里会列出来"
+						/>
+					) : (
+						artifacts.map((a) => <ArtifactRow key={a.path} artifact={a} />)
+					)}
+				</div>
+			</div>
 		</div>
 	);
 }

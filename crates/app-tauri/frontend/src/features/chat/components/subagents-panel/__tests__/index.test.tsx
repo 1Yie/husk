@@ -332,7 +332,7 @@ describe('工作过程', () => {
 			'true'
 		);
 		expect(screen.getByText('先看入口文件')).toBeInTheDocument();
-		expect(screen.getByText('smart_grep')).toBeInTheDocument();
+		expect(screen.getByText('搜索代码')).toBeInTheDocument();
 	});
 
 	test("an ended child's report sits in the transcript once expanded", async () => {
@@ -419,5 +419,17 @@ describe('清除已结束', () => {
 	test('nothing to clear, no button', () => {
 		renderWithProviders(list(mixed().slice(0, 2)));
 		expect(screen.queryByRole('button', { name: '清除已结束' })).toBeNull();
+	});
+});
+
+test('stops only the addressed child in the rendered session', () => {
+	mockCommand('agent_cmd', () => undefined);
+	renderWithProviders(
+		list([child(5, '检查', '测试'), child(8, '写入', '测试')])
+	);
+	fireEvent.click(screen.getByRole('button', { name: '停止子代理 #8' }));
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+		cmd: { StopChild: { child_id: 8 } },
+		target: { root: '/project', id: 1 },
 	});
 });

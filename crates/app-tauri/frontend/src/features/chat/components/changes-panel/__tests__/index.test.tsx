@@ -36,9 +36,6 @@ test('many files start collapsed and expand one row at a time', () => {
 });
 
 test('crossing the threshold mid-turn keeps the diffs already on screen open', () => {
-	// The dock auto-opens on the first change, so the threshold is crossed
-	// WHILE the reader is looking at an expanded diff. Folding the list at that
-	// instant yanked the patch they were reading out from under them.
 	const one = [change('a.ts', 'a-new')];
 	const { container, rerender } = render(<ChangesList changes={one} />);
 	expect(shows(container, 'a-new')).toBe(true);
@@ -68,6 +65,19 @@ test('a list that shrinks below the threshold does not flip back to expanded', (
 	rerender(<ChangesList changes={[many[0]]} />);
 	// Sticky: a turn that rewrites fewer files must not remount every diff.
 	expect(shows(container, 'new-0')).toBe(false);
+});
+
+test('the summary head is fixed above the scrolling list without an expand-all action', () => {
+	const { container } = render(
+		<ChangesList changes={[change('one.ts', 'one-new')]} />
+	);
+	const scroller = container.querySelector('[data-dock-scroll]');
+	expect(scroller).not.toBeNull();
+	// The head must stay put while rows scroll under it.
+	expect(scroller!.contains(screen.getByText('1 个文件'))).toBe(false);
+	expect(
+		screen.queryByRole('button', { name: /全部展开|全部收起/ })
+	).toBeNull();
 });
 
 test('a git row with no diff says why instead of drawing an empty card', () => {

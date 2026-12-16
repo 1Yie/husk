@@ -79,12 +79,16 @@ export function StreamHealth({
 		? { sent: 0, coalesced: 0, dropped: 0, depth_peak: 0 }
 		: liveStats;
 	const dropped = stats?.dropped ?? 0;
-	const lost = dropped > 0;
-	const state = lost
-		? `文本丢失 ${fmt(dropped)}`
-		: generating
-			? '生成中'
-			: '就绪';
+	const ipcLost = stats?.ipc_lost ?? 0;
+	const lost = dropped > 0 || ipcLost > 0;
+	const state =
+		ipcLost > 0
+			? `IPC 事件丢失 ${fmt(ipcLost)}`
+			: lost
+				? `文本丢失 ${fmt(dropped)}`
+				: generating
+					? '生成中'
+					: '就绪';
 
 	return (
 		<StatPopover
@@ -134,7 +138,11 @@ export function StreamHealth({
 					<CardRow label="队列新增" value={stats.sent} />
 					<CardRow label="队列合并" value={stats.coalesced} />
 					<CardRow label="峰值深度" value={stats.depth_peak} />
-					<CardRow label="文本丢失" value={dropped} muted={!lost} />
+					<CardRow label="文本丢失" value={dropped} muted={!dropped} />
+					{!!stats.ipc_retries && (
+						<CardRow label="IPC 重试" value={stats.ipc_retries} />
+					)}
+					{!!ipcLost && <CardRow label="IPC 事件丢失" value={ipcLost} />}
 					{import.meta.env.DEV && (
 						<CardRow label="IPC 事件 / 秒" value={ipc} muted />
 					)}
@@ -146,7 +154,9 @@ export function StreamHealth({
 			)}
 			{lost && (
 				<p className="px-3.5 pb-3 text-neutral-800">
-					文本增量已丢失，控制事件保持完整。界面消费速度落后于生成速度。
+					{ipcLost
+						? '部分会话事件未送达。重新加载窗口可恢复已保存的记录和待处理请求。'
+						: '文本增量已丢失，控制事件保持完整。界面消费速度落后于生成速度。'}
 				</p>
 			)}
 		</StatPopover>

@@ -358,19 +358,22 @@ describe('unified session dock', () => {
 		expect(useLayoutStore.getState().terminalOpen).toBe(true);
 	});
 
-	test("closing reports back so the page can silence this session's auto-open", () => {
-		let closed = 0;
-		render(
-			<SessionDock
-				changes={[change('a.ts')]}
-				artifacts={[]}
-				onClose={() => (closed += 1)}
-			/>
+	test('a previous launch can restore the layout but cannot reopen the dock', async () => {
+		localStorage.setItem(
+			'husk.dock.v1',
+			JSON.stringify({
+				open: true,
+				tab: 'artifacts',
+				width: 375,
+			})
 		);
-		act(() => useDockStore.getState().setOpen(false));
-		expect(closed).toBe(1);
-		expect(useDockStore.getState().open).toBe(false);
-		expect(screen.queryByRole('button', { name: '关闭侧栏' })).toBeNull();
+		vi.resetModules();
+		const { useDockStore: restored } = await import('../state');
+		expect(restored.getState()).toMatchObject({
+			open: false,
+			tab: 'artifacts',
+			width: 375,
+		});
 	});
 
 	test('the file browser is created by its home action and can return to the empty home', async () => {
@@ -465,9 +468,7 @@ describe('unified session dock', () => {
 		expect(screen.queryByRole('button', { name: '关闭侧栏' })).toBeNull();
 	});
 
-	test("the page's `open` prop wins over the persisted flag", () => {
-		// A new session inherits the previous one's persisted `open`; the page
-		// ANDs in "has content", so an empty dock must not occupy the column.
+	test("the page's `open` prop wins over the store flag", () => {
 		const { container } = render(
 			<SessionDock changes={[]} artifacts={[]} open={false} />
 		);
@@ -491,7 +492,7 @@ describe('unified session dock', () => {
 		expect(useDockStore.getState().width).toBe(DOCK_MAX_WIDTH);
 		const saved = JSON.parse(localStorage.getItem('husk.dock.v1')!);
 		expect(saved.width).toBe(DOCK_MAX_WIDTH);
-		expect(saved.open).toBe(true);
+		expect(saved).not.toHaveProperty('open');
 	});
 
 	test('a pointer drag commits its width once, on release', async () => {

@@ -7,6 +7,7 @@
 
 import { useCallback, useRef, useState } from 'react';
 import {
+	Bot,
 	ChevronDown,
 	ChevronRight,
 	CircleCheck,
@@ -22,6 +23,16 @@ import {
 import { Orb } from '@/features/chat/components/agent-orb';
 import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
 import { AgentTranscript } from '@/features/chat/components/tool-chips/agent-card';
+import {
+	DOCK_DISCLOSURE,
+	DOCK_INSET,
+	DOCK_TEXT_ACTION,
+	DockChip,
+	DockEmpty,
+	DockSummary,
+	DockToolbar,
+	type DockChipTone,
+} from '@/features/chat/components/dock/panel-ui';
 import {
 	ToolChips,
 	toolActivityPreview,
@@ -63,12 +74,12 @@ function StatusGlyph({ status }: { status: ChildStatus }) {
 	);
 }
 
-const STATUS_CHIP: Record<ChildStatus, string> = {
-	running: 'bg-violet-500/10 text-violet-700 dark:text-violet-300',
-	waiting: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
-	done: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
-	failed: 'bg-rose-500/10 text-rose-700 dark:text-rose-300',
-	aborted: 'bg-neutral-500/10 text-neutral-500',
+const STATUS_CHIP: Record<ChildStatus, DockChipTone> = {
+	running: 'violet',
+	waiting: 'amber',
+	done: 'emerald',
+	failed: 'rose',
+	aborted: 'neutral',
 };
 
 /** The task a child was handed: three lines in the card, the whole text in a
@@ -172,14 +183,12 @@ function ChildCard({
 		<div
 			data-child-status={child.status}
 			className={cn(
-				`flex w-full flex-col gap-2 rounded-[14px] border
-				border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] px-3
+				`flex w-full flex-col gap-2 rounded-lg border border-hairline px-3
 				py-2.5`,
 				// A finished card steps back so the ones still out read first.
 				live
-					? `bg-white shadow-[0_2px_8px_rgba(0,0,0,0.04)]
-						dark:bg-[var(--husk-active)]`
-					: 'bg-[color-mix(in_srgb,var(--husk-n50)_60%,transparent)]'
+					? 'bg-card shadow-sidebar-active'
+					: 'bg-[color-mix(in_srgb,var(--husk-panel)_65%,transparent)]'
 			)}
 		>
 			<div className="flex items-start gap-2">
@@ -188,28 +197,18 @@ function ChildCard({
 					<div className="flex items-center gap-1.5">
 						<span
 							className="min-w-0 truncate font-mono text-[11.5px]
-								text-neutral-800"
+								text-text-primary"
 							title={child.name}
 						>
 							{child.name}
 						</span>
-						<span
-							className={cn(
-								'flex-none rounded-full px-1.5 py-px text-[10px] font-medium',
-								STATUS_CHIP[child.status]
-							)}
-						>
+						<DockChip tone={STATUS_CHIP[child.status]}>
 							{CHILD_STATUS_LABEL[child.status]}
-						</span>
+						</DockChip>
 						{/* It runs on after its turn ended — the reader has to know the
                 work is still going and that stopping the session ends it. */}
 						{child.background && live && (
-							<span
-								className="flex-none rounded-full bg-violet-500/10 px-1.5 py-px
-									text-[10px] font-medium text-violet-700 dark:text-violet-300"
-							>
-								后台
-							</span>
+							<DockChip tone="violet">后台</DockChip>
 						)}
 					</div>
 					{/* The task is what a steer answers: three lines here, the rest in
@@ -222,10 +221,10 @@ function ChildCard({
 			{child.status === 'waiting' && (
 				<div className="ml-6 flex flex-col gap-1">
 					<div
-						className="select-text rounded-[10px]
-							bg-[color-mix(in_srgb,var(--husk-n100)_80%,transparent)] px-2.5
-							py-1.5 text-[11.5px] leading-relaxed text-neutral-700
-							dark:text-neutral-300"
+						className={cn(
+							DOCK_INSET,
+							'select-text px-2.5 py-1.5 text-[11.5px] leading-relaxed'
+						)}
 					>
 						{child.waiting}
 					</div>
@@ -251,9 +250,7 @@ function ChildCard({
 						type="button"
 						aria-expanded={workOpen}
 						onClick={() => setWorkOpen((o) => !o)}
-						className="flex w-full min-w-0 items-center gap-1 rounded-full
-							text-left text-[11px] text-neutral-500 transition-colors
-							hover:text-neutral-800"
+						className={DOCK_DISCLOSURE}
 					>
 						{workOpen ? (
 							<ChevronDown className="h-3 w-3 shrink-0" />
@@ -264,7 +261,7 @@ function ChildCard({
 						{row && !workOpen && (
 							<span
 								className="flex min-w-0 flex-1 items-center gap-1
-									text-neutral-400"
+									text-text-muted"
 							>
 								<span className="min-w-0 truncate">{glanceOf(row)}</span>
 								{calls > 0 && (
@@ -275,10 +272,10 @@ function ChildCard({
 					</button>
 					{workOpen && row && (
 						<div
-							className="mt-1.5 max-h-[22rem] overflow-y-auto overscroll-contain
-								rounded-[10px]
-								bg-[color-mix(in_srgb,var(--husk-n100)_80%,transparent)] pt-2.5
-								text-neutral-700 dark:text-neutral-300"
+							className={cn(
+								DOCK_INSET,
+								'mt-1.5 max-h-[22rem] overflow-y-auto overscroll-contain pt-2.5'
+							)}
 						>
 							<AgentTranscript
 								row={row}
@@ -291,11 +288,11 @@ function ChildCard({
 					)}
 					{workOpen && !row && (
 						<div
-							className="mt-1.5 max-h-64 select-text overflow-y-auto
-								whitespace-pre-wrap break-words rounded-[10px]
-								bg-[color-mix(in_srgb,var(--husk-n100)_80%,transparent)] px-2.5
-								py-2 text-[11.5px] leading-relaxed text-neutral-700
-								dark:text-neutral-300"
+							className={cn(
+								DOCK_INSET,
+								`mt-1.5 max-h-64 select-text overflow-y-auto whitespace-pre-wrap
+								break-words px-2.5 py-2 text-[11.5px] leading-relaxed`
+							)}
 						>
 							{child.report}
 						</div>
@@ -329,46 +326,66 @@ export function SubagentsList({
 	const rowOf = (c: SessionChild) =>
 		c.childId != null ? childRows?.get(c.childId) : undefined;
 	return (
-		<div className="flex w-full flex-col gap-2">
-			{/* Same row and wording as 后台's clear: one gesture for "drop what is
-          done", wherever the reader is. The ones still out are untouched. */}
-			{ended.length > 0 && (
-				<div className="flex justify-end px-2">
+		<div className="flex min-h-0 w-full flex-1 flex-col">
+			<DockToolbar>
+				<DockSummary count={children.length} unit="个子代理">
+					{live.length > 0 && (
+						<span className="text-text-muted">{live.length} 运行中</span>
+					)}
+					{ended.length > 0 && (
+						<span className="text-text-muted">{ended.length} 已结束</span>
+					)}
+				</DockSummary>
+				{ended.length > 0 && (
 					<button
 						type="button"
 						onClick={() => dismiss(root, session, ended.map(childKey))}
-						className="rounded-full px-2 py-0.5 text-[11px] text-neutral-500
-							transition-colors
-							hover:bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)]
-							hover:text-neutral-800"
+						className={cn(DOCK_TEXT_ACTION, 'ml-auto')}
 					>
 						清除已结束
 					</button>
+				)}
+			</DockToolbar>
+			<div
+				data-dock-scroll=""
+				className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+			>
+				<div className="flex w-full flex-col gap-2 px-2 pb-3 pt-2">
+					{children.length === 0 && (
+						<DockEmpty
+							icon={Bot}
+							title="还没有子代理"
+							hint="会话委派的子代理会在这里显示进度和报告"
+						/>
+					)}
+					{live.map((c, i) => (
+						<ChildCard
+							key={c.childId ?? `live-${i}`}
+							child={c}
+							row={rowOf(c)}
+							root={root}
+							session={session}
+						/>
+					))}
+					{ended.length > 0 && live.length > 0 && (
+						<div
+							className="px-1 pt-1 text-[10.5px] font-medium tracking-wide
+								text-text-muted"
+						>
+							已结束
+						</div>
+					)}
+					{ended.map((c, i) => (
+						<ChildCard
+							key={c.childId ?? `ended-${i}`}
+							child={c}
+							row={rowOf(c)}
+							root={root}
+							session={session}
+						/>
+					))}
 				</div>
-			)}
-			{live.map((c, i) => (
-				<ChildCard
-					key={c.childId ?? `live-${i}`}
-					child={c}
-					row={rowOf(c)}
-					root={root}
-					session={session}
-				/>
-			))}
-			{ended.length > 0 && live.length > 0 && (
-				<div className="px-1 pt-1 text-[11px] font-medium text-neutral-400">
-					已结束
-				</div>
-			)}
-			{ended.map((c, i) => (
-				<ChildCard
-					key={c.childId ?? `ended-${i}`}
-					child={c}
-					row={rowOf(c)}
-					root={root}
-					session={session}
-				/>
-			))}
+			</div>
 		</div>
 	);
 }

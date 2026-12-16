@@ -2,8 +2,7 @@
 // hangs off it: the files the agent changed (改动), the files it generated
 // (产物), the background jobs it started (后台) and the subagents it delegated
 // (子代理), as tabs. It is independent of the workspace mode (编程 and 工作 both
-// get the same dock) and owns its own UI state — open, active tab, width —
-// persisted across sessions.
+// get the same dock) and remembers the selected tab and width.
 //
 // The frame is the dock's; the tab bodies are `ChangesList` / `ArtifactsList`
 // / `JobsList` / `SubagentsList`.
@@ -12,13 +11,14 @@ import {
 	lazy,
 	Suspense,
 	useEffect,
-	useLayoutEffect,
 	useRef,
 	useState,
 	type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { DockTabs } from './dock-tabs';
 import { WorkspaceTools } from './workspace-tools';
+import { DockEmpty } from './panel-ui';
+import { FolderOpen } from 'lucide-react';
 import type { WorkspaceFileRequest } from '@/features/workspace-files/file-reference';
 import { DirectoryLoadingSkeleton } from '@/features/workspace-files/loading';
 import { cn } from '@/lib/utils';
@@ -65,7 +65,6 @@ export function SessionDock({
 	onJobs,
 	open: openProp,
 	snap = false,
-	onClose,
 	onOpenWorkspace,
 	officeMode = false,
 	fileRequest,
@@ -93,8 +92,6 @@ export function SessionDock({
 	/** Apply open/close instantly, without the slide — set by the page for the
 	 *  commit that follows a session switch, which is a jump, not a toggle. */
 	snap?: boolean;
-	/** A user close — the page uses it to suppress this session's auto-open. */
-	onClose?: () => void;
 	onOpenWorkspace?: () => void;
 	officeMode?: boolean;
 	fileRequest?: WorkspaceFileRequest;
@@ -129,14 +126,6 @@ export function SessionDock({
 		frame: number;
 	} | null>(null);
 	const shownWidth = dragWidth ?? width;
-	const wasOpen = useRef(open);
-
-	// The persistent title-bar toggle is the close control. Notify the page
-	// before its auto-open effect runs, so a manual close stays closed.
-	useLayoutEffect(() => {
-		if (wasOpen.current && !open) onClose?.();
-		wasOpen.current = open;
-	}, [open, onClose]);
 
 	useEffect(() => {
 		if (!resizing || !open) {
@@ -209,8 +198,7 @@ export function SessionDock({
 				framedShell && 'rounded-lg',
 				// The column eases open rather than snapping: WebKit has no scroll
 				// anchoring, so a one-frame 300px re-flow of the stream threw the
-				// reader's place by however much the text re-wrapped above them —
-				// and the dock auto-opens mid-turn, on the first change.
+				// reader's place by however much the text re-wrapped above them.
 				resizing || snap
 					? ''
 					: `transition-[width] duration-300 ease-out
@@ -218,7 +206,7 @@ export function SessionDock({
 			)}
 			style={{ width: open ? shownWidth + (framedShell ? 8 : 0) : 0 }}
 			aria-hidden={!open}
-			{...(!open ? { inert: '' } : {})}
+			inert={!open}
 		>
 			<div
 				role="separator"
@@ -287,8 +275,8 @@ export function SessionDock({
 						activeTab === 'files'
 							? 'overflow-hidden'
 							: activeTab === 'tools'
-								? 'overflow-y-auto overflow-x-hidden'
-								: 'overflow-y-auto overflow-x-hidden px-2 pb-3 pt-1.5'
+								? 'flex flex-col overflow-y-auto overflow-x-hidden'
+								: 'flex min-h-0 flex-col overflow-hidden'
 					)}
 				>
 					{activeTab === 'tools' ? (
@@ -323,9 +311,11 @@ export function SessionDock({
 							/>
 						</Suspense>
 					) : activeTab === null ? (
-						<div className="px-3 py-10 text-center text-[12px] text-neutral-400">
-							本会话还没有文件产出
-						</div>
+						<DockEmpty
+							icon={FolderOpen}
+							title="本会话还没有文件产出"
+							hint="改动、产物、后台任务和子代理会在产生后出现在这里"
+						/>
 					) : activeTab === 'changes' ? (
 						<ChangesList changes={changes} />
 					) : activeTab === 'artifacts' ? (

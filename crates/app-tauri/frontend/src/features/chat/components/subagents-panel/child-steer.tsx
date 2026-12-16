@@ -4,7 +4,11 @@
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { Input } from '@/components/ui/input';
-import { steerChild, type SessionTarget } from '@/lib/agent-ipc/commands';
+import {
+	stopChild,
+	steerChild,
+	type SessionTarget,
+} from '@/lib/agent-ipc/commands';
 
 export function ChildSteerInput({
 	childId,
@@ -33,19 +37,36 @@ export function ChildSteerInput({
 	};
 
 	return (
-		<Input
-			value={draft}
-			placeholder="插话…"
-			aria-label="插话"
-			disabled={sending}
-			onChange={(e) => setDraft(e.target.value)}
-			onKeyDown={(e) => {
-				if (e.key === 'Enter') {
-					e.preventDefault();
-					void send();
+		<div className="flex items-center gap-1">
+			<Input
+				value={draft}
+				placeholder="插话…"
+				aria-label="插话"
+				disabled={sending}
+				onChange={(e) => setDraft(e.target.value)}
+				onKeyDown={(e) => {
+					if (e.key === 'Enter') {
+						e.preventDefault();
+						void send();
+					}
+				}}
+				className="h-7 min-w-0 flex-1 rounded-md px-2.5 text-[12px]"
+			/>
+			<button
+				type="button"
+				aria-label={`停止子代理 #${childId}`}
+				onClick={() =>
+					void stopChild(target, childId).catch((e) =>
+						toast.error(`停止失败：${e}`)
+					)
 				}
-			}}
-			className="h-7 rounded-full px-3 text-[12px]"
-		/>
+				className="flex h-7 shrink-0 cursor-pointer items-center rounded-md px-2
+					text-[11px] text-text-secondary transition-colors hover:bg-red-500/10
+					hover:text-red-600 focus-visible:outline-none focus-visible:ring-1
+					focus-visible:ring-focus"
+			>
+				停止
+			</button>
+		</div>
 	);
 }

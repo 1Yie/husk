@@ -14,6 +14,7 @@ import {
 	Pause,
 	Play,
 	Square,
+	SquareTerminal,
 	X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -21,6 +22,19 @@ import { cn } from '@/lib/utils';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { Orb } from '@/features/chat/components/agent-orb';
 import { Skeleton } from '@/components/ui/skeleton';
+import {
+	DOCK_CHEVRON_LANE,
+	DOCK_GLYPH_LANE,
+	DOCK_ICON_BUTTON,
+	DOCK_INSET,
+	DOCK_ROW,
+	DOCK_TEXT_ACTION,
+	DockChip,
+	DockEmpty,
+	DockSummary,
+	DockToolbar,
+	type DockChipTone,
+} from '@/features/chat/components/dock/panel-ui';
 import type { BgJob } from '@/features/chat/hooks/stream-view';
 import {
 	bgJobLogs,
@@ -134,16 +148,21 @@ function ActionButton({
 					e.stopPropagation();
 					onClick();
 				}}
-				className="flex h-5 w-5 flex-none items-center justify-center
-					rounded-full text-neutral-500 transition-colors
-					hover:bg-[color-mix(in_srgb,var(--husk-n300)_60%,transparent)]
-					hover:text-neutral-800 disabled:opacity-40"
+				className={cn(DOCK_ICON_BUTTON, 'h-5 w-5')}
 			>
 				{children}
 			</button>
 		</TooltipSimple>
 	);
 }
+
+const CHIP_TONE: Record<JobTone, DockChipTone> = {
+	running: 'sky',
+	paused: 'neutral',
+	ok: 'emerald',
+	failed: 'rose',
+	stopped: 'amber',
+};
 
 function JobRow({
 	job,
@@ -192,33 +211,26 @@ function JobRow({
 						onToggle();
 					}
 				}}
-				className="group flex h-8 w-full cursor-pointer items-center gap-1.5
-					rounded-md px-2 text-left transition-colors
-					hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]"
+				className={DOCK_ROW}
 			>
-				<span className="flex-none text-neutral-500">
+				<span className={DOCK_CHEVRON_LANE}>
 					{open ? (
 						<ChevronDown className="h-3 w-3" />
 					) : (
 						<ChevronRight className="h-3 w-3" />
 					)}
 				</span>
-				<ToneIcon tone={tone} />
+				<span className={DOCK_GLYPH_LANE}>
+					<ToneIcon tone={tone} />
+				</span>
 				<span
-					className="min-w-0 flex-1 truncate font-mono text-[11.5px]
-						text-neutral-700"
+					className="min-w-0 flex-1 truncate font-mono text-[11px]
+						text-text-primary"
 					title={job.command}
 				>
 					{job.command}
 				</span>
-				{!job.has_own_sink && (
-					<span
-						className="bg-neutral-500/10 flex-none rounded px-1 py-px
-							text-[9.5px] text-neutral-500"
-					>
-						子代理
-					</span>
-				)}
+				{!job.has_own_sink && <DockChip>子代理</DockChip>}
 				{/* Controls replace the clock on hover, so the row keeps one width. */}
 				<span
 					className="flex flex-none items-center gap-0.5
@@ -229,7 +241,7 @@ function JobRow({
 							'font-mono text-[10.5px] tabular-nums',
 							tone === 'failed'
 								? 'text-rose-600 dark:text-rose-400'
-								: 'text-neutral-400'
+								: 'text-text-muted'
 						)}
 					>
 						{live
@@ -293,22 +305,21 @@ function JobRow({
 				</span>
 			</div>
 			{open && (
-				<div className="mb-1.5 ml-6 mr-1">
-					<div
-						className="mb-1 flex items-center gap-2 text-[10.5px]
-							text-neutral-400"
-					>
-						<span className="font-mono">{job.id}</span>
-						<span>{jobStateLabel(job)}</span>
-						<span className="font-mono tabular-nums">
+				<div className="mb-2 ml-6 mr-0.5">
+					<div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+						<span className="font-mono text-[10.5px] text-text-muted">
+							{job.id}
+						</span>
+						<DockChip tone={CHIP_TONE[tone]}>{jobStateLabel(job)}</DockChip>
+						<span
+							className="font-mono text-[10.5px] tabular-nums text-text-muted"
+						>
 							{formatElapsed(jobElapsedMs(job, snapshotAt, now))}
 						</span>
 					</div>
 					{!restored && !error && tail === null ? (
 						<div
-							className="max-h-64 overflow-hidden rounded-[10px]
-								bg-[color-mix(in_srgb,var(--husk-n100)_80%,transparent)] px-2.5
-								py-2"
+							className={cn(DOCK_INSET, 'max-h-64 overflow-hidden px-2.5 py-2')}
 							role="status"
 							aria-label="正在读取后台日志"
 							aria-busy="true"
@@ -324,10 +335,11 @@ function JobRow({
 						</div>
 					) : (
 						<pre
-							className="max-h-64 select-text overflow-auto whitespace-pre-wrap
-								break-all rounded-[10px]
-								bg-[color-mix(in_srgb,var(--husk-n100)_80%,transparent)] px-2.5
-								py-2 font-mono text-[10.5px] leading-[1.45] text-neutral-600"
+							className={cn(
+								DOCK_INSET,
+								`max-h-64 select-text overflow-auto whitespace-pre-wrap
+									break-words px-2.5 py-2 font-mono text-[10.5px] leading-[1.5]`
+							)}
 						>
 							{restored
 								? job.log_tail?.trim() || '（未保存输出）'
@@ -359,6 +371,7 @@ export function JobsList({
 }) {
 	const [opened, setOpened] = useState<Set<string>>(new Set());
 	const now = useNow(jobs.some((j) => j.state.kind === 'running'));
+	const running = jobs.filter((j) => j.state.kind === 'running').length;
 	// Newest first: the job that just started is the one being asked about.
 	const ordered = [...jobs].reverse();
 	// A restored record is finished too, and the host can drop it from the file
@@ -383,34 +396,54 @@ export function JobsList({
 		});
 
 	return (
-		<div className="w-full">
-			{finished.length > 0 && (
-				<div className="flex justify-end px-2 pb-1">
+		<div className="flex min-h-0 w-full flex-1 flex-col">
+			<DockToolbar>
+				<DockSummary count={jobs.length} unit="个任务">
+					{running > 0 && (
+						<span className="text-text-muted">{running} 运行中</span>
+					)}
+					{finished.length > 0 && (
+						<span className="text-text-muted">{finished.length} 已结束</span>
+					)}
+				</DockSummary>
+				{finished.length > 0 && (
 					<button
 						type="button"
 						onClick={clearFinished}
-						className="rounded-full px-2 py-0.5 text-[11px] text-neutral-500
-							transition-colors
-							hover:bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)]
-							hover:text-neutral-800"
+						className={cn(DOCK_TEXT_ACTION, 'ml-auto')}
 					>
 						清除已结束
 					</button>
+				)}
+			</DockToolbar>
+			<div
+				data-dock-scroll=""
+				className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+			>
+				<div className="flex w-full flex-col gap-0.5 px-2 pb-3 pt-1.5">
+					{jobs.length === 0 ? (
+						<DockEmpty
+							icon={SquareTerminal}
+							title="还没有后台任务"
+							hint="用 bg_run 启动的任务会在这里列出"
+						/>
+					) : (
+						ordered.map((job) => (
+							<JobRow
+								key={job.id}
+								job={job}
+								root={root}
+								session={session}
+								now={now}
+								snapshotAt={snapshotAt}
+								open={opened.has(job.id)}
+								onToggle={() => toggle(job.id)}
+								onJobs={onJobs}
+							/>
+						))
+					)}
 				</div>
-			)}
-			{ordered.map((job) => (
-				<JobRow
-					key={job.id}
-					job={job}
-					root={root}
-					session={session}
-					now={now}
-					snapshotAt={snapshotAt}
-					open={opened.has(job.id)}
-					onToggle={() => toggle(job.id)}
-					onJobs={onJobs}
-				/>
-			))}
+			</div>
 		</div>
 	);
 }

@@ -2,7 +2,10 @@ import { FileDiff, FolderOpen, SquareTerminal } from 'lucide-react';
 import { useLayoutStore } from '@/app/layout/layout-store';
 import { bindingLabel } from '@/lib/shortcuts';
 import { useShortcutStore } from '@/lib/shortcuts-store';
+import { cn } from '@/lib/utils';
 
+/** The dock's launcher: the three things a workspace can open before the
+ *  session has produced any list of its own. */
 export function WorkspaceTools({
 	root,
 	hasChanges,
@@ -29,59 +32,56 @@ export function WorkspaceTools({
 		useShortcutStore((state) => state.bindings['workspace-file'])
 	);
 	const row =
-		'flex w-full items-start gap-3 px-3 py-3 text-left text-neutral-800 transition-colors enabled:hover:bg-[var(--husk-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--husk-accent)] disabled:cursor-default disabled:opacity-50 motion-reduce:transition-none';
+		'flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2.5 text-left transition-colors enabled:hover:bg-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-focus disabled:cursor-default disabled:opacity-50 motion-reduce:transition-none';
+	const tile =
+		'flex h-8 w-8 flex-none items-center justify-center rounded-md bg-[var(--husk-n100)] text-text-secondary';
+	const title = 'block text-[12.5px] font-medium leading-5 text-text-primary';
+	const detail = 'mt-0.5 block text-[11px] leading-relaxed text-text-muted';
+	const key =
+		'mt-1 flex-none rounded-sm border border-hairline bg-[var(--husk-n50)] px-1.5 py-0.5 text-[10px] leading-none text-text-muted';
 	return (
-		<div className="flex min-h-full flex-col justify-center px-5 py-6">
-			<div className="mb-4 min-w-0 px-1">
-				<h2 className="text-sm font-medium text-neutral-800">工作区工具</h2>
+		<div className="flex min-h-full flex-col px-3 pb-4 pt-3">
+			<div className="mb-3 min-w-0 px-1">
+				<h2 className="text-[13px] font-medium text-text-primary">
+					工作区工具
+				</h2>
 				<p
-					className="mt-1.5 truncate text-[11px] leading-4 text-neutral-500"
+					className="mt-1 truncate text-[11px] leading-4 text-text-muted"
 					title={root}
 				>
 					{root || '选择项目，或直接打开本机终端'}
 				</p>
 			</div>
 			<div
-				className="divide-y divide-hairline overflow-hidden rounded-lg border
-					border-hairline bg-[var(--husk-bg)]"
+				className="flex flex-col gap-0.5 rounded-lg border border-hairline
+					bg-card p-1"
 			>
-				{
-					<button
-						type="button"
-						className={row}
-						aria-label="预览工作区文件"
-						disabled={!root && !onOpenWorkspace}
-						onClick={() => {
-							if (!root) {
-								onOpenWorkspace?.();
-								return;
-							}
-							onFiles();
-						}}
-					>
-						<FolderOpen
-							size={16}
-							className="mt-0.5 flex-none text-neutral-500"
-							aria-hidden="true"
-						/>
-						<span className="min-w-0 flex-1">
-							<span className="block text-[13px] font-medium leading-5">
-								预览工作区文件
-							</span>
-							<span
-								className="mt-0.5 block text-[11px] leading-4 text-neutral-600"
-							>
-								{root ? '浏览代码、Markdown 与图片' : '先选择一个工作区'}
-							</span>
+				<button
+					type="button"
+					className={row}
+					aria-label="预览工作区文件"
+					disabled={!root && !onOpenWorkspace}
+					onClick={() => {
+						if (!root) {
+							onOpenWorkspace?.();
+							return;
+						}
+						onFiles();
+					}}
+				>
+					<span className={tile}>
+						<FolderOpen size={15} aria-hidden="true" />
+					</span>
+					<span className="min-w-0 flex-1">
+						<span className={title}>预览工作区文件</span>
+						<span className={detail}>
+							{root ? '浏览代码、Markdown 与图片' : '先选择一个工作区'}
 						</span>
-						<kbd
-							className="mt-0.5 flex-none whitespace-nowrap text-[10px]
-								text-neutral-500 [font-family:inherit]"
-						>
-							{filesShortcut}
-						</kbd>
-					</button>
-				}
+					</span>
+					<kbd className={cn(key, '[font-family:inherit]')}>
+						{filesShortcut}
+					</kbd>
+				</button>
 				{!officeMode && (
 					<button
 						type="button"
@@ -90,18 +90,12 @@ export function WorkspaceTools({
 						onClick={onReview}
 						disabled={!hasChanges}
 					>
-						<FileDiff
-							size={16}
-							className="mt-0.5 flex-none text-neutral-500"
-							aria-hidden="true"
-						/>
-						<span className="min-w-0">
-							<span className="block text-[13px] font-medium leading-5">
-								查看工作区改动
-							</span>
-							<span
-								className="mt-0.5 block text-[11px] leading-4 text-neutral-600"
-							>
+						<span className={tile}>
+							<FileDiff size={15} aria-hidden="true" />
+						</span>
+						<span className="min-w-0 flex-1">
+							<span className={title}>查看工作区改动</span>
+							<span className={detail}>
 								{changesDescription ??
 									(hasChanges
 										? '审阅文件差异和未提交内容'
@@ -116,29 +110,16 @@ export function WorkspaceTools({
 					aria-label="打开终端"
 					onClick={() => openTerminal(true)}
 				>
-					<SquareTerminal
-						size={16}
-						className="mt-0.5 flex-none text-neutral-500"
-						aria-hidden="true"
-					/>
-					<span className="min-w-0 flex-1">
-						<span className="block text-[13px] font-medium leading-5">
-							打开终端
-						</span>
-						<span
-							className="mt-0.5 flex flex-wrap items-center justify-between
-								gap-x-3 gap-y-1 text-[11px] leading-4 text-neutral-600"
-						>
-							<span>本机 shell</span>
-							{/* Keep the shortcut with the caption so narrow panels can wrap it. */}
-							<kbd
-								className="whitespace-nowrap text-[10px] text-neutral-500
-									[font-family:inherit]"
-							>
-								{terminalShortcut}
-							</kbd>
-						</span>
+					<span className={tile}>
+						<SquareTerminal size={15} aria-hidden="true" />
 					</span>
+					<span className="min-w-0 flex-1">
+						<span className={title}>打开终端</span>
+						<span className={detail}>本机 shell</span>
+					</span>
+					<kbd className={cn(key, '[font-family:inherit]')}>
+						{terminalShortcut}
+					</kbd>
 				</button>
 			</div>
 		</div>

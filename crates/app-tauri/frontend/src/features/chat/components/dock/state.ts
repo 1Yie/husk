@@ -1,7 +1,5 @@
-// Right-dock UI state — open, active tab, width. It lives in its own store
-// (not in the page) so the dock and its toggle read one source, and it is
-// persisted so a manual open/close and the chosen width survive session
-// switches and app restarts.
+// Share visibility between the dock and its controls for this session.
+// Only the selected views and width survive a restart.
 
 import { create } from 'zustand';
 
@@ -54,7 +52,6 @@ export function resolveDockTab(
 }
 
 interface Persisted {
-	open: boolean;
 	tab: DockTab;
 	/** The file view to come back to when a detour (后台 / 子代理) is on screen.
 	 *  Without it, leaving 后台 always landed on 改动, even for a reader who was
@@ -65,6 +62,7 @@ interface Persisted {
 }
 
 interface DockState extends Persisted {
+	open: boolean;
 	setOpen: (open: boolean) => void;
 	toggle: () => void;
 	setTab: (tab: DockTab) => void;
@@ -79,7 +77,6 @@ export function clampDockWidth(width: number): number {
 
 function load(): Persisted {
 	const fallback: Persisted = {
-		open: false,
 		tab: 'changes',
 		filesTab: 'changes',
 		browserOpen: false,
@@ -93,7 +90,6 @@ function load(): Persisted {
 		const filesTab: FilesTab =
 			p.filesTab === 'artifacts' ? 'artifacts' : 'changes';
 		return {
-			open: p.open === true,
 			browserOpen:
 				p.browserOpen === true || (p.browserOpen == null && p.tab === 'files'),
 			tab:
@@ -124,7 +120,6 @@ function save(s: Persisted) {
 		localStorage.setItem(
 			STORAGE_KEY,
 			JSON.stringify({
-				open: s.open,
 				tab: s.tab,
 				filesTab: s.filesTab,
 				browserOpen: s.browserOpen,
@@ -138,15 +133,9 @@ function save(s: Persisted) {
 
 export const useDockStore = create<DockState>((set, get) => ({
 	...load(),
-	setOpen: (open) => {
-		set({ open });
-		save({ ...get(), open });
-	},
-	toggle: () => {
-		const open = !get().open;
-		set({ open });
-		save({ ...get(), open });
-	},
+	open: false,
+	setOpen: (open) => set({ open }),
+	toggle: () => set((state) => ({ open: !state.open })),
 	setTab: (tab) => {
 		// 后台 and 子代理 are detours, not file views: neither ever becomes the one
 		// the dock pill names or falls back to.

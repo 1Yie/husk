@@ -15,6 +15,7 @@ import {
 	useState,
 } from 'react';
 import { cn } from '@/lib/utils';
+import { ScrollShadowsX } from '@/components/ui/scroll-edges';
 import {
 	highlightCodeToLines,
 	normalizeLanguage,
@@ -30,6 +31,11 @@ interface Props {
 	 *  (the dock slices a patch down to its hunks). Names the card and picks
 	 *  the highlighter; a header inside the diff still wins. */
 	file?: string;
+	/** `card` is the standalone surface — the dock, an approval, a ```diff
+	 *  fence: own border, background and shadow. `inline` drops that shell so a
+	 *  tool row can draw the same rows inside its detail rail, where a second
+	 *  card on top of the stream reads as a floating surface. */
+	variant?: 'card' | 'inline';
 }
 
 type RowKind = 'add' | 'del' | 'ctx' | 'hunk' | 'meta';
@@ -56,6 +62,7 @@ export const DiffView = memo(function DiffView({
 	diff,
 	maxHeight = 500,
 	file,
+	variant = 'card',
 }: Props) {
 	const [expanded, setExpanded] = useState(false);
 	const sections = useMemo(() => parseDiff(diff), [diff]);
@@ -104,10 +111,11 @@ export const DiffView = memo(function DiffView({
 			<div className="flex w-full min-w-0 flex-col gap-2">
 				{shown.map((section, i) => (
 					<FileDiffCard
-						key={`${section.path ?? 'diff'}-${i}`}
+						key={`${section.path ?? ''}-${i}`}
 						section={section}
 						file={file}
 						maxHeight={maxHeight}
+						variant={variant}
 					/>
 				))}
 			</div>
@@ -131,41 +139,56 @@ const FileDiffCard = memo(function FileDiffCard({
 	section,
 	file,
 	maxHeight,
+	variant,
 }: {
 	section: Section;
 	file?: string;
 	/** Cap for the whole card. The card is a flex column, so the body shrinks
 	 *  into whatever the header leaves — no hand-kept chrome height to drift. */
 	maxHeight: number;
+	variant: 'card' | 'inline';
 }) {
 	const title = section.path ?? file;
 	const language = section.language ?? languageOf(file);
 	const html = useHighlightedLines(section.code, language);
 	const { ref: scrollRef, overflowing } = useOverflowX<HTMLDivElement>();
+	const inline = variant === 'inline';
 
 	return (
 		<div
 			className={cn(
-				`flex w-full min-w-0 select-text flex-col overflow-hidden rounded-[12px]
-				border border-hairline bg-white font-mono`,
+				`flex w-full min-w-0 flex-col overflow-hidden font-mono select-text
+				[--diff-surface:var(--husk-bg)]`,
 				// A dock resize or a sibling's expand must not re-lay out every row
 				// of every other card.
 				'[contain:content]',
 				// The page is white in the light theme, so the reference's sub-pixel
 				// ring washes out — a real hairline plus a soft drop keeps the card
-				// readable as a surface.
-				'shadow-[0_1px_2px_rgba(0,0,0,0.05),0_2px_4px_rgba(0,0,0,0.02)]',
-				'dark:shadow-[0_1px_2px_rgba(0,0,0,0.4),0_2px_4px_rgba(0,0,0,0.3)]'
+				// readable as a surface. Inline, the row's guide rail already draws
+				// that edge, so the shell would double it.
+				inline
+					? ''
+					: `border-hairline rounded-[12px] border bg-white
+						shadow-[0_1px_2px_rgba(0,0,0,0.05),0_2px_4px_rgba(0,0,0,0.02)]
+						[--diff-surface:var(--husk-white)]
+						dark:shadow-[0_1px_2px_rgba(0,0,0,0.4),0_2px_4px_rgba(0,0,0,0.3)]`
 			)}
 			style={{ maxHeight }}
 		>
 			<div
-				className="flex flex-none items-center gap-2 border-b border-neutral-200
-					px-3 py-2.5 text-[12.5px] leading-none"
+				className={cn(
+					'flex flex-none items-center gap-2 px-3 leading-none',
+					inline
+						? 'text-text-secondary py-1 text-[11.5px]'
+						: 'border-b border-neutral-200 py-2.5 text-[12.5px]'
+				)}
 			>
 				<svg
 					aria-hidden="true"
-					className="h-[15px] w-[15px] flex-none text-[#a1a1a1]"
+					className={cn(
+						'flex-none text-[var(--husk-diff-gutter)]',
+						inline ? 'h-[13px] w-[13px]' : 'h-[15px] w-[15px]'
+					)}
 					fill="none"
 					viewBox="0 0 24 24"
 				>
@@ -178,47 +201,58 @@ const FileDiffCard = memo(function FileDiffCard({
 					/>
 				</svg>
 				{title ? (
-					<span className="min-w-0 truncate text-neutral-900" title={title}>
+					<span
+						className={cn(
+							'min-w-0 truncate',
+							inline ? 'text-text-primary font-medium' : 'text-neutral-900'
+						)}
+						title={title}
+					>
 						{title}
 					</span>
 				) : null}
 				<span
-					className="ml-auto flex flex-none items-center gap-2 text-[12px]
-						leading-none"
+					className={cn(
+						'ml-auto flex flex-none items-center gap-2 leading-none',
+						inline ? 'text-[11px]' : 'text-[12px]'
+					)}
 				>
-					<span className="text-[#15a06a] dark:text-[#34d399]">
+					<span className="text-[var(--husk-diff-add-fg)]">
 						+{section.adds}
 					</span>
-					<span className="text-[#dc2626] dark:text-[#f87171]">
+					<span className="text-[var(--husk-diff-del-fg)]">
 						-{section.dels}
 					</span>
 				</span>
 			</div>
 
-			<div
-				ref={scrollRef}
-				className={cn(
-					'min-h-0 w-full flex-1 overflow-y-auto',
-					// The bar's 6px is held as padding until a line overflows, so the
-					// card is the same height either way. Highlighting lands after
-					// mount and widens lines (bold keywords, italic comments); without
-					// this, the bar appearing grew the card under the reader — and
-					// WebKit has no scroll anchoring to absorb it.
-					overflowing ? 'overflow-x-auto' : 'overflow-x-hidden pb-1.5'
-				)}
-			>
-				{/* The gutter is sticky per row, so line numbers stay put while the
+			<div className="relative min-h-0 w-full flex-1">
+				<div
+					ref={scrollRef}
+					className={cn(
+						'h-full w-full overflow-y-auto',
+						// The bar's 6px is held as padding until a line overflows, so the
+						// card is the same height either way. Highlighting lands after
+						// mount and widens lines (bold keywords, italic comments); without
+						// this, the bar appearing grew the card under the reader — and
+						// WebKit has no scroll anchoring to absorb it.
+						overflowing ? 'overflow-x-auto' : 'overflow-x-hidden pb-1.5'
+					)}
+				>
+					{/* The gutter is sticky per row, so line numbers stay put while the
             code scrolls sideways — in a 260px dock, the first swipe used to
             take every number with it. */}
-				<div className="w-max min-w-full py-1 text-[12.5px] leading-5">
-					{section.rows.map((row, i) => (
-						<DiffRow
-							key={i}
-							row={row}
-							html={row.code === undefined ? undefined : html?.[row.code]}
-						/>
-					))}
+					<div className="w-max min-w-full py-1 text-[12.5px] leading-5">
+						{section.rows.map((row, i) => (
+							<DiffRow
+								key={i}
+								row={row}
+								html={row.code === undefined ? undefined : html?.[row.code]}
+							/>
+						))}
+					</div>
 				</div>
+				<ScrollShadowsX scrollRef={scrollRef} />
 			</div>
 		</div>
 	);
@@ -350,7 +384,7 @@ const DiffRow = memo(function DiffRow({
 
 	const codeClass = cn(
 		'min-w-0 whitespace-pre pl-2 pr-3',
-		row.kind === 'ctx' ? 'text-[#a1a1a1]' : 'text-neutral-900'
+		row.kind === 'ctx' ? 'text-[var(--husk-diff-gutter)]' : 'text-neutral-900'
 	);
 
 	return (
@@ -364,20 +398,24 @@ const DiffRow = memo(function DiffRow({
           tint laid over the card colour reads the same as the tint alone. */}
 			<div
 				className={cn(
-					`sticky left-0 z-[1] grid select-none grid-cols-[32px_32px_18px]
-					text-[11px]`,
-					'[background:linear-gradient(var(--row-tint),var(--row-tint)),var(--husk-white)]',
+					`sticky left-0 z-[1] grid grid-cols-[32px_32px_18px] text-[11px]
+					select-none`,
+					// Opaque, so code scrolled under the gutter does not show
+					// through: the row's tint laid over the surface it sits on reads
+					// the same as the tint alone. `--diff-surface` follows the
+					// variant — a card paints white, an inline diff paints the page.
+					'[background:linear-gradient(var(--row-tint),var(--row-tint)),var(--diff-surface)]',
 					`after:absolute after:inset-y-0 after:left-16 after:w-px
 					after:content-['']`,
-					'after:bg-[#e6e8eb] dark:after:bg-[#303030]'
+					'after:bg-[var(--husk-diff-gutter-line)]'
 				)}
 			>
 				<span
 					className={cn(
 						'px-[7px] text-right',
 						row.kind === 'del'
-							? 'text-[#dc2626] dark:text-[#f87171]'
-							: 'text-[#a1a1a1]'
+							? 'text-[var(--husk-diff-del-fg)]'
+							: 'text-[var(--husk-diff-gutter)]'
 					)}
 				>
 					{row.old ?? ''}
@@ -386,8 +424,8 @@ const DiffRow = memo(function DiffRow({
 					className={cn(
 						'px-[7px] text-right',
 						row.kind === 'add'
-							? 'text-[#15a06a] dark:text-[#34d399]'
-							: 'text-[#a1a1a1]'
+							? 'text-[var(--husk-diff-add-fg)]'
+							: 'text-[var(--husk-diff-gutter)]'
 					)}
 				>
 					{row.cur ?? ''}
@@ -396,10 +434,10 @@ const DiffRow = memo(function DiffRow({
 					className={cn(
 						'text-center',
 						row.kind === 'add'
-							? 'text-[#15a06a] dark:text-[#34d399]'
+							? 'text-[var(--husk-diff-add-fg)]'
 							: row.kind === 'del'
-								? 'text-[#dc2626] dark:text-[#f87171]'
-								: 'text-[#a1a1a1]'
+								? 'text-[var(--husk-diff-del-fg)]'
+								: 'text-[var(--husk-diff-gutter)]'
 					)}
 				>
 					{row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ''}
@@ -422,15 +460,14 @@ const DiffRow = memo(function DiffRow({
  *  deletion, nothing for unchanged lines. */
 const ROW_TONE: Record<'add' | 'del' | 'ctx', string> = {
 	add: [
-		'[--row-tint:rgba(26,127,55,0.09)] dark:[--row-tint:rgba(63,185,80,0.15)]',
+		'[--row-tint:var(--husk-diff-add-tint)]',
 		"[&>div]:before:absolute [&>div]:before:inset-y-0 [&>div]:before:left-0 [&>div]:before:w-[3px] [&>div]:before:content-['']",
-		'[&>div]:before:bg-[#15a06a] dark:[&>div]:before:bg-[#34d399]',
+		'[&>div]:before:bg-[var(--husk-diff-add-fg)]',
 	].join(' '),
 	del: [
-		'[--row-tint:rgba(207,34,46,0.09)] dark:[--row-tint:rgba(248,81,73,0.15)]',
+		'[--row-tint:var(--husk-diff-del-tint)]',
 		"[&>div]:before:absolute [&>div]:before:inset-y-0 [&>div]:before:left-0 [&>div]:before:w-[3px] [&>div]:before:content-['']",
-		'[&>div]:before:bg-[repeating-linear-gradient(45deg,#dc2626_0,#dc2626_1.5px,transparent_1.5px,transparent_3px)]',
-		'dark:[&>div]:before:bg-[repeating-linear-gradient(45deg,#f87171_0,#f87171_1.5px,transparent_1.5px,transparent_3px)]',
+		'[&>div]:before:bg-[repeating-linear-gradient(45deg,var(--husk-diff-del-fg)_0,var(--husk-diff-del-fg)_1.5px,transparent_1.5px,transparent_3px)]',
 	].join(' '),
 	ctx: '[--row-tint:transparent]',
 };

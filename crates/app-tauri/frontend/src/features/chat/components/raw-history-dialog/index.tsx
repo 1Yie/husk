@@ -19,6 +19,7 @@ import {
 } from '@keyline-icons/react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { ScrollBody } from '@/components/ui/scroll-edges';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { TooltipSimple } from '@/components/ui/tooltip';
@@ -610,7 +611,12 @@ export function RawHistoryDialog({
 					<Timeline messages={messages} start={page?.history_start ?? 0} />
 				)}
 
-				<div className="min-h-0 flex-1 overflow-y-auto">
+				<ScrollBody
+					className="flex-1"
+					contentClassName={
+						loading || error || !messages?.length ? 'h-full' : undefined
+					}
+				>
 					{!open ? (
 						// Closing: Radix keeps the tree mounted through the exit animation —
 						// unmount the row list now so the zoom-out animates an empty shell.
@@ -693,7 +699,7 @@ export function RawHistoryDialog({
 							/>
 						))
 					)}
-				</div>
+				</ScrollBody>
 			</DialogContent>
 		</Dialog>
 	);

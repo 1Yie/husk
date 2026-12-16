@@ -3,7 +3,9 @@
 
 import { useMemo } from 'react';
 import { Check, ListCheck } from '@keyline-icons/react';
+import { TruncatedText } from '@/components/ui/truncated-text';
 import { cn } from '@/lib/utils';
+import type { SessionView } from '@/features/chat/hooks/stream-view';
 
 interface Props {
 	content: string;
@@ -97,6 +99,20 @@ export function parseTodos(raw: string): {
 	return { items, doneCount, totalCount, headerMessage };
 }
 
+export function extractLatestTodos(items: SessionView['items']) {
+	for (let i = items.length - 1; i >= 0; i--) {
+		const row = items[i];
+		if (row.kind !== 'tool' || !row.content || row.ok === false) continue;
+		const named = row.name === 'todo' || row.uiType === 'todo';
+		// A history page may start after the call that named the tool.
+		if (!named && !/\[[ xX~]\]\s*#?\d+/.test(row.content)) continue;
+		const parsed = parseTodos(row.content);
+		if (parsed.totalCount > 0) return parsed;
+		if (named) return null;
+	}
+	return null;
+}
+
 export function TodoView({ content }: Props) {
 	const { items, doneCount, totalCount, headerMessage } = useMemo(
 		() => parseTodos(content),
@@ -156,75 +172,162 @@ export function TodoView({ content }: Props) {
 				</div>
 			</div>
 
-			<div className="flex flex-col gap-1">
-				{items.map((item) => (
-					<div
-						key={item.label}
+			<TodoRows items={items} />
+		</div>
+	);
+}
+
+export function TodoStatusMark({ status }: { status: TodoStatus }) {
+	if (status === 'completed') {
+		return (
+			<span
+				className="inline-flex h-3.5 w-3.5 items-center justify-center
+					rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
+			>
+				<Check className="h-2 w-2 stroke-[3]" />
+			</span>
+		);
+	}
+	if (status === 'in_progress') {
+		return (
+			<span
+				className="inline-flex h-3.5 w-3.5 items-center justify-center
+					rounded-full border border-amber-500/70 bg-amber-500/10"
+			>
+				<span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+			</span>
+		);
+	}
+	return (
+		<span
+			className="inline-flex h-3.5 w-3.5 items-center justify-center
+				rounded-full border border-neutral-300 transition-colors
+				group-hover:border-neutral-400"
+		/>
+	);
+}
+
+export function TodoProgress({
+	done,
+	total,
+	className,
+}: {
+	done: number;
+	total: number;
+	className?: string;
+}) {
+	return (
+		<span
+			role="progressbar"
+			aria-label="任务进度"
+			aria-valuenow={done}
+			aria-valuemin={0}
+			aria-valuemax={total}
+			className={cn(
+				'h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-neutral-200',
+				className
+			)}
+		>
+			<span
+				className="block h-full rounded-full bg-emerald-500 transition-[width]
+					duration-300 motion-reduce:transition-none"
+				style={{ width: `${Math.round((done / total) * 100)}%` }}
+			/>
+		</span>
+	);
+}
+
+export function TodoRows({
+	items,
+	compact = false,
+}: {
+	items: TodoItem[];
+	compact?: boolean;
+}) {
+	return (
+		<div className="flex flex-col gap-1">
+			{items.map((item) => (
+				<div
+					key={item.label}
+					className={cn(
+						'flex items-start py-1',
+						compact
+							? 'gap-1.5'
+							: 'group gap-2.5 rounded-lg px-1.5 transition-colors',
+						item.depth > 0 && 'ml-4',
+						item.status === 'completed'
+							? compact
+								? 'text-text-secondary'
+								: 'text-neutral-500'
+							: 'text-neutral-800',
+						!compact &&
+							item.status !== 'completed' &&
+							'hover:bg-[color-mix(in_srgb,var(--husk-n100)_60%,transparent)]'
+					)}
+				>
+					<span className="flex h-5 w-4 shrink-0 items-center justify-center">
+						<span className="sr-only">
+							{item.status === 'completed'
+								? '已完成'
+								: item.status === 'in_progress'
+									? '进行中'
+									: '待处理'}
+						</span>
+						<TodoStatusMark status={item.status} />
+					</span>
+					<span
 						className={cn(
-							`group flex items-start gap-2.5 rounded-lg px-1.5 py-1
-							transition-colors`,
-							item.depth > 0 && 'ml-4',
-							item.status === 'completed'
-								? 'text-neutral-500'
-								: `text-neutral-800
-									hover:bg-[color-mix(in_srgb,var(--husk-n100)_60%,transparent)]`
+							'flex h-5 shrink-0 select-none items-center font-mono text-[11px]',
+							compact ? 'text-text-secondary' : 'text-neutral-500'
 						)}
 					>
-						<span className="flex h-5 w-4 shrink-0 items-center justify-center">
-							{item.status === 'completed' ? (
-								<span
-									className="inline-flex h-3.5 w-3.5 items-center justify-center
-										rounded-full bg-emerald-500/20 text-emerald-600
-										dark:text-emerald-400"
-								>
-									<Check className="h-2.5 w-2.5 stroke-[2.8]" />
-								</span>
-							) : item.status === 'in_progress' ? (
-								<span
-									className="inline-flex h-3.5 w-3.5 items-center justify-center
-										rounded-full border border-amber-500/70 bg-amber-500/10"
-								>
-									<span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-								</span>
-							) : (
-								<span
-									className="inline-flex h-3.5 w-3.5 items-center justify-center
-										rounded-full border border-neutral-300 transition-colors
-										group-hover:border-neutral-400"
+						#{item.label}
+					</span>
+					<span className="flex min-w-0 flex-1 flex-col">
+						{compact ? (
+							<>
+								<TruncatedText
+									wrapTooltip
+									text={item.text}
+									className={cn(
+										'truncate text-[13px] leading-5',
+										item.status === 'completed' && 'line-through',
+										item.status === 'in_progress' && 'font-medium'
+									)}
 								/>
-							)}
-						</span>
-						<span
-							className="flex h-5 shrink-0 select-none items-center font-mono
-								text-[11px] text-neutral-500"
-						>
-							#{item.label}
-						</span>
-						<span className="flex min-w-0 flex-1 flex-col">
-							<span
-								className={cn(
-									'break-words text-[13px] leading-5',
-									item.status === 'completed'
-										? 'line-through opacity-75'
-										: item.status === 'in_progress'
-											? 'font-medium'
-											: 'font-normal'
+								{item.note && (
+									<TruncatedText
+										wrapTooltip
+										text={item.note}
+										className="truncate text-[11.5px] leading-5
+											text-text-secondary"
+									/>
 								)}
-							>
-								{item.text}
-							</span>
-							{item.note && (
+							</>
+						) : (
+							<>
 								<span
-									className="break-words text-[11.5px] leading-5
-										text-neutral-500"
+									className={cn(
+										'break-words text-[13px] leading-5',
+										item.status === 'completed' && 'line-through opacity-75',
+										item.status === 'in_progress' && 'font-medium'
+									)}
 								>
-									{item.note}
+									{item.text}
 								</span>
-							)}
-						</span>
-					</div>
-				))}
-			</div>
+								{item.note && (
+									<span
+										className="break-words text-[11.5px] leading-5
+											text-neutral-500"
+									>
+										{item.note}
+									</span>
+								)}
+							</>
+						)}
+					</span>
+				</div>
+			))}
 		</div>
 	);
 }

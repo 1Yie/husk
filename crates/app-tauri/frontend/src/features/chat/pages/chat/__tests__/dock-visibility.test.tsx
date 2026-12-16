@@ -9,7 +9,10 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ChatPage } from '../index';
 import { RightSidebarToggle } from '@/components/layout-controls';
 import { useDockStore } from '@/features/chat/components/dock/state';
-import { clearWorkspaceChanges } from '@/features/chat/components/changes-panel/workspace-changes';
+import {
+	clearWorkspaceChanges,
+	workspaceChangesNow,
+} from '@/features/chat/components/changes-panel/workspace-changes';
 import { emptyView } from '@/features/chat/hooks/stream-view';
 import { useAgentStore } from '@/stores/agent-store';
 import { renderWithProviders } from '@/test/render';
@@ -57,34 +60,62 @@ beforeEach(() => {
 });
 afterEach(() => clearWorkspaceChanges());
 
-test.each([false, true])(
-	'the first visible sidebar really collapses without changing tabs (initial open=%s)',
-	async (initialOpen) => {
-		useDockStore.setState({ open: initialOpen });
-		renderWithProviders(
-			<ChatPage
-				title="会话"
-				workspaceRoot="/project"
-				sessionKey="/project:1"
-				sessionId={1}
-			/>
-		);
-		await waitFor(() => expect(useDockStore.getState().open).toBe(true));
-		const selected = useDockStore.getState().tab;
-		fireEvent.click(screen.getByRole('button', { name: '收起工具侧栏' }));
-		await act(async () => {
-			await new Promise((resolve) => setTimeout(resolve, 50));
-		});
-		expect(useDockStore.getState().open).toBe(false);
-		expect(useDockStore.getState().tab).toBe(selected);
-		expect(screen.getByRole('button', { name: '展开工具侧栏' })).toBeVisible();
-		const frame = document.getElementById(
-			'workspace-tools-sidebar'
-		)?.parentElement;
-		expect(frame).toHaveStyle({ width: '0px' });
-		expect(frame).toHaveAttribute('aria-hidden', 'true');
-	}
-);
+function chat(sessionId: number) {
+	return (
+		<ChatPage
+			title="会话"
+			workspaceRoot="/project"
+			sessionKey={`/project:${sessionId}`}
+			sessionId={sessionId}
+		/>
+	);
+}
+
+test('restored changes leave the sidebar collapsed until explicitly opened', async () => {
+	renderWithProviders(chat(1));
+	await waitFor(() => expect(workspaceChangesNow('/project').repo).toBe(false));
+	const frame = document.getElementById(
+		'workspace-tools-sidebar'
+	)?.parentElement;
+	expect(frame).toHaveStyle({ width: '0px' });
+	expect(frame).toHaveAttribute('aria-hidden', 'true');
+
+	fireEvent.click(screen.getByRole('button', { name: '展开工具侧栏' }));
+	expect(frame).toHaveAttribute('aria-hidden', 'false');
+	expect(screen.getByRole('tab', { name: /^改动/ })).toBeVisible();
+	fireEvent.click(screen.getByRole('button', { name: '收起工具侧栏' }));
+	expect(frame).toHaveStyle({ width: '0px' });
+	expect(frame).toHaveAttribute('aria-hidden', 'true');
+	expect(useDockStore.getState().tab).toBe('changes');
+});
+
+test('switching sessions collapses the sidebar and new artifacts leave it closed', async () => {
+	const { rerender } = renderWithProviders(chat(1));
+	await waitFor(() => expect(workspaceChangesNow('/project').repo).toBe(false));
+	fireEvent.click(screen.getByRole('button', { name: '展开工具侧栏' }));
+	expect(useDockStore.getState().open).toBe(true);
+	act(() => useAgentStore.setState({ activeId: 2 }));
+	rerender(chat(2));
+	expect(useDockStore.getState().open).toBe(false);
+
+	mockCommand('agent_session', () => ({ 'report.pdf': true }), 'stat_paths');
+	const view = emptyView();
+	view.artifacts = [
+		{
+			path: 'report.pdf',
+			name: 'report.pdf',
+			ext: 'pdf',
+			tool: 'office_create',
+			updatedAt: 0,
+		},
+	];
+	await act(async () => {
+		useAgentStore.getState().loadView('/project', 2, view, { historyStart: 0 });
+	});
+	expect(useDockStore.getState().open).toBe(false);
+	fireEvent.click(screen.getByRole('button', { name: '展开工具侧栏' }));
+	expect(screen.getByRole('tab', { name: /^产物/ })).toBeVisible();
+});
 
 test('working mode shows read-only files without changes or fetching git', async () => {
 	const git = vi.fn(() => ({ repo: true, files: [] }));

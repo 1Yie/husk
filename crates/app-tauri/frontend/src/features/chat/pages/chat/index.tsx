@@ -12,7 +12,9 @@ import { Plus } from '@keyline-icons/react';
 import { toast } from 'sonner';
 import { framedShell } from '@/lib/platform';
 import { cn } from '@/lib/utils';
+import { LegacyChangeRecovery } from './legacy-change-recovery';
 import { TitleBar } from '@/components/title-bar';
+import { useLayoutStore } from '@/app/layout/layout-store';
 import { ChatStream } from '@/features/chat/components/chat-stream';
 import type {
 	WorkspaceFileRequest,
@@ -115,7 +117,15 @@ export function ChatPage({
 	// shell must not be a subscriber of the 60 fps stream (it used to re-render —
 	// and drag the sidebar with it — for a whole turn).
 	const view = useActiveView();
-	const { gitInfo, ctxWindow: contextWindowHint, modelCost } = useAgentChips();
+	const sidebarActivity = useLayoutStore(
+		(state) => state.activityPlacement === 'sidebar'
+	);
+	const [activityHost, setActivityHost] = useState<HTMLDivElement | null>(null);
+	const {
+		gitInfo,
+		ctxWindow: contextWindowHint,
+		modelCost,
+	} = useAgentChips(view.usage.model);
 	const hasMore = useHasMoreHistory();
 	// The composer floats over the stream bottom — measure its real height
 	// (card + pb-6 gap + the taller approval/todo banner variants) and feed
@@ -245,9 +255,7 @@ export function ChatPage({
 		[view?.items]
 	);
 
-	// The dock is one sidebar for every list, so "has content" is the sum —
-	// and which view to reveal follows whatever actually appeared.
-	const dockOpen = useDockStore((s) => s.open);
+	const dockVisible = useDockStore((s) => s.open);
 	const dockTab = useDockStore((s) => s.tab);
 	const browserOpen = useDockStore((s) => s.browserOpen);
 	const setDockOpen = useDockStore((s) => s.setOpen);
@@ -299,20 +307,17 @@ export function ChatPage({
 		},
 		{ browserOpen, officeMode }
 	);
-	// The tools view is useful even for an empty workspace/session.
-	const dockVisible = dockOpen;
-	// A session switch changes which dock state applies — that is a jump, not a
-	// user toggle, so the dock must not slide. Snap from the layout effect (before
-	// paint) until the next frame, then restore the animation for in-session toggles.
+	// Start each session collapsed before paint. Only manual toggles slide.
 	const [dockSnap, setDockSnap] = useState(false);
 	const prevSessionKeyRef = useRef(sessionKey);
 	useLayoutEffect(() => {
 		if (prevSessionKeyRef.current === sessionKey) return;
 		prevSessionKeyRef.current = sessionKey;
+		setDockOpen(false);
 		setDockSnap(true);
 		const frame = requestAnimationFrame(() => setDockSnap(false));
 		return () => cancelAnimationFrame(frame);
-	}, [sessionKey]);
+	}, [sessionKey, setDockOpen]);
 	// The jobs pill speaks for the 后台 view; the dock pill for the file views.
 	// Each reads as open only while the dock shows its own view, so the two
 	// never both claim the sidebar. With no files the dock falls back to 后台
@@ -338,29 +343,6 @@ export function ChatPage({
 		() => changes.reduce((n, c) => n + c.dels, 0),
 		[changes]
 	);
-	const dismissedRef = useRef(false);
-	const autoOpenedRef = useRef(false);
-	useEffect(() => {
-		dismissedRef.current = false;
-		autoOpenedRef.current = false;
-	}, [sessionKey]);
-	useEffect(() => {
-		// Files only: a background job is not a deliverable, and a sidebar that
-		// sprang open for every build would be noise. Its pill is the signal —
-		// so this waits for a view the pill would actually name.
-		if (
-			activeDockCount === 0 ||
-			autoOpenedRef.current ||
-			dismissedRef.current ||
-			dockOpen
-		)
-			return;
-		autoOpenedRef.current = true;
-		// Show the list that just got its first item — a turn that writes files
-		// and a turn that generates documents both land here.
-		setDockTab(activeDockTab ?? 'changes');
-		setDockOpen(true);
-	}, [activeDockCount, activeDockTab, dockOpen, setDockOpen, setDockTab]);
 	// The dock pill toggles the file views; from 后台 it switches back to them
 	// instead of closing a sidebar the user did not open for files.
 	const dockFilesShown =
@@ -368,8 +350,6 @@ export function ChatPage({
 		(visibleDockTab === 'changes' || visibleDockTab === 'artifacts');
 	const handleToggleDock = useCallback(() => {
 		if (dockFilesShown) {
-			// Closing by hand is a decision, not a pause: it silences the auto-open.
-			dismissedRef.current = true;
 			setDockOpen(false);
 			return;
 		}
@@ -378,7 +358,6 @@ export function ChatPage({
 	}, [dockFilesShown, activeDockTab, setDockOpen, setDockTab]);
 	const handleToggleJobs = useCallback(() => {
 		if (jobsShown) {
-			dismissedRef.current = true;
 			setDockOpen(false);
 			return;
 		}
@@ -387,7 +366,6 @@ export function ChatPage({
 	}, [jobsShown, setDockOpen, setDockTab]);
 	const handleToggleSubagents = useCallback(() => {
 		if (subagentsShown) {
-			dismissedRef.current = true;
 			setDockOpen(false);
 			return;
 		}
@@ -430,11 +408,6 @@ export function ChatPage({
 			});
 		}
 	}, [view.bgJobs, setDockOpen, setDockTab]);
-	// The dock's own close button already flipped the flag — only the dismissal
-	// bookkeeping is left here (toggling again would flip it straight back open).
-	const handleDockClosed = useCallback(() => {
-		dismissedRef.current = true;
-	}, []);
 
 	const handleCompact = useCallback(() => {
 		sendPrompt('/compact', { root: workspaceRoot, id: sessionId }).catch(() =>
@@ -482,8 +455,11 @@ export function ChatPage({
 			<TitleBar
 				title={title}
 				view={view}
+				activityHost={sidebarActivity ? activityHost : null}
 				gitInfo={gitInfo}
-				contextWindowHint={contextWindowHint}
+				contextWindowHint={
+					view.usage.model ? view.usage.contextWindow : contextWindowHint
+				}
 				modelCost={modelCost}
 				onShowRaw={onShowRaw}
 				onCompact={handleCompact}
@@ -494,11 +470,15 @@ export function ChatPage({
 			/>
 			<div className="flex min-h-0 flex-1">
 				<div
+					ref={setActivityHost}
 					className={cn(
-						'chat-workspace-card flex min-h-0 min-w-0 flex-1 flex-col',
+						'chat-workspace-card flex min-h-0 min-w-0 flex-1',
+						(!workspaceRoot || sessionsEmpty) && 'flex-col',
+						sidebarActivity && 'chat-workspace-card--activity',
 						framedShell &&
 							`chat-workspace-card--inset relative overflow-hidden rounded-lg
-							border border-hairline bg-workspace`
+							border border-hairline bg-workspace`,
+						sidebarActivity && workspaceRoot && !sessionsEmpty && 'bg-white'
 					)}
 					style={
 						framedShell
@@ -592,8 +572,14 @@ export function ChatPage({
 								data-terminal-composer
 								className="pointer-events-none absolute inset-x-0 bottom-0 z-40"
 							>
+								<LegacyChangeRecovery
+									root={workspaceRoot}
+									sessionId={sessionId}
+									running={view.streaming}
+								/>
 								<ComposerBar
 									view={view}
+									showTodos={!sidebarActivity}
 									workspaceRoot={workspaceRoot}
 									sessionKey={sessionKey}
 									officeMode={officeMode}
@@ -603,9 +589,6 @@ export function ChatPage({
 						</div>
 					)}
 				</div>
-				{/* The unified dock: 工具 + 改动 + 产物 + 后台 + 子代理 in one sidebar, either
-              mode. It reads its own open/tab/width from the dock store; the
-              page only feeds content and the manual-close dismissal. */}
 				<SessionDock
 					changes={changes}
 					workspaceChanges={
@@ -622,7 +605,6 @@ export function ChatPage({
 					onJobs={writeJobs}
 					open={dockVisible}
 					snap={dockSnap}
-					onClose={handleDockClosed}
 					onOpenWorkspace={onOpenWorkspace}
 					officeMode={officeMode}
 				/>
