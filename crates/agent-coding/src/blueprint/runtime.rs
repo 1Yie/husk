@@ -29,7 +29,7 @@ fn load(root: &Path, enabled: bool) -> Option<Blueprint> {
 /// prefix survives every turn that didn't edit `.blueprint/`.
 pub fn prompt_block(root: &Path, enabled: bool) -> String {
     let Some(bp) = load(root, enabled) else {
-        return "(no `.blueprint/` in this workspace — architecture layer off)".into();
+        return "(architecture layer off)".into();
     };
     format!(
         "This workspace keeps its architecture in `{BLUEPRINT_DIR}/` — one node per \
@@ -40,14 +40,14 @@ pub fn prompt_block(root: &Path, enabled: bool) -> String {
            a responsibility, call `blueprint` (`locate`) before reading code, then read \
            only the paths the matched nodes own. A one-line fix in a known file needs \
            no lookup.\n\
-         - **Architecture before code**: when a change adds a module, moves a \
+         - **Architecture before code**: only for authorized implementation with `blueprint_edit` available, when a change adds a module, moves a \
            responsibility, changes a node's contract or adds a dependency between \
            nodes, update the node FIRST with `blueprint_edit`, then the code. That tool \
            is the only writer of `.blueprint/` — the patch tools refuse those paths. A \
            new file must fall under some node's `owns`.\n\
          - **Rules are hard**: never add a dependency a node's `forbidden_deps` rules \
            out or break one of its `invariants`; if the task genuinely needs it, say \
-           so and change the node through `blueprint_edit`, with `reason` — the user \
+           so and propose the change. Only if authorized, use `blueprint_edit` with `reason` — the user \
            reviews that diff.\n\
          - Node files hold intent, not history: no changelog lines, no \"fixed X\" \
            notes. The same goes for code comments.\n\

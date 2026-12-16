@@ -274,7 +274,6 @@ async fn goal_completion_is_reopened_on_violation() {
         "goal_complete",
         serde_json::json!({"summary": "added a"}),
     ));
-    stub.script_text("done");
     // Rework round: no fix, no declaration → the goal contract pushes back…
     stub.script_text("hmm");
     // …and the model declares the blocker this time.
@@ -282,7 +281,6 @@ async fn goal_completion_is_reopened_on_violation() {
         "goal_blocked",
         serde_json::json!({"reason": "needs an owner decision"}),
     ));
-    stub.script_text("blocked");
     let (mut actor, _ch) = spawn(dir.path(), stub.clone(), "goal");
 
     actor
@@ -297,7 +295,47 @@ async fn goal_completion_is_reopened_on_violation() {
         hidden.iter().any(|h| h.contains("目标尚未宣告完成")),
         "the re-opened goal was pushed back: {hidden:?}"
     );
-    assert_eq!(stub.calls.lock().unwrap().len(), 6);
+    assert_eq!(stub.calls.lock().unwrap().len(), 4);
+    assert!(actor.history().iter().any(|m| m
+        .content
+        .as_deref()
+        .is_some_and(|text| text.contains("目标受阻"))));
+}
+
+#[tokio::test]
+async fn repeated_invalid_goal_claim_reports_failed_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        ".blueprint/core.md",
+        "+++\nowns = [\"src/**\"]\n+++\nCore engine.\n",
+    );
+    let stub = Arc::new(ScriptedProvider::new().with_script(tool_call(
+        "apply_patch",
+        serde_json::json!({"patch": "*** Begin Patch\n*** Add File: loose/a.rs\n+fn a() {}\n*** End Patch\n"}),
+    )));
+    stub.push_script(tool_call(
+        "goal_complete",
+        serde_json::json!({"summary": "added a"}),
+    ));
+    stub.push_script(tool_call(
+        "goal_complete",
+        serde_json::json!({"summary":"still no owner"}),
+    ));
+    let (mut actor, _ch) = spawn(dir.path(), stub.clone(), "goal");
+    actor
+        .handle(UiCommand::Prompt {
+            text: "add a".into(),
+        })
+        .await;
+    assert_eq!(stub.calls.lock().unwrap().len(), 3);
+    assert!(actor
+        .history()
+        .iter()
+        .any(|m| m.role == agent_llm::Role::Assistant
+            && m.content
+                .as_deref()
+                .is_some_and(|t| t.contains("目标验收未通过"))));
 }
 
 /// `bash` writes never reach the hunk tracker; the turn-start file snapshot

@@ -85,7 +85,12 @@ impl CodingPolicy {
     /// Build from this context's own contract controllers.
     pub fn from_ctx(ctx: &ToolCtx) -> Self {
         Self {
-            architecture: ArchitectureSwitch::default(),
+            architecture: ctx
+                .ext
+                .get::<ArchitectureSwitch>()
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
             goal: ctx.ext.get::<crate::goal::GoalController>(),
             plan: ctx.ext.get::<crate::plan::PlanController>(),
             state: std::sync::Mutex::new(TurnCounters::default()),
@@ -126,6 +131,21 @@ impl CodingPolicy {
 
 #[async_trait::async_trait]
 impl TurnPolicy for CodingPolicy {
+    fn advertise_tool(&self, ctx: &ToolCtx, name: &str) -> bool {
+        match name {
+            "memory_search" | "remember" => {
+                ctx.depth == 0
+                    && ctx
+                        .ext
+                        .get::<crate::remember::MemoryHandle>()
+                        .and_then(|h| h.get())
+                        .is_some()
+            }
+            "blueprint" | "blueprint_edit" => self.architecture.get(),
+            _ => true,
+        }
+    }
+
     fn begin_turn(&self) {
         *self.state.lock().unwrap() = TurnCounters::default();
         if let Some(g) = &self.goal {
@@ -134,6 +154,13 @@ impl TurnPolicy for CodingPolicy {
         if let Some(p) = &self.plan {
             p.reset();
         }
+    }
+
+    fn terminal_report(&self, mode: &str) -> Option<String> {
+        if mode != crate::MODE_GOAL {
+            return None;
+        }
+        self.goal.as_ref()?.report()
     }
 
     async fn before_dispatch(
@@ -243,10 +270,14 @@ impl TurnPolicy for CodingPolicy {
         // completion is re-opened so the model has to declare again.
         let report = self.check_blueprint().await;
         let mut state = self.state.lock().unwrap();
-        if let Some(r) = report
-            .as_ref()
-            .filter(|r| r.errors() > 0 && state.blueprint_followups < MAX_BLUEPRINT_FOLLOWUPS)
-        {
+        let blocked = mode == crate::MODE_GOAL
+            && self
+                .goal
+                .as_ref()
+                .is_some_and(|g| g.state() == crate::goal::GoalState::Blocked);
+        if let Some(r) = report.as_ref().filter(|r| {
+            !blocked && r.errors() > 0 && state.blueprint_followups < MAX_BLUEPRINT_FOLLOWUPS
+        }) {
             state.blueprint_followups += 1;
             let mut nudge = crate::blueprint::nudge(r);
             if mode == crate::MODE_GOAL && self.goal_settled() {
@@ -256,6 +287,11 @@ impl TurnPolicy for CodingPolicy {
                 nudge.push_str("\n目标的完成宣告已撤回 — 修正后重新调用 `goal_complete`。");
             }
             return Verdict::Nudge { hidden: nudge };
+        }
+        if asked && mode == crate::MODE_GOAL {
+            if let Some(goal) = &self.goal {
+                goal.finish_validation(report.as_ref().is_some_and(|r| r.errors() > 0));
+            }
         }
         // The plan card lands ahead of the final message so it is the last
         // thing the composer sees; the blueprint report lands behind it.

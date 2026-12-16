@@ -103,6 +103,10 @@ async fn undeclared_goal_is_nudged_up_to_the_cap_then_released() {
         }
     }
     assert!(finished, "the released turn must end with an answer");
+    assert!(actor.history().iter().any(|m| m
+        .content
+        .as_deref()
+        .is_some_and(|t| t.contains("尚未声明完成或阻塞"))));
 }
 
 /// Order contract: the goal pushback runs before the blueprint check. A round
@@ -154,4 +158,39 @@ async fn goal_pushback_runs_before_the_blueprint_check() {
         !hidden.iter().any(|h| h.contains("架构蓝图检查未通过")),
         "blueprint check must not run during a goal pushback: {hidden:?}"
     );
+}
+
+#[tokio::test]
+async fn first_declaration_ends_the_turn_and_pairs_later_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Arc::new(ScriptedProvider::new());
+    let mut script = tool_call(
+        "goal_blocked",
+        serde_json::json!({"reason":"missing decision"}),
+    );
+    script.insert(
+        1,
+        StreamChunk::ToolCallDelta {
+            slot: 1,
+            id: Some("late".into()),
+            name: Some("goal_complete".into()),
+            args_delta: serde_json::json!({"summary":"overwritten"}).to_string(),
+        },
+    );
+    stub.push_script(script);
+    let (mut actor, _ch) = spawn(dir.path(), stub.clone(), "goal");
+    actor.handle(UiCommand::Prompt { text: "run".into() }).await;
+    assert_eq!(stub.calls.lock().unwrap().len(), 1);
+    assert!(actor
+        .history()
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("late")));
+    assert!(actor
+        .history()
+        .last()
+        .unwrap()
+        .content
+        .as_deref()
+        .unwrap()
+        .contains("missing decision"));
 }

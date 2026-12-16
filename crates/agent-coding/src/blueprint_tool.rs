@@ -2,9 +2,8 @@
 //! layer (see [`crate::blueprint`]).
 //!
 //! Readonly in every mode, plan and subagents included: locating the
-//! architecture before reading code is exactly what a planner needs. Writes
-//! to node files go through `fuzzy_patch`/`apply_patch` on purpose — an
-//! architecture change then rides the same diff review as a code change.
+//! architecture before reading code is useful to a planner too. Only
+//! `blueprint_edit` may write node files.
 
 use std::sync::Arc;
 
@@ -53,12 +52,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "blueprint",
         schema: schema_for::<BlueprintArgs>(
-            "Query the workspace's architecture blueprint (`.blueprint/`): which node owns a \
-             change, what it is responsible for, what it must never depend on, and the \
-             dependency graph derived live from package manifests. Call `locate` BEFORE \
-             reading code for any task that adds behaviour or crosses modules, then read \
-             only the paths the matched nodes own. Edit node files with the normal patch \
-             tools.",
+            "Query architecture nodes, ownership, rules and the dependency graph. Use locate for paths or topics, read for one node, check for violations and graph for Mermaid.",
         ),
         readonly: true,
         class: ToolClass::Observation,

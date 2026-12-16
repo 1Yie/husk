@@ -7,7 +7,6 @@
 //! `goal_blocked` ends it with the blocker as the report. `ToolError` and
 //! `GoalBlocked` are different outcomes and must not be conflated.
 
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -22,6 +21,8 @@ pub enum GoalState {
     Running = 0,
     Complete = 1,
     Blocked = 2,
+    Undeclared = 3,
+    ValidationFailed = 4,
 }
 
 impl GoalState {
@@ -29,15 +30,14 @@ impl GoalState {
         match v {
             1 => Self::Complete,
             2 => Self::Blocked,
+            3 => Self::Undeclared,
+            4 => Self::ValidationFailed,
             _ => Self::Running,
         }
     }
 }
 
-/// The declaration payload — state alone would lose the summary/reason the
-/// model attached, forcing the engine to re-parse tool text. Kept beside
-/// the atomic so the engine can `take_signal()` for the final report (and
-/// a future verifier gets the claim verbatim).
+/// The first accepted declaration carries the user-facing result.
 #[derive(Debug, Clone)]
 pub enum GoalSignal {
     Complete {
@@ -49,50 +49,90 @@ pub enum GoalSignal {
     },
 }
 
-/// The control channel between goal tools and the engine. Tools declare
-/// through `complete()`/`blocked()` — they never touch the atomic — and
-/// the engine polls `state()` / `take_signal()`. A fresh turn calls
-/// `reset()` so a leftover declaration can't short-circuit it.
+/// State and payload change under a single lock, including concurrent
+/// declarations from one program. Only policy validation can reopen a goal.
 pub struct GoalController {
-    state: AtomicU8,
-    signal: Mutex<Option<GoalSignal>>,
+    inner: Mutex<(GoalState, Option<GoalSignal>)>,
 }
 
 impl GoalController {
     pub fn new() -> Self {
         Self {
-            state: AtomicU8::new(GoalState::Running as u8),
-            signal: Mutex::new(None),
+            inner: Mutex::new((GoalState::Running, None)),
         }
     }
 
     pub fn reset(&self) {
-        *self.signal.lock().unwrap() = None;
-        self.state
-            .store(GoalState::Running as u8, Ordering::Release);
+        *self.inner.lock().unwrap() = (GoalState::Running, None);
     }
 
-    pub fn complete(&self, summary: String, reported_evidence: Option<String>) {
-        *self.signal.lock().unwrap() = Some(GoalSignal::Complete {
-            summary,
-            reported_evidence,
-        });
-        self.state
-            .store(GoalState::Complete as u8, Ordering::Release);
+    fn declare(&self, state: GoalState, signal: GoalSignal) -> bool {
+        let mut current = self.inner.lock().unwrap();
+        if current.0 != GoalState::Running {
+            return false;
+        }
+        *current = (state, Some(signal));
+        true
     }
 
-    pub fn blocked(&self, reason: String) {
-        *self.signal.lock().unwrap() = Some(GoalSignal::Blocked { reason });
-        self.state
-            .store(GoalState::Blocked as u8, Ordering::Release);
+    pub fn complete(&self, summary: String, reported_evidence: Option<String>) -> bool {
+        self.declare(
+            GoalState::Complete,
+            GoalSignal::Complete {
+                summary,
+                reported_evidence,
+            },
+        )
+    }
+
+    pub fn blocked(&self, reason: String) -> bool {
+        self.declare(GoalState::Blocked, GoalSignal::Blocked { reason })
+    }
+
+    pub(crate) fn finish_validation(&self, failed: bool) {
+        let mut current = self.inner.lock().unwrap();
+        if failed && current.0 == GoalState::Complete {
+            *current = (GoalState::ValidationFailed, None);
+        } else if current.0 == GoalState::Running {
+            current.0 = GoalState::Undeclared;
+        }
     }
 
     pub fn state(&self) -> GoalState {
-        GoalState::from_u8(self.state.load(Ordering::Acquire))
+        self.inner.lock().unwrap().0
+    }
+
+    pub fn outcome(&self) -> &'static str {
+        match self.state() {
+            GoalState::Complete => "goal_complete",
+            GoalState::Blocked => "goal_blocked",
+            GoalState::ValidationFailed => "goal_validation_failed",
+            _ => "goal_undeclared",
+        }
+    }
+
+    pub fn report(&self) -> Option<String> {
+        let current = self.inner.lock().unwrap();
+        match &*current {
+            (GoalState::ValidationFailed, _) => Some("目标验收未通过，架构蓝图仍有错误。".into()),
+            (GoalState::Undeclared, _) => Some("已达到目标提醒上限，尚未声明完成或阻塞。".into()),
+            (
+                _,
+                Some(GoalSignal::Complete {
+                    summary,
+                    reported_evidence,
+                }),
+            ) => Some(match reported_evidence {
+                Some(notes) => format!("{summary}\n\n{notes}"),
+                None => summary.clone(),
+            }),
+            (_, Some(GoalSignal::Blocked { reason })) => Some(format!("目标受阻，{reason}")),
+            _ => None,
+        }
     }
 
     pub fn take_signal(&self) -> Option<GoalSignal> {
-        self.signal.lock().unwrap().take()
+        self.inner.lock().unwrap().1.take()
     }
 }
 
@@ -167,7 +207,9 @@ async fn exec_complete(args: Args, ctx: Arc<ToolCtx>) -> Result<ToolResult, Tool
         .map(|e| e.trim().to_string())
         .filter(|e| !e.is_empty());
     let goal = ctx.require::<GoalController>("goal control")?;
-    goal.complete(summary.to_string(), evidence.clone());
+    if !goal.complete(summary.to_string(), evidence.clone()) {
+        return Err(ToolError::Failed("goal already settled".into()));
+    }
     let mut out = format!("✅ 目标已宣告完成\n{summary}");
     if let Some(ev) = evidence {
         out.push_str(&format!("\n\n验收依据（模型声明，未经验证）：\n{ev}"));
@@ -183,6 +225,8 @@ async fn exec_blocked(args: Args, ctx: Arc<ToolCtx>) -> Result<ToolResult, ToolE
         return Err(ToolError::Args("reason must not be empty".into()));
     }
     let goal = ctx.require::<GoalController>("goal control")?;
-    goal.blocked(reason.to_string());
+    if !goal.blocked(reason.to_string()) {
+        return Err(ToolError::Failed("goal already settled".into()));
+    }
     Ok(ToolResult::text(format!("⛔ 目标受阻\n{reason}")))
 }
