@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{FastMode, ModelConfig};
+use crate::config::{FastMode, FastModeConfig, FastTier, ModelConfig};
 
 pub(crate) struct WireSettings {
     pub(crate) model: String,
@@ -20,7 +20,7 @@ impl WireSettings {
         sampling: Option<&Value>,
         headers: &HashMap<String, String>,
         config: Option<&ModelConfig>,
-        enabled: bool,
+        tier: FastTier,
         anthropic: bool,
     ) -> Self {
         let mut wire = Self {
@@ -42,14 +42,15 @@ impl WireSettings {
                     .insert(name.to_ascii_lowercase(), value.clone());
             }
         }
-        if let Some(fast) = config
-            .and_then(|c| c.fast_mode.as_ref())
-            .filter(|_| enabled)
-        {
+        if let Some(fast) = config.and_then(|c| c.fast_profile(tier)) {
             match fast.mode {
                 FastMode::Priority => {
                     wire.fast_params
                         .insert("service_tier".into(), json!("priority"));
+                }
+                FastMode::UltraFast => {
+                    wire.fast_params
+                        .insert("service_tier".into(), json!("ultrafast"));
                 }
                 FastMode::Speed => {
                     wire.fast_params.insert("speed".into(), json!("fast"));
@@ -104,8 +105,9 @@ impl WireSettings {
         }
         // App-only toggles are never API parameters, including if an old
         // sampling config accidentally contains them.
-        wire.sampling.remove("fast_mode");
-        wire.sampling.remove("fastMode");
+        for key in FastModeConfig::RESERVED_KEYS {
+            wire.sampling.remove(key);
+        }
         wire
     }
 }

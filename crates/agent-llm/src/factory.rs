@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::config::{ModelConfig, ProviderConfig, SecretResolution};
+use crate::config::{FastTier, ModelConfig, ProviderConfig, SecretResolution};
 use crate::provider::{LlmProvider, ModelParams};
 use crate::rig_bridge::RigProvider;
 
@@ -90,16 +90,15 @@ impl ProviderFactory {
         observer: Option<Arc<crate::usage::UsageObserver>>,
         conversation: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, FactoryError> {
-        Self::build_with_fast_mode(cfg, observer, conversation, false)
+        Self::build_with_fast_mode(cfg, observer, conversation, FastTier::Off)
     }
 
-    /// Build with a conversation-local Fast toggle. Only explicitly configured
-    /// models change their wire requests; existing constructors default to off.
+    /// Build with the conversation's selected acceleration profile.
     pub fn build_with_fast_mode(
         cfg: &ProviderConfig,
         observer: Option<Arc<crate::usage::UsageObserver>>,
         conversation: Option<&str>,
-        fast_mode: bool,
+        fast_mode: FastTier,
     ) -> Result<Arc<dyn LlmProvider>, FactoryError> {
         let key = match crate::config::AppConfig::resolve_secret(cfg) {
             SecretResolution::Resolved(s) | SecretResolution::Plaintext(s) => s,

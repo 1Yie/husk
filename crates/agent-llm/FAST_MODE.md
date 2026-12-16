@@ -1,26 +1,32 @@
-# Model-level Fast profiles
+# Model-level Fast and Ultra Fast profiles
 
-Fast is an opt-in request setting, independent of thinking. A model supports it
-only when its effective configuration contains `fastMode` (`fast_mode` is also
-accepted). No model names, suffixes, or provider capabilities are guessed.
+A model can offer Fast (`fastMode`), Ultra Fast (`ultraFastMode`), either
+profile alone, or neither. Configuration also accepts `fast_mode` and
+`ultra_fast_mode`. Each request selects at most one profile, independently
+of thinking. Use the deployment's actual model ID, parameters or headers for
+each tier. The model ID below is an example.
 
 ```json
 {
   "id": "logical-model",
   "fastMode": {
     "mode": "priority"
+  },
+  "ultraFastMode": {
+    "mode": "model",
+    "model": "example-ultra-deployment"
   }
 }
 ```
 
-Modes:
+Both profiles support the same request mappings.
 
-- `priority`: sends `service_tier: "priority"`.
-- `speed`: sends `speed: "fast"`. On Anthropic, also merges
+- `priority` sends `service_tier: "priority"`.
+- `ultrafast` sends `service_tier: "ultrafast"`, the default Ultra Fast tier for ChatGPT/OpenAI.
+- `speed` sends `speed: "fast"`. On Anthropic, it also merges
   `fast-mode-2026-02-01` into `anthropic-beta`, preserving existing flags.
-- `model`: requires a nonempty `model` wire id, for example an explicitly
-  configured turbo/highspeed variant. The logical id does not change.
-- `custom`: requires a nonempty `params` object or `headers` map.
+- `model` requires a nonempty upstream model ID. The logical ID stays the same.
+- `custom` requires a nonempty `params` object or `headers` map.
 
 All modes accept optional `params` and `headers` overlays. Params shallowly
 override the mode defaults and ordinary sampling parameters. Header names are
@@ -42,24 +48,25 @@ Responses history stays scoped to the model that actually produced it.
 }
 ```
 
-A `modelOverrides` entry without `fastMode` preserves the base profile. When
-present, it replaces the entire profile: fields from different modes are never
-accidentally mixed. Remove the configured profile to remove the capability.
+A `modelOverrides` entry replaces each supplied profile in full. An omitted
+profile keeps its base configuration. Removing a profile from both the base
+and the override removes that capability.
 
-Existing factory constructors leave Fast off. A conversation may opt in using:
+The default factory uses `FastTier::Off`. Choose `FastTier::Fast` or
+`FastTier::UltraFast` to request a configured profile.
 
 ```rust,ignore
-ProviderFactory::build_with_fast_mode(&config, observer, conversation, true)?;
+ProviderFactory::build_with_fast_mode(&config, observer, conversation, FastTier::UltraFast)?;
 ```
 
-Direct callers may use `RigProvider::new(...)?.with_fast_mode(true)`. Off restores
-ordinary requests; models without a profile remain unchanged even when enabled.
+Direct callers can use `RigProvider::new(...)?.with_fast_mode(FastTier::Fast)`.
+Off and missing profiles use the model's ordinary request settings.
 The resolved wire model is also the Responses replay identity, so switching
 between ordinary and mapped Fast models cannot replay the other model's opaque
 items. Effective route headers also participate in that identity, preventing
 replay across gateway accounts selected by a Fast profile.
 Responses overlays are applied after the SDK's typed conversion, for HTTP
-and WebSockets alike. App-only `fast_mode`/`fastMode` keys are not sent upstream.
+and WebSockets alike. All four profile keys stay local.
 
 Anthropic protocol reference:
 <https://platform.claude.com/docs/en/build-with-claude/fast-mode>

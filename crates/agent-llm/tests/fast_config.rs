@@ -20,6 +20,7 @@ fn fast_profiles_roundtrip_and_defaults_stay_absent() {
 
     for value in [
         json!({"mode":"priority"}),
+        json!({"mode":"ultrafast"}),
         json!({"mode":"speed", "headers":{"x-gateway":"fast"}}),
         json!({"mode":"model", "model":"explicit-turbo", "params":{"top_p":0.8}}),
         json!({"mode":"custom", "params":{"latency":"low"}}),
@@ -79,6 +80,7 @@ fn invalid_profiles_have_actionable_errors_even_inside_model_entries() {
         (json!({"mode":"model"}), "nonempty model id"),
         (json!({"mode":"model", "model":"  "}), "nonempty model id"),
         (json!({"mode":"priority", "model":"turbo"}), "only valid"),
+        (json!({"mode":"ultrafast", "model":"turbo"}), "only valid"),
         (json!({"mode":"custom"}), "requires nonempty"),
         (
             json!({"mode":"custom", "params":{}, "headers":{}}),
@@ -92,6 +94,10 @@ fn invalid_profiles_have_actionable_errors_even_inside_model_entries() {
         ),
         (
             json!({"mode":"custom", "params":{"fast_mode":true}}),
+            "app-only",
+        ),
+        (
+            json!({"mode":"custom", "params":{"ultraFastMode":true}}),
             "app-only",
         ),
         (
@@ -142,7 +148,8 @@ fn save_roundtrips_and_removes_fast_profiles_without_resurrecting_aliases() {
         let path = dir.path().join(format!("config.{extension}"));
         let mut cfg: AppConfig = serde_json::from_value(json!({
             "providers":{"p":{"kind":"openai_completions", "base_url":"http://localhost",
-                "models":[{"id":"base", "fast_mode":{"mode":"priority"}}],
+                "models":[{"id":"base", "fast_mode":{"mode":"priority"},
+                           "ultra_fast_mode":{"mode":"speed"}}],
                 "modelOverrides":{"base":{"fastMode":{"mode":"model","model":"turbo"}}}
             }}
         }))
@@ -153,10 +160,15 @@ fn save_roundtrips_and_removes_fast_profiles_without_resurrecting_aliases() {
             loaded.providers["p"].model_opts("base").fast_mode,
             Some(profile(json!({"mode":"model","model":"turbo"})))
         );
+        assert_eq!(
+            loaded.providers["p"].model_opts("base").ultra_fast_mode,
+            Some(profile(json!({"mode":"speed"})))
+        );
         if extension == "toml" {
             let saved = std::fs::read_to_string(&path)
                 .unwrap()
-                .replace("fastMode", "fast_mode");
+                .replace("fastMode", "fast_mode")
+                .replace("ultraFastMode", "ultra_fast_mode");
             std::fs::write(&path, saved).unwrap();
         }
         let provider = cfg.providers.get_mut("p").unwrap();
@@ -175,7 +187,10 @@ fn save_roundtrips_and_removes_fast_profiles_without_resurrecting_aliases() {
         AppConfig::save_to(&path, &cfg).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(
-            !saved.contains("fastMode") && !saved.contains("fast_mode"),
+            !saved.contains("fastMode")
+                && !saved.contains("fast_mode")
+                && !saved.contains("ultraFastMode")
+                && !saved.contains("ultra_fast_mode"),
             "{saved}"
         );
         assert!(

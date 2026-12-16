@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use agent_llm::{
-    ChatMessage, ModelConfig, ModelParams, ProviderConfig, ProviderFactory, ProviderKind,
+    ChatMessage, FastTier, ModelConfig, ModelParams, ProviderConfig, ProviderFactory, ProviderKind,
 };
 use futures::StreamExt;
 use serde_json::{json, Value};
@@ -34,7 +34,7 @@ fn config(kind: ProviderKind, fast: Value) -> ProviderConfig {
 
 async fn capture(
     cfg: &ProviderConfig,
-    enabled: Option<bool>,
+    tier: Option<FastTier>,
     model: &str,
     effort: Option<&str>,
 ) -> Request {
@@ -89,10 +89,8 @@ async fn capture(
             body,
         }
     });
-    let provider = match enabled {
-        Some(enabled) => {
-            ProviderFactory::build_with_fast_mode(&cfg, None, Some("fast-fixture"), enabled)
-        }
+    let provider = match tier {
+        Some(tier) => ProviderFactory::build_with_fast_mode(&cfg, None, Some("fast-fixture"), tier),
         None => ProviderFactory::build_with_conversation(&cfg, None, Some("fast-fixture")),
     }
     .unwrap();
@@ -124,8 +122,8 @@ async fn priority_reaches_both_openai_wires_after_sampling_without_changing_thin
         (ProviderKind::OpenaiResponses, "/v1/responses"),
     ] {
         let cfg = config(kind, json!({"mode":"priority"}));
-        let fast = capture(&cfg, Some(true), "logical", Some("high")).await;
-        let base = capture(&cfg, Some(false), "logical", Some("high")).await;
+        let fast = capture(&cfg, Some(FastTier::Fast), "logical", Some("high")).await;
+        let base = capture(&cfg, Some(FastTier::Off), "logical", Some("high")).await;
         assert_eq!(fast.path, path);
         assert_eq!(fast.body["model"], "logical");
         assert_eq!(fast.body["service_tier"], "priority");
@@ -162,8 +160,8 @@ async fn anthropic_speed_merges_case_insensitive_beta_flags_and_preserves_thinki
         ..model
     }
     .into()];
-    let fast = capture(&cfg, Some(true), "logical", Some("high")).await;
-    let base = capture(&cfg, Some(false), "logical", Some("high")).await;
+    let fast = capture(&cfg, Some(FastTier::Fast), "logical", Some("high")).await;
+    let base = capture(&cfg, Some(FastTier::Off), "logical", Some("high")).await;
     assert_eq!(fast.path, "/v1/messages");
     assert_eq!(fast.body["speed"], "fast");
     assert!(base.body.get("speed").is_none());
@@ -187,15 +185,73 @@ async fn anthropic_speed_merges_case_insensitive_beta_flags_and_preserves_thinki
 async fn explicit_wire_model_mapping_never_changes_logical_config_or_guesses_ids() {
     for kind in [ProviderKind::OpenaiCompat, ProviderKind::OpenaiResponses] {
         let cfg = config(kind, json!({"mode":"model","model":"explicit-highspeed"}));
-        let fast = capture(&cfg, Some(true), "logical", Some("medium")).await;
-        let off = capture(&cfg, Some(false), "logical", Some("medium")).await;
-        let unsupported = capture(&cfg, Some(true), "unconfigured-turbo", None).await;
+        let fast = capture(&cfg, Some(FastTier::Fast), "logical", Some("medium")).await;
+        let off = capture(&cfg, Some(FastTier::Off), "logical", Some("medium")).await;
+        let unsupported = capture(&cfg, Some(FastTier::Fast), "unconfigured-turbo", None).await;
         assert_eq!(fast.body["model"], "explicit-highspeed");
         assert_eq!(off.body["model"], "logical");
         assert_eq!(unsupported.body["model"], "unconfigured-turbo");
         assert!(unsupported.body.get("speed").is_none());
         assert!(unsupported.body.get("service_tier").is_none());
         assert_eq!(cfg.models[0].id(), "logical");
+    }
+}
+
+#[tokio::test]
+async fn ultra_fast_uses_only_its_own_profile_and_preserves_thinking() {
+    for kind in [ProviderKind::OpenaiCompat, ProviderKind::OpenaiResponses] {
+        let mut cfg = config(kind, json!({"mode":"priority","headers":{"x-fast":"yes"}}));
+        cfg.model_overrides = Some(
+            serde_json::from_value(json!({
+                "logical":{"ultraFastMode":{
+                    "mode":"model","model":"route-ultra",
+                    "params":{"service_tier":"express"},"headers":{"x-ultra":"yes"}
+                }}
+            }))
+            .unwrap(),
+        );
+        let fast = capture(&cfg, Some(FastTier::Fast), "logical", Some("high")).await;
+        let ultra = capture(&cfg, Some(FastTier::UltraFast), "logical", Some("high")).await;
+        let off = capture(&cfg, Some(FastTier::Off), "logical", Some("high")).await;
+        assert_eq!(fast.body["service_tier"], "priority");
+        assert_eq!(fast.body["model"], "logical");
+        assert!(!fast.headers.contains_key("x-ultra"));
+        assert_eq!(ultra.body["model"], "route-ultra");
+        assert_eq!(ultra.body["service_tier"], "express");
+        assert_eq!(ultra.headers["x-ultra"], "yes");
+        assert!(!ultra.headers.contains_key("x-fast"));
+        assert_eq!(ultra.body["reasoning"], off.body["reasoning"]);
+        assert_eq!(ultra.body["reasoning_effort"], off.body["reasoning_effort"]);
+        assert_eq!(off.body["service_tier"], "auto");
+        assert_eq!(off.body["model"], "logical");
+        assert!(!off.headers.contains_key("x-ultra"));
+        assert!(ultra.body.get("ultraFastMode").is_none());
+    }
+}
+
+#[tokio::test]
+async fn ultrafast_service_tier_applies_only_to_the_ultra_fast_tier() {
+    for kind in [ProviderKind::OpenaiCompat, ProviderKind::OpenaiResponses] {
+        let mut cfg = config(kind, json!({"mode":"priority"}));
+        cfg.model_overrides = Some(
+            serde_json::from_value(json!({
+                "logical":{"ultraFastMode":{"mode":"ultrafast"}}
+            }))
+            .unwrap(),
+        );
+        let fast = capture(&cfg, Some(FastTier::Fast), "logical", Some("high")).await;
+        let ultra = capture(&cfg, Some(FastTier::UltraFast), "logical", Some("high")).await;
+        let off = capture(&cfg, Some(FastTier::Off), "logical", Some("high")).await;
+        assert_eq!(fast.body["service_tier"], "priority", "{kind:?}");
+        assert_eq!(ultra.body["service_tier"], "ultrafast", "{kind:?}");
+        assert_eq!(off.body["service_tier"], "auto", "{kind:?}");
+        assert_eq!(ultra.body["model"], "logical", "{kind:?}");
+        assert_eq!(ultra.body["reasoning"], off.body["reasoning"], "{kind:?}");
+        assert_eq!(
+            ultra.body["reasoning_effort"], off.body["reasoning_effort"],
+            "{kind:?}"
+        );
+        assert!(ultra.body.get("ultraFastMode").is_none());
     }
 }
 
@@ -215,8 +271,8 @@ async fn custom_params_and_headers_override_base_on_all_http_adapters() {
             }),
         );
         cfg.headers.insert("X-Routing".into(), "normal".into());
-        let fast = capture(&cfg, Some(true), "logical", None).await;
-        let off = capture(&cfg, Some(false), "logical", None).await;
+        let fast = capture(&cfg, Some(FastTier::Fast), "logical", None).await;
+        let off = capture(&cfg, Some(FastTier::Off), "logical", None).await;
         assert_eq!(fast.body["service_tier"], "express", "{kind:?}");
         assert_eq!(
             fast.body["gateway_fast"],
@@ -238,12 +294,12 @@ async fn factory_default_off_and_unsupported_requests_match_base_exactly() {
         }),
     );
     let default = capture(&cfg, None, "logical", Some("medium")).await;
-    let off = capture(&cfg, Some(false), "logical", Some("medium")).await;
+    let off = capture(&cfg, Some(FastTier::Off), "logical", Some("medium")).await;
     assert_eq!(default.body, off.body);
     assert!(!off.headers.contains_key("x-fast"));
     assert_eq!(off.body["top_p"], json!(0.7));
-    let unsupported_off = capture(&cfg, Some(false), "other", Some("medium")).await;
-    let unsupported_fast = capture(&cfg, Some(true), "other", Some("medium")).await;
+    let unsupported_off = capture(&cfg, Some(FastTier::Off), "other", Some("medium")).await;
+    let unsupported_fast = capture(&cfg, Some(FastTier::Fast), "other", Some("medium")).await;
     assert_eq!(unsupported_off.body, unsupported_fast.body);
     assert!(!unsupported_fast.headers.contains_key("x-fast"));
 }
@@ -263,7 +319,7 @@ async fn effective_model_override_replaces_mode_and_applies_only_to_its_logical_
         }))
         .unwrap(),
     )]));
-    let fast = capture(&cfg, Some(true), "logical", Some("medium")).await;
+    let fast = capture(&cfg, Some(FastTier::Fast), "logical", Some("medium")).await;
     assert_eq!(fast.body["model"], "logical");
     assert_eq!(fast.body["service_tier"], "priority");
     assert_eq!(fast.body["new_fast"], true);

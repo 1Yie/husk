@@ -25,9 +25,13 @@ pub enum ConfigError {
     Parse(PathBuf, String),
 }
 
+pub mod orch;
+
 /// Top-level config document.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orch: Option<orch::OrchConfig>,
     #[serde(
         default,
         alias = "activeProvider",
@@ -334,6 +338,16 @@ impl From<ModelConfig> for ModelEntry {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrchMode {
+    #[default]
+    #[serde(alias = "shadow")]
+    Off,
+    #[serde(alias = "balanced", alias = "economy", alias = "quality")]
+    On,
+}
+
 /// Rich model definition matching the pi `models.json` model schema.
 ///
 /// Every field beyond `id` is optional — a bare `{ "id": "…" }` entry is
@@ -405,6 +419,13 @@ pub struct ModelConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub fast_mode: Option<FastModeConfig>,
+    #[serde(
+        default,
+        rename = "ultraFastMode",
+        alias = "ultra_fast_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ultra_fast_mode: Option<FastModeConfig>,
     /// Request limits / image preprocessing (pi `inputLimits`).
     #[serde(
         default,
@@ -468,7 +489,7 @@ impl std::fmt::Display for ConfigWarning {
 }
 
 /// Request limits and image preprocessing for one model (pi `inputLimits`).
-/// The hard limits are descriptive metadata; only `images.resize` is applied.
+/// Orch estimates request size and checks image counts before sampling.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct InputLimits {
     /// Hard provider cap on a single request body, in bytes.
@@ -645,6 +666,13 @@ pub struct ModelOverride {
         skip_serializing_if = "Option::is_none"
     )]
     pub fast_mode: Option<FastModeConfig>,
+    #[serde(
+        default,
+        rename = "ultraFastMode",
+        alias = "ultra_fast_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ultra_fast_mode: Option<FastModeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -718,6 +746,9 @@ impl ModelConfig {
         if let Some(v) = &ov.fast_mode {
             out.fast_mode = Some(v.clone());
         }
+        if let Some(v) = &ov.ultra_fast_mode {
+            out.ultra_fast_mode = Some(v.clone());
+        }
         if let Some(v) = &ov.headers {
             let mut merged = out.headers.take().unwrap_or_default();
             for (k, val) in v {
@@ -741,6 +772,24 @@ impl ModelConfig {
     pub fn supports_fast_mode(&self) -> bool {
         self.fast_mode.is_some()
     }
+
+    pub fn fast_profile(&self, tier: FastTier) -> Option<&FastModeConfig> {
+        match tier {
+            FastTier::Off => None,
+            FastTier::Fast => self.fast_mode.as_ref(),
+            FastTier::UltraFast => self.ultra_fast_mode.as_ref(),
+        }
+    }
+}
+
+/// A conversation selects one profile independently of its reasoning level.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FastTier {
+    #[default]
+    Off,
+    Fast,
+    UltraFast,
 }
 
 /// The wire mechanism a deployment explicitly supports for this model.
@@ -748,6 +797,7 @@ impl ModelConfig {
 #[serde(rename_all = "lowercase")]
 pub enum FastMode {
     Priority,
+    UltraFast,
     Speed,
     Model,
     Custom,
@@ -795,6 +845,9 @@ impl TryFrom<FastModeFields> for FastModeConfig {
 }
 
 impl FastModeConfig {
+    pub(crate) const RESERVED_KEYS: [&'static str; 4] =
+        ["fast_mode", "fastMode", "ultra_fast_mode", "ultraFastMode"];
+
     /// Also checked at provider construction for Rust-created configurations.
     pub fn validate(&self) -> Result<(), String> {
         if self.mode == FastMode::Model {
@@ -818,10 +871,13 @@ impl FastModeConfig {
                         .into(),
                 );
             }
-            if params.contains_key("fast_mode") || params.contains_key("fastMode") {
-                return Err(
-                    "fastMode params must not contain app-only fast_mode/fastMode keys".into(),
-                );
+            if let Some(key) = Self::RESERVED_KEYS
+                .iter()
+                .find(|&&key| params.contains_key(key))
+            {
+                return Err(format!(
+                    "fastMode params must not contain app-only key {key}"
+                ));
             }
         }
         if let Some(headers) = &self.headers {
@@ -1084,9 +1140,13 @@ impl AppConfig {
                 let mut active_provider = None;
                 let mut active_model = None;
                 let mut fallback_chain = Vec::new();
+                let mut orch = None;
 
                 for (k, v) in map {
-                    if k == "active_provider" || k == "activeProvider" {
+                    if k == "orch" {
+                        orch = serde_json::from_value(v)
+                            .map_err(|e| ConfigError::Parse(path.clone(), e.to_string()))?;
+                    } else if k == "active_provider" || k == "activeProvider" {
                         if let Some(s) = v.as_str() {
                             active_provider = Some(s.to_string());
                         }
@@ -1120,6 +1180,7 @@ impl AppConfig {
                         })
                     });
                     return Ok(AppConfig {
+                        orch,
                         active_provider: first_key,
                         active_model: resolved_model,
                         providers: providers_map,
@@ -1245,6 +1306,53 @@ fn merge_into_toml(existing: &str, cfg: &AppConfig) -> Result<String, String> {
     // it with the new projection distinguishes a cleared optional from an
     // unknown, hand-written key that must survive the save.
     let previous: AppConfig = toml::from_str(existing).map_err(|e| e.to_string())?;
+    // Retired and default-valued fields are absent from the typed projection.
+    // Clearing the configuration must also remove the table owning required roles.
+    if cfg.orch.is_none() {
+        doc.remove("orch");
+    } else if let Some(orch) = doc
+        .get_mut("orch")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        // The new projection writes this flag only for explicit opt-in.
+        if orch.get("delegation").and_then(toml_edit::Item::as_bool) == Some(false) {
+            orch.remove("delegation");
+        }
+        for key in [
+            "strategy",
+            "dynamic",
+            "shared_context",
+            "shared_workspace",
+            "cache_aware",
+            "compression",
+            "max_iterations",
+            "budget_usd",
+            "auto_validate",
+            "recovery",
+            "termination",
+        ] {
+            orch.remove(key);
+        }
+        if let Some(roles) = orch
+            .get_mut("roles")
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            roles.remove("perspective");
+            for (_, profile) in roles.iter_mut() {
+                if let Some(profile) = profile.as_table_like_mut() {
+                    for key in [
+                        "context_window",
+                        "max_output_tokens",
+                        "timeout_seconds",
+                        "retries",
+                        "cost_limit_usd",
+                    ] {
+                        profile.remove(key);
+                    }
+                }
+            }
+        }
+    }
     let previous = toml::to_string_pretty(&previous).map_err(|e| e.to_string())?;
     let previous: toml_edit::DocumentMut = previous.parse().map_err(|e| format!("{e}"))?;
     let fresh = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
@@ -1280,7 +1388,7 @@ impl ConfigTable {
             Self::Fields => match key {
                 "providers" | "model_overrides" => Self::Entries,
                 "compat" | "cost" | "input_limits" | "images" | "resize" | "prompt_cache"
-                | "fastMode" | "fast_mode" => Self::Fields,
+                | "fastMode" | "fast_mode" | "ultraFastMode" | "ultra_fast_mode" => Self::Fields,
                 _ => Self::Values,
             },
         }
@@ -1296,6 +1404,7 @@ impl ConfigTable {
             "kind" => &["type", "api"],
             "max_tokens" => &["max_output_tokens"],
             "fastMode" => &["fast_mode"],
+            "ultraFastMode" => &["ultra_fast_mode"],
             _ => &[],
         };
         for alias in extra {
