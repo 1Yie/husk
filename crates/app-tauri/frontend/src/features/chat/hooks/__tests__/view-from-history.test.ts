@@ -78,6 +78,30 @@ describe('persisted history replay', () => {
 		});
 	});
 
+	test('replay uses one settled status for current and historical compactions', () => {
+		for (const payload of [
+			{ manual: true },
+			{ manual: true, note: 'old summary' },
+		]) {
+			const view = viewFromHistory([
+				{
+					role: 'system',
+					notice: 'compacted_memory',
+					content: 'internal summary',
+				},
+				{
+					role: 'system',
+					notice: 'compacted',
+					content: JSON.stringify(payload),
+				},
+			]);
+			expect(view.items).toHaveLength(1);
+			expect(view.items[0]).toMatchObject({ kind: 'compaction', manual: true });
+			expect(view.items[0]).not.toHaveProperty('note');
+			expect(view.compactionStartedAt).toBeUndefined();
+		}
+	});
+
 	test('an older snapshot without timing still replays and malformed cards are skipped', () => {
 		const view = viewFromHistory([
 			{ role: 'system', notice: 'compacted', content: 'broken json' },
@@ -762,10 +786,19 @@ describe("a parallel delegation's detached children", () => {
 	test('a running child with no notice reads 已中断 once nothing is running', () => {
 		const view = viewFromHistory(delegation, undefined, 0, { dangling: true });
 		expect(cardOf(view, 6)).toMatchObject({ ok: false, content: '已中断' });
-		// The parked child is still waiting, not cancelled.
+		// A dead process cannot resume a parked child either.
 		expect(cardOf(view, 5)).toMatchObject({
+			ok: false,
+			content: '已中断',
+			waiting: undefined,
+		});
+		const partial = viewFromHistory(delegation, undefined, 0, {
+			liveChildIds: new Set([5]),
+		});
+		expect(cardOf(partial, 5)).toMatchObject({
 			waiting: expect.stringContaining('哪个分支'),
 		});
+		expect(cardOf(partial, 6)).toMatchObject({ ok: false, content: '已中断' });
 	});
 });
 

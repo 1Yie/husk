@@ -19,7 +19,7 @@ export function useCodeMode(root: string | undefined, sessionId?: number) {
 	const [busy, setBusy] = useState(false);
 	const active = useRef(key);
 	active.current = key;
-	const pending = useRef<symbol>();
+	const pending = useRef<symbol>(undefined);
 	const generation = useRef(0);
 
 	useEffect(() => {

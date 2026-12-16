@@ -197,6 +197,7 @@ describe('conversation lifecycle through the event subscription', () => {
 		fireEvent.click(screen.getByRole('button', { name: '允许' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { ToolDecision: { request_id: 6, approved: true } },
+			target: { root: '/project', id: 1 },
 		});
 		await deliver(
 			{
@@ -217,6 +218,7 @@ describe('conversation lifecycle through the event subscription', () => {
 		fireEvent.click(screen.getByRole('button', { name: /当前文件/ }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { AnswerQuestion: { request_id: 8, answer: '当前文件' } },
+			target: { root: '/project', id: 1 },
 		});
 		await deliver(
 			{ QuestionAnswered: { request_id: 8 } },
@@ -279,7 +281,7 @@ describe('conversation lifecycle through the event subscription', () => {
 		for (let i = 0; i < 40; i++) {
 			history.push({
 				role: 'assistant',
-				content: '',
+				content: i % 2 === 0 ? `进度 ${i}` : '',
 				reasoning: `思考 ${i}`,
 				tool_calls: [
 					{
@@ -988,6 +990,14 @@ describe('conversation lifecycle through the event subscription', () => {
 			{ kind: 'user', text: '做任务', hi: 0, ts: 1 },
 		];
 		for (let i = 0; i < 20; i++) {
+			if (i % 2 === 0) {
+				items.push({
+					kind: 'assistant',
+					text: `进度 ${i}`,
+					streaming: false,
+					hi: items.length,
+				});
+			}
 			items.push({
 				kind: 'thinking',
 				text: `想${i}`,

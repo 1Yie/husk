@@ -849,3 +849,33 @@ describe('a background child', () => {
 		expect(child.childId).toBe(9);
 	});
 });
+
+test('a later page can settle a child and a sibling cannot keep an orphan alive', () => {
+	const start = feedRow(
+		2,
+		'delegate',
+		'{"task":"检查","background":true}',
+		'[subagent subagent (child_id 9) is running in the background]'
+	);
+	const question = feedRow(
+		8,
+		'subagent_notice',
+		'',
+		'[subagent subagent (child_id 9) is waiting for you]\nQuestion: next?'
+	);
+	const finish = feedRow(
+		90,
+		'subagent_notice',
+		'',
+		'[subagent subagent (child_id 9) finished in the background]\n[subagent report — child_id 9 · 2 tool calls, 3s]\n完成'
+	);
+	expect(childrenFromFeed([start, question], new Set([10]))).toMatchObject([
+		{ status: 'aborted', waiting: undefined },
+	]);
+	expect(childrenFromFeed([start, question], new Set([9]))).toMatchObject([
+		{ status: 'waiting', waiting: 'Question: next?' },
+	]);
+	expect(childrenFromFeed([finish, start], new Set())).toMatchObject([
+		{ hi: 2, childId: 9, status: 'done', background: true, report: '完成' },
+	]);
+});

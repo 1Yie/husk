@@ -1,5 +1,7 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor, screen } from '@testing-library/react';
 import { beforeEach, expect, test, vi } from 'vitest';
+import { LegacyChangeRecovery } from '@/features/chat/pages/chat/legacy-change-recovery';
+import { renderWithProviders } from '@/test/render';
 import { useCodeMode } from '../use-code-mode';
 import {
 	setDefaultExecutionStrategy,
@@ -128,4 +130,41 @@ test('default strategy uses the dedicated command', async () => {
 		'execution_strategy_default_set',
 		{ executionStrategy: 'code_mode' }
 	);
+});
+
+test('recovery shows applied files without offering another publication', async () => {
+	mockCommand('code_mode_state', () =>
+		state({
+			view: { publication: 'recovery_required' },
+			view_id: 'v',
+			revision: 3,
+			publication_report: { applied: [{ path: 'src/lib.rs' }] },
+			command_backend: 'none',
+			fallback_reason: 'runtime_unavailable',
+			runtime_available: false,
+		})
+	);
+	renderWithProviders(
+		<LegacyChangeRecovery root="/project" sessionId={1} running={false} />
+	);
+	expect(await screen.findByRole('alert')).toHaveTextContent('src/lib.rs');
+	expect(screen.queryByText(/运行时不可用/)).toBeNull();
+	expect(screen.queryByRole('button', { name: '发布改动' })).toBeNull();
+});
+
+test('ordinary sessions have no execution header, including when the worker is unavailable', async () => {
+	mockCommand('code_mode_state', () =>
+		state({ fallback_reason: 'runtime_unavailable', runtime_available: false })
+	);
+	renderWithProviders(
+		<LegacyChangeRecovery root="/project" sessionId={1} running={false} />
+	);
+	await waitFor(() =>
+		expect(
+			useAgentStore.getState().views.get('/project:1')?.codeMode
+				?.runtime_available
+		).toBe(false)
+	);
+	expect(screen.queryByText(/ReAct|运行时|普通命令|审计容量/)).toBeNull();
+	expect(screen.queryByRole('alert')).toBeNull();
 });

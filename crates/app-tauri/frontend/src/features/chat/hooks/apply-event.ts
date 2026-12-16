@@ -3,6 +3,12 @@
 // other half of "same stream, two sources".
 
 import type { AgentEventEnvelope } from '@/types';
+import {
+	codeModeTerminal,
+	reduceCodeMode,
+	codeModeTraceFromResult,
+	type CodeModeEventPayload,
+} from '@/features/chat/components/tool-chips/code-mode-trace';
 import type {
 	Artifact,
 	BgJob,
@@ -164,14 +170,39 @@ function dropPendingChanges(changes: FileChange[], tool: string) {
 	}
 }
 
-/** Close every approval card still waiting for a verdict. The kernel parks in
- * `AwaitingToolConfirmation` for exactly one request, so a settled turn cannot
- * still be waiting: any card left open is one it abandoned (a cancel between
- * the request and the decision). A card left open would read "待批准" and the
- * strip would send its dead request id, which the engine discards as stale. */
-function settleOpenApprovals(items: StreamItem[]): StreamItem[] {
+/** A parent turn and each delegated child settle independently. */
+function settleOpenRequests(
+	items: StreamItem[],
+	childId?: number
+): StreamItem[] {
 	let changed = false;
 	const next = items.map((it) => {
+		if (
+			(it.kind === 'tool' || it.kind === 'approval') &&
+			it.childId !== childId
+		)
+			return it;
+		// An aborted child may never emit results for the calls it owned.
+		// Only close its inner rows. The delegate card gets its own result.
+		if (
+			childId != null &&
+			it.kind === 'tool' &&
+			it.parent !== 'delegate' &&
+			it.content === undefined
+		) {
+			changed = true;
+			return {
+				...it,
+				content: '已中断',
+				ok: false,
+				queued: false,
+				ts: Date.now(),
+				approval:
+					it.approval && !it.approval.resolved
+						? { ...it.approval, resolved: true, approved: false }
+						: it.approval,
+			};
+		}
 		if (it.kind === 'tool' && it.approval && !it.approval.resolved) {
 			changed = true;
 			return {
@@ -188,13 +219,17 @@ function settleOpenApprovals(items: StreamItem[]): StreamItem[] {
 	return changed ? next : items;
 }
 
-/** Fail every tool card still waiting for its result. Tools run inside the
+/** Close unfinished parent reasoning, drafts and tools. Tools run inside the
  * turn, so a settled turn has none in flight: an open card is one it left
  * behind — typically the children of a `batch_execute` whose dispatch a cancel
  * dropped, which never get a `ToolCallFinished` of their own. Left open they
  * would spin forever. Delegate child cards live across parent turns, so they
  * are skipped: the kernel closes each with its own finish event. */
-function settleOpenTools(items: StreamItem[]): StreamItem[] {
+function settleOpenTurnItems(
+	items: StreamItem[],
+	state: SessionView['state'],
+	drainViewId?: string | null
+): StreamItem[] {
 	// A child's own tool rows carry its `childId` too: while the child's card is
 	// open, those rows are still running, so they are skipped with it.
 	const openChildIds = new Set<number>();
@@ -211,13 +246,47 @@ function settleOpenTools(items: StreamItem[]): StreamItem[] {
 	let changed = false;
 	const now = Date.now();
 	const next = items.map((it) => {
+		// Cancellation can end sampling without a final AssistantMessage.
+		// Freeze the partial rows too: the thinking orb reads its own done flag.
+		if (it.kind === 'thinking' && !it.done) {
+			changed = true;
+			return { ...it, done: true, ts: now };
+		}
+		// On success the kernel sends Finished BEFORE AssistantMessage.
+		// Keep that draft replaceable even when response hooks edit the text.
+		if (state !== 'Finished' && it.kind === 'assistant' && it.streaming) {
+			changed = true;
+			return { ...it, streaming: false, ts: now };
+		}
 		if (it.kind !== 'tool' || it.content !== undefined) return it;
+		if (
+			it.name === 'code_mode' &&
+			it.codeMode &&
+			codeModeTerminal(it.codeMode.stage)
+		)
+			return it;
 		const inFlightChild =
 			it.childId != null &&
 			(it.parent === 'delegate' || openChildIds.has(it.childId));
+		if (
+			it.name === 'code_mode' &&
+			it.codeMode &&
+			(it.codeMode.stage.includes('drain_pending') ||
+				(drainViewId != null && it.codeMode.display?.view_id === drainViewId))
+		)
+			return it;
 		if (!inFlightChild) {
 			changed = true;
-			return { ...it, content: '已中断', ok: false, ts: now };
+			return {
+				...it,
+				content: '已中断',
+				ok: false,
+				ts: now,
+				codeMode:
+					it.codeMode && !codeModeTerminal(it.codeMode.stage)
+						? { ...it.codeMode, stage: 'execution.cancelled', ok: false }
+						: it.codeMode,
+			};
 		}
 		return it;
 	});
@@ -365,13 +434,13 @@ function appendChildText(
 	if (reasoning) {
 		const segments = [...(it.segments ?? [])];
 		const last = segments[segments.length - 1];
-		if (last?.kind === 'thinking') {
+		if (last?.kind === 'thinking' && last.attempt === it.attempt) {
 			segments[segments.length - 1] = {
-				kind: 'thinking',
+				...last,
 				text: last.text + text,
 			};
 		} else {
-			segments.push({ kind: 'thinking', text });
+			segments.push({ kind: 'thinking', text, attempt: it.attempt });
 		}
 		items[i] = { ...it, segments };
 		return true;
@@ -380,10 +449,10 @@ function appendChildText(
 	const last = segments[segments.length - 1];
 	// Answer text extends the open text run, or opens a new one after a tool
 	// run, so the body keeps its arrival order.
-	if (last?.kind === 'text') {
-		segments[segments.length - 1] = { kind: 'text', text: last.text + text };
+	if (last?.kind === 'text' && !last.muted && last.attempt === it.attempt) {
+		segments[segments.length - 1] = { ...last, text: last.text + text };
 	} else {
-		segments.push({ kind: 'text', text });
+		segments.push({ kind: 'text', text, attempt: it.attempt });
 	}
 	items[i] = { ...it, live: (it.live ?? '') + text, segments };
 	return true;
@@ -487,6 +556,38 @@ function applyEventInto(
 			turnStartedAt: undefined,
 		};
 	}
+	if ('StreamAttempt' in ev) {
+		const { id, replaces, child_id } = ev.StreamAttempt;
+		if (child_id != null) {
+			const index = childCardAt(items, child_id, '');
+			const card = items[index];
+			if (card?.kind !== 'tool') return v;
+			if (replaces == null) {
+				items[index] = { ...card, attempt: id };
+			} else {
+				const segments = (card.segments ?? []).filter(
+					(segment) => segment.kind === 'tool' || segment.attempt !== replaces
+				);
+				const live = segments
+					.map((s) => (s.kind === 'text' && !s.muted ? s.text : ''))
+					.join('');
+				items[index] = { ...card, attempt: id, segments, live };
+			}
+			return { ...v, items };
+		}
+		if (replaces == null) return { ...v, items, attempt: id };
+		return {
+			...v,
+			attempt: id,
+			items: items.filter(
+				(row) =>
+					(row.kind !== 'assistant' && row.kind !== 'thinking') ||
+					row.attempt !== replaces
+			),
+			rate: { chars: 0, activeMs: 0, lastAt: null },
+			toksPerSec: 0,
+		};
+	}
 	if ('StateChanged' in ev) {
 		const s = ev.StateChanged;
 		// Mirror the kernel's `AgentState::is_active()` — the reply-wait pill
@@ -503,18 +604,16 @@ function applyEventInto(
 			s === 'Idle' ||
 			s === 'Finished' ||
 			(typeof s === 'object' && 'Failed' in s);
-		// A pass that ends in anything but `Compacting` (failure, cancel) leaves
-		// a still-pending card behind — drop it here; the failure notice draws
-		// its own line. Success settles the card in place from `Compacted`.
 		const compacting = s === 'Compacting';
-		const next = compacting
-			? items
-			: items.filter((it) => !(it.kind === 'compaction' && it.pending));
-		// A settled turn is not waiting on anything — see `settleOpenApprovals`
-		// and `settleOpenTools`.
+		// A settled turn is not waiting on anything — see `settleOpenRequests`
+		// and `settleOpenTurnItems`.
 		const settledItems = settled
-			? settleOpenTools(settleOpenApprovals(next))
-			: next;
+			? settleOpenTurnItems(
+					settleOpenRequests(items),
+					s,
+					v.codeMode?.drain_pending ? v.codeMode.view_id : undefined
+				)
+			: items;
 		// A turn that no user prompt opened — the host waking the model on a
 		// finished background job. It is still a turn: the clock starts here and
 		// the stream treats what follows as inside one, exactly as if the user
@@ -525,6 +624,9 @@ function applyEventInto(
 			...v,
 			items: settledItems,
 			state: s,
+			compactionStartedAt: compacting
+				? (v.compactionStartedAt ?? Date.now())
+				: undefined,
 			streaming,
 			...(settled
 				? {
@@ -538,28 +640,7 @@ function applyEventInto(
 		};
 	}
 	if ('CompactionStarted' in ev) {
-		// The running card appears the moment the pass starts — the
-		// summarization sample can run for a long time on a big history, and
-		// without this the user saw nothing until the finished card landed.
-		// `manual` decides where it lands: a user-run `/compact` is its own
-		// block between turns, an automatic pass stays inside the current turn.
-		if (items.some((it) => it.kind === 'compaction' && it.pending)) return v;
-		return {
-			...v,
-			items: [
-				...items,
-				{
-					kind: 'compaction' as const,
-					before: 0,
-					after: 0,
-					removed: 0,
-					note: '',
-					manual: ev.CompactionStarted.manual,
-					pending: true,
-					ts: Date.now(),
-				},
-			],
-		};
+		return { ...v, compactionStartedAt: v.compactionStartedAt ?? Date.now() };
 	}
 	if ('UserSteer' in ev) {
 		// A steer joins the running turn: a bubble, but no new turn, clock or draft.
@@ -581,6 +662,7 @@ function applyEventInto(
 			...v,
 			items,
 			// A steer that lost the race is run as this prompt — same retirement.
+			orchModel: undefined,
 			pendingSteers: retirePendingSteer(v.pendingSteers, ev.UserPrompt),
 			turnOpen: true,
 			pendingQuestion: undefined,
@@ -608,13 +690,13 @@ function applyEventInto(
 		closeOpenThinking(items);
 		const rate = bumpRate(v, ev.TextDelta.text);
 		// The answer row is normally the tail. Auto-compaction mid-turn lands its
-		// card in the MIDDLE of a streamed answer, right behind the draft; skip it
+		// status in the MIDDLE of a streamed answer, right behind the draft; skip it
 		// so the rest of the answer extends the same row instead of opening a
 		// second bubble.
 		let tail = items.length - 1;
 		while (tail >= 0 && items[tail].kind === 'compaction') tail--;
 		const row = tail >= 0 ? items[tail] : undefined;
-		if (row?.kind === 'assistant')
+		if (row?.kind === 'assistant' && row.attempt === v.attempt)
 			items[tail] = {
 				...row,
 				text: row.text + ev.TextDelta.text,
@@ -623,6 +705,7 @@ function applyEventInto(
 		else
 			items.push({
 				kind: 'assistant',
+				attempt: v.attempt,
 				text: ev.TextDelta.text,
 				streaming: true,
 				startedAt: Date.now(),
@@ -639,10 +722,14 @@ function applyEventInto(
 		// the reply. Append to that block, or insert a fresh one ahead of the
 		// streaming assistant; a done block reopening is harmless (the next
 		// TextDelta/AssistantMessage closes it again via closeOpenThinking).
-		let ti = l?.kind === 'thinking' && !l.done ? items.length - 1 : -1;
+		let ti =
+			l?.kind === 'thinking' && !l.done && l.attempt === v.attempt
+				? items.length - 1
+				: -1;
 		if (ti < 0 && l?.kind === 'assistant' && l.streaming) {
 			const p = items.length - 2;
-			if (items[p]?.kind === 'thinking') ti = p;
+			const prior = items[p];
+			if (prior?.kind === 'thinking' && prior.attempt === v.attempt) ti = p;
 		}
 		if (ti >= 0) {
 			const it = items[ti];
@@ -658,6 +745,7 @@ function applyEventInto(
 		} else if (l?.kind === 'assistant' && l.streaming) {
 			items.splice(items.length - 1, 0, {
 				kind: 'thinking',
+				attempt: v.attempt,
 				text: ev.ReasoningDelta.text,
 				done: false,
 				startedAt: Date.now(),
@@ -665,12 +753,35 @@ function applyEventInto(
 		} else {
 			items.push({
 				kind: 'thinking',
+				attempt: v.attempt,
 				text: ev.ReasoningDelta.text,
 				done: false,
 				startedAt: Date.now(),
 			});
 		}
 		return { ...v, items, rate, toksPerSec: rateEstimate(rate) };
+	}
+	// A cancelled task's forwarder may still drain events after the card closed.
+	if (
+		'ToolCallQueued' in ev ||
+		'ToolCallStarted' in ev ||
+		'ApprovalRequested' in ev
+	) {
+		const childId =
+			'ToolCallQueued' in ev
+				? ev.ToolCallQueued.child_id
+				: 'ToolCallStarted' in ev
+					? ev.ToolCallStarted.child_id
+					: ev.ApprovalRequested.child_id;
+		if (childId != null) {
+			const card = items[childCardAt(items, childId, '')];
+			if (
+				card?.kind === 'tool' &&
+				card.content !== undefined &&
+				card.waiting == null
+			)
+				return v;
+		}
 	}
 	if ('ToolCallQueued' in ev) {
 		// The round is announced before its first call runs, so the cards say what is
@@ -702,7 +813,13 @@ function applyEventInto(
 		const queuedAt = callId
 			? items.findIndex(
 					(it) =>
-						it.kind === 'tool' && it.queued === true && it.callId === callId
+						it.kind === 'tool' &&
+						it.callId === callId &&
+						it.childId === childId &&
+						(it.queued === true ||
+							(name === 'code_mode' &&
+								it.name === name &&
+								it.codeMode !== undefined))
 				)
 			: -1;
 		const queued = queuedAt >= 0 ? items[queuedAt] : undefined;
@@ -712,6 +829,8 @@ function applyEventInto(
 				args: ev.ToolCallStarted.args_preview,
 				startedAt: Date.now(),
 				queued: false,
+				parent,
+				childId,
 			};
 		} else {
 			items.push({
@@ -752,12 +871,19 @@ function applyEventInto(
 				recordFileChanges(changes, t.name, t.content, false);
 			else if (!t.ok) dropPendingChanges(changes, t.name);
 			artifacts = [...v.artifacts];
-			for (let i = items.length - 1; i >= 0; i--) {
-				const it = items[i];
-				if (it.kind === 'approval' && !it.resolved && it.toolName === t.name) {
-					items[i] = { ...it, resolved: true, approved: t.ok };
-					break;
-				}
+		}
+		if (parent === 'delegate' && childId != null)
+			items = settleOpenRequests(items, childId);
+		for (let i = items.length - 1; i >= 0; i--) {
+			const it = items[i];
+			if (
+				it.kind === 'approval' &&
+				!it.resolved &&
+				it.childId === childId &&
+				it.toolName === t.name
+			) {
+				items[i] = { ...it, resolved: true, approved: t.ok };
+				break;
 			}
 		}
 		for (let i = items.length - 1; i >= 0; i--) {
@@ -774,9 +900,39 @@ function applyEventInto(
 				it.parent === parent &&
 				it.childId === childId
 			) {
+				let codeMode =
+					t.name === 'code_mode'
+						? codeModeTraceFromResult(
+								t.content,
+								it.codeMode,
+								t.call_id ?? undefined
+							)
+						: it.codeMode;
+				if (
+					t.name === 'code_mode' &&
+					codeMode &&
+					!codeModeTerminal(codeMode.stage) &&
+					!codeMode.stage.includes('drain_pending') &&
+					!(
+						v.codeMode?.drain_pending &&
+						v.codeMode.view_id != null &&
+						v.codeMode.view_id === codeMode.display?.view_id
+					)
+				) {
+					codeMode = {
+						...codeMode,
+						stage: t.ok
+							? 'execution.completed'
+							: t.content === '已中断' || t.content === '已被用户中断'
+								? 'execution.cancelled'
+								: 'execution.failed',
+						ok: t.ok,
+					};
+				}
 				items[i] = {
 					...it,
 					content: t.content,
+					codeMode,
 					ok: t.ok,
 					queued: false,
 					uiType: t.ui_type,
@@ -804,42 +960,80 @@ function applyEventInto(
 		return { ...v, items, changes, artifacts, taskTotal };
 	}
 	if ('ApprovalRequested' in ev) {
-		closeOpenThinking(items);
 		const a = ev.ApprovalRequested;
+		// Ignore the live echo of a request restored from the registry.
+		if (
+			items.some((it) =>
+				it.kind === 'approval'
+					? it.requestId === a.request_id
+					: it.kind === 'tool' && it.approval?.requestId === a.request_id
+			)
+		)
+			return v;
+		if (a.child_id == null) closeOpenThinking(items);
 		// Mirror the staged write's diff into the panel as a preview
 		// (pending). Approve re-records and dedupes; deny drops it.
 		const changes = [...v.changes];
-		if (a.diff) recordFileChanges(changes, a.tool_name, a.diff, a.fuzzy, true);
-		let attached = false;
+		if (a.child_id == null && a.diff)
+			recordFileChanges(changes, a.tool_name, a.diff, a.fuzzy, true);
 		// A child's card belongs to that child's own row: two children (or a
 		// child and the parent) can be running the same tool, and the verdict
 		// names only the one that asked.
 		const childId = a.child_id ?? undefined;
+		let targetIndex = -1;
 		for (let i = items.length - 1; i >= 0; i--) {
 			const it = items[i];
 			if (
 				it.kind === 'tool' &&
-				it.name === a.tool_name &&
+				it.name === 'code_mode' &&
+				it.codeMode?.requestId === a.request_id &&
 				it.content === undefined &&
 				it.childId === childId
 			) {
-				items[i] = {
-					...it,
-					approval: {
-						requestId: a.request_id,
-						diff: a.diff,
-						fuzzy: a.fuzzy,
-						actions: a.actions,
-						resolved: false,
-					},
-				};
-				attached = true;
+				targetIndex = i;
 				break;
 			}
 		}
+		if (targetIndex < 0) {
+			for (let i = items.length - 1; i >= 0; i--) {
+				const it = items[i];
+				if (
+					it.kind === 'tool' &&
+					it.name === a.tool_name &&
+					!it.queued &&
+					!items.some(
+						(candidate) =>
+							candidate.kind === 'tool' &&
+							candidate.codeMode?.operations?.some(
+								(op) => op.tool_call_id === it.callId
+							)
+					) &&
+					it.content === undefined &&
+					it.childId === childId
+				) {
+					targetIndex = i;
+					break;
+				}
+			}
+		}
+		const target = items[targetIndex];
+		if (targetIndex >= 0 && target?.kind === 'tool') {
+			items[targetIndex] = {
+				...target,
+				approval: {
+					requestId: a.request_id,
+					diff: a.diff,
+					fuzzy: a.fuzzy,
+					actions: a.actions,
+					resolved: false,
+				},
+			};
+		}
+		const attached = targetIndex >= 0 && target?.kind === 'tool';
 		if (!attached) {
 			items.push({
 				kind: 'approval',
+				childId,
 				requestId: a.request_id,
 				toolName: a.tool_name,
 				diff: a.diff,
@@ -952,6 +1146,12 @@ function applyEventInto(
 		}
 		return { ...v, items };
 	}
+	if ('Custom' in ev && ev.Custom.kind === 'orch.route') {
+		// Only the parent request owns the next Usage measurement.
+		const route = ev.Custom.payload as { model?: string; child_id?: number };
+		if (!route?.model || route.child_id !== undefined) return v;
+		return { ...v, orchModel: route.model };
+	}
 	if ('Usage' in ev) {
 		// Some wires emit an all-zero Usage on a degraded/failed round. That is
 		// not a measurement; letting it replace the last real one blanked the
@@ -999,9 +1199,11 @@ function applyEventInto(
 				: v.toksPerSec;
 		return {
 			...v,
+			orchModel: undefined,
 			toksPerSec,
 			runTotal,
 			usage: {
+				model: v.orchModel,
 				prompt: ev.Usage.prompt_tokens,
 				completion: ev.Usage.completion_tokens,
 				contextWindow: ev.Usage.context_window,
@@ -1014,37 +1216,13 @@ function applyEventInto(
 		};
 	}
 	if ('Compacted' in ev) {
-		// A compaction pass landed. Draw the card where it happened and re-base
-		// the context meter NOW — the next `Usage` (end of this turn) would
-		// otherwise be the first truthful reading, leaving the header showing
-		// the pre-compaction fill for the rest of the turn.
 		closeOpenThinking(items);
 		const c = ev.Compacted;
-		const card: StreamItem = {
-			kind: 'compaction',
-			before: c.before_tokens,
-			after: c.after_tokens,
-			removed: c.removed_messages,
-			note: c.note,
-			manual: c.manual,
-			ts: Date.now(),
-		};
-		// Settle the in-flight placeholder in place (same position the pass
-		// started at); push a fresh card when there was none — e.g. a session
-		// switched to mid-pass, or a view rebuilt while the phase was running.
-		let settled = false;
-		for (let i = items.length - 1; i >= 0; i--) {
-			const it = items[i];
-			if (it.kind === 'compaction' && it.pending) {
-				items[i] = card;
-				settled = true;
-				break;
-			}
-		}
-		if (!settled) items.push(card);
+		items.push({ kind: 'compaction', manual: c.manual, ts: Date.now() });
 		return {
 			...v,
 			items,
+			compactionStartedAt: undefined,
 			// The split described the pre-compaction request, like the cache figures.
 			contextBreakdown: undefined,
 			usage: {
@@ -1068,6 +1246,42 @@ function applyEventInto(
 			ts: Date.now(),
 		});
 		return { ...v, items, streaming: false };
+	}
+	if (
+		'Custom' in ev &&
+		(ev.Custom.kind === 'code_mode.started' ||
+			ev.Custom.kind === 'code_mode.progress' ||
+			ev.Custom.kind === 'code_mode.finished')
+	) {
+		const payload = ev.Custom.payload as CodeModeEventPayload;
+		const callId = payload.identity?.call_id;
+		if (!callId) return v;
+		const index = items.findIndex(
+			(item) =>
+				item.kind === 'tool' &&
+				item.name === 'code_mode' &&
+				item.callId === callId
+		);
+		if (index < 0) {
+			const next = reduceCodeMode(undefined, payload);
+			if (!next) return v;
+			items.push({
+				kind: 'tool',
+				name: 'code_mode',
+				callId,
+				codeMode: next,
+				args: '',
+				parent: payload.identity.parent_call_id ?? undefined,
+				startedAt: Date.now(),
+			});
+			return { ...v, items };
+		}
+		const item = items[index];
+		if (item.kind !== 'tool') return v;
+		const next = reduceCodeMode(item.codeMode, payload);
+		if (next === item.codeMode) return v;
+		items[index] = { ...item, codeMode: next };
+		return { ...v, items };
 	}
 	if ('Custom' in ev && ev.Custom.kind === 'husk:session_counts') {
 		// Authoritative counts of the just-persisted history.

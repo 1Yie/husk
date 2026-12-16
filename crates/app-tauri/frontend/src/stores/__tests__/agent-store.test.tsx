@@ -2,6 +2,7 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
 	activeViewNow,
+	restoreInteractions,
 	initAgentStore,
 	useActiveView,
 	useActiveViewSelector,
@@ -11,9 +12,11 @@ import {
 } from '../agent-store';
 import {
 	emptyView,
+	pendingApprovalOf as currentRequest,
 	type BgJob,
 	type StreamItem,
 } from '@/features/chat/hooks/stream-view';
+import { applyEvent } from '@/features/chat/hooks/apply-event';
 import { hasRunningChildren } from '@/features/chat/hooks/running-children';
 import {
 	deferred,
@@ -401,7 +404,10 @@ describe('persisted history and live state', () => {
 		// buffer it somewhere, or the events land on the floor.
 		emit({ UserPrompt: '后台问答' }, 2);
 		emit({ StateChanged: 'Reasoning' }, 2);
+		emit({ StateChanged: 'Compacting' }, 2);
 		await flush();
+		const startedAt = viewNow('/project', 2)?.compactionStartedAt;
+		expect(startedAt).toEqual(expect.any(Number));
 		expect(viewNow('/project', 2)).toMatchObject({ provisional: true });
 		expect(useAgentStore.getState().runningKeys.has('/project:2')).toBe(true);
 
@@ -426,6 +432,8 @@ describe('persisted history and live state', () => {
 		const folded = viewNow('/project', 2)!;
 		expect(folded.items.map((it) => it.kind)).toEqual(['user', 'assistant']);
 		expect(folded.provisional).toBeUndefined();
+		expect(folded.state).toBe('Compacting');
+		expect(folded.compactionStartedAt).toBe(startedAt);
 		expect(folded.historyStart).toBe(0);
 		expect(useAgentStore.getState().runningKeys.has('/project:2')).toBe(true);
 
@@ -607,6 +615,46 @@ describe('a subagent still running when the webview reloaded', () => {
 	const load = (items: StreamItem[] = [{ kind: 'user', text: '委派子代理' }]) =>
 		useAgentStore.getState().loadView('/project', 1, { ...emptyView(), items });
 
+	test('the real finish call closes a restored background card', () => {
+		load([
+			{
+				kind: 'tool',
+				parent: 'delegate',
+				childId: 7,
+				name: 'worker',
+				args: 'test',
+				waiting: 'question',
+				content: 'early return',
+			},
+		]);
+		act(() =>
+			useAgentStore
+				.getState()
+				.seedRunningChildren('/project', 1, [
+					{ ...child(7, 'worker', 'test'), background: true },
+				])
+		);
+		const view = viewNow('/project', 1)!;
+		expect(view.items[0]).toMatchObject({
+			callId: 'child:7',
+			background: true,
+			content: undefined,
+			waiting: undefined,
+		});
+		const end = applyEvent(view, {
+			ToolCallFinished: {
+				name: 'worker',
+				call_id: 'child:7',
+				child_id: 7,
+				parent: 'delegate',
+				ok: true,
+				content: 'done',
+			},
+		});
+		expect(hasRunningChildren(end)).toBe(false);
+		expect(end.items[0]).toMatchObject({ content: 'done' });
+	});
+
 	test('its card is seeded from the live registry', () => {
 		load();
 		act(() =>
@@ -755,4 +803,182 @@ describe('cleared subagent cards', () => {
 			false
 		);
 	});
+});
+
+test('history load retains a live parent approval', async () => {
+	start();
+	emit({ UserPrompt: 'before load' }, 2);
+	emit({ ToolCallStarted: { name: 'read', args_preview: 'path' } }, 2);
+	emit(
+		{
+			StateChanged: {
+				AwaitingToolConfirmation: { tool_name: 'read', diff_summary: 'path' },
+			},
+		},
+		2
+	);
+	emit(
+		{
+			ApprovalRequested: {
+				request_id: 82,
+				tool_name: 'read',
+				diff: 'path',
+				fuzzy: false,
+			},
+		},
+		2
+	);
+	await flush();
+	const before = currentRequest(viewNow('/project', 2)!);
+	act(() =>
+		useAgentStore.getState().loadView('/project', 2, {
+			...emptyView(),
+			items: [{ kind: 'user', text: 'before load' }],
+		})
+	);
+	const after = viewNow('/project', 2)!;
+	expect(before?.requestId).toBe(82);
+	expect(currentRequest(after)?.requestId).toBe(82);
+});
+test('malformed deltas cannot discard another session or later events', async () => {
+	start();
+	vi.spyOn(console, 'error').mockImplementation(() => {});
+	emit({ UserPrompt: 'active' }, 1);
+	emit({ StateChanged: 'Reasoning' }, 1);
+	await flush();
+	emit({ AssistantMessage: 'valid final' }, 1);
+	emit({ StateChanged: 'Finished' }, 1);
+	emit({ TextDelta: { text: null, parent: null } } as unknown as UiEvent, 2);
+	// A structurally valid envelope can still have invalid plugin data.
+	// Exercise the reducer fallback within the same session.
+	emit({ UserPrompt: 'second' }, 2);
+	emit({ Custom: { kind: 'blueprint_report', payload: null } }, 2);
+	emit({ AssistantMessage: 'recovered' }, 2);
+	emit({ StateChanged: 'Finished' }, 2);
+	await flush();
+	expect(viewNow('/project', 1)?.state).toBe('Finished');
+	expect(viewNow('/project', 2)?.state).toBe('Finished');
+	expect(viewNow('/project', 2)?.items.map((row) => row.kind)).toEqual([
+		'user',
+		'assistant',
+	]);
+	expect(viewNow('/project', 1)?.items).toContainEqual(
+		expect.objectContaining({ text: 'valid final' })
+	);
+});
+test('retry replaces failed reasoning and text before a tool round', async () => {
+	start();
+	emit({ UserPrompt: 'input' });
+	emit({ StateChanged: 'Reasoning' });
+	emit({ StreamAttempt: { id: 10 } });
+	emit({ ReasoningDelta: { text: 'obsolete reason' } });
+	emit({ TextDelta: { text: 'obsolete', parent: null } });
+	emit({ SystemMessage: 'Retrying after interruption' });
+	emit({ StreamAttempt: { id: 11, replaces: 10 } });
+	emit({ TextDelta: { text: 'correct', parent: null } });
+	emit({ ToolCallStarted: { name: 'read', args_preview: 'path' } });
+	emit({ ToolCallFinished: { name: 'read', content: 'result', ok: true } });
+	emit({ StreamAttempt: { id: 12 } });
+	emit({ TextDelta: { text: 'answer', parent: null } });
+	emit({ AssistantMessage: 'answer' });
+	emit({ StateChanged: 'Finished' });
+	await flush();
+	expect(
+		activeViewNow()
+			.items.filter((it) => it.kind === 'assistant')
+			.map((it) => it.text)
+	).toEqual(['correct', 'answer']);
+	expect(activeViewNow().items.some((it) => it.kind === 'thinking')).toBe(
+		false
+	);
+});
+
+test('runtime snapshot restores cards on empty history and cannot undo newer events', async () => {
+	start();
+	act(() => useAgentStore.getState().loadView('/project', 1, emptyView()));
+	const snapshot = {
+		children: [],
+		parent_approval: {
+			ApprovalRequested: {
+				request_id: 6,
+				tool_name: 'read',
+				diff: 'path',
+				fuzzy: false,
+			},
+		},
+		question: {
+			QuestionAsked: { request_id: 7, question: 'which?', options: [] },
+		},
+	};
+	act(() => restoreInteractions('/project', 1, 0, snapshot));
+	expect(currentRequest(activeViewNow())?.requestId).toBe(6);
+	expect(activeViewNow().pendingQuestion?.requestId).toBe(7);
+	emit(snapshot.parent_approval);
+	emit({ QuestionAnswered: { request_id: 7 } });
+	emit({ ApprovalTimedOut: { request_id: 6 } });
+	emit({ StateChanged: 'Finished' });
+	await flush();
+	act(() => restoreInteractions('/project', 1, 0, snapshot));
+	expect(currentRequest(activeViewNow())).toBeNull();
+	expect(activeViewNow().pendingQuestion).toBeUndefined();
+	expect(
+		activeViewNow().items.filter((row) => row.kind === 'approval')
+	).toHaveLength(1);
+});
+test('retry clears only the failed child attempt and retains sibling and parent output', async () => {
+	start();
+	for (const id of [8, 9]) {
+		emit({
+			ToolCallStarted: {
+				name: 'review',
+				args_preview: '',
+				parent: 'delegate',
+				child_id: id,
+			},
+		});
+		emit({ StreamAttempt: { id, child_id: id } });
+		emit({ TextDelta: { text: String(id), parent: 'review', child_id: id } });
+	}
+	emit({ TextDelta: { text: 'parent' } });
+	emit({ StreamAttempt: { id: 10, child_id: 8, replaces: 8 } });
+	emit({ TextDelta: { text: 'new', parent: 'review', child_id: 8 } });
+	await flush();
+	const rows = activeViewNow().items;
+	expect(rows.filter((it) => it.kind === 'tool').map((it) => it.live)).toEqual([
+		'new',
+		'9',
+	]);
+	expect(rows.at(-1)).toMatchObject({ kind: 'assistant', text: 'parent' });
+});
+
+test('invalid IPC payloads cannot create a session, mutate its queue or open a card', async () => {
+	start();
+	vi.spyOn(console, 'error').mockImplementation(() => {});
+	for (const event of [
+		null,
+		'unexpected',
+		{},
+		{ Custom: null },
+		{ UserPrompt: 5 },
+		{ UserSteer: {} },
+		{ SessionToolWhitelisted: null },
+		{ Error: 1 },
+		{ SystemMessage: [] },
+		{ QueuedPrompts: { items: [null] } },
+		{ StreamAttempt: { id: 1, replaces: 'bad' } },
+		{ ToolCallStarted: { name: 'bash' } },
+		{ ToolCallFinished: { name: 'bash', content: 'bad' } },
+		{
+			ApprovalRequested: {
+				request_id: 1,
+				tool_name: 'read',
+				diff: '',
+				actions: [{}],
+			},
+		},
+		{ QuestionAsked: { request_id: 1, question: 'choose', options: [null] } },
+	])
+		emit(event as unknown as UiEvent, 3);
+	await flush();
+	expect(viewNow('/project', 3)).toBeUndefined();
 });

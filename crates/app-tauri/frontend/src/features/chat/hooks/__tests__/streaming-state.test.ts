@@ -252,7 +252,7 @@ test('run/task counts advance live and re-base on the committed figure', () => {
 	expect(live.taskTotal).toBe(3);
 	expect(live.runTotal).toBe(5);
 
-	// `/clear` or compaction shrinks the persisted history — the header must
+	// `/clear` or retry shrinks the persisted history — the header must
 	// follow it down instead of keeping a stale maximum. `turns` rides along so
 	// the card's 用户轮次 moves at every commit, not only on reopen.
 	const committed = applyEvents(live, [
@@ -583,9 +583,7 @@ test('a delegate child outlives its parent turn until its own finish', () => {
 });
 
 test('a mid-turn compaction does not split the answer into two bubbles', () => {
-	// Auto-compaction folds its card into the RUNNING turn, right behind the
-	// draft it interrupted. Text must extend the draft, not the card, or one
-	// reply would read as two bubbles.
+	// The completion row must not interrupt the streaming answer.
 	const view = applyEvents(emptyView(), [
 		{ UserPrompt: '解释一下' },
 		{ StateChanged: 'Reasoning' },
@@ -609,7 +607,8 @@ test('a mid-turn compaction does not split the answer into two bubbles', () => {
 		text: '前半段，后半段。',
 		streaming: true,
 	});
-	// The card keeps the position it happened in, between the two halves.
+	expect(view.usage.prompt).toBe(100);
+	expect(view.items.at(-1)).not.toHaveProperty('note');
 	expect(view.items.map((it) => it.kind)).toEqual([
 		'user',
 		'assistant',
@@ -667,9 +666,16 @@ test('a turn the host woke on its own opens without a user bubble', () => {
 });
 
 test('a manual compaction between turns is not a wake-up turn', () => {
-	const v = applyEvent(emptyView(), { StateChanged: 'Compacting' });
+	const v = applyEvents(emptyView(), [
+		{ StateChanged: 'Compacting' },
+		{ CompactionStarted: { manual: true } },
+	]);
 	expect(v.streaming).toBe(true);
 	expect(v.turnOpen).toBe(false);
+	expect(v.items).toHaveLength(0);
+	const stopped = applyEvent(v, { StateChanged: 'Idle' });
+	expect(stopped.items).toHaveLength(0);
+	expect(stopped.streaming).toBe(false);
 });
 
 describe('delegated child streams route by child_id', () => {
@@ -1010,4 +1016,150 @@ describe("a child's approval card", () => {
 		});
 		expect(pendingApprovalOf(view)?.requestId).toBe(21);
 	});
+});
+
+test('child decisions survive parent completion and settle independently', () => {
+	const view = applyEvents(emptyView(), [
+		{ StateChanged: { ExecutingTool: { tool_name: 'delegate' } } },
+		{
+			ToolCallStarted: {
+				name: 'worker',
+				args_preview: '',
+				parent: 'delegate',
+				child_id: 1,
+			},
+		},
+		{
+			ToolCallStarted: {
+				name: 'bash',
+				args_preview: '',
+				parent: 'worker',
+				child_id: 1,
+			},
+		},
+		{
+			ApprovalRequested: {
+				request_id: 71,
+				tool_name: 'bash',
+				diff: '',
+				fuzzy: false,
+				child_id: 1,
+			},
+		},
+		{
+			ApprovalRequested: {
+				request_id: 72,
+				tool_name: 'bash',
+				diff: '',
+				fuzzy: false,
+				child_id: 2,
+			},
+		},
+	]);
+	expect(pendingApprovalOf(view)).toMatchObject({ requestId: 72, childId: 2 });
+	const done = applyEvent(view, { StateChanged: 'Finished' });
+	expect(pendingApprovalOf(done, new Set([72]))).toMatchObject({
+		requestId: 71,
+		childId: 1,
+	});
+	const closed = applyEvent(done, {
+		ToolCallFinished: {
+			name: 'worker',
+			parent: 'delegate',
+			child_id: 1,
+			ok: false,
+			content: 'cancelled',
+		},
+	});
+	expect(
+		closed.items.find((it) => it.kind === 'tool' && it.name === 'bash')
+	).toMatchObject({
+		content: '已中断',
+		ok: false,
+		approval: { resolved: true },
+	});
+	expect(pendingApprovalOf(closed)).toMatchObject({
+		requestId: 72,
+		childId: 2,
+	});
+	expect(pendingApprovalOf(closed, new Set([72]))).toBeNull();
+});
+
+test('replayed approval is unique and late events cannot reopen an interrupted child', () => {
+	const approval = {
+		ApprovalRequested: {
+			child_id: 9,
+			request_id: 99,
+			tool_name: 'bash',
+			fuzzy: false,
+			diff: 'test',
+		},
+	};
+	const view = applyEvents(emptyView(), [
+		{
+			ToolCallStarted: {
+				name: 'worker',
+				child_id: 9,
+				parent: 'delegate',
+				args_preview: '',
+			},
+		},
+		approval,
+		approval,
+	]);
+	expect(view.items.filter((it) => it.kind === 'approval')).toHaveLength(1);
+	expect(pendingApprovalOf(view)?.requestId).toBe(99);
+	const stopped = applyEvents(view, [
+		{
+			ToolCallFinished: {
+				name: 'worker',
+				child_id: 9,
+				parent: 'delegate',
+				ok: false,
+				content: '已中断',
+			},
+		},
+		approval,
+	]);
+	expect(pendingApprovalOf(stopped)).toBeNull();
+});
+
+test.each(['Idle', { Failed: 'turn cancelled by user' }] as const)(
+	'settling %j freezes partial text and late reasoning without losing either',
+	(state) => {
+		const before = applyEvents(thinkingView(), [
+			{ TextDelta: { text: '部分回答', parent: null } },
+			delta('补充分析'),
+		]);
+		const stopped = applyEvent(before, { StateChanged: state });
+		expect(stopped.streaming).toBe(false);
+		expect(stopped.items.at(-2)).toMatchObject({
+			kind: 'thinking',
+			done: true,
+			ts: expect.any(Number),
+		});
+		expect(stopped.items.at(-1)).toMatchObject({
+			kind: 'assistant',
+			text: '部分回答',
+			streaming: false,
+			ts: expect.any(Number),
+		});
+		expect(before.items.at(-1)).toMatchObject({ streaming: true });
+		const again = applyEvent(stopped, { StateChanged: 'Idle' });
+		expect(again.items.at(-2)).toBe(stopped.items.at(-2));
+		expect(again.items.at(-1)).toBe(stopped.items.at(-1));
+	}
+);
+
+test('Finished stops the thinking orb while the final response can still replace the draft', () => {
+	const finished = applyEvents(thinkingView(), [
+		{ TextDelta: { text: '初稿', parent: null } },
+		delta('补充分析'),
+		{ StateChanged: 'Finished' },
+	]);
+	expect(finished.items.at(-2)).toMatchObject({ kind: 'thinking', done: true });
+	const final = applyEvent(finished, { AssistantMessage: '最终回答' });
+	expect(final.items.filter((row) => row.kind === 'assistant')).toEqual([
+		expect.objectContaining({ text: '最终回答', streaming: false }),
+	]);
 });

@@ -1438,6 +1438,7 @@ export function getGitInfo() {
  * `appearance.json`. The frontend applies it at boot (dark class + CSS
  * vars) so the shell paints with the user's choices from the first frame. */
 export interface AppearanceConfig {
+	reply_display?: 'auto' | 'visual' | 'markdown';
 	theme_mode: 'system' | 'light' | 'dark';
 	theme_id?: string | null;
 	accent: string;

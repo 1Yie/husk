@@ -4,6 +4,7 @@ import {
 } from '@/features/chat/hooks/stream-view';
 import {
 	answerChildId,
+	backgroundChildResult,
 	delegateChildren,
 } from '@/features/chat/hooks/view-from-history';
 import { reportBody } from '@/features/chat/hooks/report-text';
@@ -146,7 +147,10 @@ export function extractChildren(view: SessionView): SessionChild[] {
  *  row folds, mounted or not: this is the snapshot `sessionChildren` merges the
  *  page into, so the two must describe the same children in the same
  *  coordinate (`hi` = the feed row's global index). */
-export function childrenFromFeed(rows: readonly ToolFeedRow[]): SessionChild[] {
+export function childrenFromFeed(
+	rows: readonly ToolFeedRow[],
+	live?: ReadonlySet<number>
+): SessionChild[] {
 	const out: SessionChild[] = [];
 	// The feed ships the log's own order, but sorting is free at this size and
 	// makes an `answer_child` row land after the delegate row it answers.
@@ -162,6 +166,18 @@ export function childrenFromFeed(rows: readonly ToolFeedRow[]): SessionChild[] {
 			)) {
 				const child = cardToChild({ ...card, hi: row.index });
 				if (child) out.push(child);
+			}
+			continue;
+		}
+		if (row.tool === 'subagent_notice') {
+			const next = backgroundChildResult(row.content);
+			if (!next) continue;
+			for (let i = out.length - 1; i >= 0; i--) {
+				const child = out[i];
+				if (child.childId !== next.childId) continue;
+				const settled = cardToChild({ ...child, args: child.task, ...next });
+				if (settled) out[i] = settled;
+				break;
 			}
 			continue;
 		}
@@ -182,13 +198,20 @@ export function childrenFromFeed(rows: readonly ToolFeedRow[]): SessionChild[] {
 						childId,
 						name: out[i].name,
 						task: out[i].task,
+						background: out[i].background,
 						hi: out[i].hi,
 						childIndex: out[i].childIndex,
 					}
 				: { ...out[i], status: 'running', waiting: undefined };
 		}
 	}
-	return out;
+	return live
+		? out.map((c) =>
+				childIsLive(c) && (c.childId == null || !live.has(c.childId))
+					? { ...c, status: 'aborted', waiting: undefined }
+					: c
+			)
+		: out;
 }
 
 /** A child's identity across the two sources. The feed and the mounted page

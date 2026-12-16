@@ -13,8 +13,8 @@ import type { CodeModeState } from '@/lib/agent-ipc/code-mode';
 export type ChildSegment =
 	/** `muted` = a side note (a steer sent to the child, a notice), drawn quieter
 	 *  than the child's own answer prose. */
-	| { kind: 'text'; text: string; muted?: boolean }
-	| { kind: 'thinking'; text: string }
+	| { kind: 'text'; text: string; muted?: boolean; attempt?: number }
+	| { kind: 'thinking'; text: string; attempt?: number }
 	| { kind: 'tool'; index: number };
 
 export type StreamItem =
@@ -28,6 +28,7 @@ export type StreamItem =
 	| { kind: 'user'; text: string; ts?: number; hi?: number; steer?: boolean }
 	| {
 			kind: 'assistant';
+			attempt?: number;
 			text: string;
 			streaming: boolean;
 			/** First-delta arrival (epoch ms) — distinct from `ts` (commit stamp):
@@ -39,6 +40,7 @@ export type StreamItem =
 	  }
 	| {
 			kind: 'thinking';
+			attempt?: number;
 			text: string;
 			done: boolean;
 			/** Epoch ms when this thinking block STARTED — stamped by `applyEvent`
@@ -53,6 +55,7 @@ export type StreamItem =
 	  }
 	| {
 			kind: 'tool';
+			attempt?: number;
 			name: string;
 			args: string;
 			content?: string;
@@ -95,6 +98,8 @@ export type StreamItem =
 			callId?: string;
 			/** Announced for this round but not dispatched yet. */
 			queued?: boolean;
+			/** Live Code Mode stages for this call. Absent on replay. */
+			codeMode?: import('@/features/chat/components/tool-chips/code-mode-trace').CodeModeTrace;
 			hi?: number;
 			approval?: {
 				requestId: number;
@@ -111,6 +116,7 @@ export type StreamItem =
 	  }
 	| {
 			kind: 'approval';
+			childId?: number;
 			requestId: number;
 			toolName: string;
 			diff: string;
@@ -134,19 +140,7 @@ export type StreamItem =
 	  }
 	| {
 			kind: 'compaction';
-			/** Context estimate before the pass, in tokens. */
-			before: number;
-			/** Context estimate after the splice. */
-			after: number;
-			/** Messages folded into the summary note. */
-			removed: number;
-			/** The compactor's summary — expanded in the card on demand. */
-			note: string;
-			/** True while the pass is still running (`Compacting` saw it start,
-			 *  no `Compacted` yet) — the card renders as a progress placeholder. */
-			pending?: boolean;
-			/** `true` = the user ran `/compact` — the card's "手动" badge. */
-			manual?: boolean;
+			manual: boolean;
 			ts?: number;
 			hi?: number;
 	  }
@@ -284,6 +278,9 @@ export type BgEndReason =
 	'exited' | 'signaled' | 'killed' | 'timeout' | 'log_cap' | 'error';
 
 export interface SessionView {
+	attempt?: number;
+	/** Reject a late runtime snapshot when a newer interaction arrived during the read. */
+	interactionRevision?: number;
 	codeMode?: CodeModeState;
 	/** An unresolved `QuestionAsked` — the composer renders it in the same
 	 * slot as an approval strip. Cleared when answered (locally), when the
@@ -331,7 +328,10 @@ export interface SessionView {
 	 *  switch (the old per-mount wall clock reset to 0). Undefined once the
 	 *  turn settles. */
 	turnStartedAt?: number;
+	compactionStartedAt?: number;
+	orchModel?: string;
 	usage: {
+		model?: string;
 		prompt: number;
 		completion: number;
 		contextWindow: number;
@@ -421,18 +421,13 @@ export function isAwaitingApproval(state: AgentState | null): boolean {
 	);
 }
 
-/** The pending approval a composer permission strip should surface —
- *  the most recent unresolved `ApprovalRequested`. `ToolCallStarted`
- *  marks it resolved/approved, `ToolDecision` (deny) resolves via state
- *  transitions. Returns null when nothing is awaiting a verdict.
- *
- *  Gated on the kernel state, not just on the card: once the turn leaves
- *  `AwaitingToolConfirmation` nothing is waiting, and a leftover card would
- *  send a verdict for a request the engine has already left behind. The
- *  engine discards such a stale id by design, which would strand the approval
- *  that IS pending until the 300 s fail-closed timeout. `null` state is a
- *  rebuilt historical view, which has no live request to respect. */
-export function pendingApprovalOf(view: SessionView): {
+/** The parent's state only describes its own engine. A child request remains
+ * actionable until that child finishes, times out or receives a verdict. */
+export function pendingApprovalOf(
+	view: SessionView,
+	answered?: ReadonlySet<number>
+): {
+	childId?: number;
 	requestId: number;
 	toolName: string;
 	args?: string;
@@ -441,11 +436,19 @@ export function pendingApprovalOf(view: SessionView): {
 	 *  be answered by one (associating a directory). */
 	actions?: { id: string; label: string; description?: string }[];
 } | null {
-	if (view.state !== null && !isAwaitingApproval(view.state)) return null;
+	const parentWaiting = view.state === null || isAwaitingApproval(view.state);
 	for (let i = view.items.length - 1; i >= 0; i--) {
 		const it = view.items[i];
-		if (it.kind === 'tool' && it.approval && !it.approval.resolved) {
+		if (it.kind !== 'tool' && it.kind !== 'approval') continue;
+		if (it.childId == null && !parentWaiting) continue;
+		if (
+			it.kind === 'tool' &&
+			it.approval &&
+			!it.approval.resolved &&
+			!answered?.has(it.approval.requestId)
+		) {
 			return {
+				childId: it.childId,
 				requestId: it.approval.requestId,
 				toolName: it.name,
 				args: it.args,
@@ -453,8 +456,13 @@ export function pendingApprovalOf(view: SessionView): {
 				actions: it.approval.actions,
 			};
 		}
-		if (it.kind === 'approval' && !it.resolved) {
+		if (
+			it.kind === 'approval' &&
+			!it.resolved &&
+			!answered?.has(it.requestId)
+		) {
 			return {
+				childId: it.childId,
 				requestId: it.requestId,
 				toolName: it.toolName,
 				diff: it.diff,

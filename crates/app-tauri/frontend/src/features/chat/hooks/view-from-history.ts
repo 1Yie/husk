@@ -17,6 +17,7 @@ import {
 } from '@/features/chat/hooks/apply-event';
 import type { ChangeFeedRow } from '@/lib/agent-ipc/sessions';
 import type { ChatMessage } from '@/types';
+import { codeModeTraceFromResult } from '@/features/chat/components/tool-chips/code-mode-trace';
 
 /** Strip persisted `[call: …]` text-protocol echoes from an assistant
  * message — mirrors the kernel's `strip_call_echo` so a poisoned snapshot
@@ -577,6 +578,7 @@ function answeredCalls(history: ChatMessage[]): Set<string> {
  *  pages already on screen), and a running session leaves it to the live stream. */
 export interface HistoryFoldOptions {
 	dangling?: boolean;
+	liveChildIds?: ReadonlySet<number>;
 }
 
 /** Rebuild a `SessionView`'s item list from persisted `ChatMessage`
@@ -600,6 +602,7 @@ export function viewFromHistory(
 			completion: usage.completion,
 			contextWindow: usage.context_window,
 			cachedTokens: usage.cached ?? 0,
+			model: usage.model,
 			cacheWriteTokens: usage.cache_write ?? 0,
 		};
 		if (usage.breakdown) v.contextBreakdown = usage.breakdown;
@@ -621,7 +624,8 @@ export function viewFromHistory(
 			opts?.dangling === true
 		)
 	);
-	if (opts?.dangling === true) closeOrphanedChildCards(v);
+	if (opts?.dangling || opts?.liveChildIds)
+		closeOrphanedChildCards(v, opts.liveChildIds);
 	return v;
 }
 
@@ -641,6 +645,7 @@ export async function viewFromHistoryChunked(
 			completion: usage.completion,
 			contextWindow: usage.context_window,
 			cachedTokens: usage.cached ?? 0,
+			model: usage.model,
 			cacheWriteTokens: usage.cache_write ?? 0,
 		};
 		if (usage.breakdown) v.contextBreakdown = usage.breakdown;
@@ -662,7 +667,8 @@ export async function viewFromHistoryChunked(
 		);
 		if (i % 24 === 23) await new Promise((r) => setTimeout(r, 0));
 	}
-	if (opts?.dangling === true) closeOrphanedChildCards(v);
+	if (opts?.dangling || opts?.liveChildIds)
+		closeOrphanedChildCards(v, opts.liveChildIds);
 	return v;
 }
 
@@ -687,27 +693,12 @@ export function applyChangesFeed(v: SessionView, rows: ChangeFeedRow[]) {
 
 type ToolInfo = { name: string; args: string; raw: string };
 
-/** Persisted `NoticeKind::Compacted` row → the card fields. The content is
- * a JSON payload written by `ChatMessage::compaction`; a malformed/legacy
- * row degrades to nothing rather than throwing out the whole replay. */
-function parseCompactionCard(content: string): {
-	kind: 'compaction';
-	before: number;
-	after: number;
-	removed: number;
-	manual: boolean;
-	note: string;
-} | null {
+function compactionStatus(
+	content: string
+): Extract<StreamItem, { kind: 'compaction' }> | null {
 	try {
-		const p = JSON.parse(content);
-		return {
-			kind: 'compaction',
-			before: Number(p.before_tokens) || 0,
-			after: Number(p.after_tokens) || 0,
-			removed: Number(p.removed_messages) || 0,
-			manual: p.manual === true,
-			note: typeof p.note === 'string' ? p.note : '',
-		};
+		const payload = JSON.parse(content);
+		return { kind: 'compaction', manual: payload.manual === true };
 	} catch {
 		return null;
 	}
@@ -733,48 +724,49 @@ function indexToolCalls(idToTool: Map<string, ToolInfo>, m: ChatMessage) {
 	}
 }
 
-/** Once nothing is running, a delegate card still reading running is a detached
- *  child whose process died — it can no longer finish, so it reads as interrupted. */
-function closeOrphanedChildCards(v: SessionView) {
+/** Only a matching live child can resume a parked question. */
+function closeOrphanedChildCards(v: SessionView, live?: ReadonlySet<number>) {
 	for (let i = 0; i < v.items.length; i++) {
 		const card = v.items[i];
 		if (card.kind !== 'tool' || card.parent !== 'delegate') continue;
-		if (card.content !== undefined || card.waiting != null) continue;
-		v.items[i] = { ...card, content: CANCELLED_BODY, ok: false };
+		if (card.content !== undefined && card.waiting == null) continue;
+		if (card.childId != null && live?.has(card.childId)) continue;
+		v.items[i] = {
+			...card,
+			content: CANCELLED_BODY,
+			ok: false,
+			waiting: undefined,
+		};
 	}
 }
 
-/** A host notice → the delegate card it settles. The newest card with that id is
- *  the live one, as with `answer_child`; a notice names no card of its own. */
-function settleBackgroundChild(v: SessionView, content: string) {
+/** Shared by the mounted history page and the whole-session feed. */
+export function backgroundChildResult(content: string) {
 	const hit = content.match(BACKGROUND_NOTICE);
-	if (!hit) return;
-	const childId = Number(hit[2]);
+	if (!hit) return null;
+	const waiting = hit[3] === 'is waiting for you';
+	const body = content.slice(hit[0].length).trim();
+	return {
+		childId: Number(hit[2]),
+		content: waiting ? content : body,
+		ok: waiting || hit[3] === 'finished in the background',
+		waiting: waiting ? body : undefined,
+	};
+}
+
+function settleBackgroundChild(v: SessionView, content: string) {
+	const next = backgroundChildResult(content);
+	if (!next) return;
 	for (let i = v.items.length - 1; i >= 0; i--) {
 		const card = v.items[i];
 		if (
-			card.kind !== 'tool' ||
-			card.parent !== 'delegate' ||
-			card.childId !== childId
-		)
-			continue;
-		if (hit[3] === 'is waiting for you') {
-			const [next] = delegateChildren('', content, false);
-			v.items[i] = {
-				...card,
-				content: next?.content,
-				ok: next?.ok ?? card.ok,
-				waiting: next?.waiting,
-			};
-		} else {
-			v.items[i] = {
-				...card,
-				content: content.slice(hit[0].length).trim(),
-				ok: hit[3] === 'finished in the background',
-				waiting: undefined,
-			};
+			card.kind === 'tool' &&
+			card.parent === 'delegate' &&
+			card.childId === next.childId
+		) {
+			v.items[i] = { ...card, ...next };
+			return;
 		}
-		return;
 	}
 }
 
@@ -828,10 +820,8 @@ function foldMessage(
 				hi,
 			});
 		else if (m.notice === 'compacted') {
-			// The compaction card must replay exactly like the live
-			// `Compacted` event drew it — numbers, summary, position.
-			const card = parseCompactionCard(m.content ?? '');
-			if (card) v.items.push({ ...card, ts: m.ts ?? undefined, hi });
+			const status = compactionStatus(m.content ?? '');
+			if (status) v.items.push({ ...status, ts: m.ts ?? undefined, hi });
 		} else if (m.notice === 'plan') {
 			// The `submit_plan` payload replays as the same plan card the live
 			// `plan_submitted` event drew — inside the turn it ended.
@@ -848,8 +838,11 @@ function foldMessage(
 		return;
 	}
 	if (m.role === 'tool') {
+		// The issuer may be on the previous page. The artifact is attached
+		// to the result itself, so a page boundary cannot detach its children.
+		const script = m.script_replay;
 		const toolInfo = (m.tool_call_id && idToTool.get(m.tool_call_id)) || {
-			name: 'tool',
+			name: script ? 'codemode' : 'tool',
 			args: '',
 			raw: '',
 		};
@@ -857,7 +850,16 @@ function foldMessage(
 			kind: 'tool',
 			hi,
 			name: toolInfo.name,
-			args: toolInfo.args,
+			callId: m.tool_call_id ?? undefined,
+			codeMode:
+				toolInfo.name === 'code_mode'
+					? codeModeTraceFromResult(
+							m.content ?? undefined,
+							undefined,
+							m.tool_call_id ?? undefined
+						)
+					: undefined,
+			args: toolInfo.name === 'codemode' ? (script?.source ?? '') : toolInfo.args,
 			content: m.content ?? '',
 			// `is_error` is persisted on failed results (veto/deny/dispatch
 			// error/cancelled dispatch) — replay the failed capsule the live
@@ -872,6 +874,28 @@ function foldMessage(
 					? m.ts - m.duration_ms
 					: undefined,
 		});
+		if (script && toolInfo.name === 'codemode' && m.tool_call_id) {
+			for (const [childIndex, call] of script.calls.entries()) {
+				v.items.push({
+					kind: 'tool',
+					hi,
+					childIndex,
+					parent: m.tool_call_id,
+					callId: call.id,
+					name: call.name,
+					args: call.args,
+					content: call.ts == null ? '执行结果未记录' : call.content,
+					ok: call.ts != null && call.ok,
+					uiType: call.ui_type ?? undefined,
+					startedAt: call.started_at,
+					ts: call.ts ?? undefined,
+				});
+				if (call.ok) {
+					recordFileChanges(v.changes, call.name, call.content, false);
+					recordArtifact(v.artifacts, call.name, call.args);
+				}
+			}
+		}
 		// Rebuild the changes panel from the persisted write-tool result.
 		if (m.is_error !== true && m.content) {
 			recordFileChanges(v.changes, toolInfo.name, m.content, false);

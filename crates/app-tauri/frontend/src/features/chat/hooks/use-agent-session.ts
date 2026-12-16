@@ -63,7 +63,7 @@ export function useAgentSession() {
 	const [version, setVersion] = useState(0);
 	const [loaded, setLoaded] = useState(false);
 	const [error, setError] = useState<string>();
-	const summaryError = useRef<string>();
+	const summaryError = useRef<string>(undefined);
 	const publish = useCallback(() => {
 		if (mounted.current) setVersion((v) => v + 1);
 	}, []);

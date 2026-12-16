@@ -16,8 +16,8 @@ import {
 	acceptCodeModeState,
 	type CodeModeState,
 } from '@/lib/agent-ipc/code-mode';
-import type { AgentEventEnvelope } from '@/types';
-import { applyEvents } from '@/features/chat/hooks/apply-event';
+import type { AgentEventEnvelope, UiEvent } from '@/types';
+import { applyEvent, applyEvents } from '@/features/chat/hooks/apply-event';
 import {
 	hasRunningChildren,
 	type RunningChild,
@@ -103,6 +103,7 @@ interface AgentStore {
 	gitInfo: agent.GitInfo | null;
 	ctxWindow: number;
 	modelCost: agent.ModelItem['cost'];
+	routeModels?: agent.ModelItem[];
 
 	setWorkspaceRoot: (root: string) => void;
 	setActiveId: (id: number) => void;
@@ -180,6 +181,64 @@ interface AgentStore {
 	dismissChildren: (root: string, id: number, keys: readonly string[]) => void;
 }
 
+// History contains neither parent nor child requests. Reattach live cards
+// to the folded rows, including requests that arrived during the read.
+function pendingEvents(view: SessionView): UiEvent[] {
+	const events: UiEvent[] = [];
+	for (const row of view.items) {
+		if (row.kind !== 'tool' && row.kind !== 'approval') continue;
+		const card = row.kind === 'tool' ? row.approval : row;
+		if (!card || card.resolved) continue;
+		events.push({
+			ApprovalRequested: {
+				request_id: card.requestId,
+				child_id: row.childId,
+				tool_name: row.kind === 'tool' ? row.name : row.toolName,
+				diff: card.diff ?? '',
+				fuzzy: card.fuzzy ?? false,
+				actions: card.actions,
+			},
+		});
+	}
+	return events;
+}
+
+export function restoreInteractions(
+	root: string,
+	id: number,
+	revision: number,
+	live: Awaited<ReturnType<typeof agent.activeChildren>>
+) {
+	const children = new Set(live.children.map((child) => child.child_id));
+	const events: UiEvent[] = (live.approvals ?? []).filter(
+		({ ApprovalRequested: a }) => a.child_id != null && children.has(a.child_id)
+	);
+	if (live.parent_approval) {
+		const a = live.parent_approval.ApprovalRequested;
+		events.push(
+			{
+				StateChanged: {
+					AwaitingToolConfirmation: {
+						tool_name: a.tool_name,
+						diff_summary: a.diff,
+					},
+				},
+			},
+			live.parent_approval
+		);
+	}
+	if (live.question) events.push(live.question);
+	if (!events.length) return;
+	useAgentStore.setState((s) => {
+		const k = viewKey(root, id);
+		const view = s.views.get(k);
+		if (!view || (view.interactionRevision ?? 0) !== revision) return s;
+		const views = new Map(s.views);
+		views.set(k, applyEvents(view, events));
+		return { views, runningKeys: runningKeysOf(views) };
+	});
+}
+
 export const useAgentStore = create<AgentStore>((set) => ({
 	views: new Map(),
 	runningKeys: EMPTY_KEYS,
@@ -208,11 +267,17 @@ export const useAgentStore = create<AgentStore>((set) => ({
 			if (existing?.provisional) {
 				const next = new Map(s.views);
 				next.set(k, {
-					...(meta ? { ...view, ...meta } : view),
+					...applyEvents(
+						meta ? { ...view, ...meta } : view,
+						pendingEvents(existing)
+					),
+					interactionRevision: existing.interactionRevision,
+					attempt: existing.attempt,
 					state: existing.state,
 					streaming: existing.streaming,
 					turnOpen: existing.turnOpen,
 					turnStartedAt: existing.turnStartedAt,
+					compactionStartedAt: existing.compactionStartedAt,
 					pendingQuestion: existing.pendingQuestion,
 					codeMode: existing.codeMode,
 					// The `bg_list` seed writes a list history never had; a live
@@ -409,6 +474,8 @@ export const useAgentStore = create<AgentStore>((set) => ({
 						args: child.task,
 						parent: 'delegate',
 						childId: child.childId,
+						callId: 'child:' + child.childId,
+						background: child.background,
 						...(child.waiting ? { waiting: child.waiting } : {}),
 						startedAt: Date.now(),
 					});
@@ -417,12 +484,17 @@ export const useAgentStore = create<AgentStore>((set) => ({
 				}
 				const card = items[at];
 				if (card.kind !== 'tool') continue;
-				// A card the live stream already drew keeps its body; only the parked
-				// question is newer than whatever it showed.
-				if (child.waiting && card.waiting !== child.waiting) {
-					items[at] = { ...card, waiting: child.waiting };
-					touched = true;
-				}
+				// The history body of a parked child is an early return. A
+				// terminal result from the live stream must never be reopened.
+				if (card.content !== undefined && card.waiting == null) continue;
+				items[at] = {
+					...card,
+					callId: card.callId ?? 'child:' + child.childId,
+					content: undefined,
+					waiting: child.waiting,
+					background: child.background ?? card.background,
+				};
+				touched = true;
 			}
 			if (!touched) return s;
 			const next = new Map(s.views);
@@ -570,14 +642,18 @@ export function useDismissedChildren(
 }
 
 /** Header chips: git state, the active model's window size and its $/1M. */
-export function useAgentChips(): {
+export function useAgentChips(routedModel?: string): {
 	gitInfo: agent.GitInfo | null;
 	ctxWindow: number;
 	modelCost: agent.ModelItem['cost'];
 } {
 	const gitInfo = useAgentStore((s) => s.gitInfo);
 	const ctxWindow = useAgentStore((s) => s.ctxWindow);
-	const modelCost = useAgentStore((s) => s.modelCost);
+	const modelCost = useAgentStore((s) =>
+		routedModel
+			? s.routeModels?.find((m) => m.model === routedModel)?.cost
+			: s.modelCost
+	);
 	return { gitInfo, ctxWindow, modelCost };
 }
 
@@ -626,9 +702,118 @@ export function refreshAgentChips() {
 				// back to THIS session's own recorded usage.
 				ctxWindow: cur?.context_window ?? 0,
 				modelCost: cur?.cost,
+				routeModels: info.models.filter(
+					(m) => m.provider === info.active_provider
+				),
 			});
 		})
 		.catch(() => {});
+}
+
+function validEnvelope(env: AgentEventEnvelope): boolean {
+	if (
+		!env ||
+		!Number.isSafeInteger(env.session) ||
+		(env.root != null && typeof env.root !== 'string')
+	)
+		return false;
+	const e = env.event;
+	if (typeof e === 'string') return e === 'TurnRetry';
+	if (!e || typeof e !== 'object' || Object.keys(e).length !== 1) return false;
+	if ('TextDelta' in e) return typeof e.TextDelta?.text === 'string';
+	if ('ReasoningDelta' in e) return typeof e.ReasoningDelta?.text === 'string';
+	if ('Custom' in e) return typeof e.Custom?.kind === 'string';
+	if ('StreamAttempt' in e)
+		return (
+			Number.isSafeInteger(e.StreamAttempt?.id) &&
+			(e.StreamAttempt.replaces == null ||
+				Number.isSafeInteger(e.StreamAttempt.replaces)) &&
+			(e.StreamAttempt.child_id == null ||
+				Number.isSafeInteger(e.StreamAttempt.child_id))
+		);
+	if ('UserPrompt' in e) return typeof e.UserPrompt === 'string';
+	if ('UserSteer' in e) return typeof e.UserSteer === 'string';
+	if ('SystemMessage' in e) return typeof e.SystemMessage === 'string';
+	if ('Error' in e) return typeof e.Error === 'string';
+	if ('QueuedPrompts' in e)
+		return (
+			Array.isArray(e.QueuedPrompts?.items) &&
+			e.QueuedPrompts.items.every((item) => typeof item === 'string')
+		);
+	if ('ToolCallStarted' in e || 'ToolCallQueued' in e) {
+		const tool = 'ToolCallStarted' in e ? e.ToolCallStarted : e.ToolCallQueued;
+		return (
+			typeof tool?.name === 'string' && typeof tool.args_preview === 'string'
+		);
+	}
+	if ('ToolCallFinished' in e)
+		return (
+			typeof e.ToolCallFinished?.name === 'string' &&
+			typeof e.ToolCallFinished.content === 'string' &&
+			typeof e.ToolCallFinished.ok === 'boolean'
+		);
+	if ('AssistantMessage' in e) return typeof e.AssistantMessage === 'string';
+	if ('StateChanged' in e)
+		return (
+			e.StateChanged != null &&
+			['string', 'object'].includes(typeof e.StateChanged)
+		);
+	if ('ApprovalRequested' in e)
+		return (
+			Number.isSafeInteger(e.ApprovalRequested?.request_id) &&
+			typeof e.ApprovalRequested.tool_name === 'string' &&
+			typeof e.ApprovalRequested.diff === 'string' &&
+			(e.ApprovalRequested.actions == null ||
+				(Array.isArray(e.ApprovalRequested.actions) &&
+					e.ApprovalRequested.actions.every(
+						(a) => typeof a?.id === 'string' && typeof a.label === 'string'
+					)))
+		);
+	if ('QuestionAsked' in e)
+		return (
+			Number.isSafeInteger(e.QuestionAsked?.request_id) &&
+			typeof e.QuestionAsked.question === 'string' &&
+			Array.isArray(e.QuestionAsked.options) &&
+			e.QuestionAsked.options.every((o) => typeof o?.label === 'string')
+		);
+	return Object.values(e)[0] != null;
+}
+
+function foldBatch(view: SessionView, events: UiEvent[]): SessionView {
+	let result: SessionView;
+	try {
+		result = applyEvents(view, events);
+	} catch {
+		// The usual path copies history once. Only replay the failed
+		// session individually, always starting from its untouched view.
+		result = view;
+		for (const event of events) {
+			try {
+				result = applyEvent(result, event);
+			} catch (error) {
+				console.error('Invalid agent event skipped', error);
+			}
+		}
+	}
+	if (
+		events.some(
+			(e) =>
+				typeof e === 'string' ||
+				'StateChanged' in e ||
+				'ApprovalRequested' in e ||
+				'ApprovalTimedOut' in e ||
+				'QuestionAsked' in e ||
+				'QuestionAnswered' in e ||
+				'QuestionTimedOut' in e ||
+				'UserPrompt' in e ||
+				'ToolCallFinished' in e
+		)
+	)
+		return {
+			...result,
+			interactionRevision: (view.interactionRevision ?? 0) + 1,
+		};
+	return result;
 }
 
 let disposeStore: (() => void) | null = null;
@@ -663,13 +848,17 @@ export function initAgentStore(): () => void {
 						event.Custom.kind === 'execution_strategy.changed')
 				) {
 					const view = next.get(k) ?? provisionalView();
-					const codeMode = acceptCodeModeState(
-						view.codeMode,
-						event.Custom.payload,
-						root ?? '',
-						session
-					);
-					if (codeMode !== view.codeMode) next.set(k, { ...view, codeMode });
+					try {
+						const codeMode = acceptCodeModeState(
+							view.codeMode,
+							event.Custom.payload,
+							root ?? '',
+							session
+						);
+						if (codeMode !== view.codeMode) next.set(k, { ...view, codeMode });
+					} catch (error) {
+						console.error('Invalid code mode event skipped', error);
+					}
 					continue;
 				}
 				const g = byView.get(k);
@@ -677,7 +866,7 @@ export function initAgentStore(): () => void {
 				else byView.set(k, [event]);
 			}
 			for (const [k, events] of byView) {
-				next.set(k, applyEvents(next.get(k) ?? provisionalView(), events));
+				next.set(k, foldBatch(next.get(k) ?? provisionalView(), events));
 			}
 			// NOTE: `activeId` is deliberately NOT driven by events — otherwise a
 			// background session's traffic yanks the visible session, and the
@@ -699,6 +888,10 @@ export function initAgentStore(): () => void {
 	void agent
 		.onAgentEvent((env) => {
 			if (disposed) return;
+			if (!validEnvelope(env)) {
+				console.error('Invalid agent event skipped');
+				return;
+			}
 			if (typeof env.event !== 'object' || !('SystemMessage' in env.event)) {
 				queue.push(env);
 			}
