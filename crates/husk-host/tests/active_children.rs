@@ -39,7 +39,7 @@ async fn a_running_child_is_listed_for_the_session_that_owns_it() {
     let dir = tempfile::tempdir().unwrap();
     let paths =
         agent_paths::AppPaths::new(dir.path().join("config"), dir.path().join("data"), ".husk");
-    let (manager, _events) = SessionManager::spawn_at(Some(dir.path().to_path_buf()), paths);
+    let (mut manager, _events) = SessionManager::spawn_at(Some(dir.path().to_path_buf()), paths);
     let root = manager.workspace_root.to_string_lossy().into_owned();
     let id = manager.active_id;
     assert!(id > 0, "boot leaves one live session");
@@ -60,6 +60,7 @@ async fn a_running_child_is_listed_for_the_session_that_owns_it() {
     ctx.install_paths(agent_paths::AppPaths::new(dir.path(), dir.path(), ".husk"));
     ctx.install_subagent(spawner(provider.clone()));
     let ctx = Arc::new(ctx.with_session(id));
+    manager.handle_mut_at(&root, id).unwrap().child_owner = ctx.child_owner().unwrap();
     let run = tokio::spawn(async move {
         let spec = registry().spec("delegate").unwrap();
         (spec.exec)(serde_json::json!({"task": "看鉴权分支"}), ctx).await
@@ -81,6 +82,22 @@ async fn a_running_child_is_listed_for_the_session_that_owns_it() {
     assert_eq!(listed[0].task, "看鉴权分支");
     assert_eq!(listed[0].waiting, None, "not parked");
 
+    let other = tempfile::tempdir().unwrap();
+    manager.pin_session(None, id, true).unwrap();
+    manager.switch_workspace(other.path().to_owned()).unwrap();
+    let second = manager.workspace_root.to_string_lossy().into_owned();
+    assert_eq!(id, manager.active_id);
+    assert!(manager.active_children(&second, id).is_empty());
+    assert_eq!(
+        agent_kernel::tools::delegate::abort_children(manager.active().unwrap().child_owner),
+        0
+    );
+    assert!(manager
+        .steer_active_child(listed[0].child_id, "wrong".into())
+        .is_err());
+    assert_eq!(manager.active_children(&root, id), listed);
+    manager.switch_workspace(root.clone().into()).unwrap();
+    assert_eq!(manager.active_children(&root, id), listed);
     gate.notify_one();
     run.await.unwrap().expect("the child must finish");
     assert!(

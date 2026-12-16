@@ -147,19 +147,8 @@ impl CommandRegistry {
                 }
                 // Keys are user/agent-visible labels — `/remember` takes the
                 // lowest free `note<N>` so `/forget <key>` can address it.
-                let keys: std::collections::BTreeSet<String> = m
-                    .all_persona()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| p.key)
-                    .collect();
-                let mut n = 1;
-                while keys.contains(&format!("note{n}")) {
-                    n += 1;
-                }
-                let key = format!("note{n}");
-                match m.set_persona(&key, text) {
-                    Ok(_) => CommandResult::Reply(format!(
+                match m.remember_note(text) {
+                    Ok(key) => CommandResult::Reply(format!(
                         "remembered `{key}` — `/forget {key}` removes it"
                     )),
                     Err(e) => CommandResult::Reply(format!("memory write failed: {e}")),

@@ -68,12 +68,7 @@ fn the_tail_starts_at_the_first_marker() {
 #[test]
 fn a_resume_re_renders_the_rules_tail() {
     fn resume(prompt: &str, root: &std::path::Path, paths: &agent_paths::AppPaths) -> String {
-        let mut out = prompt.to_string();
-        if let Some(idx) = prompt_tail_start(&out) {
-            out.truncate(idx);
-        }
-        append_prompt_tail(&mut out, root, paths);
-        out
+        resume_prompt(prompt, String::new(), root, paths)
     }
 
     let dir = tempfile::tempdir().unwrap();

@@ -20,9 +20,10 @@ type = "openai_compat"
 base_url = "https://example.invalid/v1"
 api_key = "test"
 models = [
-  { id = "a", fastMode = { mode = "priority" } },
+  { id = "a", fastMode = { mode = "priority" }, ultraFastMode = { mode = "model", model = "rapid" } },
   { id = "b", fastMode = { mode = "speed" } },
   { id = "plain" },
+  { id = "ultra", ultra_fast_mode = { mode = "speed" } },
   { id = "overridden" },
 ]
 [providers.test.modelOverrides.overridden.fastMode]
@@ -39,7 +40,16 @@ params = { gateway = "fast" }
 fn fast_capability_is_explicit_effective_and_legacy_state_defaults_off() {
     let (_temp, mut manager) = fixture();
     let info = manager.model_info();
-    assert!(!info.active_fast_mode);
+    assert_eq!(info.active_fast_mode, FastTier::Off);
+    let ultra = info.models.iter().find(|m| m.model == "ultra").unwrap();
+    assert!(ultra.supports_ultra_fast_mode && !ultra.supports_fast_mode);
+    assert!(
+        info.models
+            .iter()
+            .find(|m| m.model == "a")
+            .unwrap()
+            .supports_ultra_fast_mode
+    );
     for id in ["a", "b", "overridden"] {
         assert!(
             info.models
@@ -58,10 +68,47 @@ fn fast_capability_is_explicit_effective_and_legacy_state_defaults_off() {
             .unwrap()
             .supports_fast_mode
     );
-    assert!(!crate::session::read_fast_mode(
-        &manager.store,
-        manager.active_id
-    ));
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, manager.active_id),
+        FastTier::Off
+    );
+}
+
+#[test]
+fn ultra_fast_never_downgrades_to_another_paid_profile() {
+    let (_temp, mut manager) = fixture();
+    let id = manager.active_id;
+    for (bytes, tier) in [
+        (b"true".as_slice(), FastTier::Fast),
+        (b"false".as_slice(), FastTier::Off),
+    ] {
+        manager
+            .store
+            .write_state(id, "husk:fast_mode", bytes)
+            .unwrap();
+        assert_eq!(crate::session::read_fast_mode(&manager.store, id), tier);
+    }
+    assert_eq!(
+        manager.set_fast_mode(None, None, FastTier::UltraFast),
+        Ok(FastTier::UltraFast)
+    );
+    let model = manager.active().unwrap().model.clone();
+    *model.write().unwrap() = ("test".into(), "ultra".into());
+    let info = manager.model_info();
+    assert_eq!(info.active_model, "ultra");
+    assert_eq!(info.active_fast_mode, FastTier::UltraFast);
+    *model.write().unwrap() = ("test".into(), "b".into());
+    let info = manager.model_info();
+    assert_eq!(info.active_model, "b");
+    assert_eq!(info.active_fast_mode, FastTier::Off);
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, id),
+        FastTier::Off
+    );
+    assert_eq!(
+        manager.set_fast_mode(None, None, FastTier::UltraFast),
+        Ok(FastTier::Off)
+    );
 }
 
 #[test]
@@ -72,15 +119,26 @@ fn busy_actor_ack_is_durable_and_does_not_wait_for_the_command_pump() {
     let handle = manager.handles.get_mut(&id).unwrap();
     handle.cmd_tx = tx;
     handle.running = true;
-    assert_eq!(manager.set_fast_mode(Some(id), None, true), Ok(true));
-    assert!(crate::session::read_fast_mode(&manager.store, id));
-    assert!(manager.model_info().active_fast_mode);
+    assert_eq!(
+        manager.set_fast_mode(Some(id), None, FastTier::Fast),
+        Ok(FastTier::Fast)
+    );
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, id),
+        FastTier::Fast
+    );
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::Fast);
     // Full queue: never ACK a preference the actor cannot be woken for.
-    assert!(manager.set_fast_mode(Some(id), None, false).is_err());
-    assert!(crate::session::read_fast_mode(&manager.store, id));
+    assert!(manager
+        .set_fast_mode(Some(id), None, FastTier::Off)
+        .is_err());
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, id),
+        FastTier::Fast
+    );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        crate::command::UiCommand::SetFastMode { enabled: true }
+        crate::command::UiCommand::SetFastMode
     ));
 }
 
@@ -97,78 +155,106 @@ fn fast_toggle_reopens_forks_and_stays_session_and_workspace_scoped() {
         )
         .unwrap();
     assert_eq!(
-        manager.set_fast_mode(Some(source), Some(&root), true),
-        Ok(true)
+        manager.set_fast_mode(Some(source), Some(&root), FastTier::UltraFast),
+        Ok(FastTier::UltraFast)
     );
     let fork = manager.fork_session(source).unwrap();
     assert_ne!(fork, source);
-    assert!(manager.model_info().active_fast_mode);
-    assert!(crate::session::read_fast_mode(&manager.store, fork));
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::UltraFast);
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, fork),
+        FastTier::UltraFast
+    );
     manager.new_session();
     let fresh = manager.active_id;
-    assert!(!manager.model_info().active_fast_mode);
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::Off);
     assert!(manager
-        .set_fast_mode(Some(source), Some(&root), false)
+        .set_fast_mode(Some(source), Some(&root), FastTier::Off)
         .is_err());
-    assert!(!crate::session::read_fast_mode(&manager.store, fresh));
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, fresh),
+        FastTier::Off
+    );
     manager.open_session(source);
     if let Some(handle) = manager.handles.remove(&source) {
         handle.shutdown.notify_one();
     }
     manager.open_session(source);
-    assert!(
+    assert_eq!(
         manager.model_info().active_fast_mode,
-        "reopened actor restores the durable flag"
+        FastTier::UltraFast,
+        "reopened actor restores the durable tier"
     );
     let other = temp.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     manager.switch_workspace(other).unwrap();
     let active = manager.active_id;
-    assert!(!manager.model_info().active_fast_mode);
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::Off);
     assert!(manager
-        .set_fast_mode(Some(active), Some(&root), true)
+        .set_fast_mode(Some(active), Some(&root), FastTier::UltraFast)
         .is_err());
-    assert!(!crate::session::read_fast_mode(&manager.store, active));
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, active),
+        FastTier::Off
+    );
     manager
         .switch_workspace(std::path::PathBuf::from(root))
         .unwrap();
     manager.open_session(source);
-    assert!(manager.model_info().active_fast_mode);
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::UltraFast);
 }
 
 #[test]
 fn enabled_fast_mode_keeps_an_empty_session_reopenable() {
     let (_temp, mut manager) = fixture();
     let source = manager.active_id;
-    assert_eq!(manager.set_fast_mode(Some(source), None, true), Ok(true));
+    assert_eq!(
+        manager.set_fast_mode(Some(source), None, FastTier::Fast),
+        Ok(FastTier::Fast)
+    );
     manager.new_session();
-    assert!(!manager.model_info().active_fast_mode);
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::Off);
     assert!(manager.store.meta(source).is_some());
     manager.open_session(source);
-    assert!(manager.model_info().active_fast_mode);
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::Fast);
 }
 
 #[test]
 fn manager_model_and_config_changes_normalize_without_reenabling() {
     let (_temp, mut manager) = fixture();
-    assert_eq!(manager.set_fast_mode(None, None, true), Ok(true));
+    assert_eq!(
+        manager.set_fast_mode(None, None, FastTier::Fast),
+        Ok(FastTier::Fast)
+    );
     manager.set_model("test".into(), "b".into());
-    assert!(*manager.active().unwrap().fast_mode.read().unwrap());
+    assert_eq!(
+        *manager.active().unwrap().fast_mode.read().unwrap(),
+        FastTier::Fast
+    );
     manager.set_model("test".into(), "plain".into());
-    assert!(!*manager.active().unwrap().fast_mode.read().unwrap());
-    assert!(!crate::session::read_fast_mode(
-        &manager.store,
-        manager.active_id
-    ));
+    assert_eq!(
+        *manager.active().unwrap().fast_mode.read().unwrap(),
+        FastTier::Off
+    );
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, manager.active_id),
+        FastTier::Off
+    );
     manager.set_model("test".into(), "a".into());
-    assert!(!manager.model_info().active_fast_mode);
-    assert_eq!(manager.set_fast_mode(None, None, true), Ok(true));
+    assert_eq!(manager.model_info().active_fast_mode, FastTier::Off);
+    assert_eq!(
+        manager.set_fast_mode(None, None, FastTier::Fast),
+        Ok(FastTier::Fast)
+    );
     let mut cfg = manager.provider_cfg.clone();
     cfg.providers.clear();
     manager.apply_loaded_config(cfg);
-    assert!(!*manager.active().unwrap().fast_mode.read().unwrap());
-    assert!(!crate::session::read_fast_mode(
-        &manager.store,
-        manager.active_id
-    ));
+    assert_eq!(
+        *manager.active().unwrap().fast_mode.read().unwrap(),
+        FastTier::Off
+    );
+    assert_eq!(
+        crate::session::read_fast_mode(&manager.store, manager.active_id),
+        FastTier::Off
+    );
 }

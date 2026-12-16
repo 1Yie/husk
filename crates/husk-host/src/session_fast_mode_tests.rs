@@ -21,7 +21,7 @@ type = "openai_compat"
 base_url = "https://example.invalid/v1"
 api_key = "test"
 models = [
-  { id = "a", fastMode = { mode = "priority" } },
+  { id = "a", fastMode = { mode = "priority" }, ultraFastMode = { mode = "model", model = "rapid" } },
   { id = "b", fastMode = { mode = "speed" } },
   { id = "plain" },
 ]
@@ -68,38 +68,45 @@ models = [
 #[tokio::test]
 async fn legacy_restore_defaults_off_and_supported_model_switch_preserves_preference() {
     let (_temp, _paths, mut actor) = fixture();
-    assert!(!*actor.fast_mode_writer().read().unwrap());
-    assert!(!actor.applied_fast_mode);
+    assert_eq!(*actor.fast_mode_writer().read().unwrap(), FastTier::Off);
+    assert_eq!(actor.applied_fast_mode, FastTier::Off);
     // Manager's durable-accept seam: the command only wakes the pump.
-    write_fast_mode(actor.store.as_ref().unwrap(), 71, true).unwrap();
-    *actor.fast_mode_writer().write().unwrap() = true;
-    actor.handle(UiCommand::SetFastMode { enabled: true }).await;
-    assert!(actor.applied_fast_mode);
+    write_fast_mode(actor.store.as_ref().unwrap(), 71, FastTier::Fast).unwrap();
+    *actor.fast_mode_writer().write().unwrap() = FastTier::Fast;
+    actor.handle(UiCommand::SetFastMode).await;
+    assert_eq!(actor.applied_fast_mode, FastTier::Fast);
     actor
         .handle(UiCommand::SetModel {
             provider: "test".into(),
             model: "b".into(),
         })
         .await;
-    assert!(actor.applied_fast_mode);
-    assert!(read_fast_mode(actor.store.as_ref().unwrap(), 71));
+    assert_eq!(actor.applied_fast_mode, FastTier::Fast);
+    assert_eq!(
+        read_fast_mode(actor.store.as_ref().unwrap(), 71),
+        FastTier::Fast
+    );
     actor
         .handle(UiCommand::SetModel {
             provider: "test".into(),
             model: "plain".into(),
         })
         .await;
-    assert!(!actor.applied_fast_mode);
-    assert!(!*actor.fast_mode_writer().read().unwrap());
-    assert!(!read_fast_mode(actor.store.as_ref().unwrap(), 71));
+    assert_eq!(actor.applied_fast_mode, FastTier::Off);
+    assert_eq!(*actor.fast_mode_writer().read().unwrap(), FastTier::Off);
+    assert_eq!(
+        read_fast_mode(actor.store.as_ref().unwrap(), 71),
+        FastTier::Off
+    );
     actor
         .handle(UiCommand::SetModel {
             provider: "test".into(),
             model: "a".into(),
         })
         .await;
-    assert!(
-        !actor.applied_fast_mode,
+    assert_eq!(
+        actor.applied_fast_mode,
+        FastTier::Off,
         "an unsupported hop must not silently re-enable Fast"
     );
 }
@@ -107,16 +114,20 @@ async fn legacy_restore_defaults_off_and_supported_model_switch_preserves_prefer
 #[tokio::test]
 async fn reload_removing_capability_clears_live_and_persisted_fast_mode() {
     let (_temp, paths, mut actor) = fixture();
-    *actor.fast_mode_writer().write().unwrap() = true;
-    write_fast_mode(actor.store.as_ref().unwrap(), 71, true).unwrap();
-    actor.handle(UiCommand::SetFastMode { enabled: true }).await;
+    *actor.fast_mode_writer().write().unwrap() = FastTier::UltraFast;
+    write_fast_mode(actor.store.as_ref().unwrap(), 71, FastTier::UltraFast).unwrap();
+    actor.handle(UiCommand::SetFastMode).await;
     let config = paths.config_dir.join("config.toml");
-    let without_fast = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace(r#", fastMode = { mode = "priority" }"#, "");
+    let without_fast = std::fs::read_to_string(&config).unwrap().replace(
+        r#", ultraFastMode = { mode = "model", model = "rapid" }"#,
+        "",
+    );
     std::fs::write(config, without_fast).unwrap();
     actor.handle(UiCommand::ReloadModel).await;
-    assert!(!actor.applied_fast_mode);
-    assert!(!*actor.fast_mode_writer().read().unwrap());
-    assert!(!read_fast_mode(actor.store.as_ref().unwrap(), 71));
+    assert_eq!(actor.applied_fast_mode, FastTier::Off);
+    assert_eq!(*actor.fast_mode_writer().read().unwrap(), FastTier::Off);
+    assert_eq!(
+        read_fast_mode(actor.store.as_ref().unwrap(), 71),
+        FastTier::Off
+    );
 }

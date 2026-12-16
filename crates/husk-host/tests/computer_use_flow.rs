@@ -159,7 +159,7 @@ async fn screenshot_frame_rides_the_tool_row_for_a_vision_model() {
     assert_eq!(tool_row.images.len(), 1, "the frame must ride the tool row");
     assert!(tool_row.images[0]
         .path
-        .starts_with(dir.path().join(".husk/attachments")));
+        .starts_with(dir.path().canonicalize().unwrap().join(".husk/attachments")));
     assert!(
         tool_row.images[0].data_url().is_some(),
         "the staged PNG must be wire-encodable"

@@ -182,3 +182,83 @@ id = "plain"
     assert_eq!(persisted.thinking_level, None);
     store.delete_workspace().unwrap();
 }
+
+#[tokio::test]
+async fn new_children_inherit_the_live_tier_unless_explicitly_overridden() {
+    use agent_llm::types::StreamChunk;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_owned();
+    let paths = agent_paths::AppPaths::new(root.join("config"), root.join("data"), ".husk");
+    let provider = Arc::new(agent_testkit::ScriptedProvider::new());
+    let (mut actor, _channels) = SessionActor::spawn(SessionConfig {
+        workspace_root: root.clone(),
+        paths,
+        provider: provider.clone(),
+        model: "b".into(),
+        provider_name: "test".into(),
+        temperature: 0.0,
+        permission_mode: "bypassPermissions".into(),
+        agent_mode: "build".into(),
+        thinking_level: Some("high".into()),
+        thinking_level_map: Some(HashMap::from([
+            ("low".into(), Some("low".into())),
+            ("high".into(), Some("high".into())),
+        ])),
+        track_dirty: false,
+        context_window: None,
+        compact_at: None,
+        approval_timeout: None,
+        question_timeout: None,
+        model_input: Vec::new(),
+        model_params: None,
+        memory_enabled: false,
+        memory_distill: false,
+        queued_prompts: Vec::new(),
+        plugins: None,
+    });
+
+    actor.set_subagent_model(None);
+    actor.set_subagent_thinking(None);
+    actor
+        .handle(UiCommand::SetThinkingLevel {
+            level: "low".into(),
+        })
+        .await;
+    for (index, level) in [None, Some("high"), None].into_iter().enumerate() {
+        if index != 0 {
+            actor.set_subagent_thinking(level.map(String::from));
+        }
+        provider.push_script(vec![
+            StreamChunk::ToolCallDelta {
+                slot: 0,
+                id: Some("delegate_one".into()),
+                name: Some("delegate".into()),
+                args_delta: serde_json::json!({"task":"read","readonly":true}).to_string(),
+            },
+            StreamChunk::Done {
+                prompt_tokens: None,
+                completion_tokens: None,
+                cached_tokens: None,
+            },
+        ]);
+        provider.script_text("child done");
+        provider.script_text("parent done");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            actor.handle(UiCommand::Prompt {
+                text: "read".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let efforts = provider.reasoning_efforts.lock().unwrap();
+    let wire: Vec<_> = efforts
+        .iter()
+        .map(|level| level.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        wire,
+        ["low", "low", "low", "low", "high", "low", "low", "low", "low"]
+    );
+}

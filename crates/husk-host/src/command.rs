@@ -18,6 +18,17 @@ pub enum UiCommand {
     /// `child_id` its card carries. Only that child's owning session accepts it;
     /// anything else gets the same refusal as an unknown id.
     SteerChild { child_id: u64, text: String },
+    /// Stop one child or all children without interrupting the parent.
+    StopChild { child_id: u64 },
+    StopChildren,
+    /// A verdict on a specific child's stream, never the parent engine's slot.
+    ChildDecision {
+        child_id: u64,
+        request_id: u64,
+        approved: bool,
+        #[serde(default)]
+        action: Option<String>,
+    },
     /// Approval-card response for a pending tool call. `request_id`
     /// correlates the verdict to a specific `ApprovalRequested` — without it
     /// a stale click can be consumed by a *later* pending approval and
@@ -25,8 +36,7 @@ pub enum UiCommand {
     ToolDecision {
         request_id: u64,
         approved: bool,
-        /// Which approval-card action was picked (`link:session`,
-        /// `link:workspace`). `None` is a plain 允许.
+        /// Which approval-card action was picked (`link:workspace`). `None` is a plain 允许.
         #[serde(default)]
         action: Option<String>,
     },
@@ -38,7 +48,7 @@ pub enum UiCommand {
     /// Never persisted and never touches `~/.config/husk`: the whitelist dies
     /// with the actor, and the kernel ends a `computer` grant at the end of
     /// each turn (`launch` is never covered by it).
-    ApproveSessionTool { tool_name: String },
+    ApproveSessionTool { request_id: u64, tool_name: String },
     /// Drop `tool_name` from the session whitelist — the inverse of
     /// `ApproveSessionTool`. The computer-use overlay's "停止" button
     /// sends this so the next `computer` call falls back to Ask (which
@@ -59,10 +69,9 @@ pub enum UiCommand {
     /// every actor at the ACTIVE session's model, and the next `persist_*`
     /// stamped that hijack into their metas.
     ReloadModel,
-    /// Wake a durably accepted host preference; never accepted by `agent_cmd`.
-    /// The actor reads the latest shared value, not stale queued toggle payloads.
+    /// Wake the actor to apply the latest durable preference between turns.
     #[serde(skip)]
-    SetFastMode { enabled: bool },
+    SetFastMode,
     /// Switch the permission mode for the *next* tool dispatch —
     /// `default` / `acceptEdits` / `auto` / `dontAsk` / `bypassPermissions`.
     /// The session rebuilds its `PermissionGate` from the label (same

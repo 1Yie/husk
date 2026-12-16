@@ -9,10 +9,11 @@
 use std::collections::HashMap;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 
+use crate::prefs::project_name;
 use crate::session::{SessionActor, SessionConfig};
 use agent_ipc::UiEvent;
 use agent_kernel::channels::{UiSink, UiStatsSnapshot};
-use agent_llm::{AppConfig, ProviderFactory};
+use agent_llm::{AppConfig, FastTier, ProviderFactory};
 use agent_paths::AppPaths;
 use agent_store::{SessionMeta, SessionStore};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ pub struct ModelDetails {
     pub reasoning: bool,
     #[serde(default)]
     pub supports_fast_mode: bool,
+    #[serde(default)]
+    pub supports_ultra_fast_mode: bool,
     #[serde(default)]
     pub thinking_level_map: Option<HashMap<String, Option<String>>>,
     #[serde(default)]
@@ -55,7 +58,11 @@ pub struct SessionModelInfo {
     #[serde(default)]
     pub active_thinking_level: Option<String>,
     #[serde(default)]
-    pub active_fast_mode: bool,
+    pub active_fast_mode: FastTier,
+    #[serde(default)]
+    pub active_orch: crate::orch::Mode,
+    #[serde(default)]
+    pub orch_configured: bool,
     #[serde(default)]
     pub active_permission_mode: Option<String>,
     /// Active agent mode (`build` | `plan` | `goal`) — the composer's
@@ -115,19 +122,6 @@ pub struct ProjectOverview {
     pub office: bool,
     /// Every persisted conversation, newest first.
     pub sessions: Vec<ProjectSessionRow>,
-}
-
-/// Display name for a workspace — its final path component, or the full
-/// path when there is none (filesystem root). The office pseudo-workspace
-/// gets a fixed「办公」label instead of the directory name.
-fn project_name(root: &std::path::Path) -> String {
-    if crate::office::is_office_root(root) {
-        return "办公".into();
-    }
-    root.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
 /// What the project tree needs from the manager, copied out under its lock:
@@ -304,7 +298,7 @@ impl SidebarSeed {
         if self.workspace_active {
             out.push(SnapshotProject {
                 root: canon.to_string_lossy().into_owned(),
-                name: project_name(&canon),
+                name: project_name(&canon, self.store.load_prefs().project_name),
                 last_opened: 0,
                 current: true,
                 office: office_current,
@@ -319,7 +313,7 @@ impl SidebarSeed {
                 out.push(SnapshotProject {
                     live: self.parked.get(&key).cloned().unwrap_or_default(),
                     root: key,
-                    name: project_name(root),
+                    name: project_name(root, None),
                     last_opened: 0,
                     current: false,
                     office: true,
@@ -358,52 +352,6 @@ fn live_overlay(handles: Option<&HashMap<i64, SessionHandle>>) -> HashMap<i64, (
         .collect()
 }
 
-/// How long [`deliver_decision`] waits for the engine to take a verdict. The
-/// engine polls its slot every 50 ms while it waits, so a live wait takes the
-/// verdict within one or two ticks; anything past this means nothing is
-/// waiting for it.
-const DECISION_PICKUP: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Hand a tool verdict to a session's engine and confirm it was taken.
-///
-/// The slot only says "written", not "accepted": a verdict for a request the
-/// engine has moved past sits there until the next poll drops it as stale. So
-/// the write is followed by a short wait for the engine to empty the slot. A
-/// verdict still in place after that is withdrawn (it must not approve a later
-/// request) and reported, which is the only definite failure. The tool's own
-/// run time plays no part: the engine takes the verdict before it dispatches.
-///
-/// Blocking — call it without holding any lock the engine's event path needs.
-pub fn deliver_decision(
-    slot: &Mutex<Option<(u64, agent_kernel::tools::registry::ToolVerdict)>>,
-    request_id: u64,
-    approved: bool,
-    action: Option<String>,
-) -> Result<(), String> {
-    *slot.lock().map_err(|e| e.to_string())? = Some((
-        request_id,
-        agent_kernel::tools::registry::ToolVerdict { approved, action },
-    ));
-    let deadline = std::time::Instant::now() + DECISION_PICKUP;
-    loop {
-        {
-            let mut current = slot.lock().map_err(|e| e.to_string())?;
-            let picked = current
-                .as_ref()
-                .is_some_and(|(id, verdict)| *id == request_id && verdict.approved == approved);
-            // Cleared by the engine — the verdict was taken.
-            if !picked {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                *current = None;
-                return Err(format!("审批 #{request_id} 没有送达，当前没有等待中的审批"));
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 /// A session's live handles — the actor runs on its own thread; these are
 /// the UI's write endpoints into it.
 pub struct SessionHandle {
@@ -411,14 +359,7 @@ pub struct SessionHandle {
     #[allow(dead_code)]
     pub id: i64,
     pub cmd_tx: tokio::sync::mpsc::Sender<crate::command::UiCommand>,
-    pub decision: Arc<Mutex<Option<(u64, agent_kernel::tools::registry::ToolVerdict)>>>,
-    /// The approval this session is parked on right now (`0` = none), kept
-    /// from the event stream by the shell's forwarder. `ToolDecision` is
-    /// written into the ACTIVE session's slot, and the engine discards a stale
-    /// id, so a verdict for a request that is not the one waiting must be
-    /// refused up front: checking the id here turns it into an error the UI can
-    /// show, instead of an approval that waits out the engine's 300 s timeout.
-    pub pending_approval: Arc<std::sync::atomic::AtomicU64>,
+    pub approvals: Arc<agent_kernel::approval::ApprovalInbox>,
     /// `AnswerQuestion` resolves the parked ask_question oneshot — same
     /// bypass-the-pump channel as `decision`.
     pub ask: Arc<agent_kernel::tools::registry::AskChannel>,
@@ -433,7 +374,9 @@ pub struct SessionHandle {
     /// What a background subagent is stopped by. The turn flag above is cleared
     /// at every turn start, so a child that outlives its turn needs this one.
     pub background_cancel: Arc<std::sync::atomic::AtomicBool>,
-    pub fast_mode: Arc<std::sync::RwLock<bool>>,
+    pub child_owner: agent_kernel::tools::delegate::ChildOwner,
+    pub fast_mode: Arc<std::sync::RwLock<FastTier>>,
+    pub orch: crate::orch::Preference,
     /// The session's live `(provider, model)`. `SetModel` writes it here
     /// before the command reaches the pump, so `model_info` answers with the
     /// new pick at once instead of after the running turn drains the queue.
@@ -469,6 +412,98 @@ pub struct SessionHandle {
     /// the model's next turn through it.
     pub notices: tokio::sync::mpsc::Sender<String>,
 }
+// Trust and toggle files are shared across workspace runtimes. Serialize their
+// read-modify-write operations, releasing the guard before any handshake.
+static PLUGIN_SETTINGS: Mutex<()> = Mutex::new(());
+
+/// A reload holds only the owning workspace's lock, including during boot.
+pub struct WorkspacePlugins {
+    pub router: crate::plugins::RuntimePluginHandle,
+    hooks: agent_kernel::hooks::HookChain,
+    root: std::path::PathBuf,
+    paths: AppPaths,
+    reload: Mutex<()>,
+}
+
+impl WorkspacePlugins {
+    fn start(root: &std::path::Path, paths: &AppPaths) -> Arc<Self> {
+        let workspace = Arc::new(Self {
+            router: Arc::new(std::sync::RwLock::new(None)),
+            hooks: agent_kernel::hooks::HookChain::new(),
+            root: root.to_owned(),
+            paths: paths.clone(),
+            reload: Mutex::new(()),
+        });
+        workspace.refresh_in_background();
+        workspace
+    }
+
+    fn refresh_in_background(self: &Arc<Self>) {
+        let loading = self.clone();
+        std::thread::Builder::new()
+            .name("workspace-plugins".into())
+            .spawn(move || {
+                loading.refresh(None);
+            })
+            .expect("start workspace plugin loader");
+    }
+
+    fn snapshot(&self) -> Option<Arc<agent_plugin::PluginManager>> {
+        self.router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn refresh(&self, reconnect: Option<&std::path::Path>) -> Vec<serde_json::Value> {
+        let _guard = self.reload.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = self.snapshot();
+        // Stdio reader tasks must outlive the call that initiated registration.
+        let manager = plugin_runtime().block_on(agent_plugin::reload_with_reconnect(
+            &self.root,
+            &self.paths,
+            &crate::sandbox_prefs::protected_paths(&self.paths),
+            previous.as_deref(),
+            reconnect,
+        ));
+        let status = manager.status();
+        let hooks = crate::plugins::manifest_hooks(manager.hook_specs());
+        let mut current = self.router.write().unwrap_or_else(|e| e.into_inner());
+        self.hooks.replace(hooks);
+        *current = Some(Arc::new(manager));
+        status
+    }
+
+    fn selected(&self, id: &str, source: &str) -> Result<agent_plugin::PluginManifest, String> {
+        let (path, raw) = crate::plugins::selected_manifest(&self.root, &self.paths, id, source)?;
+        let mut manifest: agent_plugin::PluginManifest =
+            serde_json::from_value(raw).map_err(|e| e.to_string())?;
+        manifest.dir = path.parent().ok_or("缺少插件目录")?.to_owned();
+        Ok(manifest)
+    }
+
+    pub fn reconnect(&self, id: &str, source: &str) -> Result<serde_json::Value, String> {
+        let manifest = self.selected(id, source)?;
+        if matches!(manifest.kind, Some(agent_plugin::PluginKind::Wasm))
+            || !manifest
+                .entry
+                .as_ref()
+                .is_some_and(serde_json::Value::is_object)
+        {
+            return Err("请选择 MCP 连接器".into());
+        }
+        let mut status = self
+            .refresh(Some(&manifest.dir))
+            .into_iter()
+            .find(|s| s["id"] == id && s["dir"] == source)
+            .ok_or("该连接器未加载，请检查同名配置")?;
+        status["ok"] = status["connected"].clone();
+        if status["ok"] != true && status["error"].as_str().unwrap_or_default().is_empty() {
+            status["error"] = serde_json::json!("连接器已禁用");
+        }
+        Ok(status)
+    }
+}
 
 /// The multi-session kernel manager — frontend-agnostic. Owns all live
 /// actors' handles + the tagged event queue; the frontend keeps
@@ -495,14 +530,9 @@ pub struct SessionManager {
     /// ids are per-workspace, so the root is what keeps a background
     /// workspace's events from colliding with a same-numbered session in
     /// the active one.
-    event_tx: std_mpsc::Sender<(String, i64, UiEvent)>,
-    /// MCP servers registered once at boot (`agent_plugin::load_all`) — every
-    /// session's engine gets this router, so plugin tools are advertised and
-    /// dispatchable in the ReAct loop. `None` = no manifest discovered.
-    plugins: Option<crate::plugins::RuntimePluginHandle>,
-    /// Plugin-declared lifecycle hooks, shared with every session's engine
-    /// and rebuilt in place by `reload_plugins`.
-    hooks: agent_kernel::hooks::HookChain,
+    event_tx: std_mpsc::SyncSender<(String, i64, UiEvent)>,
+    plugins: Option<Arc<WorkspacePlugins>>,
+    parked_plugins: HashMap<std::path::PathBuf, Arc<WorkspacePlugins>>,
     /// Sidebar metadata (persisted index + live preview overrides).
     pub metas: Vec<SessionMeta>,
     /// The session the stream is showing.
@@ -683,69 +713,11 @@ impl SessionManager {
     }
     // ---- linked workspaces ------------------------------------------------
 
-    /// The roots session `id` may reach beyond its workspace: what the
-    /// workspace remembered plus what this session was granted, normalized.
-    /// Read from the store, so it answers for a session with no live actor.
-    pub fn effective_links(&self, root: &str, id: i64) -> Vec<agent_capabilities::LinkedRoot> {
-        self.links_hub(root).effective(id)
-    }
-
-    /// Management rows report both contributing scopes and the effective access.
-    pub fn linked_entries(
-        &self,
-        root: &str,
-        id: i64,
-    ) -> Result<Vec<crate::links::LinkEntry>, String> {
-        self.links_hub(root).listing(id)
-    }
-
-    /// Grant `path` to session `id`. `persist` remembers it for every session
-    /// of this workspace; otherwise it dies with this session. Returns the
-    /// session's effective list.
-    pub fn link_root(
-        &mut self,
-        root: &str,
-        id: i64,
-        path: &std::path::Path,
-        access: &str,
-        persist: bool,
-    ) -> Result<Vec<agent_capabilities::LinkedRoot>, String> {
-        let layer = if persist {
-            crate::links::Layer::Workspace
-        } else {
-            crate::links::Layer::Session
-        };
-        self.links_hub(root)
-            .grant_directory(id, path, access, layer)
-    }
-
-    /// Drop a grant, whichever layer holds it. A path granted both ways is
-    /// gone from both — "取消关联" means the session no longer reaches it.
-    pub fn unlink_root(
-        &mut self,
-        root: &str,
-        id: i64,
-        path: &std::path::Path,
-    ) -> Result<Vec<agent_capabilities::LinkedRoot>, String> {
-        self.links_hub(root).revoke(id, path)
-    }
-
-    /// Set the access of every matching grant in both layers.
-    pub fn set_link_access(
-        &mut self,
-        root: &str,
-        id: i64,
-        path: &std::path::Path,
-        access: &str,
-    ) -> Result<Vec<agent_capabilities::LinkedRoot>, String> {
-        self.links_hub(root).set_access(id, path, access)
-    }
-
     /// The hub every grant of `root` goes through — the manager's ops and a
     /// running actor's approval card share one instance, so a grant made in a
     /// background window is live in this one too, and a revocation reaches
     /// every window that was already open.
-    fn links_hub(&self, root: &str) -> Arc<crate::links::LinkHub> {
+    pub fn links_hub(&self, root: &str) -> Arc<crate::links::LinkHub> {
         crate::links::hub_for(std::path::Path::new(root), &self.paths)
     }
 
@@ -820,35 +792,11 @@ impl SessionManager {
         let cwd: Option<std::path::PathBuf> = root
             .or_else(|| boot_workspace(defaults.as_ref(), &crate::prefs::load_recent_workspaces()));
         let cfg = AppConfig::load(&paths.config_dir, None).unwrap_or_default();
-        let (event_tx, event_rx) = std_mpsc::channel();
+        // Only dedicated session forwarders block here. Slow shells
+        // apply pressure to the per-session coalescing queues, never to
+        // engine threads or to an unbounded global delta backlog.
+        let (event_tx, event_rx) = std_mpsc::sync_channel(1024);
         let (_p, default_model, default_pname) = resolve_provider(&cfg);
-
-        // MCP servers: registered once, before any session exists, so the
-        // session resumed below is built with the router. `load_all` bounds
-        // each registration (8 s) and skips failures, and an empty plugin dir
-        // is skipped without even creating a runtime.
-        let hooks = agent_kernel::hooks::HookChain::new();
-        let plugins = cwd.as_ref().map(|root| {
-            let handle: crate::plugins::RuntimePluginHandle =
-                Arc::new(std::sync::RwLock::new(None));
-            // Background the load: a wedged MCP handshake must not hold up
-            // boot — the router starts empty and the swap lands whenever the
-            // registrations finish. A turn taken before then just sees no
-            // plugin tools.
-            let h = handle.clone();
-            let hooks_bg = hooks.clone();
-            let root = root.clone();
-            let paths_bg = paths.clone();
-            std::thread::Builder::new()
-                .name("mcp-boot-load".into())
-                .spawn(move || {
-                    *h.write().unwrap() = Self::load_plugins(&root, &hooks_bg, &paths_bg, None);
-                })
-                .expect("mcp boot loader");
-            handle
-        });
-        let plugins_for_manager = plugins;
-        let hooks_for_manager = hooks;
 
         // Empty boot: inert store, no actors, no metas.
         let Some(cwd) = cwd else {
@@ -887,8 +835,8 @@ impl SessionManager {
             let mut mgr = Self {
                 code_mode_runtime: None,
                 paths: paths.clone(),
-                plugins: plugins_for_manager.clone(),
-                hooks: hooks_for_manager,
+                plugins: None,
+                parked_plugins: HashMap::new(),
                 metas: Vec::new(),
                 store,
                 provider_cfg: cfg,
@@ -956,9 +904,8 @@ impl SessionManager {
             SessionStore::open_or_transient(&canon).expect("initialize shared session store"),
         );
 
-        crate::prefs::record_recent_workspace(&canon);
-
         let prefs = workspace_layer(&canon, &store.load_prefs());
+        crate::prefs::record_recent_workspace(&canon, prefs.project_name.clone());
         // `defaults` (loaded at the top of `spawn_at`) fills any gap the
         // workspace prefs leave. Absent file → built-ins.
         // Model resolution order: workspace's saved pair → the settings
@@ -1023,9 +970,9 @@ impl SessionManager {
         let config_stamp = Self::config_stamp_now(&paths.config_dir);
         let mut mgr = Self {
             code_mode_runtime: None,
+            plugins: Some(WorkspacePlugins::start(&canon, &paths)),
+            parked_plugins: HashMap::new(),
             paths,
-            plugins: plugins_for_manager,
-            hooks: hooks_for_manager,
             metas: store.list(),
             store,
             provider_cfg: cfg,
@@ -1146,14 +1093,25 @@ impl SessionManager {
         if was_active && !old_handles.is_empty() {
             self.parked
                 .insert(old_root.to_string_lossy().into_owned(), old_handles);
+            if let Some(runtime) = self.plugins.take() {
+                self.parked_plugins.insert(old_root, runtime);
+            }
         }
+        self.plugins = Some(match self.parked_plugins.remove(&self.workspace_root) {
+            Some(runtime) => {
+                // Global configuration may have changed while this workspace was parked.
+                runtime.refresh_in_background();
+                runtime
+            }
+            None => WorkspacePlugins::start(&self.workspace_root, &self.paths),
+        });
         self.handles = self
             .parked
             .remove(&self.workspace_root.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.store = store;
         self.metas = self.store.list();
-        crate::prefs::record_recent_workspace(&self.workspace_root);
+        crate::prefs::record_recent_workspace(&self.workspace_root, prefs.project_name);
 
         let first = self
             .store
@@ -1173,6 +1131,13 @@ impl SessionManager {
             }
         }
         Ok(())
+    }
+
+    pub fn workspace_name(&self) -> String {
+        if !self.workspace_active {
+            return String::new();
+        }
+        project_name(&self.workspace_root, self.store.load_prefs().project_name)
     }
 
     /// List recent workspaces from the persistent recent_workspaces store.
@@ -1195,6 +1160,7 @@ impl SessionManager {
             return false;
         }
         let key = canon.to_string_lossy().into_owned();
+        self.parked_plugins.remove(&canon);
         if let Some(handles) = self.parked.remove(&key) {
             for h in handles.values() {
                 h.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1218,6 +1184,7 @@ impl SessionManager {
             self.metas.clear();
             self.active_id = 0;
             self.workspace_active = false;
+            self.plugins = None;
         }
         was_active
     }
@@ -1310,7 +1277,10 @@ impl SessionManager {
             let name = root
                 .as_ref()
                 .and_then(|r| names.get(&agent_store::workspace_key(r)).cloned())
-                .or_else(|| root.as_ref().map(|r| project_name(r)))
+                .or_else(|| {
+                    root.as_ref()
+                        .map(|r| project_name(r, store.load_prefs().project_name))
+                })
                 .unwrap_or_else(|| format!("项目 {}", &key[..key.len().min(6)]));
             for m in sessions {
                 let Some(u) = m.usage else { continue };
@@ -1324,7 +1294,7 @@ impl SessionManager {
                     "cached": u.cached,
                     "cache_write": u.cache_write,
                     "context_window": u.context_window,
-                    "model": m.model,
+                    "model": u.model.or(m.model),
                     "provider": m.provider,
                     // The post-turn distillation pass is a side channel: its
                     // spend never enters `usage`, so a reader must not have to
@@ -1358,6 +1328,7 @@ impl SessionManager {
             .as_ref()
             .and_then(|m| m.model.clone())
             .unwrap_or_else(|| self.model_name.clone());
+        let orch_mode = crate::orch::read(&self.store, id);
         let sess_permission = meta
             .as_ref()
             .and_then(|m| m.permission_mode.clone())
@@ -1390,10 +1361,15 @@ impl SessionManager {
         let conversation = crate::session::conversation_key(id, &self.workspace_root);
         // Never substitute another vendor here: an unbuildable session provider
         // fails its turns with the reason instead (see `choose_session_provider`).
-        let fast_mode = crate::session::read_fast_mode(&self.store, id)
-            && crate::session::supports_fast_mode(&self.provider_cfg, &sess_provider, &sess_model);
-        if !fast_mode && crate::session::read_fast_mode(&self.store, id) {
-            let _ = crate::session::write_fast_mode(&self.store, id, false);
+        let requested = crate::session::read_fast_mode(&self.store, id);
+        let fast_mode = crate::session::effective_fast_mode(
+            &self.provider_cfg,
+            &sess_provider,
+            &sess_model,
+            requested,
+        );
+        if requested != fast_mode {
+            let _ = crate::session::write_fast_mode(&self.store, id, fast_mode);
         }
         let (provider, unavailable) = choose_session_provider(
             &self.provider_cfg,
@@ -1432,7 +1408,7 @@ impl SessionManager {
         let cfg = SessionConfig {
             paths: self.paths.clone(),
             workspace_root: self.workspace_root.clone(),
-            plugins: self.plugins.clone(),
+            plugins: self.plugins.as_ref().map(|p| p.router.clone()),
             provider,
             provider_name: sess_provider.clone(),
             model,
@@ -1484,8 +1460,11 @@ impl SessionManager {
                 )));
         }
         let cmd_tx = actor.command_sender();
+        actor.orch.configure_app(&self.provider_cfg);
+        let orch = actor.orch.mode.clone();
+        *orch.write().unwrap() = orch_mode;
         let fast_mode_slot = actor.fast_mode_writer();
-        let decision = actor.decision_writer();
+        let approvals = actor.approvals();
         let ask = actor.ask_channel();
         let permissions = actor.permissions_writer();
         let agent_mode = actor.agent_mode_writer();
@@ -1494,6 +1473,7 @@ impl SessionManager {
         let steer_tx = actor.steer_writer();
         let cancel = actor.cancel_writer();
         let background_cancel = actor.background_cancel_writer();
+        let child_owner = actor.child_owner();
         let shutdown = actor.shutdown_writer();
         let queue = actor.queue_writer();
         let bg_jobs = actor.bg_registry();
@@ -1503,7 +1483,9 @@ impl SessionManager {
 
         // Lifecycle hooks, installed before the actor starts: the shared chain
         // may gain hooks later (`reload_plugins`) without a restart.
-        actor.set_hooks(self.hooks.clone());
+        if let Some(plugins) = &self.plugins {
+            actor.set_hooks(plugins.hooks.clone());
+        }
         actor.set_secrets(self.provider_cfg.resolved_secrets());
         actor.set_fallbacks(
             &sess_provider,
@@ -1553,6 +1535,7 @@ impl SessionManager {
                     let _ = crash_sink.send(agent_ipc::UiEvent::StateChanged(
                         agent_ipc::AgentState::Idle,
                     ));
+                    crash_sink.close();
                 }
             })
             .expect("spawn session rt");
@@ -1600,18 +1583,19 @@ impl SessionManager {
                 code_mode,
                 id,
                 cmd_tx,
-                decision,
-                pending_approval: Default::default(),
+                approvals,
                 ask,
                 permissions,
                 agent_mode,
                 thinking_level,
+                orch,
                 fast_mode: fast_mode_slot,
                 model: model_slot,
                 steer_tx,
                 queue,
                 cancel,
                 background_cancel,
+                child_owner,
                 shutdown,
                 preview,
                 running: false,
@@ -1851,6 +1835,13 @@ impl SessionManager {
         // Snapshot first — spawn_actor() resumes from the store, so the
         // new actor must already see the forked history when it starts.
         self.store.snapshot(new_id, &hist).ok()?;
+        for row in &hist {
+            if let Ok(Some(replay)) = self.store.script_replay(id, row) {
+                if let Err(error) = self.store.save_script_replay(new_id, row, &replay) {
+                    tracing::warn!(%error, new_id, "could not copy Code Mode display record");
+                }
+            }
+        }
         let src = self.metas.iter().find(|m| m.id == id).cloned();
         let (runs, tasks) = crate::session::history_counts(&hist);
         let now = std::time::SystemTime::now()
@@ -1870,7 +1861,7 @@ impl SessionManager {
             // The fork inherits the source's meter — its first prompt
             // re-samples the same history, so the number is a fair stand-in
             // until that turn's real `Usage` lands.
-            usage: src.as_ref().and_then(|m| m.usage),
+            usage: src.as_ref().and_then(|m| m.usage.clone()),
             model: src.as_ref().and_then(|m| m.model.clone()),
             provider: src.as_ref().and_then(|m| m.provider.clone()),
             // The fork inherits the source's composer settings too — a copy
@@ -1892,6 +1883,7 @@ impl SessionManager {
         }
         let fast_mode = crate::session::read_fast_mode(&self.store, id);
         let _ = crate::session::write_fast_mode(&self.store, new_id, fast_mode);
+        let _ = crate::orch::write(&self.store, new_id, crate::orch::read(&self.store, id));
         self.spawn_actor(new_id);
         self.active_id = new_id;
         let _ = self.store.set_last_active(new_id);
@@ -1917,15 +1909,16 @@ impl SessionManager {
         }
         // An explicit composer preference is durable even before the first
         // prompt; switching away must not silently delete that choice.
-        if crate::session::read_fast_mode(&self.store, id) {
+        if crate::session::read_fast_mode(&self.store, id) != FastTier::Off
+            || crate::orch::read(&self.store, id) != crate::orch::Mode::Off
+        {
             return false;
         }
         match self.handles.get(&id) {
             Some(h) => {
                 !h.running
-                    && h.pending_approval
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        == 0
+                    && h.approvals.pending().is_none()
+                    && h.ask.pending_question().is_none()
                     && h.queue.lock().is_ok_and(|q| q.is_empty())
                     && h.cmd_tx.capacity() == h.cmd_tx.max_capacity()
             }
@@ -1950,139 +1943,57 @@ impl SessionManager {
         self.metas = self.store.list();
     }
 
-    /// Discover + register every MCP server for `root`. `None` when there is
-    /// nothing to load, so an empty plugin dir costs no runtime.
-    ///
-    /// The plugins' lifecycle hooks are installed into `hooks` — the shared
-    /// chain every session's engine holds a clone of.
-    fn load_plugins(
-        root: &std::path::Path,
-        hooks: &agent_kernel::hooks::HookChain,
-        paths: &AppPaths,
-        prev: Option<&agent_plugin::PluginManager>,
-    ) -> Option<Arc<agent_plugin::PluginManager>> {
-        if agent_plugin::discover(root, paths).is_empty() {
-            hooks.replace(Vec::new());
-            return None;
-        }
-        // The MCP stdio reader/stderr tasks are `tokio::spawn`ed on whichever
-        // runtime runs `load_all`. A runtime dropped after the handshake
-        // kills them, leaving clients that list tools but never see a
-        // response. Run on a process-lifetime runtime instead.
-        let mgr = plugin_runtime().block_on(agent_plugin::reload_all(
-            root,
-            paths,
-            &crate::sandbox_prefs::protected_paths(paths),
-            prev,
-        ));
-        hooks.replace(crate::plugins::manifest_hooks(mgr.hook_specs()));
-        tracing::info!(
-            tools = mgr.exported_tools().len(),
-            hooks = hooks.len(),
-            "MCP plugins loaded"
-        );
-        Some(Arc::new(mgr))
-    }
-
-    /// Re-read the plugin dirs and swap the live router.
-    ///
-    /// Plugins are otherwise loaded once at boot, so a server added in settings
-    /// stayed invisible to every running (and future) session until the app was
-    /// restarted. Sessions hold the same handle the engine reads per request,
-    /// so the swap takes effect on the next turn — nothing is restarted.
     pub fn reload_plugins(&self) -> Vec<serde_json::Value> {
-        match &self.plugins {
-            Some(handle) => Self::reload_plugins_detached(&(
-                handle.clone(),
-                self.hooks.clone(),
-                self.workspace_root.clone(),
-                self.paths.clone(),
-            )),
-            None => Vec::new(),
-        }
+        self.plugins
+            .as_ref()
+            .map(Self::reload_plugins_detached)
+            .unwrap_or_default()
     }
 
-    /// Snapshot the shared plugin plumbing — `plugins` handle, hook chain,
-    /// workspace root — so the IPC layer can drop the manager guard BEFORE a
-    /// reload. `load_all` runs seconds of subprocess/MCP handshake I/O per
-    /// plugin; holding the manager mutex through it dead-queued every other
-    /// op (workspace open, session switch, UI stats) behind it.
-    pub fn plugin_reload_parts(
-        &self,
-    ) -> Option<(
-        crate::plugins::RuntimePluginHandle,
-        agent_kernel::hooks::HookChain,
-        std::path::PathBuf,
-        AppPaths,
-    )> {
-        self.plugins.clone().map(|h| {
-            (
-                h,
-                self.hooks.clone(),
-                self.workspace_root.clone(),
-                self.paths.clone(),
-            )
-        })
+    /// Take this snapshot under the manager lock and reload after releasing it.
+    pub fn plugin_reload_parts(&self) -> Option<Arc<WorkspacePlugins>> {
+        self.plugins.clone()
     }
 
-    /// `reload_plugins` over a snapshot — same swap, no manager borrow.
-    pub fn reload_plugins_detached(
-        parts: &(
-            crate::plugins::RuntimePluginHandle,
-            agent_kernel::hooks::HookChain,
-            std::path::PathBuf,
-            AppPaths,
-        ),
-    ) -> Vec<serde_json::Value> {
-        let (handle, hooks, root, paths) = parts;
-        // Hold the old manager across the reload so unchanged servers keep
-        // their live connection; it drops (killing leftovers) after the swap.
-        let prev = handle.read().unwrap().clone();
-        let loaded = Self::load_plugins(root, hooks, paths, prev.as_deref());
-        let summary = loaded.as_ref().map(|m| m.status()).unwrap_or_default();
-        *handle.write().unwrap() = loaded;
-        summary
+    pub fn reload_plugins_detached(parts: &Arc<WorkspacePlugins>) -> Vec<serde_json::Value> {
+        parts.refresh(None)
     }
 
-    /// `trust_plugin` over a snapshot — the grant is persisted BEFORE the
-    /// reload so the load path (which reads grants from disk) sees it.
     pub fn trust_plugin_detached(
-        parts: &(
-            crate::plugins::RuntimePluginHandle,
-            agent_kernel::hooks::HookChain,
-            std::path::PathBuf,
-            AppPaths,
-        ),
+        parts: &WorkspacePlugins,
         id: &str,
+        source: &str,
     ) -> Result<Vec<serde_json::Value>, String> {
-        // Hash the manifest as it is on disk right now: the grant must cover
-        // exactly what the loader will run next.
-        let manifest = agent_plugin::current_manifest(id, &parts.2, &parts.3)
-            .ok_or_else(|| format!("no manifest for plugin `{id}` in this workspace"))?;
-        let path = agent_plugin::trust_store_path(&parts.3);
+        let manifest = parts.selected(id, source)?;
+        if !manifest
+            .dir
+            .starts_with(parts.paths.workspace_dir(&parts.root))
+        {
+            return Err("仅工作区插件需要授权".into());
+        }
+        let guard = PLUGIN_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let path = agent_plugin::trust_store_path(&parts.paths);
         let mut store = agent_plugin::TrustStore::load(&path);
-        store.trust_content(id, &parts.2, &manifest);
+        store.trust_content(id, &parts.root, &manifest);
         store.save(&path);
-        Ok(Self::reload_plugins_detached(parts))
+        drop(guard);
+        Ok(parts.refresh(None))
     }
 
-    /// `set_plugin_enabled` over a snapshot — flag write then reload, off
-    /// the manager lock.
     pub fn set_plugin_enabled_detached(
-        parts: &(
-            crate::plugins::RuntimePluginHandle,
-            agent_kernel::hooks::HookChain,
-            std::path::PathBuf,
-            AppPaths,
-        ),
+        parts: &WorkspacePlugins,
         id: &str,
+        source: &str,
         enabled: bool,
     ) -> Result<Vec<serde_json::Value>, String> {
-        let path = agent_plugin::disabled_store_path(&parts.3);
+        let manifest = parts.selected(id, source)?;
+        let guard = PLUGIN_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let path = agent_plugin::disabled_store_path(&parts.paths);
         let mut store = agent_plugin::DisabledStore::load(&path);
-        store.set(id, !enabled);
+        store.set_at(id, &manifest.dir, !enabled);
         store.save(&path);
-        Ok(Self::reload_plugins_detached(parts))
+        drop(guard);
+        Ok(parts.refresh(None))
     }
 
     /// The `/` picker's plugin half — enabled plugins' declared slash
@@ -2091,7 +2002,7 @@ impl SessionManager {
     pub fn plugin_commands(&self) -> Vec<serde_json::Value> {
         self.plugins
             .as_ref()
-            .and_then(|h| h.read().ok().and_then(|g| g.clone()))
+            .and_then(|p| p.snapshot())
             .map(|m| {
                 m.commands()
                     .into_iter()
@@ -2109,114 +2020,32 @@ impl SessionManager {
             .unwrap_or_default()
     }
 
-    /// Connect one MCP server and report what it actually is: the server's own
-    /// name/version plus its tool names.
-    ///
-    /// The settings card used to show the manifest's `version` — written as
-    /// "1.0.0" for anything added through the UI — and a count read from the
-    /// manifest's declared capabilities, which is empty for a server reached
-    /// over HTTP, so a working two-tool server read as "0 工具". Nothing ever
-    /// connected a plugin, so there was no live number to show. Failures come
-    /// back as data (`ok: false`) so the card can print the reason.
-    pub async fn mcp_probe(
-        workspace_root: &std::path::Path,
-        id: &str,
-        paths: &AppPaths,
-    ) -> serde_json::Value {
-        let Some(mpath) = agent_plugin::discover(workspace_root, paths)
-            .into_iter()
-            .find(|p| {
-                p.parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|n| n.to_str())
-                    == Some(id)
-            })
-        else {
-            return serde_json::json!({ "ok": false, "error": format!("找不到插件 {id}") });
-        };
-        let Ok(text) = std::fs::read_to_string(&mpath) else {
-            return serde_json::json!({ "ok": false, "error": "manifest 读取失败" });
-        };
-        let Ok(manifest) = serde_json::from_str::<agent_plugin::PluginManifest>(&text) else {
-            return serde_json::json!({ "ok": false, "error": "manifest 解析失败" });
-        };
-        match agent_plugin::McpClient::start(
-            &manifest,
-            paths.app_name(),
-            &crate::sandbox_prefs::protected_paths(paths),
-        )
-        .await
-        {
-            Ok(client) => {
-                let (name, version) = client.server_info();
-                serde_json::json!({
-                    "ok": true,
-                    "serverName": name,
-                    "serverVersion": version,
-                    "tools": client.tool_names().await,
-                })
-            }
-            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
-        }
+    pub fn trust_plugin(&self, id: &str, source: &str) -> Result<Vec<serde_json::Value>, String> {
+        Self::trust_plugin_detached(self.plugins.as_deref().ok_or("请先打开工作区")?, id, source)
     }
 
-    /// Grant a repo-local plugin consent to load (settings UI). Without this
-    /// its manifest is discovered but never registered — and a plugin hook is
-    /// local code, so an untrusted checkout must not run one.
-    ///
-    /// The grant is persisted (`plugin-trust.json`) and the live router is
-    /// rebuilt so the plugin loads without an app restart.
-    pub fn trust_plugin(&self, id: &str) -> Result<Vec<serde_json::Value>, String> {
-        if self.plugins.is_none() {
-            return Err("plugin router not installed for this workspace".into());
-        }
-        // Record the grant first, then reload: the load path reads grants from
-        // disk, so persisting before it runs is what makes the plugin load.
-        let manifest = agent_plugin::current_manifest(id, &self.workspace_root, &self.paths)
-            .ok_or_else(|| format!("no manifest for plugin `{id}` in this workspace"))?;
-        let path = agent_plugin::trust_store_path(&self.paths);
-        let mut store = agent_plugin::TrustStore::load(&path);
-        store.trust_content(id, &self.workspace_root, &manifest);
-        store.save(&path);
-        Ok(self.reload_plugins())
-    }
-
-    /// Toggle a plugin/MCP's enabled flag — persists to `plugin-state.json`,
-    /// then reloads so its hooks stop firing and its tools stop advertising
-    /// without an app restart. Same write-then-reload shape as `trust_plugin`:
-    /// the load path reads the store from disk.
     pub fn set_plugin_enabled(
         &self,
         id: &str,
+        source: &str,
         enabled: bool,
     ) -> Result<Vec<serde_json::Value>, String> {
-        if self.plugins.is_none() {
-            return Err("plugin router not installed for this workspace".into());
-        }
-        let path = agent_plugin::disabled_store_path(&self.paths);
-        let mut store = agent_plugin::DisabledStore::load(&path);
-        store.set(id, !enabled);
-        store.save(&path);
-        Ok(self.reload_plugins())
+        Self::set_plugin_enabled_detached(
+            self.plugins.as_deref().ok_or("请先打开工作区")?,
+            id,
+            source,
+            enabled,
+        )
     }
 
-    /// Delete a discovered plugin's directory (settings UI). The path comes
-    /// from discovery, so an id can never point outside the plugins dirs.
     pub fn remove_plugin(
         workspace_root: &std::path::Path,
         id: &str,
+        source: &str,
         paths: &AppPaths,
     ) -> Result<(), String> {
-        let mpath = agent_plugin::discover(workspace_root, paths)
-            .into_iter()
-            .find(|p| {
-                p.parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|n| n.to_str())
-                    == Some(id)
-            })
-            .ok_or_else(|| format!("找不到插件 {id}"))?;
-        let dir = mpath.parent().ok_or("插件目录异常")?;
+        let (path, _) = crate::plugins::selected_manifest(workspace_root, paths, id, source)?;
+        let dir = path.parent().ok_or("插件目录异常")?;
         std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
     }
 
@@ -2224,23 +2053,10 @@ impl SessionManager {
     /// `manifest.json` files under `~/.config/husk/{plugins,mcp}/` and
     /// `<repo>/.husk/{plugins,mcp}/`. Listing only: this never spawns a server.
     pub fn plugin_overview(&self) -> Vec<serde_json::Value> {
-        // Live state of the connections loaded at boot (`spawn_at`) — memory
-        // only. Reconnecting here would open a fresh MCP session per plugin on
-        // every visit to the settings pane, which is what tripped rate limits.
-        let live: std::collections::HashMap<String, serde_json::Value> = self
-            .plugins
-            .as_ref()
-            .and_then(|h| h.read().ok().and_then(|g| g.clone()))
-            .map(|m| {
-                m.status()
-                    .into_iter()
-                    .map(|v| {
-                        let id = v["id"].as_str().unwrap_or_default().to_string();
-                        (id, v)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mgr = self.plugins.as_ref().and_then(|p| p.snapshot());
+        let live = mgr.as_ref().map(|m| m.status()).unwrap_or_default();
+        let disabled =
+            agent_plugin::DisabledStore::load(&agent_plugin::disabled_store_path(&self.paths));
         let mut out = Vec::new();
         for mpath in agent_plugin::discover(&self.workspace_root, &self.paths) {
             let Ok(text) = std::fs::read_to_string(&mpath) else {
@@ -2253,25 +2069,16 @@ impl SessionManager {
             // `repoLocal`/`dir` below are computed off an empty path.
             m.dir = mpath.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             let id = m.id.clone();
-            let st = live.get(&id);
+            let st = live
+                .iter()
+                .find(|row| row["id"] == id && row["dir"].as_str() == m.dir.to_str());
             let field = |k: &str| st.map(|v| v[k].clone()).unwrap_or(serde_json::Value::Null);
-            // Repo-local manifests are inert until trusted — the card has to
-            // be able to say so, and to show what a trusted plugin would run.
-            let mgr = self
-                .plugins
-                .as_ref()
-                .and_then(|h| h.read().ok().and_then(|g| g.clone()));
-            let trusted = agent_plugin::current_manifest(&id, &self.workspace_root, &self.paths)
-                .zip(mgr.as_ref())
-                .is_some_and(|(manifest, m)| {
-                    m.trust
-                        .is_trusted_content(&id, &self.workspace_root, &manifest)
-                });
-            // The toggle binds the PERSISTED intent, not the live flag — a
-            // failed or untrusted plugin reads "on" (it would run once the
-            // blocker clears), because live `enabled` being false there says
-            // nothing about what the user asked for.
-            let enabled = mgr.as_ref().map(|m| !m.is_disabled(&id)).unwrap_or(true);
+            let trusted = mgr.as_ref().is_some_and(|manager| {
+                manager
+                    .trust
+                    .is_trusted_content(&id, &self.workspace_root, &m)
+            });
+            let enabled = !disabled.disabled_at(&id, &m.dir);
             let repo_local = m
                 .dir
                 .starts_with(self.paths.workspace_dir(&self.workspace_root));
@@ -2315,10 +2122,8 @@ impl SessionManager {
                     }))
                     .collect::<Vec<_>>()),
             };
-            // Same fallback for tools — an unloaded or failed plugin still
-            // shows what it WOULD export (manifest `capabilities.tools`).
             let tools = match field("tools") {
-                live if live.as_array().map(|a| !a.is_empty()).unwrap_or(false) => live,
+                live if field("connected") == true => live,
                 _ => serde_json::json!(m
                     .capabilities
                     .tools
@@ -2420,10 +2225,10 @@ impl SessionManager {
         self.handles.get(&self.active_id)
     }
 
-    /// Steer one subagent of the active session. The owner is `active_id`, read
-    /// here on the server; the caller names only the child.
+    /// Steer a child using the active actor's live owner handle.
     pub fn steer_active_child(&self, child_id: u64, text: String) -> Result<(), String> {
-        agent_kernel::tools::delegate::steer_child(self.active_id, child_id, text)
+        let handle = self.active().ok_or("no active session")?;
+        agent_kernel::tools::delegate::steer_child(handle.child_owner, child_id, text)
     }
 
     /// The running subagents of one session, with the label, task and question
@@ -2439,10 +2244,10 @@ impl SessionManager {
         root: &str,
         id: i64,
     ) -> Vec<agent_kernel::tools::delegate::ActiveChild> {
-        if self.handle_at(root, id).is_none() {
+        let Some(handle) = self.handle_at(root, id) else {
             return Vec::new();
-        }
-        agent_kernel::tools::delegate::active_child_infos(id)
+        };
+        agent_kernel::tools::delegate::active_child_infos(handle.child_owner)
     }
 
     /// Load a session's persisted history (for rebuilding a closed view).
@@ -2458,7 +2263,7 @@ impl SessionManager {
     }
 
     /// Paged history — `(slice, total_len, turn_total, turn_offset)`.
-    /// `before` is an exclusive end index into the full message list;
+    /// `before` is an exclusive end index into chat rows, excluding summaries;
     /// `None` takes the tail page. `turn_offset` is the ordinal (among
     /// non-hidden user messages) of the first turn that lands *inside*
     /// this slice, so the rail can name the unloaded turns below it
@@ -2477,6 +2282,28 @@ impl SessionManager {
             return Ok((Vec::new(), 0, 0, 0));
         }
         self.store.load_history_page(id, before, count)
+    }
+
+    /// Only the chat UI receives execution artifacts. Raw history, model
+    /// requests, replay anchors and message counts stay unchanged.
+    pub fn display_history_page(
+        &self,
+        id: i64,
+        before: Option<usize>,
+        count: usize,
+    ) -> std::io::Result<(Vec<serde_json::Value>, usize, usize, usize)> {
+        let (rows, total, turns, offset) = self.store_history_page(id, before, count)?;
+        let mut page = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut value = serde_json::to_value(&row)?;
+            match self.store.script_replay(id, &row) {
+                Ok(Some(replay)) => value["script_replay"] = serde_json::to_value(replay)?,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, id, "could not read Code Mode display record"),
+            }
+            page.push(value);
+        }
+        Ok((page, total, turns, offset))
     }
 
     /// Trace pagination continues from a stable prefix, not the whole history:
@@ -2581,7 +2408,7 @@ impl SessionManager {
         self.edit_session_at(root, |s| s.set_archived(id, archived))
     }
 
-    /// User title; blank resets to the title derived from the first prompt.
+    /// A blank title lets subsequent turns update the name automatically.
     pub fn rename_session(
         &mut self,
         root: Option<&str>,
@@ -2713,10 +2540,13 @@ impl SessionManager {
         self.provider_cfg = cfg;
         let normalize = |handle: &SessionHandle, store: Option<&SessionStore>| {
             let (provider, model) = handle.model.read().unwrap().clone();
-            if !crate::session::supports_fast_mode(&self.provider_cfg, &provider, &model) {
-                *handle.fast_mode.write().unwrap() = false;
+            let mut tier = handle.fast_mode.write().unwrap();
+            let effective =
+                crate::session::effective_fast_mode(&self.provider_cfg, &provider, &model, *tier);
+            if *tier != effective {
+                *tier = effective;
                 if let Some(store) = store {
-                    let _ = crate::session::write_fast_mode(store, handle.id, false);
+                    let _ = crate::session::write_fast_mode(store, handle.id, effective);
                 }
             }
         };
@@ -2771,14 +2601,39 @@ impl SessionManager {
         (notified, live)
     }
 
+    pub fn set_orch(
+        &self,
+        id: Option<i64>,
+        root: Option<&str>,
+        mode: crate::orch::Mode,
+    ) -> Result<(), String> {
+        if id.is_some_and(|id| id != self.active_id)
+            || !matches!(self.session_target(root), SessionTarget::Active)
+        {
+            return Err("编排器目标会话或工作区已切换".into());
+        }
+        let handle = self.active().ok_or("no active session")?;
+        if mode != crate::orch::Mode::Off {
+            let config = self
+                .provider_cfg
+                .orch
+                .as_ref()
+                .ok_or(crate::orch::NEED_MODELS)?;
+            config.validate(&self.provider_cfg)?;
+        }
+        crate::orch::write(&self.store, handle.id, mode).map_err(|e| e.to_string())?;
+        *handle.orch.write().unwrap() = mode;
+        Ok(())
+    }
+
     /// Accept an active-session preference without blocking on a running turn.
     /// The ACK means persisted + queued; the actor swaps providers at a safe boundary.
     pub fn set_fast_mode(
         &mut self,
         id: Option<i64>,
         root: Option<&str>,
-        enabled: bool,
-    ) -> Result<bool, String> {
+        tier: FastTier,
+    ) -> Result<FastTier, String> {
         if id.is_some_and(|id| id != self.active_id)
             || !matches!(self.session_target(root), SessionTarget::Active)
         {
@@ -2787,35 +2642,34 @@ impl SessionManager {
         self.reload_model_config();
         let handle = self.active().ok_or("no active session")?;
         let (provider, model) = handle.model.read().unwrap().clone();
-        let enabled =
-            enabled && crate::session::supports_fast_mode(&self.provider_cfg, &provider, &model);
+        let tier = crate::session::effective_fast_mode(&self.provider_cfg, &provider, &model, tier);
         // Reserve first: failure must not leave a persisted preference with no wakeup.
         let permit = handle
             .cmd_tx
             .clone()
             .try_reserve_owned()
             .map_err(|e| e.to_string())?;
-        crate::session::write_fast_mode(&self.store, self.active_id, enabled)
+        crate::session::write_fast_mode(&self.store, self.active_id, tier)
             .map_err(|e| e.to_string())?;
-        *handle.fast_mode.write().unwrap() = enabled;
-        permit.send(crate::command::UiCommand::SetFastMode { enabled });
-        Ok(enabled)
+        *handle.fast_mode.write().unwrap() = tier;
+        permit.send(crate::command::UiCommand::SetFastMode);
+        Ok(tier)
     }
 
-    fn normalize_active_fast_mode(&self, provider: &str, model: &str) -> bool {
+    fn normalize_active_fast_mode(&self, provider: &str, model: &str) -> FastTier {
         let requested = self
             .active()
             .map(|h| *h.fast_mode.read().unwrap())
             .unwrap_or_else(|| crate::session::read_fast_mode(&self.store, self.active_id));
-        let enabled =
-            requested && crate::session::supports_fast_mode(&self.provider_cfg, provider, model);
-        if requested && !enabled {
+        let tier =
+            crate::session::effective_fast_mode(&self.provider_cfg, provider, model, requested);
+        if requested != tier {
             if let Some(handle) = self.active() {
-                *handle.fast_mode.write().unwrap() = false;
+                *handle.fast_mode.write().unwrap() = tier;
             }
-            let _ = crate::session::write_fast_mode(&self.store, self.active_id, false);
+            let _ = crate::session::write_fast_mode(&self.store, self.active_id, tier);
         }
-        enabled
+        tier
     }
 
     /// Model info (active provider, active model, active thinking level, configured models list, config path).
@@ -2841,6 +2695,7 @@ impl SessionManager {
                         name: Some(m.name().to_string()),
                         reasoning,
                         supports_fast_mode: d.fast_mode.is_some(),
+                        supports_ultra_fast_mode: d.ultra_fast_mode.is_some(),
                         thinking_level_map,
                         available_levels,
                         context_window: d.context_window,
@@ -2849,12 +2704,14 @@ impl SessionManager {
                     });
                 }
             } else if let Some(dm) = &pcfg.default_model {
+                let opts = pcfg.model_opts(dm);
                 models.push(ModelDetails {
                     provider: pname.clone(),
                     model: dm.clone(),
                     name: Some(dm.clone()),
                     reasoning: false,
-                    supports_fast_mode: pcfg.model_opts(dm).fast_mode.is_some(),
+                    supports_fast_mode: opts.fast_mode.is_some(),
+                    supports_ultra_fast_mode: opts.ultra_fast_mode.is_some(),
                     thinking_level_map: None,
                     available_levels: Vec::new(),
                     context_window: None,
@@ -2862,12 +2719,14 @@ impl SessionManager {
                     cost: None,
                 });
             } else {
+                let opts = pcfg.model_opts(&self.model_name);
                 models.push(ModelDetails {
                     provider: pname.clone(),
                     model: self.model_name.clone(),
                     name: Some(self.model_name.clone()),
                     reasoning: false,
-                    supports_fast_mode: pcfg.model_opts(&self.model_name).fast_mode.is_some(),
+                    supports_fast_mode: opts.fast_mode.is_some(),
+                    supports_ultra_fast_mode: opts.ultra_fast_mode.is_some(),
                     thinking_level_map: None,
                     available_levels: Vec::new(),
                     context_window: None,
@@ -2913,6 +2772,11 @@ impl SessionManager {
             .iter()
             .any(|m| m.provider == active_provider && m.model == active_model)
         {
+            let opts = self
+                .provider_cfg
+                .providers
+                .get(&active_provider)
+                .map(|p| p.model_opts(&active_model));
             models.insert(
                 0,
                 ModelDetails {
@@ -2920,11 +2784,10 @@ impl SessionManager {
                     model: active_model.clone(),
                     name: Some(active_model.clone()),
                     reasoning: false,
-                    supports_fast_mode: crate::session::supports_fast_mode(
-                        &self.provider_cfg,
-                        &active_provider,
-                        &active_model,
-                    ),
+                    supports_fast_mode: opts.as_ref().is_some_and(|m| m.fast_mode.is_some()),
+                    supports_ultra_fast_mode: opts
+                        .as_ref()
+                        .is_some_and(|m| m.ultra_fast_mode.is_some()),
                     thinking_level_map: None,
                     available_levels: Vec::new(),
                     context_window: None,
@@ -2972,6 +2835,11 @@ impl SessionManager {
             active_model,
             active_thinking_level,
             active_fast_mode,
+            orch_configured: crate::orch::configured(&self.provider_cfg),
+            active_orch: self
+                .active()
+                .map(|h| *h.orch.read().unwrap())
+                .unwrap_or_default(),
             active_permission_mode: live_mode.or_else(|| Some(self.permission_mode.clone())),
             // Same rule as the gate/level above. Reporting the manager-level
             // default here made plan mode look workspace-wide: a plan ran in
@@ -3595,7 +3463,7 @@ pub(crate) fn build_fallback_chain(
     primary: &str,
     observer: Option<&Arc<agent_llm::UsageObserver>>,
     conversation: Option<&str>,
-    fast_mode: bool,
+    fast_mode: FastTier,
 ) -> Vec<(String, Arc<dyn agent_llm::LlmProvider>)> {
     cfg.fallback_chain
         .iter()
@@ -3629,7 +3497,7 @@ pub(crate) fn choose_session_provider(
     session_provider: &str,
     observer: Option<&Arc<agent_llm::UsageObserver>>,
     conversation: Option<&str>,
-    fast_mode: bool,
+    fast_mode: FastTier,
 ) -> (Arc<dyn agent_llm::LlmProvider>, Option<String>) {
     let Some(pcfg) = cfg.providers.get(session_provider) else {
         let reason = format!("provider `{session_provider}` is not in the config");
@@ -3868,20 +3736,21 @@ max = "max"
                 code_mode: None,
                 id: i64::MAX,
                 cmd_tx,
-                decision: Arc::new(Mutex::new(None)),
-                pending_approval: Default::default(),
+                approvals: Default::default(),
                 ask: Arc::new(agent_kernel::tools::registry::AskChannel::new(None)),
                 permissions: Arc::new(std::sync::RwLock::new(
                     agent_kernel::permissions::PermissionGate::from_mode_str("default"),
                 )),
                 agent_mode: Arc::new(std::sync::RwLock::new("build".to_string())),
                 thinking_level: Arc::new(std::sync::RwLock::new(None)),
+                orch: Arc::default(),
                 fast_mode: Arc::default(),
                 model: Arc::default(),
                 steer_tx: tokio::sync::mpsc::channel(1).0,
                 queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 background_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                child_owner: Default::default(),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 preview: String::new(),
                 running: false,
@@ -4012,7 +3881,7 @@ max = "max"
             ..Default::default()
         };
 
-        let (provider, reason) = choose_session_provider(&cfg, "openai", None, None, false);
+        let (provider, reason) = choose_session_provider(&cfg, "openai", None, None, FastTier::Off);
         assert_eq!(
             provider.id(),
             "unavailable",
@@ -4040,7 +3909,7 @@ max = "max"
             providers,
             ..Default::default()
         };
-        let (provider, reason) = choose_session_provider(&cfg, "gone", None, None, false);
+        let (provider, reason) = choose_session_provider(&cfg, "gone", None, None, FastTier::Off);
         assert_eq!(provider.id(), "unavailable");
         assert!(reason.expect("reason").contains("gone"));
     }
@@ -4073,7 +3942,7 @@ max = "max"
             ..Default::default()
         };
 
-        let chain = build_fallback_chain(&cfg, "primary", None, None, false);
+        let chain = build_fallback_chain(&cfg, "primary", None, None, FastTier::Off);
         let names: Vec<&str> = chain.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, vec!["third", "second"]);
     }
@@ -4089,6 +3958,35 @@ max = "max"
         assert_eq!(info.active_model, UNCONFIGURED_MODEL);
         assert_eq!(info.active_provider, UNCONFIGURED_PROVIDER);
         mgr.store.delete_workspace().unwrap();
+    }
+
+    #[test]
+    fn orch_is_session_scoped_and_rejects_stale_targets() {
+        use crate::orch::{self, Mode};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (mut mgr, _rx) = SessionManager::spawn_at(Some(root.clone()), test_paths_with_config());
+        let id = mgr.active_id;
+        assert_eq!(mgr.model_info().active_orch, Mode::Off);
+        assert!(mgr.set_orch(Some(id + 1), root.to_str(), Mode::On).is_err());
+        assert!(mgr.set_orch(Some(id), root.to_str(), Mode::On).is_err());
+        let mut selected = agent_llm::ModelConfig::default();
+        selected.id = "explicit".into();
+        let original = mgr.model_info().active_model;
+        mgr.provider_cfg
+            .providers
+            .get_mut("devin")
+            .unwrap()
+            .models
+            .push(selected.into());
+        mgr.provider_cfg.orch = Some(orch::tests::policy("devin", "explicit"));
+        assert!(mgr.model_info().orch_configured);
+        mgr.set_orch(Some(id), root.to_str(), Mode::On).unwrap();
+        assert_eq!(orch::read(&mgr.store, id), Mode::On);
+        assert_eq!(mgr.model_info().active_orch, Mode::On);
+        assert_eq!(mgr.model_info().active_model, original);
+        mgr.new_session();
+        assert_eq!(mgr.model_info().active_orch, Mode::Off);
     }
 
     #[test]
@@ -4243,20 +4141,21 @@ max = "max"
                     code_mode: None,
                     id,
                     cmd_tx,
-                    decision: Arc::new(Mutex::new(None)),
-                    pending_approval: Default::default(),
+                    approvals: Default::default(),
                     ask: Arc::new(agent_kernel::tools::registry::AskChannel::new(None)),
                     permissions: Arc::new(std::sync::RwLock::new(
                         agent_kernel::permissions::PermissionGate::from_mode_str("default"),
                     )),
                     agent_mode: Arc::new(std::sync::RwLock::new(mode)),
                     thinking_level: Arc::new(std::sync::RwLock::new(None)),
+                    orch: Arc::default(),
                     fast_mode: Arc::default(),
                     model: Arc::default(),
                     steer_tx: tokio::sync::mpsc::channel(1).0,
                     queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     background_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    child_owner: Default::default(),
                     shutdown: Arc::new(tokio::sync::Notify::new()),
                     preview: String::new(),
                     linked_roots: Default::default(),
@@ -4330,20 +4229,21 @@ max = "max"
                     code_mode: None,
                     id,
                     cmd_tx,
-                    decision: Arc::new(Mutex::new(None)),
-                    pending_approval: Default::default(),
+                    approvals: Default::default(),
                     ask: Arc::new(agent_kernel::tools::registry::AskChannel::new(None)),
                     permissions: Arc::new(std::sync::RwLock::new(
                         agent_kernel::permissions::PermissionGate::from_mode_str("default"),
                     )),
                     agent_mode: Arc::new(std::sync::RwLock::new("build".to_string())),
                     thinking_level: Arc::new(std::sync::RwLock::new(None)),
+                    orch: Arc::default(),
                     fast_mode: Arc::default(),
                     model: Arc::default(),
                     steer_tx: tokio::sync::mpsc::channel(1).0,
                     queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     background_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    child_owner: Default::default(),
                     shutdown: Arc::new(tokio::sync::Notify::new()),
                     preview: String::new(),
                     linked_roots: Default::default(),
@@ -4569,20 +4469,21 @@ max = "max"
                 code_mode: None,
                 id: 7,
                 cmd_tx,
-                decision: Arc::new(Mutex::new(None)),
-                pending_approval: Default::default(),
+                approvals: Default::default(),
                 ask: Arc::new(agent_kernel::tools::registry::AskChannel::new(None)),
                 permissions: Arc::new(std::sync::RwLock::new(
                     agent_kernel::permissions::PermissionGate::from_mode_str("auto"),
                 )),
                 agent_mode: Arc::new(std::sync::RwLock::new("plan".to_string())),
                 thinking_level: Arc::new(std::sync::RwLock::new(None)),
+                orch: Arc::default(),
                 fast_mode: Arc::default(),
                 model: Arc::default(),
                 steer_tx: tokio::sync::mpsc::channel(1).0,
                 queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 background_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                child_owner: Default::default(),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 preview: String::new(),
                 running: false,
@@ -4775,6 +4676,32 @@ max = "max"
         mgr.store.delete_workspace().unwrap();
     }
 
+    #[test]
+    fn compaction_fork_retains_the_transcript_and_its_request_boundary() {
+        use agent_llm::types::ChatMessage;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _rx) = SessionManager::spawn_at(Some(dir.path().to_path_buf()), test_paths());
+        mgr.new_session();
+        let source = mgr.active_id;
+        let history = vec![
+            ChatMessage::system("fixed"),
+            ChatMessage::user("original task"),
+            ChatMessage::assistant("earlier result"),
+            ChatMessage::compacted_memory("earlier summary"),
+            ChatMessage::user("latest task"),
+            ChatMessage::compaction(900, 100, 2, true),
+        ];
+        mgr.store.snapshot(source, &history).unwrap();
+        let fork = mgr.fork_session(source).unwrap();
+        assert_ne!(fork, source);
+        let copy = mgr.store.load_history(fork).unwrap();
+        assert_eq!(copy, history);
+        assert_eq!(
+            agent_kernel::compaction::model_history(&copy),
+            [history[0].clone(), history[3].clone(), history[4].clone()]
+        );
+    }
+
     /// The export keeps the conversation and drops what the model saw but
     /// the user never did (the system prompt, hidden nudges).
     #[test]
@@ -4796,6 +4723,8 @@ max = "max"
             &[
                 ChatMessage::system("SYSTEM PROMPT"),
                 ChatMessage::user("你好"),
+                ChatMessage::compacted_memory("private summary"),
+                ChatMessage::compaction(900, 100, 3, true),
                 hidden,
                 tool,
                 result,
@@ -4808,6 +4737,7 @@ max = "max"
         assert!(md.contains("a.txt"));
         assert!(md.contains("## 助手\n\n完成"));
         assert!(!md.contains("SYSTEM PROMPT") && !md.contains("nudge"));
+        assert!(!md.contains("private summary") && !md.contains("before_tokens"));
     }
 
     /// The「默认进入」preference picks the boot workspace: 工作 opens the
@@ -4855,39 +4785,6 @@ max = "max"
         // Nothing to open → empty state.
         assert_eq!(boot_workspace(None, &[]), None);
         assert_eq!(boot_workspace(Some(&prefs("build")), &[]), None);
-    }
-
-    /// The engine empties its slot when it takes a verdict; delivery reports
-    /// success as soon as it sees that, without waiting out the pickup window.
-    #[test]
-    fn a_verdict_the_engine_takes_is_delivered() {
-        let slot: Arc<Mutex<Option<(u64, agent_kernel::tools::registry::ToolVerdict)>>> =
-            Arc::new(Mutex::new(None));
-        let engine = {
-            let slot = slot.clone();
-            std::thread::spawn(move || loop {
-                let mut s = slot.lock().unwrap();
-                if s.as_ref().is_some_and(|(id, v)| *id == 7 && v.approved) {
-                    *s = None;
-                    return;
-                }
-                drop(s);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            })
-        };
-        let started = std::time::Instant::now();
-        assert_eq!(deliver_decision(&slot, 7, true, None), Ok::<(), String>(()));
-        assert!(started.elapsed() < DECISION_PICKUP);
-        engine.join().unwrap();
-    }
-
-    /// Nothing waiting: the verdict is withdrawn, so it cannot approve a later
-    /// request that happens to reuse the slot, and the caller hears about it.
-    #[test]
-    fn a_verdict_nobody_takes_is_withdrawn_and_reported() {
-        let slot = Mutex::new(None);
-        assert!(deliver_decision(&slot, 3, true, None).is_err());
-        assert!(slot.lock().unwrap().is_none());
     }
 
     /// `build` reads the rows from the store and overlays the live actor state
@@ -5059,3 +4956,6 @@ max = "max"
 #[cfg(test)]
 #[path = "session_manager_fast_mode_tests.rs"]
 mod fast_mode_tests;
+
+#[cfg(all(test, unix))]
+mod plugin_tests;

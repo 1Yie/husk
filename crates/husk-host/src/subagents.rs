@@ -24,29 +24,42 @@ impl SubagentHost for HuskSubagents {
     }
 
     fn instructions(&self, ctx: &ToolCtx, spec: &ChildSpec) -> String {
-        // Host tool guidance is part of the child's contract, not a repo
-        // instruction file. Keep it even when context_files is false. The
-        // parent context cannot tell us the child's final filtered tool set.
+        let has = |name: &str| {
+            spec.tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|t| t == name))
+        };
         let mut out = String::from(
-            "\n\n## Host tool guidance\n\n\
-             For behavior changes or cross-module work, call `blueprint` locate before reading code. \
-             Use `serena` only if it appears in this child's available tools and the call is permitted. \
-             In the main indexed workspace root, prefer `get_symbols_overview` for a source file's \
-             structure and `find_symbol` for named-symbol navigation; inspect `find_referencing_symbols` \
-             before behavior changes or renames. Use `tool: \"serena_list_tools\"` to discover the actual \
-             tools, then `arguments: {\"name\": \"<tool>\"}` for a tool's schema instead of guessing. \
-             Read only the relevant symbol body or a narrow `smart_read` range after locating it.\n\n\
-             Use smart tools for docs/configs, exact text and linked repositories: Serena indexes only \
-             the main workspace root, not linked roots. If unavailable, permission-restricted, unsupported \
-             for the language, or a call fails, fall back to `smart_read` (`outline` for structure) / \
-             `smart_grep` without blocking progress or repeating failing calls. Never bypass `readonly` \
-             or `tools` restrictions to reach Serena. Batch 2+ independent batchable observations with \
-             `batch_execute` when available; `serena` remains mutation-class and cannot be batched, \
-             even for navigation or catalog discovery. Existing approval boundaries still apply.\n",
+            "\n\n## Host tool guidance\n\nUse only tools allowed by the current role. Respect read-only limits and approval boundaries. Reuse current evidence.\n",
         );
         let Ok(root) = ctx.root() else {
             return out;
         };
+        if has("blueprint")
+            && root.join(".blueprint").is_dir()
+            && ctx
+                .ext
+                .get::<agent_coding::policy::ArchitectureSwitch>()
+                .is_none_or(|s| s.get())
+        {
+            out.push_str("For behavior changes or cross-module work, call `blueprint` locate before reading code if permitted.\n");
+        }
+        if !spec.readonly && has("serena") {
+            out.push_str("For main-root source navigation when permitted, discover Serena schemas via `serena_list_tools`. Use `get_symbols_overview` for files, `find_symbol` for symbols and `find_referencing_symbols` before behavior changes or renames. Call Serena separately even for reads.\n");
+        }
+        if has("smart_read") {
+            out.push_str(
+                "Use `smart_read` for documents, linked files, outlines and narrow ranges.\n",
+            );
+        }
+        if has("smart_grep") {
+            out.push_str(
+                "Use `smart_grep` for exact text or when semantic search is unavailable.\n",
+            );
+        }
+        if has("batch_execute") {
+            out.push_str("Group independent observations with `batch_execute` when permitted.\n");
+        }
         // The grants the session holds, so a child knows it may read a linked
         // repository instead of concluding the path does not exist. It sees
         // the same slots the tools resolve against, so this cannot go stale.
@@ -638,18 +651,42 @@ pub fn render_manifest(
     out
 }
 
-/// Write `<name>.md` into the chosen scope dir — the settings dialog's save.
-///
-/// A same-named manifest in the other scope dir is the same profile to the
-/// editor: its frontmatter seeds the render (so hand-written keys survive an
-/// unrelated edit) and it is removed once the target file is written. Without
-/// that removal a scope switch leaves two files behind and the workspace copy
-/// keeps shadowing the global one, so switching workspace→global never took
-/// effect.
+/// Only discovered Husk files can be edited or moved by the settings dialog.
+pub fn managed_agent(root: &Path, paths: &agent_paths::AppPaths, path: &Path) -> bool {
+    if path.starts_with(paths.workspace_dir(root)) && paths.workspace_dir(root).is_symlink() {
+        return false;
+    }
+    [workspace_agent_dir(root, paths), global_agent_dir(paths)]
+        .iter()
+        .any(|base| path.parent() == Some(base) && !base.is_symlink() && !path.is_symlink())
+}
+
+pub fn selected_agent(
+    root: &Path,
+    paths: &agent_paths::AppPaths,
+    name: &str,
+    source: &str,
+) -> std::io::Result<PathBuf> {
+    discover_subagents(root, paths)
+        .into_iter()
+        .find(|a| {
+            a.name == name && a.path == source && managed_agent(root, paths, Path::new(&a.path))
+        })
+        .map(|a| PathBuf::from(a.path))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "子代理来源已变更或为只读，请刷新列表",
+            )
+        })
+}
+
+/// A scope move creates its destination exclusively before removing the selected source.
 pub fn save_manifest(
     root: &Path,
     paths: &agent_paths::AppPaths,
     name: &str,
+    source: Option<&str>,
     global: bool,
     description: &str,
     model: Option<&str>,
@@ -657,38 +694,51 @@ pub fn save_manifest(
     readonly: Option<bool>,
     prompt: &str,
 ) -> std::io::Result<PathBuf> {
-    let file = format!("{name}.md");
-    let (target_dir, other_file) = if global {
-        (
-            global_agent_dir(paths),
-            workspace_agent_dir(root, paths).join(&file),
-        )
+    use std::io::{Error, ErrorKind, Write};
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+    {
+        return Err(Error::new(ErrorKind::InvalidInput, "子代理名称无效"));
+    }
+    let original = source
+        .map(|p| selected_agent(root, paths, name, p))
+        .transpose()?;
+    let dir = if global {
+        global_agent_dir(paths)
     } else {
-        (
-            workspace_agent_dir(root, paths),
-            global_agent_dir(paths).join(&file),
-        )
+        workspace_agent_dir(root, paths)
     };
-    let target = target_dir.join(&file);
-    // The target dir wins: an edit must not adopt the copy it is about to drop.
-    let existing = std::fs::read_to_string(&target)
-        .or_else(|_| std::fs::read_to_string(&other_file))
-        .ok();
-    std::fs::create_dir_all(&target_dir)?;
-    std::fs::write(
-        &target,
-        render_manifest(
-            existing.as_deref(),
-            name,
-            description,
-            model,
-            thinking,
-            readonly,
-            prompt,
-        ),
-    )?;
-    if other_file.is_file() {
-        std::fs::remove_file(&other_file)?;
+    let editing = original.as_ref().is_some_and(|p| p.parent() == Some(&dir));
+    let target = original
+        .as_ref()
+        .filter(|_| editing)
+        .cloned()
+        .unwrap_or_else(|| dir.join(format!("{name}.md")));
+    if !managed_agent(root, paths, &target) {
+        return Err(Error::new(ErrorKind::InvalidInput, "无法写入此子代理目录"));
+    }
+    let existing = original.as_ref().map(std::fs::read_to_string).transpose()?;
+    let body = render_manifest(
+        existing.as_deref(),
+        name,
+        description,
+        model,
+        thinking,
+        readonly,
+        prompt,
+    );
+    std::fs::create_dir_all(&dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    tmp.write_all(body.as_bytes())?;
+    if editing {
+        tmp.persist(&target)?;
+    } else {
+        tmp.persist_noclobber(&target)?;
+        if let Some(path) = original {
+            std::fs::remove_file(path)?;
+        }
     }
     Ok(target)
 }
@@ -739,24 +789,14 @@ mod tests {
             let out = HuskSubagents.instructions(&ctx, &spec);
             for guidance in [
                 "## Host tool guidance",
-                "call `blueprint` locate before reading code",
-                "Use `serena` only if it appears in this child's available tools and the call is permitted",
-                "`get_symbols_overview`",
-                "`find_symbol`",
-                "`find_referencing_symbols` before behavior changes or renames",
-                "`tool: \"serena_list_tools\"`",
-                "`arguments: {\"name\": \"<tool>\"}`",
-                "a narrow `smart_read` range",
-                "docs/configs, exact text and linked repositories",
-                "the main workspace root, not linked roots",
-                "fall back to `smart_read` (`outline` for structure) / `smart_grep`",
-                "without blocking progress or repeating failing calls",
-                "Never bypass `readonly` or `tools` restrictions to reach Serena",
-                "2+ independent batchable observations",
-                "`serena` remains mutation-class and cannot be batched",
-                "Existing approval boundaries still apply",
+                "approval boundaries",
+                "`smart_read`",
+                "`smart_grep`",
             ] {
                 assert!(out.contains(guidance), "missing {guidance}: {out}");
+            }
+            for absent in ["blueprint", "serena_list_tools", "batch_execute"] {
+                assert!(!out.contains(absent), "unavailable {absent}: {out}");
             }
             assert!(!out.contains("PROJECT-INSTRUCTIONS"), "{out}");
         }
@@ -898,8 +938,31 @@ mod tests {
         assert_eq!(readonly.matches("readonly:").count(), 1);
     }
 
-    /// Switching scope rewrites the one manifest instead of adding a second
-    /// file — a leftover workspace copy would keep shadowing the global one.
+    #[test]
+    fn editing_a_shadowing_agent_keeps_the_global_file_and_refuses_an_occupied_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = agent_paths::AppPaths::new(root.join("cfg"), root, ".husk");
+        let save = |source, global, prompt: &str| {
+            save_manifest(
+                root, &paths, "reporter", source, global, "", None, None, None, prompt,
+            )
+        };
+        let global = save(None, true, "GLOBAL").unwrap();
+        let local = save(None, false, "LOCAL").unwrap();
+        let before = std::fs::read(&global).unwrap();
+        assert!(save(None, false, "duplicate").is_err());
+        assert!(save(local.to_str(), true, "occupied").is_err());
+        assert!(save(global.to_str(), false, "stale").is_err());
+        save(local.to_str(), false, "EDITED").unwrap();
+        assert_eq!(std::fs::read(&global).unwrap(), before);
+        assert!(std::fs::read_to_string(&local).unwrap().contains("EDITED"));
+        let imported = root.join(".agents/agents/foreign.md");
+        std::fs::create_dir_all(imported.parent().unwrap()).unwrap();
+        std::fs::write(&imported, "external").unwrap();
+        assert!(selected_agent(root, &paths, "foreign", imported.to_str().unwrap()).is_err());
+    }
+
     #[test]
     fn save_manifest_moves_scope_and_drops_the_old_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -909,6 +972,7 @@ mod tests {
             dir.path(),
             &paths,
             "hunter",
+            None,
             false,
             "project copy",
             None,
@@ -921,11 +985,15 @@ mod tests {
             ws,
             workspace_agent_dir(dir.path(), &paths).join("hunter.md")
         );
-
+        let body = std::fs::read_to_string(&ws)
+            .unwrap()
+            .replacen("---", "---\ncustom: keep", 1);
+        std::fs::write(&ws, body).unwrap();
         let gl = save_manifest(
             dir.path(),
             &paths,
             "hunter",
+            ws.to_str(),
             true,
             "user copy",
             None,
@@ -935,6 +1003,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gl, global_agent_dir(&paths).join("hunter.md"));
+        assert!(std::fs::read_to_string(&gl)
+            .unwrap()
+            .contains("custom: keep"));
         assert!(!ws.exists(), "the workspace manifest must be gone");
 
         let found = discover_subagents(dir.path(), &paths);
@@ -963,6 +1034,7 @@ mod tests {
             dir.path(),
             &paths,
             "hunter",
+            ws.join("hunter.md").to_str(),
             false,
             "hand",
             Some("cheap/small"),
@@ -987,6 +1059,7 @@ mod tests {
             dir.path(),
             &paths,
             "hunter",
+            path.to_str(),
             false,
             "hand",
             Some("cheap/small"),
@@ -1001,6 +1074,7 @@ mod tests {
             dir.path(),
             &paths,
             "hunter",
+            written.to_str(),
             false,
             "hand",
             Some("cheap/small"),

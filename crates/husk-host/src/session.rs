@@ -12,11 +12,10 @@ use crate::checkpoint::TurnCheckpoint;
 use crate::command::UiCommand;
 use agent_capabilities::{WorkspaceCtx, WorkspacePaths};
 use agent_coding::tracker::WriteTracker;
-use agent_context::{
-    git_snapshot, memory::TurnRecord, MemoryStore, TrackingMode, TurnDistiller, WorkspaceScanner,
-};
+use agent_context::{git_snapshot, memory::TurnRecord, MemoryStore, TrackingMode, TurnDistiller};
 use agent_ipc::{AgentState, UiEvent};
 use agent_llm::types::ChatMessage;
+use agent_llm::FastTier;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -27,14 +26,19 @@ use agent_kernel::hooks::HookChain;
 use agent_kernel::tools::registry::ToolClass;
 use agent_kernel::tools::{ToolCtx, ToolRegistry};
 
-/// The rendered system prompt template — embedded at build time from the
-/// skill's canonical source (single source of truth, never hand-edited here).
+#[path = "session_prompt.rs"]
+mod prompt;
+
+/// Host template, shared with the settings preview.
 pub const SYSTEM_PROMPT_TEMPLATE: &str = include_str!("../assets/kernel-system-prompt.md");
+
+#[path = "session_title.rs"]
+mod title;
 
 /// Opening tag of the hidden per-message recall row — facts the memory store
 /// matched to one user message, sent just before it instead of inside the
 /// system prompt (see `run_prompt`).
-const MEMORY_CONTEXT_OPEN: &str =
+pub(crate) const MEMORY_CONTEXT_OPEN: &str =
     "<memory-context>\nRecalled for the next message — guidance only; live workspace files take precedence.";
 /// Char cap on the turn's final answer handed to the distiller — enough to
 /// tell a project convention from a bug report, small enough to ride a
@@ -176,8 +180,7 @@ pub fn restored_bg_jobs(saved: serde_json::Value) -> Vec<serde_json::Value> {
 /// model/tool loop many times. One assistant row is one **step** — one model
 /// request plus the tool calls it triggered — and one tool row is one **call**
 /// inside a step, of which a step usually has several. A **turn** is one
-/// accepted prompt drained to completion. Counts the CURRENT history, so
-/// `/clear`, compaction and retry move them down with it.
+/// accepted prompt drained to completion. Compaction retains these rows.
 ///
 /// This is the AUTHORITATIVE figure — the frontend's live tick is an upper
 /// bound (see the `Usage` arm in `apply-event.ts`), and every commit re-bases
@@ -249,7 +252,9 @@ fn build_distiller(
             record,
         ));
     }
-    Some(std::sync::Arc::new(d))
+    let worker = Arc::new(d);
+    worker.start_maintenance();
+    Some(worker)
 }
 
 /// Replace the region between `<!-- name -->` and `<!-- /name -->` in the
@@ -258,11 +263,15 @@ fn build_distiller(
 fn replace_block(content: &str, name: &str, block: &str) -> String {
     let open = format!("<!-- {name} -->");
     let close = format!("<!-- /{name} -->");
-    let (Some(start), Some(end)) = (content.find(&open), content.rfind(&close)) else {
+    let prefix = &content[..prompt_tail_start(content).unwrap_or(content.len())];
+    let Some(start) = prefix.find(&open) else {
         return content.to_string();
     };
     let head = &content[..start + open.len()];
-    let tail = &content[end..];
+    let Some(end) = prefix[head.len()..].find(&close) else {
+        return content.to_string();
+    };
+    let tail = &content[head.len() + end..];
     format!("{head}\n{block}\n{tail}")
 }
 
@@ -297,19 +306,33 @@ pub(crate) fn linked_roots_block(roots: &[agent_capabilities::LinkedRoot]) -> St
     out
 }
 
-/// Swap the recalled-memory region of a system prompt.
-///
-/// New prompts carry `<!-- memory -->` / `<!-- /memory -->` markers, so the
-/// region is replaced verbatim at spawn and on resume. It is deliberately not
-/// touched per turn: the system prompt heads the provider's prompt cache.
-/// Prompts persisted before
-/// the markers existed fall back to the old literal swap, which only fires
-/// when the store-failure string is present, i.e. the pre-marker behaviour.
+pub(crate) const HOST_PROMPT: &str = "<!-- husk-system:v2 -->";
+
+/// Only rebuild prompts we own. Older Husk templates predate the explicit tag.
+fn resume_prompt(old: &str, fresh: String, root: &Path, paths: &agent_paths::AppPaths) -> String {
+    if old.starts_with(HOST_PROMPT)
+        || old.starts_with("<!-- husk-system:v1 -->")
+        || (old.starts_with("You are Husk, an expert agentic software engineer")
+            && old.contains("\n## Session context\n")
+            && old.contains("<!-- skills -->")
+            && old.contains("<!-- memory -->"))
+    {
+        return fresh;
+    }
+    let mut custom = set_memory_block(old, "(request-only memory)");
+    if let Some(idx) = prompt_tail_start(&custom) {
+        custom.truncate(idx);
+    }
+    append_prompt_tail(&mut custom, root, paths);
+    custom
+}
+
 fn set_memory_block(content: &str, block: &str) -> String {
-    if content.contains("<!-- memory -->") {
+    let end = prompt_tail_start(content).unwrap_or(content.len());
+    if content[..end].contains("<!-- memory -->") {
         return replace_block(content, "memory", block);
     }
-    content.replace("(no memory)", block)
+    content[..end].replace("(no memory)", block) + &content[end..]
 }
 
 /// The hidden recall row `run_prompt` sends ahead of a user message.
@@ -321,37 +344,27 @@ pub(crate) fn is_memory_context(m: &ChatMessage) -> bool {
             .is_some_and(|c| c.starts_with(MEMORY_CONTEXT_OPEN))
 }
 
-/// Drop all but the last `keep` recall rows, with their bookkeeping. A row
-/// exists for the message it precedes: once that turn is history, the facts it
-/// carried are in the transcript anyway and the session never re-sends one.
-/// Compaction rewrites the history wholesale, so that is where deleting them
-/// costs no prompt cache.
-fn prune_recall_rows_in(
-    history: &mut Vec<ChatMessage>,
-    facts: &mut Vec<(usize, u64)>,
-    keep: usize,
-) {
-    let rows: Vec<usize> = history
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| is_memory_context(m))
-        .map(|(i, _)| i)
-        .collect();
-    if rows.len() <= keep {
-        return;
-    }
-    let doomed: Vec<usize> = rows[..rows.len() - keep].to_vec();
-    let doomed_set: std::collections::HashSet<usize> = doomed.iter().copied().collect();
-    // The bookkeeping is keyed by the prompt row that follows each recall row:
-    // a dropped row takes its facts with it, and every later index shifts down
-    // by the number removed before it.
-    facts.retain(|(at, _)| !doomed_set.contains(&at.saturating_sub(1)));
-    for (at, _) in facts.iter_mut() {
-        *at -= doomed.iter().filter(|drop| **drop < *at).count();
-    }
-    // Ascending, so dropping from the back never shifts a pending index.
-    for idx in doomed.iter().rev() {
-        history.remove(*idx);
+/// A resumed pre-v3 transcript may contain materialized memory. Never feed
+/// those copies to compaction or to another deployment.
+fn strip_memory_history(history: &mut Vec<ChatMessage>) {
+    history.retain(|m| !is_memory_context(m));
+    let mut searches = std::collections::HashSet::new();
+    for m in history {
+        for c in m.tool_calls.iter().flatten() {
+            if c.name == "memory_search" {
+                searches.insert(c.id.clone());
+            } else {
+                searches.remove(&c.id);
+            }
+        }
+        if m.role == agent_llm::Role::Tool
+            && m.tool_call_id
+                .as_ref()
+                .is_some_and(|id| searches.contains(id))
+            && m.is_error != Some(true)
+        {
+            m.content = Some(agent_coding::remember::SEARCH_REFERENCE.into());
+        }
     }
 }
 
@@ -514,8 +527,9 @@ fn open_memory_store(workspace_root: &Path) -> Option<MemoryStore> {
         agent_store::app_data_dir()
     };
     db_dir.and_then(|d| {
-        let _ = std::fs::create_dir_all(&d);
-        MemoryStore::open(&d.join("memory.db"), workspace_root).ok()
+        MemoryStore::open(&d.join("memory.db"), workspace_root)
+            .map_err(|error| warn!(%error, "memory store unavailable"))
+            .ok()
     })
 }
 
@@ -601,10 +615,6 @@ fn host_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
         agent_coding::blueprint_tool::spec(),
         agent_coding::blueprint::edit::spec(),
         agent_coding::skill::spec(),
-        // Read-only recall: the prompt carries persona, facts arrive per
-        // message, episodes not at all — so "what did we decide about X" needs
-        // a way to ask. Safe for a delegated child to hold.
-        agent_coding::remember::search_spec(),
         // Serena's own file ops write too, and its target sits inside
         // `arguments` — the guard reads through the dispatcher.
         agent_coding::blueprint::guard_patch(agent_tools_serena::spec()),
@@ -614,24 +624,7 @@ fn host_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
 /// `batch_execute` described with Husk's own observation tools, plus the
 /// argument signatures a nameless batch item is recognised by.
 fn batch_profile() -> agent_kernel::tools::batch::BatchProfile {
-    const DESCRIPTION: &str = "The DEFAULT way to issue 2+ INDEPENDENT observation calls \
-         (smart_read, list_dir, smart_grep, web_fetch…) — pack them into \
-         ONE round trip instead of firing read-only tools back to back. \
-         Use an object with a `calls` array and a `tool` string naming an \
-         available observation tool on each item as the canonical form, e.g. \
-         {\"calls\":[{\"tool\":\"smart_read\",\"args\":{\"path\":\"src/lib.rs\"}},\
-         {\"tool\":\"smart_grep\",\"args\":{\"pattern\":\"TODO\"}}]}. \
-         Known-target rule: if the targets are already known (e.g. three \
-         file paths, two ranges of one file, a dir listing plus a grep), \
-         batch them now — never \
-         read A → reason → read B when A and B were both known up front. \
-         Only go sequential when the next call's arguments depend on this \
-         call's result. Calls run at limited concurrency (max 4, max 4 \
-         network calls); results return in the order you sent them, and \
-         one call's failure doesn't fail the batch (check each \
-         `── [i] ──` section). Forbidden by design: mutations \
-         (write/patch/shell/test), delegate, todo, ask_question, goal \
-         signals, and nested batch_execute.";
+    const DESCRIPTION: &str = r#"Group 2+ independent observation calls (smart_read, list_dir, smart_grep, web_fetch). Example: {"calls":[{"tool":"smart_read","args":{"path":"src/lib.rs"}},{"tool":"smart_grep","args":{"pattern":"TODO"}}]}. Up to 4 run concurrently. Check each ordered result for errors. No mutations, shell, tests, delegation, control tools or nested batches."#;
     agent_kernel::tools::batch::BatchProfile {
         description: Some(DESCRIPTION),
         example_call: Some(r#"{"tool":"smart_read","args":{"path":"src/lib.rs"}}"#),
@@ -647,22 +640,19 @@ fn batch_profile() -> agent_kernel::tools::batch::BatchProfile {
 /// parent turn reads; a delegated child works on untrusted content and must
 /// not write that, so it is registered here and never in the child base.
 fn parent_only_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
-    vec![agent_coding::remember::spec()]
+    vec![
+        agent_coding::remember::spec(),
+        agent_coding::remember::search_spec(),
+    ]
 }
 
 /// The parent's base registry and the base a delegated child draws from
 /// (no `delegate`, `remember`, `computer` or human-interaction tools).
 pub fn base_registries() -> (ToolRegistry, ToolRegistry) {
     let mut full = ToolRegistry::with_builtins();
+    full.register(agent_kernel::tools::link::workspace_spec());
     for spec in host_tools() {
-        use agent_kernel::tools::registry::NativeReplacement;
-        match spec.name {
-            "list_dir" | "smart_grep" | "fuzzy_patch" | "apply_patch" => {
-                full.register_native_replaced(spec, NativeReplacement::All)
-            }
-            "bash" => full.register_native_replaced(spec, NativeReplacement::ExceptPersistent),
-            _ => full.register(spec),
-        }
+        full.register(spec);
     }
     let child = full.filtered(|s| {
         !agent_kernel::tools::delegate::PARENT_ONLY_TOOLS.contains(&s.name)
@@ -689,7 +679,10 @@ enum TurnInput {
 
 /// One live session: owns history + engine, consumes commands, emits events.
 pub struct SessionActor {
+    pub(crate) orch: crate::orch::Session,
+    usage_route: Option<(String, u32)>,
     code_mode: Option<Arc<crate::code_mode::HostCodeModeHandler>>,
+    requested_strategy: crate::code_mode::ExecutionStrategy,
     history: Vec<ChatMessage>,
     engine: Engine,
     ctx: Arc<ToolCtx>,
@@ -716,8 +709,6 @@ pub struct SessionActor {
     /// the tool context, so a grant applies to the next call and to every
     /// delegated child without rebuilding anything.
     linked_roots: Arc<agent_capabilities::LinkedRoots>,
-    /// Engine's decision slot — `ToolDecision` writes here mid-turn.
-    decision_slot: Arc<std::sync::Mutex<Option<(u64, agent_kernel::tools::registry::ToolVerdict)>>>,
     /// `AnswerQuestion` resolves here mid-turn (same bypass pattern).
     ask_channel: Arc<agent_kernel::tools::registry::AskChannel>,
     /// Engine's permissions slot — permission mode updates apply immediately mid-turn.
@@ -742,8 +733,8 @@ pub struct SessionActor {
     /// running turn); the actor keeps it in step on every switch it applies.
     model_slot: Arc<std::sync::RwLock<(String, String)>>,
     /// Accepted preference (manager writes immediately); provider changes wait for a turn boundary.
-    fast_mode: Arc<std::sync::RwLock<bool>>,
-    applied_fast_mode: bool,
+    fast_mode: Arc<std::sync::RwLock<FastTier>>,
+    applied_fast_mode: FastTier,
     /// Forwards `UiCommand::Steer` texts into the engine's steer channel. The
     /// engine drains it between rounds; whatever it leaves behind when a turn
     /// ends is read back by the actor itself (`drain_queue` / `run`) and run
@@ -789,13 +780,6 @@ pub struct SessionActor {
     /// Where a distill call reports its tokens — one write per call into the
     /// session's store, so the spend is visible in 统计.
     distill_record: Option<DistillRecorder>,
-    /// Recall rows this session already sent: `(history index of the prompt
-    /// that follows it, fact id)`. A fact the model has already read is not
-    /// worth re-sending, and a rewind drops the rows together with the index.
-    injected_facts: Vec<(usize, u64)>,
-    /// Persona entries this session is already carrying (system prompt plus
-    /// recall rows). A mid-session `remember` reaches the model as the delta.
-    injected_persona: std::collections::HashMap<String, String>,
     /// Stable session identity — sidebar ordering + persistence file name.
     session_id: i64,
     /// This session's conversation identity (`conversation_key`). Every
@@ -834,9 +818,7 @@ pub struct SessionActor {
     /// a pump-carried write would keep the queue panel hidden for the whole
     /// turn (the `QueuedPrompts` echo is what lights it up).
     queued: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
-    /// Skill backend — owns the cached prompt catalog and its change stamp, so
-    /// a large tree is not re-read on every prompt.
-    skills: agent_skills::SkillManager,
+    prompt: prompt::SessionPrompt,
     /// This session's background jobs. `run()` mirrors every change to the UI
     /// as `husk:bg_jobs`; the manager queries and controls them directly.
     bg_jobs: Arc<agent_tools_shell::bg::BgRegistry>,
@@ -897,14 +879,14 @@ pub(crate) fn unobserved_provider_from(
     provider_name: &str,
     conversation: &str,
 ) -> Option<Arc<dyn agent_llm::LlmProvider>> {
-    unobserved_fast_provider_from(app, provider_name, conversation, false)
+    unobserved_fast_provider_from(app, provider_name, conversation, FastTier::Off)
 }
 
 fn unobserved_fast_provider_from(
     app: &agent_llm::AppConfig,
     provider_name: &str,
     conversation: &str,
-    fast_mode: bool,
+    fast_mode: FastTier,
 ) -> Option<Arc<dyn agent_llm::LlmProvider>> {
     let provider = app.providers.get(provider_name)?;
     agent_llm::ProviderFactory::build_with_fast_mode(provider, None, Some(conversation), fast_mode)
@@ -962,45 +944,55 @@ fn resolved_model(cfg: &SessionConfig) -> Option<agent_llm::ModelConfig> {
 }
 
 /// Host-owned keyed session preference. Legacy sessions have no entry and stay off.
-pub(crate) fn read_fast_mode(store: &agent_store::SessionStore, id: i64) -> bool {
+pub(crate) fn read_fast_mode(store: &agent_store::SessionStore, id: i64) -> FastTier {
     store
         .read_state(id, "husk:fast_mode")
         .ok()
         .flatten()
-        .and_then(|bytes| serde_json::from_slice::<bool>(&bytes).ok())
-        .unwrap_or(false)
+        .and_then(|bytes| match bytes.as_slice() {
+            b"true" => Some(FastTier::Fast),
+            b"false" => Some(FastTier::Off),
+            _ => serde_json::from_slice(&bytes).ok(),
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn write_fast_mode(
     store: &agent_store::SessionStore,
     id: i64,
-    enabled: bool,
+    tier: FastTier,
 ) -> std::io::Result<()> {
-    store.write_state(
-        id,
-        "husk:fast_mode",
-        if enabled { b"true" } else { b"false" },
-    )
+    store.write_state(id, "husk:fast_mode", &serde_json::to_vec(&tier)?)
 }
 
-pub(crate) fn supports_fast_mode(cfg: &agent_llm::AppConfig, provider: &str, model: &str) -> bool {
-    cfg.providers
-        .get(provider)
-        .is_some_and(|p| p.model_opts(model).fast_mode.is_some())
+pub(crate) fn effective_fast_mode(
+    cfg: &agent_llm::AppConfig,
+    provider: &str,
+    model: &str,
+    tier: FastTier,
+) -> FastTier {
+    if tier != FastTier::Off
+        && cfg
+            .providers
+            .get(provider)
+            .is_some_and(|p| p.model_opts(model).fast_profile(tier).is_some())
+    {
+        tier
+    } else {
+        FastTier::Off
+    }
 }
 
 impl SessionActor {
-    /// Programming sessions use Code Mode when its runtime is installed.
-    /// Office sessions stay on ReAct. There is no separate strategy switch.
+    /// Keep the stored preference compatible with existing sessions. The engine
+    /// always runs its ordinary turn loop, with an optional extra tool.
     pub(crate) fn apply_workspace_execution(&mut self) {
-        let programming = self.engine.agent_mode() != "office";
-        let strategy = if programming && self.code_mode.is_some() {
-            agent_kernel::code_mode::EngineStrategy::CodeMode
-        } else {
-            agent_kernel::code_mode::EngineStrategy::ReAct
-        };
-        self.engine.set_strategy(strategy);
+        self.engine.enable_script_tool(
+            self.engine.agent_mode() != "office"
+                && self.requested_strategy == crate::code_mode::ExecutionStrategy::CodeMode,
+        );
     }
+
     /// Install trusted runtime grants before starting the actor.
     pub fn install_code_mode(
         &mut self,
@@ -1033,6 +1025,7 @@ impl SessionActor {
         )?);
         self.engine.set_code_mode_handler(handler.clone());
         self.code_mode = Some(handler.clone());
+        self.apply_workspace_execution();
         Ok(handler)
     }
 
@@ -1052,29 +1045,39 @@ impl SessionActor {
         {
             anyhow::bail!("resolve the private view before switching execution_strategy");
         }
-        let strategy = match strategy {
-            ExecutionStrategy::React => agent_kernel::code_mode::EngineStrategy::ReAct,
-            ExecutionStrategy::CodeMode if self.code_mode.is_some() => {
-                agent_kernel::code_mode::EngineStrategy::CodeMode
-            }
-            ExecutionStrategy::CodeMode => {
-                anyhow::bail!("Code Mode runtime has not been installed")
-            }
-        };
-        self.engine.set_strategy(strategy);
+        if strategy == ExecutionStrategy::CodeMode && self.code_mode.is_none() {
+            anyhow::bail!("Code Mode runtime has not been installed");
+        }
+        self.requested_strategy = strategy;
+        self.apply_workspace_execution();
         self.persist_settings();
         Ok(())
     }
 
     async fn execution_status(&self) -> anyhow::Result<serde_json::Value> {
         let mut status = match &self.code_mode {
-            Some(handler) => handler.status(&self.ctx).await?,
+            Some(handler) => handler.recovery_status(&self.ctx).await?,
             None => serde_json::json!({"root":self.workspace_root,"session_id":self.session_id,
                 "view_id":null,"revision":0,"view":{"publication":"none"},"drain_pending":false}),
         };
-        status["execution_strategy"] = serde_json::json!(match self.engine.strategy() {
-            agent_kernel::code_mode::EngineStrategy::ReAct => "react",
-            agent_kernel::code_mode::EngineStrategy::CodeMode => "code_mode",
+        status["execution_strategy"] = serde_json::json!(if self.engine.script_tool_enabled() {
+            "code_mode"
+        } else {
+            "react"
+        });
+        use agent_capabilities::SandboxCtx;
+        status["requested_strategy"] = serde_json::json!(self.requested_strategy);
+        status["command_backend"] = serde_json::json!(self.ctx.sandbox().ok().map(|s| s.id()));
+        status["fallback_reason"] = serde_json::json!(if self.requested_strategy
+            == crate::code_mode::ExecutionStrategy::React
+        {
+            None
+        } else if self.engine.agent_mode() == "office" {
+            Some("office")
+        } else if self.code_mode.is_none() {
+            Some("runtime_unavailable")
+        } else {
+            None
         });
         status["runtime_available"] = serde_json::json!(self.code_mode.is_some());
         Ok(status)
@@ -1180,6 +1183,7 @@ impl SessionActor {
         let persisted_revision = agent_store::SessionStore::history_revision_of(&history);
         let mut history = history;
         for m in &mut history {
+            crate::checkpoint::archive_message(m);
             if m.role == agent_llm::types::Role::Assistant {
                 if let Some(text) = &mut m.content {
                     *text = strip_call_echo(text);
@@ -1245,9 +1249,8 @@ impl SessionActor {
         (actor, channels)
     }
 
-    /// Shared spawn path — `prior_history` replaces the fresh system-prompt
-    /// history when resuming; `session_id` is 0 for a fresh session (the
-    /// caller assigns a real id via the store).
+    /// Shared spawn path. Refresh the host prompt when resuming prior history.
+    /// Fresh sessions may supply id 0 until the store assigns an id.
     fn spawn_inner(
         cfg: SessionConfig,
         prior_history: Option<Vec<ChatMessage>>,
@@ -1268,109 +1271,30 @@ impl SessionActor {
         let background_provider =
             unobserved_provider(&cfg, &conversation).unwrap_or_else(|| cfg.provider.clone());
 
-        // Workspace skeleton + git snapshot.
-        let workspace_tree = WorkspaceScanner::build_skeleton(&cfg.workspace_root)
-            .map(|t| t.to_prompt_block())
-            .unwrap_or_else(|e| format!("(workspace scan failed: {e})\n"));
-        let git_status = git_snapshot(&cfg.workspace_root)
-            .map(|s| s.to_prompt_block())
-            .unwrap_or_else(|_| "(not a git repository)\n".to_string());
-
-        let system_prompt = SYSTEM_PROMPT_TEMPLATE
-            .replace("{{DATE}}", &chrono_lite_date())
-            .replace(
-                "{{WORKSPACE_ROOT}}",
-                &cfg.workspace_root.display().to_string(),
-            )
-            .replace("{{WORKSPACE_TREE}}", &workspace_tree)
-            .replace("{{GIT_STATUS}}", &git_status);
-
-        // `memory.db` lives in the host's data dir, partitioned by
-        // `hash(canonical_root)`. `{{MEMORY_BLOCK}}` holds only the stable
-        // half (persona + recent episodes) and is rendered once per spawn or
-        // resume — refreshing it every turn would rewrite the system prompt
-        // and miss the provider's prompt cache. Per-message facts are
-        // recalled in `run_prompt` and sent beside the user message.
-        // `memory_enabled` (default prefs) is the master switch: no store
-        // handle → no block refresh and no distill writes. `memory_distill`
-        // gates only the per-turn summarizer call — deterministic
-        // episode/fact writes keep running.
-        let mut skills = agent_skills::SkillManager::new(&cfg.workspace_root);
-        let (memory, initial_memory_block, injected_persona) = {
-            let store = if cfg.memory_enabled {
-                open_memory_store(&cfg.workspace_root)
-            } else {
-                None
-            };
-            match store {
-                Some(s) => {
-                    let s = Arc::new(s);
-                    // Only what the block actually carries counts as delivered:
-                    // an entry the budget dropped never reached the model, and
-                    // after this point the recall row is the only way to send
-                    // it.
-                    let (block, carried) = s
-                        .stable_block_carried()
-                        .unwrap_or_else(|_| (String::new(), Vec::new()));
-                    (Some(s), block, carried.into_iter().collect())
-                }
-                None => (
-                    None,
-                    "(no memory)".to_string(),
-                    std::collections::HashMap::new(),
-                ),
-            }
-        };
-        let system_prompt = set_memory_block(&system_prompt, &initial_memory_block)
-            .replace("{{SKILLS_BLOCK}}", skills.catalog())
-            .replace(
-                "{{BLUEPRINT_BLOCK}}",
-                &agent_coding::blueprint::prompt_block(&cfg.workspace_root, true),
-            )
-            .replace(
-                "{{SUBAGENTS_BLOCK}}",
-                &crate::subagents::catalog(&cfg.workspace_root, &cfg.paths),
-            );
-
-        // the host's user-level AGENTS.md then `<workspace>/AGENTS.md`
-        // (project) append verbatim as dedicated sections, then the rule files
-        // — custom rules live outside the template so they never fight its
-        // contract.
-        let mut system_prompt = system_prompt;
-        append_prompt_tail(&mut system_prompt, &cfg.workspace_root, &cfg.paths);
-
-        // Fresh session → just the rendered system prompt; resume → the
-        // persisted history (its system prompt was rendered at that session's
-        // spawn — memory/workspace baked in for that turn).
-        let is_resume = prior_history.is_some();
+        let mut prompt = prompt::SessionPrompt::new(&cfg.workspace_root);
+        let system_prompt = prompt.render(&cfg.workspace_root, &cfg.paths, true);
+        let memory = cfg
+            .memory_enabled
+            .then(|| open_memory_store(&cfg.workspace_root))
+            .flatten()
+            .map(Arc::new);
+        // Compare writes against the persisted revision, before refreshing the prompt.
         let mut history_revision = prior_history
             .as_deref()
             .map(agent_store::SessionStore::history_revision_of)
             .unwrap_or(0);
-        let mut history = prior_history.unwrap_or_else(|| vec![ChatMessage::system(system_prompt)]);
-
-        // A resumed session's system prompt was frozen at ITS spawn —
-        // refresh the volatile regions so a reopened conversation keeps up:
-        //   - `<!-- memory -->` markers let `set_memory_block` swap only the
-        //     recall block (persona/facts/episodes change between sessions);
-        //   - the trailing `## User instructions` and `## Rules` sections are
-        //     re-appended from the CURRENT AGENTS.md files and rule files (they
-        //     are always the tail of the prompt, so truncating at whichever
-        //     marker comes first restores them exactly — a prompt that only
-        //     has rules has no instructions marker at all).
-        if is_resume {
-            if let Some(sys) = history.get_mut(0) {
-                if let Some(c) = sys.content.take() {
-                    let mut c = set_memory_block(&c, &initial_memory_block);
-                    // Mode/permission/links are supplied on every foreground
-                    // request, even for legacy prompts without any markers.
-                    if let Some(idx) = prompt_tail_start(&c) {
-                        c.truncate(idx);
-                        append_prompt_tail(&mut c, &cfg.workspace_root, &cfg.paths);
-                    }
-                    sys.content = Some(c);
-                }
+        let mut history = prior_history.unwrap_or_default();
+        strip_memory_history(&mut history);
+        match history.first_mut() {
+            Some(sys) if sys.role == agent_llm::Role::System && sys.notice.is_none() => {
+                sys.content = Some(resume_prompt(
+                    sys.content.as_deref().unwrap_or_default(),
+                    system_prompt,
+                    &cfg.workspace_root,
+                    &cfg.paths,
+                ));
             }
+            _ => history.insert(0, ChatMessage::system(system_prompt)),
         }
 
         // Session persistence — the provider boundary also checkpoints the
@@ -1394,7 +1318,7 @@ impl SessionActor {
         // grant goes through, whichever side of the app asked for it.
         let links = crate::links::hub_for(&cfg.workspace_root, &cfg.paths);
         let linked_roots = Arc::new(agent_capabilities::LinkedRoots::default());
-        linked_roots.set(links.effective(session_id));
+        linked_roots.set(links.effective());
         // The distiller and the spend it records are both built here: the
         // recorder needs the store handle, which exists only from this point.
         let distill_ctx = DistillCtx {
@@ -1490,27 +1414,7 @@ impl SessionActor {
         // delegated child reaches the same roots, and a later grant lands in
         // every context at once — they share the `Arc`.
         tool_ctx.install_linked_roots(linked_roots.clone());
-        // The kernel asks before a refusal becomes a wall: a path outside every
-        // root comes back as `OutOfScope`, and this answers it with a grant.
-        // It is the same hub the manager's menu writes through, so one grant
-        // path serves the tool, the card and the composer — and its refresh
-        // reaches every other live session of this workspace.
-        {
-            let hub = links.clone();
-            tool_ctx.install_scope_grant(Arc::new(
-                move |action: &str, path: &str, access: &str| {
-                    let hub = hub.clone();
-                    let (action, path, access) =
-                        (action.to_owned(), path.to_owned(), access.to_owned());
-                    Box::pin(async move {
-                        let Some(layer) = crate::links::Layer::from_action(&action) else {
-                            return Err(format!("`{action}` 不是本会话支持的授权动作"));
-                        };
-                        hub.grant(session_id, &path, &access, layer).map(|_| ())
-                    })
-                },
-            ));
-        }
+        links.install(&mut tool_ctx);
         // This actor's handle is what the hub refreshes on every grant; the
         // notice channel is how the model hears about one it did not make.
         links.register(session_id, &linked_roots, &notice_tx);
@@ -1589,10 +1493,11 @@ impl SessionActor {
             // Said once per run of overflow, not once per lost notice: a burst
             // of finishes would otherwise print the same line a dozen times.
             let overflow_told = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let notify: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text| {
+            let notify: Arc<dyn Fn(String) -> bool + Send + Sync> = Arc::new(move |text| {
                 // A full channel is 32 unread notices — tell the user rather
                 // than lose the report silently; the job list still shows it.
-                if notice.try_send(text).is_err() {
+                let sent = notice.try_send(text).is_ok();
+                if !sent {
                     if !overflow_told.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         let _ = ui.send(UiEvent::SystemMessage(
                             "后台任务的完成通知过多，部分未送达模型".into(),
@@ -1604,9 +1509,12 @@ impl SessionActor {
                 }
                 // One pending wake is enough: the actor drains the channel.
                 let _ = wake.try_send(());
+                sent
             });
             let bg_notify = notify.clone();
-            agent_tools_shell::bg::install_notifier(&mut tool_ctx, move |text| bg_notify(text));
+            agent_tools_shell::bg::install_notifier(&mut tool_ctx, move |text| {
+                bg_notify(text);
+            });
             let child_notify = notify.clone();
             agent_kernel::tools::delegate::install_child_notifier(&mut tool_ctx, move |text| {
                 child_notify(text)
@@ -1619,11 +1527,14 @@ impl SessionActor {
         let memory_handle = agent_coding::remember::MemoryHandle::default();
         memory_handle.set(memory.clone());
         memory_handle.install(&mut tool_ctx);
+        tool_ctx
+            .ext
+            .insert_shared(Arc::new(agent_coding::policy::ArchitectureSwitch::default()));
         // The child route starts from the session's own settings and is
         // rewritten by `apply_model_switch`, so children follow a hot-swap.
         // `child_base` is the parent's own model; the shared route widens it to
         // every configured provider and applies the subagent default on top.
-        let child_base = agent_kernel::tools::delegate::ChildRoute {
+        let mut child_base = agent_kernel::tools::delegate::ChildRoute {
             provider: background_provider.clone(),
             model: cfg.model.clone(),
             temperature: cfg.temperature,
@@ -1774,6 +1685,16 @@ impl SessionActor {
         engine.set_agent_mode(cfg.agent_mode.clone());
         engine.set_thinking_level_map(cfg.thinking_level_map.clone());
         engine.set_model_thinking_level(cfg.thinking_level.clone());
+        child_base.thinking_level = engine.thinking_level();
+        if subagent_thinking
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            child_route
+                .write()
+                .expect("child route lock poisoned")
+                .thinking_level = child_base.thinking_level.clone();
+        }
         engine.set_context_window(cfg.context_window.unwrap_or(256_000) as usize);
         engine.set_compact_at(
             cfg.compact_at
@@ -1789,7 +1710,6 @@ impl SessionActor {
         if let Some(handle) = cfg.plugins.clone() {
             engine.set_plugins(crate::plugins::router_handle(handle));
         }
-        let decision_slot = engine.decision_slot();
         let ask_channel = engine.ask_channel();
         let permissions_slot = engine.permissions_writer();
         let thinking_slot = engine.thinking_level_shared();
@@ -1800,6 +1720,16 @@ impl SessionActor {
             linked_roots.clone(),
             engine.context_window(),
         );
+        live_context.attach_memory(memory_handle.clone());
+        live_context.set_image_input(
+            cfg.model_input
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case("image")),
+        );
+        let current = live_context.clone();
+        engine.set_host_projection(Arc::new(move || {
+            agent_kernel::compaction::estimate_tokens(&[ChatMessage::system(current.render())])
+        }));
         live_context.set_prompt(history.first());
         engine.set_provider(foreground_provider(
             warmed,
@@ -1845,15 +1775,36 @@ impl SessionActor {
             cancel: cancel.clone(),
         };
 
+        let requested_strategy = store
+            .as_ref()
+            .and_then(|s| s.meta(session_id))
+            .and_then(|m| m.execution_strategy)
+            .and_then(|v| crate::code_mode::ExecutionStrategy::parse(&v).ok())
+            .or_else(|| {
+                crate::code_mode::ExecutionStrategy::parse(
+                    &crate::prefs::load_default_preferences().execution_strategy,
+                )
+                .ok()
+            })
+            .unwrap_or(crate::code_mode::ExecutionStrategy::CodeMode);
         let initial_fast_mode = store
             .as_ref()
-            .is_some_and(|store| read_fast_mode(store, session_id))
-            && agent_llm::AppConfig::load(&cfg.paths.config_dir, None)
-                .ok()
-                .is_some_and(|app| supports_fast_mode(&app, &cfg.provider_name, &cfg.model));
+            .map(|store| read_fast_mode(store, session_id))
+            .filter(|tier| *tier != FastTier::Off)
+            .and_then(|tier| {
+                let app = agent_llm::AppConfig::load(&cfg.paths.config_dir, None).ok()?;
+                Some(effective_fast_mode(
+                    &app,
+                    &cfg.provider_name,
+                    &cfg.model,
+                    tier,
+                ))
+            })
+            .unwrap_or_default();
         (
             Self {
                 code_mode: None,
+                requested_strategy,
                 history,
                 engine,
                 ctx,
@@ -1867,7 +1818,6 @@ impl SessionActor {
                 observations,
                 notices: notice_tx.clone(),
                 linked_roots,
-                decision_slot,
                 ask_channel,
                 permissions_slot,
                 thinking_slot,
@@ -1876,7 +1826,7 @@ impl SessionActor {
                     cfg.model.clone(),
                 ))),
                 fast_mode: Arc::new(std::sync::RwLock::new(initial_fast_mode)),
-                applied_fast_mode: false,
+                applied_fast_mode: FastTier::Off,
                 child_route,
                 child_base,
                 subagent_model,
@@ -1901,8 +1851,6 @@ impl SessionActor {
                 distill_ctx,
                 memory_distill: cfg.memory_distill,
                 distill_record,
-                injected_facts: Vec::new(),
-                injected_persona,
                 session_id,
                 conversation,
                 store,
@@ -1912,10 +1860,12 @@ impl SessionActor {
                 live_context,
                 usage_observer: None,
                 warming,
+                orch: Default::default(),
+                usage_route: None,
                 last_usage: None,
                 last_breakdown: None,
                 queued: Arc::new(std::sync::Mutex::new(cfg.queued_prompts.into())),
-                skills,
+                prompt,
                 bg_jobs,
                 bg_restored,
                 wake_rx,
@@ -1930,7 +1880,7 @@ impl SessionActor {
     ///
     /// Mid-turn `ToolDecision`/`Cancel`/`Steer` do not flow through this pump —
     /// they would block behind the running turn. They arrive via the shared
-    /// `decision_slot`, the `EngineIo::cancel` flag and `steer_tx` instead.
+    /// `approvals()`, the `EngineIo::cancel` flag and `steer_tx` instead.
     pub async fn run(&mut self) {
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint.start();
@@ -2049,12 +1999,13 @@ impl SessionActor {
     /// granted writes — the same boundary the patch tools hold, so a file the
     /// agent changed in a linked workspace can be rolled back too.
     fn undo_reaches(&self, path: &std::path::Path) -> bool {
-        if path.starts_with(&self.workspace_root) {
-            return true;
-        }
-        self.linked_roots.snapshot().iter().any(|r| {
-            r.access == agent_capabilities::RootAccess::ReadWrite && path.starts_with(&r.path)
-        })
+        use agent_capabilities::{PathScope, RootAccess};
+        // Resolve again at undo time. A linked root may have been revoked
+        // or a parent directory replaced since publication.
+        matches!(self.ctx.scope_path(path),
+            Ok(PathScope::Workspace(current) | PathScope::Linked {
+                path: current, access: RootAccess::ReadWrite, ..
+            }) if current == path)
     }
 
     pub fn shutdown_writer(&self) -> Arc<tokio::sync::Notify> {
@@ -2112,6 +2063,8 @@ impl SessionActor {
         primary: &str,
         chain: Vec<(String, Arc<dyn agent_llm::LlmProvider>)>,
     ) {
+        // Compaction and observation also use the base sampler. A global
+        // fallback provider is outside the user's selected model pool.
         let chain = chain
             .into_iter()
             .map(|(name, provider)| {
@@ -2129,35 +2082,40 @@ impl SessionActor {
     /// a session that turned the layer off.
     pub fn set_blueprint_enabled(&mut self, enabled: bool) {
         self.architecture.set(enabled);
-        let block = agent_coding::blueprint::prompt_block(&self.workspace_root, enabled);
-        self.rewrite_prompt_block("blueprint", &block);
+        self.refresh_prompt();
     }
 
-    /// Swap one `<!-- name -->` region of the rendered system prompt.
-    ///
-    /// Refreshable catalogs (e.g. blueprint) update only their own region so
-    /// the fixed instruction prefix remains cached. Mode, permission and links
-    /// never use this path: they are request-only live state. Marker-located:
-    /// matching old content would no-op on differently worded legacy prompts.
-    fn rewrite_prompt_block(&mut self, name: &str, block: &str) {
+    fn refresh_prompt(&mut self) {
         let Some(sys) = self.history.first_mut() else {
             return;
         };
         if sys.role != agent_llm::Role::System || sys.notice.is_some() {
             return;
         }
-        if let Some(content) = sys.content.take() {
-            sys.content = Some(replace_block(&content, name, block));
+        let Some(content) = sys.content.as_mut() else {
+            return;
+        };
+        let skills_changed = self.prompt.skills.refresh().is_some();
+        if self.prompt.owns(content) {
+            *content =
+                self.prompt
+                    .render(&self.workspace_root, &self.paths, self.architecture.get());
+            return;
         }
+        // Custom and hook-managed prompts opt in to individual marked regions.
+        if skills_changed {
+            *content = replace_block(content, "skills", self.prompt.skills.catalog());
+        }
+        let agents = crate::subagents::catalog(&self.workspace_root, &self.paths);
+        *content = replace_block(content, "subagents", &agents);
+        let blueprint =
+            agent_coding::blueprint::prompt_block(&self.workspace_root, self.architecture.get());
+        *content = replace_block(content, "blueprint", &blueprint);
     }
 
-    /// The shared tool-decision slot — the bridge writes `ToolDecision`
-    /// **here directly**, bypassing the command channel so a mid-turn
-    /// approval isn't queued behind the running `run_turn`.
-    pub fn decision_writer(
-        &self,
-    ) -> Arc<std::sync::Mutex<Option<(u64, agent_kernel::tools::registry::ToolVerdict)>>> {
-        self.decision_slot.clone()
+    /// Bypass the serial pump while the engine is parked mid-turn.
+    pub fn approvals(&self) -> Arc<agent_kernel::approval::ApprovalInbox> {
+        self.engine.approvals()
     }
 
     /// `AnswerQuestion` resolves the parked `ask_question` oneshot —
@@ -2231,10 +2189,29 @@ impl SessionActor {
         self.history.len()
     }
 
+    fn orch_ready(&mut self) -> bool {
+        if self.orch.ready() {
+            return true;
+        }
+        self.state = AgentState::Failed(crate::orch::NEED_MODELS.into());
+        let _ = self
+            .io
+            .ui_tx
+            .send(UiEvent::Error(crate::orch::NEED_MODELS.into()));
+        let _ = self
+            .io
+            .ui_tx
+            .send(UiEvent::StateChanged(self.state.clone()));
+        false
+    }
+
     /// Shared Prompt/Steer-between-turns path — extracted so `Steer` doesn't
     /// need a recursive `handle` call (async recursion requires boxing).
     async fn run_prompt(&mut self, text: String) {
         self.sync_fast_mode();
+        if !self.orch_ready() {
+            return;
+        }
         info!("user prompt ({} chars)", text.len());
         // The user is back: the wake-up budget starts over.
         self.wakes_in_row = 0;
@@ -2243,49 +2220,6 @@ impl SessionActor {
         self.ask_channel.reset_timed_out();
         let turn = self.begin_turn().await;
         let _ = self.io.ui_tx.send(UiEvent::UserPrompt(text.clone()));
-
-        // Recalled memory rides a hidden user row right before the message,
-        // never the system prompt: the system message is the head of the
-        // provider's prompt cache, and a per-question block there would turn
-        // every request into a full cache miss. Persisted with the turn, so
-        // later requests replay the same bytes and keep the prefix warm.
-        //
-        // It carries a delta, not a dump: facts the model has not read yet
-        // (re-sending one is pure token spend) plus any persona written since
-        // the system prompt was rendered — a mid-session `remember` would
-        // otherwise only be visible after a restart.
-        let seen: std::collections::HashSet<u64> =
-            self.injected_facts.iter().map(|(_, id)| *id).collect();
-        let (block, ids, persona) = match self.memory.clone() {
-            Some(m) => {
-                // Recall reads the whole fact table, and with the semantic
-                // model loaded it also runs inference — seconds of CPU that
-                // must not hold a runtime worker, because this is an async
-                // task and every other session shares its pool.
-                let persona_seen = self.injected_persona.clone();
-                let prompt = text.clone();
-                tokio::task::spawn_blocking(move || {
-                    let (facts, ids) = m.facts_block_excluding(&prompt, &seen).unwrap_or_default();
-                    let (persona, rows) = m.persona_delta_block(&persona_seen).unwrap_or_default();
-                    (format!("{facts}{persona}"), ids, rows)
-                })
-                .await
-                .unwrap_or_default()
-            }
-            None => (String::new(), Vec::new(), Vec::new()),
-        };
-        if !block.trim().is_empty() {
-            // The row lands at `at - 1` and the prompt it belongs to at `at`:
-            // a rewind that truncates history at the prompt drops both.
-            let at = self.history.len() + 1;
-            self.history.push(ChatMessage::user_hidden(format!(
-                "{MEMORY_CONTEXT_OPEN}\n{}\n</memory-context>",
-                block.trim_end()
-            )));
-            self.injected_facts
-                .extend(ids.into_iter().map(|id| (at, id)));
-        }
-        self.injected_persona.extend(persona);
 
         self.run_engine_turn(TurnInput::Prompt(text), turn).await;
     }
@@ -2303,6 +2237,9 @@ impl SessionActor {
             .as_ref()
             .is_some_and(|s| s.is_deleted(self.session_id))
         {
+            return;
+        }
+        if !self.orch_ready() {
             return;
         }
         // Past the cap the notices stay on the channel — the next prompt's
@@ -2344,7 +2281,7 @@ impl SessionActor {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // The background flag only has to outlive the children it stopped: with
         // none left, a later child must not start already cancelled.
-        if agent_kernel::tools::delegate::active_children(self.session_id).is_empty() {
+        if agent_kernel::tools::delegate::active_children(self.child_owner()).is_empty() {
             self.background_cancel
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2354,42 +2291,7 @@ impl SessionActor {
         self.hooks.observe(&self.ctx, &self.state).await;
         let turn = self.hunks.lock().begin_turn();
 
-        // Refresh the skills catalog when a skill was added, removed, or
-        // edited. `SkillManager::refresh` renders only when the tree's mtime
-        // stamp moved, so the common turn skips the scan entirely.
-        if let Some(block) = self.skills.refresh() {
-            let block = block.to_string();
-            if let Some(sys) = self.history.get_mut(0) {
-                if let Some(content) = sys.content.take() {
-                    sys.content = Some(replace_block(&content, "skills", &block));
-                }
-            }
-        }
-
-        // Subagent catalog — cheap to rebuild (a handful of small manifests) and
-        // the settings UI can add one while the session is open.
-        if let Some(sys) = self.history.get_mut(0) {
-            if let Some(content) = sys.content.take() {
-                let block = crate::subagents::catalog(&self.workspace_root, &self.paths);
-                sys.content = Some(replace_block(&content, "subagents", &block));
-            }
-        }
-
-        // Blueprint index — re-rendered every turn so a `.blueprint/` edit
-        // (by the agent last turn, or the user in an editor) reaches the
-        // next request. An unchanged directory renders byte-identical text,
-        // so the cached prompt prefix is untouched. Pre-marker prompts
-        // (sessions persisted before the layer existed) carry no region and
-        // stay as they are.
-        if let Some(sys) = self.history.get_mut(0) {
-            if let Some(content) = sys.content.take() {
-                let block = agent_coding::blueprint::prompt_block(
-                    &self.workspace_root,
-                    self.architecture.get(),
-                );
-                sys.content = Some(replace_block(&content, "blueprint", &block));
-            }
-        }
+        self.refresh_prompt();
         turn
     }
 
@@ -2402,18 +2304,37 @@ impl SessionActor {
         self.live_context.set_prompt(self.history.first());
         // A wake-up carries no user intent: it is not a task the distiller
         // can learn a correction from, so only a prompt is distilled.
-        let was_prompt = matches!(&input, TurnInput::Prompt(_));
+        let user_turn = matches!(&input, TurnInput::Prompt(_));
         let outcome_text = match &input {
             TurnInput::Prompt(text) => text.clone(),
             // Nothing was typed: the notices are the turn's subject, so the
             // checkpoint names them.
             TurnInput::Notices(notices) => notices.first().cloned().unwrap_or_default(),
         };
+        self.live_context.set_memory_task(if user_turn {
+            Some(outcome_text.clone())
+        } else {
+            None
+        });
         self.turn_started_at = Some(unix_now());
         if let (Some(checkpoint), Some(meta)) = (&self.checkpoint, self.session_meta(&outcome_text))
         {
             checkpoint.begin(&self.history, &outcome_text, meta);
         }
+        if self.orch.active() {
+            self.warming.cancel();
+        }
+        let router = self.orch.start(
+            self.io.ui_tx.clone(),
+            self.usage_observer.clone(),
+            &self.conversation,
+            self.live_context.clone(),
+            self.checkpoint.clone(),
+            self.store.clone().map(|store| (store, self.session_id)),
+            turn,
+        );
+        let routed = router.is_some();
+        self.engine.set_round_router(router);
         let result = match input {
             TurnInput::Prompt(text) => {
                 self.engine
@@ -2426,10 +2347,21 @@ impl SessionActor {
                     .await
             }
         };
-        // The turn is over either way: `streaming` warming stops, `idle`
-        // switches to the idle horizon.
+        self.engine.set_round_router(None);
+        if let Some(after) = self.engine.compacted_this_turn() {
+            self.record_compaction(after);
+        }
+        if routed {
+            self.orch.finish_history(&self.history);
+        }
+        let route = routed.then(|| self.orch.last_route()).flatten();
+        let mut title_reply = None;
         self.warming.settle();
-        if self.code_mode.is_some() {
+        if self
+            .code_mode
+            .as_ref()
+            .is_some_and(|h| h.has_unresolved_view())
+        {
             if let Ok(status) = self.execution_status().await {
                 let _ = self.io.ui_tx.send(UiEvent::Custom {
                     kind: "code_mode.publication".into(),
@@ -2457,6 +2389,9 @@ impl SessionActor {
                 // the reopened header would read 0; keep the last good reading
                 // until a round actually reports tokens.
                 if let Some(reading) = measured_usage(outcome.usage, cache_write) {
+                    self.usage_route = route
+                        .as_ref()
+                        .map(|(target, window)| (target.model.clone(), *window));
                     self.last_usage = Some(reading);
                     self.last_breakdown = self
                         .checkpoint
@@ -2464,12 +2399,21 @@ impl SessionActor {
                         .and_then(|checkpoint| checkpoint.last_breakdown());
                 }
                 info!(tool_calls = outcome.tool_calls_run, turn, "turn finished");
-                if was_prompt {
+                if user_turn {
+                    title_reply = Some(outcome.text);
                     let turn_files = self.turn_files(turn);
                     let reply = self.last_reply();
                     self.queue_distill(TurnRecord {
                         task: outcome_text.clone(),
-                        outcome: "success".into(),
+                        outcome: if self.engine.agent_mode() == agent_coding::MODE_GOAL {
+                            self.ctx
+                                .ext
+                                .get::<agent_coding::goal::GoalController>()
+                                .map_or("goal_undeclared", |g| g.outcome())
+                        } else {
+                            "success"
+                        }
+                        .into(),
                         files: turn_files,
                         correction: denied_tools(&outcome.denials),
                         steered_with: steered_with(&outcome.steers),
@@ -2486,7 +2430,7 @@ impl SessionActor {
                 // in-stream failures — plus the terminal `StateChanged(Failed)`.
                 // Re-emitting here prints the reminder twice (the cancelled-
                 // turn double-line bug).
-                if was_prompt {
+                if user_turn {
                     let turn_files = self.turn_files(turn);
                     self.queue_distill(TurnRecord {
                         task: outcome_text.clone(),
@@ -2526,19 +2470,25 @@ impl SessionActor {
 
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint.drain().await;
-            checkpoint.end();
+            checkpoint.end(&self.history).await;
         }
         // Commit the engine's authoritative final history over the recovery
         // copy, replacing interrupted-tool placeholders and streamed drafts.
-        self.persist_turn(&outcome_text);
+        let source = self.persist_turn(&outcome_text);
+        if let (Some(source), Some(reply)) = (source, title_reply) {
+            self.queue_title(
+                source,
+                &outcome_text,
+                &reply,
+                route.map(|(target, _)| target),
+            );
+        }
         self.turn_started_at = None;
     }
 
-    /// Snapshot `history` to the session store + update sidebar metadata.
-    /// `title` derives from the first user prompt; `preview` from the last
-    /// agent reply (or "running…" when mid-turn, per product spec).
-    fn persist_turn(&mut self, last_task: &str) {
-        let Some(store) = &self.store else { return };
+    /// Return a title source only after an automatically named turn is committed.
+    fn persist_turn(&mut self, last_task: &str) -> Option<agent_store::TitleSource> {
+        let store = self.store.as_ref()?;
         // Sanitize before persisting — strip any `[call:…]` text-protocol
         // echo a provider leaked into assistant content (the streaming
         // CallStripper catches it live, but this is the last-line defense so
@@ -2549,6 +2499,7 @@ impl SessionActor {
             .map(|m| {
                 if m.role == agent_llm::types::Role::Assistant {
                     let mut m = m.clone();
+                    crate::checkpoint::archive_message(&mut m);
                     if let Some(c) = &m.content {
                         m.content = Some(strip_call_echo(c));
                     }
@@ -2559,26 +2510,26 @@ impl SessionActor {
             })
             .collect();
 
-        let Some(meta) = self.session_meta(last_task) else {
-            return;
-        };
+        let meta = self.session_meta(last_task)?;
         let expected = self
             .checkpoint
             .as_ref()
             .map_or(self.history_revision, |c| c.revision());
-        match store.commit_turn_checked(&sanitized, meta, expected) {
-            Ok(revision) => {
+        match store.commit_turn_checked_with_title(&sanitized, meta, expected) {
+            Ok((revision, source)) => {
                 self.history_revision = revision;
                 if let Some(checkpoint) = &self.checkpoint {
                     checkpoint.set_revision(revision);
                 }
                 self.emit_counts();
+                source
             }
             Err(error) => {
                 let _ = self
                     .io
                     .ui_tx
                     .send(UiEvent::SystemMessage(format!("保存会话失败: {error}")));
+                None
             }
         }
     }
@@ -2586,14 +2537,26 @@ impl SessionActor {
     fn session_meta(&self, last_task: &str) -> Option<agent_store::SessionMeta> {
         let store = self.store.as_ref()?;
         let id = self.session_id;
-        // Title = first user prompt (truncated); preview = last agent text.
-        let title = self
-            .history
-            .iter()
-            .find(|m| m.role == agent_llm::types::Role::User && m.notice.is_none())
-            .and_then(|m| m.content.clone())
-            .map(|c| c.chars().take(40).collect())
-            .unwrap_or_else(|| last_task.chars().take(40).collect());
+        let old = store.meta(id);
+        let first = self.history.iter().find(|m| agent_store::counts_as_turn(m));
+        let title = old
+            .as_ref()
+            .filter(|m| {
+                m.renamed
+                    || (first.is_some()
+                        && m.runs != Some(0)
+                        && !matches!(m.title.as_str(), "" | "新会话" | "new session"))
+            })
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| {
+                first
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or(last_task)
+                    .chars()
+                    .take(40)
+                    .collect()
+            });
+
         let running = self.state.is_active();
         let preview = if running {
             "⟳ running…".to_string()
@@ -2606,7 +2569,6 @@ impl SessionActor {
                 .map(|c| c.chars().take(60).collect())
                 .unwrap_or_else(|| "(no reply)".into())
         };
-        let old = store.meta(id);
         // A turn's whole life carries one stamp — its submission — so the
         // sidebar order a turn sets never shifts while it streams or when it
         // settles. Outside a turn (`/clear`, `/compact`) the write itself is
@@ -2622,13 +2584,17 @@ impl SessionActor {
                 |(prompt, completion, cached, cache_write)| agent_store::SessionUsage {
                     prompt,
                     completion,
-                    context_window: self.engine.context_window() as u32,
+                    model: self.usage_route.as_ref().map(|r| r.0.clone()),
+                    context_window: self
+                        .usage_route
+                        .as_ref()
+                        .map_or(self.engine.context_window() as u32, |r| r.1),
                     cached,
                     cache_write,
                     breakdown: self.last_breakdown,
                 },
             )
-            .or_else(|| old.as_ref().and_then(|m| m.usage));
+            .or_else(|| old.as_ref().and_then(|m| m.usage.clone()));
         // The existing meta's pin flag — a turn-boundary upsert must not
         // clobber a pin the user set mid-turn.
         let pinned = old.as_ref().map(|m| m.pinned).unwrap_or(false);
@@ -2649,13 +2615,7 @@ impl SessionActor {
             model: (!model.is_empty()).then_some(model),
             provider: (!provider.is_empty()).then_some(provider),
             permission_mode: Some(self.current_permission_mode()),
-            execution_strategy: Some(
-                match self.engine.strategy() {
-                    agent_kernel::code_mode::EngineStrategy::ReAct => "react",
-                    agent_kernel::code_mode::EngineStrategy::CodeMode => "code_mode",
-                }
-                .into(),
-            ),
+            execution_strategy: Some(self.requested_strategy.as_str().into()),
             agent_mode: Some(self.engine.agent_mode()),
             thinking_level: self.engine.thinking_level(),
             queued_prompts: self.queued.lock().unwrap().iter().cloned().collect(),
@@ -2674,9 +2634,7 @@ impl SessionActor {
             .unwrap_or_else(|_| "default".into())
     }
 
-    /// Broadcast the persisted run/task counts. The header treats this as
-    /// authoritative — a `/clear`, compaction or retry shrinks the history,
-    /// and the view must follow it down, not keep a stale maximum.
+    /// Broadcast the persisted counts, including any reduction after clear or retry.
     fn emit_counts(&self) {
         let (runs, tasks) = history_counts(&self.history);
         // The turn count rides along: it is the one figure the view cannot
@@ -2787,23 +2745,21 @@ impl SessionActor {
                     |(prompt, completion, cached, cache_write)| agent_store::SessionUsage {
                         prompt,
                         completion,
-                        context_window: self.engine.context_window() as u32,
+                        model: self.usage_route.as_ref().map(|r| r.0.clone()),
+                        context_window: self
+                            .usage_route
+                            .as_ref()
+                            .map_or(self.engine.context_window() as u32, |r| r.1),
                         cached,
                         cache_write,
                         breakdown: self.last_breakdown,
                     },
                 )
-                .or_else(|| old.as_ref().and_then(|m| m.usage)),
+                .or_else(|| old.as_ref().and_then(|m| m.usage.clone())),
             model: (!model.is_empty()).then_some(model),
             provider: (!provider.is_empty()).then_some(provider),
             permission_mode: Some(self.current_permission_mode()),
-            execution_strategy: Some(
-                match self.engine.strategy() {
-                    agent_kernel::code_mode::EngineStrategy::ReAct => "react",
-                    agent_kernel::code_mode::EngineStrategy::CodeMode => "code_mode",
-                }
-                .into(),
-            ),
+            execution_strategy: Some(self.requested_strategy.as_str().into()),
             agent_mode: Some(self.engine.agent_mode()),
             thinking_level: self.engine.thinking_level(),
             queued_prompts: self.queued.lock().unwrap().iter().cloned().collect(),
@@ -2820,11 +2776,15 @@ impl SessionActor {
     }
 
     /// Session identity — the sidebar/store key.
+    pub fn child_owner(&self) -> agent_kernel::tools::delegate::ChildOwner {
+        self.ctx.child_owner().expect("session spawner installed")
+    }
+
     pub fn session_id(&self) -> i64 {
         self.session_id
     }
 
-    pub fn fast_mode_writer(&self) -> Arc<std::sync::RwLock<bool>> {
+    pub fn fast_mode_writer(&self) -> Arc<std::sync::RwLock<FastTier>> {
         self.fast_mode.clone()
     }
 
@@ -2847,7 +2807,46 @@ impl SessionActor {
     /// the turn's completion path.
     fn queue_distill(&mut self, record: TurnRecord) {
         if let Some(d) = &self.distiller {
-            d.spawn_distill(record);
+            let start = self
+                .history
+                .iter()
+                .rposition(agent_store::counts_as_turn)
+                .unwrap_or(self.history.len());
+            let mut tools = Vec::new();
+            let mut calls = std::collections::HashMap::new();
+            for message in &self.history[start..] {
+                for c in message.tool_calls.iter().flatten() {
+                    calls.insert(&c.id, &c.name);
+                }
+                if message.role == agent_llm::Role::Tool && tools.len() < 16 {
+                    if let Some(name) = message
+                        .tool_call_id
+                        .as_ref()
+                        .and_then(|id| calls.remove(id))
+                    {
+                        if !matches!(name.as_str(), "memory_search" | "remember")
+                            && name.len() < 80
+                            && !agent_context::memory::distill::looks_secret(name)
+                        {
+                            tools.push(format!(
+                                "{} [{}]",
+                                name,
+                                if message.is_error == Some(true) {
+                                    "failed"
+                                } else {
+                                    "ok"
+                                }
+                            ));
+                        }
+                    }
+                }
+            }
+            let op = self
+                .history
+                .get(start)
+                .and_then(|m| m.ts)
+                .map(|ts| format!("session/{}/turn/{ts}/{start}", self.session_id));
+            d.spawn_event(record, op, tools);
         }
     }
 
@@ -2875,19 +2874,18 @@ impl SessionActor {
             .map(|text| text.chars().take(REPLY_CAP).collect())
     }
 
-    /// Drop the recall bookkeeping for rows at or past `len`. A rewind
-    /// (`/retry`, `/clear`, `/compact`) takes the recall rows with the prompt,
-    /// so those facts become recallable again. The observation ledger goes
-    /// whole: the tool results it vouches for may have been in the cut.
-    fn forget_after(&mut self, len: usize) {
-        self.injected_facts.retain(|(at, _)| *at < len);
+    fn record_compaction(&mut self, prompt: u32) {
+        let completion = self.last_usage.map_or(0, |(_, n, _, _)| n);
+        self.usage_route = None;
+        self.last_usage = Some((prompt, completion, 0, 0));
+        self.last_breakdown = None;
         self.observations.clear();
     }
 
-    /// Drop the recall rows exhausted turns left behind — see
-    /// [`prune_recall_rows_in`].
-    fn prune_recall_rows(&mut self, keep: usize) {
-        prune_recall_rows_in(&mut self.history, &mut self.injected_facts, keep);
+    fn forget_after(&mut self, _len: usize) {
+        self.engine.reset_context_usage();
+        self.live_context.set_memory_task(None);
+        self.observations.clear();
     }
 
     /// Reverse-apply the last turn's writes via the write tracker — restores
@@ -2902,7 +2900,16 @@ impl SessionActor {
             // compare the turn's files against the agent's last recorded write
             // before building the plan — otherwise a user edit made after the
             // agent's write is silently overwritten.
-            hunks.mark_external_if_drifted(last, |path| std::fs::read(path).ok());
+            hunks.mark_external_if_drifted(last, |path| {
+                if !self.undo_reaches(path) {
+                    return None;
+                }
+                let meta = path.symlink_metadata().ok()?;
+                if !meta.is_file() || meta.len() > agent_context::hunks::MAX_HUNK_CONTENT as u64 {
+                    return None;
+                }
+                std::fs::read(path).ok()
+            });
             // P0-C2: undo_plan now refuses when a target file was modified
             // externally after the agent's last write — undoing would silently
             // clobber the user's own edits. Fall back to partial undo so the
@@ -2971,17 +2978,21 @@ impl SessionActor {
         // `engine.set_model` does below, and the old params stay with the old
         // provider instead of being reset under it.
         let mut next_distill: Option<DistillCtx> = None;
+        self.orch.clear_config();
+        if model_changed {
+            self.usage_route = None;
+        }
         if let Ok(cfg) = agent_llm::AppConfig::load(&self.paths.config_dir, None) {
-            let supported = supports_fast_mode(&cfg, provider, model);
             let mut preference = self.fast_mode.write().unwrap();
-            if !supported && *preference {
-                *preference = false;
+            self.applied_fast_mode = effective_fast_mode(&cfg, provider, model, *preference);
+            if *preference != self.applied_fast_mode {
+                *preference = self.applied_fast_mode;
                 if let Some(store) = &self.store {
-                    let _ = write_fast_mode(store, self.session_id, false);
+                    let _ = write_fast_mode(store, self.session_id, *preference);
                 }
             }
-            self.applied_fast_mode = *preference && supported;
             drop(preference);
+            self.orch.configure_app(&cfg);
             // Every provider's key is scrubbed, not just the active one: a
             // prompt can carry any configured key, and a switch must not leave
             // the previous provider's mask in place.
@@ -3056,6 +3067,9 @@ impl SessionActor {
                         let params = agent_llm::ProviderFactory::model_params_from(&d);
                         self.engine.set_thinking_level_map(map.clone());
                         self.engine.set_context_window(window);
+                        self.live_context.set_image_input(
+                            input.iter().any(|kind| kind.eq_ignore_ascii_case("image")),
+                        );
                         self.engine.set_model_input(input.clone());
                         self.engine.set_model_params(params.clone());
                         route.thinking_level_map = map;
@@ -3066,6 +3080,7 @@ impl SessionActor {
                     None => {
                         self.engine.set_thinking_level_map(None);
                         self.engine.set_context_window(256_000);
+                        self.live_context.set_image_input(false);
                         self.engine.set_model_input(Vec::new());
                         self.engine.set_model_params(agent_llm::ModelParams::EMPTY);
                         route.thinking_level_map = None;
@@ -3080,7 +3095,7 @@ impl SessionActor {
                     provider,
                     self.usage_observer.as_ref(),
                     Some(&self.conversation),
-                    false,
+                    FastTier::Off,
                 );
                 self.warming.cancel();
                 self.engine.set_provider(foreground_provider(
@@ -3150,6 +3165,7 @@ impl SessionActor {
     /// Rebuild the shared child route from the parent's base, the current
     /// config and the subagent default.
     fn refresh_child_route(&mut self) {
+        self.child_base.thinking_level = self.engine.thinking_level();
         let route = routed_child(
             &self.child_base,
             &self.paths.config_dir,
@@ -3175,26 +3191,14 @@ impl SessionActor {
                 self.persist_turn("已清空历史");
             }
             ControlOp::Compact => {
-                // `/compact` bypasses the threshold AND the suppressor —
-                // the user asked for it now. (The old arm only *reported* a
-                // threshold and never compacted, which read as "the button
-                // does nothing".)
-                // Publish the in-flight phase around the pass: the summary
-                // sample can take a while on a big history, and without a
-                // state the UI showed nothing at all until the card landed.
-                // Restore the pre-command phase afterwards (Idle/Finished —
-                // a manual compact never runs inside a turn).
+                // A manual pass runs between turns and restores the settled phase.
                 let prev_state = self.state.clone();
                 let _ = self
                     .io
                     .ui_tx
                     .send(UiEvent::StateChanged(AgentState::Compacting));
-                // The summary rewrites the history the warm entry was keyed on.
+                // The new boundary invalidates the warmed request prefix.
                 self.warming.cancel();
-                // Stale recall rows are the cheapest thing to lose, and a
-                // compaction is the one moment a rewrite is free: the facts they
-                // carried are already in the transcript.
-                self.prune_recall_rows(2);
                 let result = self
                     .engine
                     .compact_now(&mut self.io, &mut self.history)
@@ -3202,28 +3206,7 @@ impl SessionActor {
                 let _ = self.io.ui_tx.send(UiEvent::StateChanged(prev_state));
                 match result {
                     Ok(agent_kernel::engine::CompactOutcome::Compacted(outcome)) => {
-                        // The engine already emitted the card event and
-                        // pushed the persisted display row. Re-base the
-                        // persisted meter on the post-splice figure, then
-                        // snapshot NOW — without this the raw-JSON viewer
-                        // and a reopened session both replayed the
-                        // pre-compaction history, so compaction read as a
-                        // no-op until the next turn happened to land.
-                        // Cached prompt tokens describe the pre-compaction
-                        // request body — zero them with it, or the reopened
-                        // meter shows a cache reading for a context that no
-                        // longer exists.
-                        self.last_usage = Some(match self.last_usage {
-                            Some((_, completion, _, _)) => {
-                                (outcome.after_tokens as u32, completion, 0, 0)
-                            }
-                            None => (outcome.after_tokens as u32, 0, 0, 0),
-                        });
-                        // The split described the pre-compaction request.
-                        self.last_breakdown = None;
-                        // The summariser dropped the recall rows it folded in.
-                        let len = self.history.len();
-                        self.forget_after(len);
+                        self.record_compaction(outcome.after_tokens as u32);
                         self.persist_turn("已压缩上下文");
                     }
                     Ok(agent_kernel::engine::CompactOutcome::NothingToDo) => {
@@ -3243,6 +3226,15 @@ impl SessionActor {
             }
             ControlOp::UndoLastTurn => self.undo_last_turn().await,
             ControlOp::SetModel { provider, model } => {
+                if let Some(store) = &self.store {
+                    if let Err(error) =
+                        crate::orch::write(store, self.session_id, crate::orch::Mode::Off)
+                    {
+                        let _ = self.io.ui_tx.send(UiEvent::Error(error.to_string()));
+                        return;
+                    }
+                }
+                *self.orch.mode.write().unwrap() = crate::orch::Mode::Off;
                 info!(%provider, %model, "slash hot-swap");
                 self.apply_model_switch(&provider, &model);
                 self.persist_settings();
@@ -3393,7 +3385,10 @@ impl SessionActor {
             // Routed around this pump by the IPC layer, the same as `Steer`. Queued
             // here it would wait behind the turn it is meant to interrupt, so it is
             // never handled on this path.
-            UiCommand::SteerChild { .. } => {}
+            UiCommand::StopChild { .. }
+            | UiCommand::StopChildren
+            | UiCommand::SteerChild { .. }
+            | UiCommand::ChildDecision { .. } => {}
             UiCommand::Retry => {
                 // Regenerate the last turn: rewind `history` to just before
                 // its user prompt and re-run the text through the full
@@ -3488,7 +3483,7 @@ impl SessionActor {
                 self.apply_model_switch(&provider, &model);
                 self.persist_settings();
             }
-            UiCommand::SetFastMode { enabled: _ } => {
+            UiCommand::SetFastMode => {
                 // Manager already durably accepted this shared preference. Read
                 // the latest value so rapid queued toggles cannot resurrect an old one.
                 self.sync_fast_mode();
@@ -3536,6 +3531,19 @@ impl SessionActor {
                 } else {
                     Some(level.clone())
                 });
+                // Update the inherited tier without rebuilding providers or
+                // changing the route snapshot of children already running.
+                self.child_base.thinking_level = self.engine.thinking_level();
+                if self
+                    .subagent_thinking
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    self.child_route
+                        .write()
+                        .expect("child route lock poisoned")
+                        .thinking_level = self.child_base.thinking_level.clone();
+                }
                 self.persist_settings();
             }
             UiCommand::SetPermissionMode { mode } => {
@@ -3554,9 +3562,26 @@ impl SessionActor {
             }
             UiCommand::SetAgentMode { mode } => {
                 let new = crate::mode::AgentMode::from_str(&mode);
+                if new.as_str() != self.engine.agent_mode()
+                    && self
+                        .code_mode
+                        .as_ref()
+                        .is_some_and(|h| h.has_unresolved_view())
+                {
+                    let _ = self.io.ui_tx.send(UiEvent::Error(
+                        "请先处理待发布的工作区变更，再切换模式。".into(),
+                    ));
+                    return;
+                }
                 self.engine.set_agent_mode(new.as_str());
                 self.apply_workspace_execution();
                 self.persist_settings();
+                if let Ok(payload) = self.execution_status().await {
+                    let _ = self.io.ui_tx.send(UiEvent::Custom {
+                        kind: "execution_strategy.changed".into(),
+                        payload,
+                    });
+                }
             }
             UiCommand::Cancel => {
                 // P0-C4: set the shared flag the engine polls between chunks
@@ -3569,7 +3594,7 @@ impl SessionActor {
                 // one, so the same action has to end them here.
                 self.background_cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                let stopped = agent_kernel::tools::delegate::abort_children(self.session_id);
+                let stopped = agent_kernel::tools::delegate::abort_children(self.child_owner());
                 if stopped > 0 {
                     let _ = self.io.ui_tx.send(UiEvent::SystemMessage(format!(
                         "已停止 {stopped} 个后台子代理"
@@ -3591,33 +3616,10 @@ impl SessionActor {
                 // directly; this arm covers test-driven actors.
                 self.ask_channel.answer(request_id, answer);
             }
-            UiCommand::ToolDecision {
-                request_id,
-                approved,
-                action,
-            } => {
-                // Direct write to the engine's shared decision slot — reaches
-                // the wait even when handle() runs mid-turn via run()'s
-                // serial pump (the turn future polls the slot, not this
-                // channel). The request_id correlates the verdict to a
-                // specific ApprovalRequested (P1-a).
-                *self.decision_slot.lock().unwrap() = Some((
-                    request_id,
-                    agent_kernel::tools::registry::ToolVerdict { approved, action },
-                ));
-            }
-            UiCommand::ApproveSessionTool { tool_name } => {
-                // Computer-use (and friends) opt into per-session
-                // whitelisting so a single approval unblocks the rest of
-                // the turn's actions. The flag lives on the gate — dies
-                // with the actor, never persisted.
-                if let Ok(mut gate) = self.permissions_slot.write() {
-                    gate.allow_tool_for_session(&tool_name);
-                }
-                let _ = self.io.ui_tx.send(UiEvent::SessionToolWhitelisted {
-                    tool_name,
-                    stopped: false,
-                });
+            // These must go through approvals() mid-turn. The serial pump
+            // can only see a command after the request is no longer live.
+            UiCommand::ToolDecision { .. } | UiCommand::ApproveSessionTool { .. } => {
+                let _ = self.io.ui_tx.send(UiEvent::Error("审批请求已失效".into()));
             }
             UiCommand::RevokeSessionTool { tool_name } => {
                 // The overlay's "停止" path — the whitelist drops the
@@ -3637,11 +3639,21 @@ impl SessionActor {
                 self.undo_last_turn().await;
             }
             UiCommand::SetMemory { enabled, distill } => {
+                if self.memory_distill && (!distill || !enabled) {
+                    if let Some(store) = &self.memory {
+                        if let Err(error) = store.cancel_extractions() {
+                            warn!(%error,"memory cancellation failed");
+                        }
+                    }
+                }
                 self.memory_distill = distill;
                 if !enabled {
                     // Off means fully off — no recall block, no writes, and no
                     // `remember` either: the tools read the shared handle.
-                    self.memory = None;
+                    self.warming.cancel();
+                    if let Some(store) = self.memory.take() {
+                        store.revoke();
+                    }
                     self.memory_handle.set(None);
                     self.distiller = None;
                     return;
@@ -3856,29 +3868,15 @@ mod tests {
         assert!(!is_memory_context(&ChatMessage::user("<memory-context>")));
     }
 
-    /// A compaction drops the recall rows of turns that are already history,
-    /// with their bookkeeping, and leaves the newest one alone.
     #[test]
-    fn pruning_recall_rows_keeps_the_newest_and_reindexes_the_bookkeeping() {
+    fn resume_drops_legacy_recall_without_removing_user_input() {
         let mut history = vec![
-            ChatMessage::system("s"),
-            ChatMessage::user_hidden(format!("{MEMORY_CONTEXT_OPEN}\na")),
-            ChatMessage::user("q1"),
-            ChatMessage::assistant("a1"),
-            ChatMessage::user_hidden(format!("{MEMORY_CONTEXT_OPEN}\nb")),
-            ChatMessage::user("q2"),
-            ChatMessage::assistant("a2"),
-            ChatMessage::user_hidden(format!("{MEMORY_CONTEXT_OPEN}\nc")),
-            ChatMessage::user("q3"),
+            ChatMessage::user_hidden(format!("{MEMORY_CONTEXT_OPEN}old")),
+            ChatMessage::user("task"),
         ];
-        let mut facts = vec![(2, 10), (5, 20), (8, 30)];
-
-        prune_recall_rows_in(&mut history, &mut facts, 1);
-
-        assert_eq!(history.iter().filter(|m| is_memory_context(m)).count(), 1);
-        // The surviving row's prompt moved from 8 to 6 — the fact went with it.
-        assert_eq!(facts, vec![(6, 30)]);
-        assert_eq!(history[6].content.as_deref(), Some("q3"));
+        strip_memory_history(&mut history);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content.as_deref(), Some("task"));
     }
 
     /// Spawn and per-turn both route through this: the region is swapped

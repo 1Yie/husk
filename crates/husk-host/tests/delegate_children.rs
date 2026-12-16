@@ -227,6 +227,13 @@ async fn manifest_tools_allowlist_narrows_the_child_request() {
     .await
     .expect("allowlisted child must run");
 
+    let system = first_system(&provider);
+    for advertised in ["`smart_grep`", "`smart_read`"] {
+        assert!(system.contains(advertised), "{system}");
+    }
+    for absent in ["serena_list_tools", "batch_execute", "`blueprint`"] {
+        assert!(!system.contains(absent), "{system}");
+    }
     let names = provider.tool_names.lock().unwrap();
     let mut seen = names[0].clone();
     seen.sort();
@@ -440,6 +447,7 @@ async fn steer_reaches_a_running_child_on_its_next_request() {
     let gate = Arc::new(tokio::sync::Notify::new());
     *provider.gate.lock().unwrap() = Some(gate.clone());
     let ctx = ctx_with(dir.path(), spawner(provider.clone()));
+    let owner = ctx.child_owner().unwrap();
 
     let run = tokio::spawn(async move {
         let spec = registry().spec("delegate").unwrap();
@@ -450,7 +458,7 @@ async fn steer_reaches_a_running_child_on_its_next_request() {
     // request, so the id is stable here. Bounded so a stuck child fails loudly.
     let id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            if let Some(id) = agent_kernel::tools::delegate::active_children(0)
+            if let Some(id) = agent_kernel::tools::delegate::active_children(owner)
                 .first()
                 .copied()
             {
@@ -461,7 +469,7 @@ async fn steer_reaches_a_running_child_on_its_next_request() {
     })
     .await
     .expect("child never registered a steer channel");
-    agent_kernel::tools::delegate::steer_child(0, id, "use the other file".into())
+    agent_kernel::tools::delegate::steer_child(owner, id, "use the other file".into())
         .expect("running child must accept a steer");
 
     // Release the held request; the steer is drained before the next one.
@@ -486,13 +494,14 @@ async fn steer_to_a_finished_child_is_refused() {
     let provider = Arc::new(ScriptedProvider::new());
     provider.script_text("all done");
     let ctx = ctx_with(dir.path(), spawner(provider));
+    let owner = ctx.child_owner().unwrap();
     let spec = registry().spec("delegate").unwrap();
     (spec.exec)(serde_json::json!({"task": "quick"}), ctx)
         .await
         .expect("child must finish");
 
-    assert!(agent_kernel::tools::delegate::active_children(0).is_empty());
-    let err = agent_kernel::tools::delegate::steer_child(0, 999, "late".into())
+    assert!(agent_kernel::tools::delegate::active_children(owner).is_empty());
+    let err = agent_kernel::tools::delegate::steer_child(owner, 999, "late".into())
         .expect_err("no such running child");
     assert!(err.contains("no running subagent"), "{err}");
 }
@@ -704,7 +713,7 @@ async fn a_background_child_returns_at_once_and_reports_as_a_notice() {
     ctx.install_paths(agent_paths::AppPaths::new(dir.path(), dir.path(), ".husk"));
     ctx.install_subagent(spawner(provider.clone()));
     agent_kernel::tools::delegate::install_child_notifier(&mut ctx, move |text| {
-        let _ = notice_tx.try_send(text);
+        notice_tx.try_send(text).is_ok()
     });
 
     let spec = registry().spec("delegate").unwrap();
@@ -756,6 +765,7 @@ async fn a_parked_background_child_is_listed_and_stopped_with_the_session() {
     let mut ctx = ToolCtx::new().with_workspace(dir.path());
     ctx.install_paths(agent_paths::AppPaths::new(dir.path(), dir.path(), ".husk"));
     ctx.install_subagent(spawner(provider));
+    let owner = ctx.child_owner().unwrap();
 
     // Spawn under the serial lock, then release it: the child is identified by
     // its own id below, so waiting for it cannot disturb a sibling test.
@@ -774,7 +784,7 @@ async fn a_parked_background_child_is_listed_and_stopped_with_the_session() {
     // The child parks on its parent; it must read as a live *background* child.
     let mut found = None;
     for _ in 0..200 {
-        found = agent_kernel::tools::delegate::active_child_infos(0)
+        found = agent_kernel::tools::delegate::active_child_infos(owner)
             .into_iter()
             .find(|c| c.child_id == id);
         if found.is_some() {
@@ -787,12 +797,12 @@ async fn a_parked_background_child_is_listed_and_stopped_with_the_session() {
     assert_eq!(child.label, "subagent");
 
     assert!(
-        agent_kernel::tools::delegate::abort_children(0) >= 1,
+        agent_kernel::tools::delegate::abort_children(owner) >= 1,
         "one stop action must end the background child"
     );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
-        !agent_kernel::tools::delegate::active_child_infos(0)
+        !agent_kernel::tools::delegate::active_child_infos(owner)
             .iter()
             .any(|c| c.child_id == id),
         "the stopped child is still listed"

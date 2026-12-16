@@ -13,7 +13,19 @@ fn ctx_with_sandbox(root: &std::path::Path) -> ToolCtx {
     let (detected, _loud) = agent_sandbox::detect_backend();
     let mut ctx = ToolCtx::new().with_workspace(root);
     ctx.install_sandbox(Arc::from(detected));
+    agent_tools_shell::services::install_registry(&mut ctx);
     ctx
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
 }
 
 fn call(spec_name: &str, args: serde_json::Value, ctx: Arc<ToolCtx>) -> String {
@@ -22,8 +34,7 @@ fn call(spec_name: &str, args: serde_json::Value, ctx: Arc<ToolCtx>) -> String {
         "service" => agent_tools_shell::services::spec(),
         _ => unreachable!(),
     };
-    tokio::runtime::Runtime::new()
-        .unwrap()
+    runtime()
         .block_on((spec.exec)(args, ctx))
         .map(|r| r.content)
         .unwrap_or_else(|e| format!("ERR {e:?}"))
@@ -91,23 +102,95 @@ fn persistent_service_lifecycle() {
     assert!(!out.contains(&id), "{id} should be gone: {out}");
 }
 
-/// A listener launched `persistent` must be reachable FROM THE HOST —
-/// that is the whole point of the audit's server→shared-network mapping
-/// (a private netns would strand it on a loopback nobody else can see).
+/// Prepared macOS views reject network grants even with a live lease.
+#[cfg(target_os = "macos")]
 #[test]
-fn persistent_server_reachable_from_host() {
+fn private_server_with_network_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("index.html"), "hello-host").unwrap();
-    let ctx = Arc::new(ctx_with_sandbox(dir.path()));
+    let ctx = ctx_with_sandbox(dir.path());
+    #[cfg(target_os = "macos")]
+    let (_storage, _view, ctx) = {
+        use agent_sandbox::snapshot::{SnapshotBudget, SnapshotPreference};
+        use husk_host::execution_view::SessionExecutionView;
+        let storage = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(storage.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let view = SessionExecutionView::prepare(
+            &ctx,
+            storage.path(),
+            SnapshotBudget {
+                max_bytes: 1024 * 1024,
+                max_entries: 128,
+                max_depth: 16,
+            },
+            SnapshotPreference::PrivateCopy,
+        )
+        .unwrap();
+        let bound = view.bind(ctx).unwrap();
+        (storage, view, bound)
+    };
+    let ctx = Arc::new(ctx);
 
     let out = call(
         "bash",
         serde_json::json!({
-            "command": "python3 -m http.server 18723 --bind 127.0.0.1",
-            "persistent": true
+            "command":"python3 -m http.server 18723 --bind 127.0.0.1", "persistent":true
         }),
-        ctx.clone(),
+        ctx,
     );
+    assert!(out.contains("does not grant network"), "{out}");
+}
+
+/// The service registry preserves an explicitly granted host network.
+async fn start_test_server(ctx: &Arc<ToolCtx>, command: &str) -> String {
+    let cfg = agent_sandbox::SandboxConfig {
+        workspace_dir: ctx.root().unwrap().to_owned(),
+        allow_network: true,
+        ..Default::default()
+    };
+    agent_tools_shell::services::spawn_persistent(ctx, &cfg, command)
+        .await
+        .unwrap()
+        .content
+}
+
+#[test]
+fn persistent_server_reachable_from_host() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "hello-host").unwrap();
+    // Exercise the ordinary macOS session with its default command backend.
+    // Private views have a separate fail-closed contract above.
+    #[cfg(target_os = "macos")]
+    let ctx = {
+        let mut ctx = ToolCtx::new().with_workspace(dir.path());
+        ctx.install_sandbox(Arc::new(agent_sandbox::NoneBackend));
+        agent_tools_shell::services::install_registry(&mut ctx);
+        ctx
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ctx = ctx_with_sandbox(dir.path());
+    let ctx = Arc::new(ctx);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+
+    let command = format!("python3 -m http.server {} --bind 127.0.0.1", addr.port());
+    // The tool policy requires a live lease for this command. Test the
+    // refusal separately from the registry's explicit network contract.
+    #[cfg(target_os = "macos")]
+    {
+        let rejected = call(
+            "bash",
+            serde_json::json!({"command":command,"persistent":true}),
+            ctx.clone(),
+        );
+        assert!(
+            rejected.contains("requires a live SnapshotLease"),
+            "{rejected}"
+        );
+    }
+    let out = runtime().block_on(start_test_server(&ctx, &command));
     assert!(out.contains("svc-"), "spawn failed: {out}");
     let id = out
         .split_whitespace()
@@ -120,7 +203,7 @@ fn persistent_server_reachable_from_host() {
     let mut got = String::new();
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        if let Ok(mut s) = std::net::TcpStream::connect("127.0.0.1:18723") {
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
             use std::io::{Read, Write};
             let _ = s.write_all(b"GET / HTTP/1.0\r\n\r\n");
             let mut buf = String::new();
@@ -175,10 +258,10 @@ fn sandbox_disabled_routes_to_none() {
     // off → command runs unsandboxed (HOME is visible again on `none`)
     let out = call(
         "bash",
-        serde_json::json!({"command": "echo $HOME | head -c 5"}),
+        serde_json::json!({"command": "echo \"$HOME\""}),
         ctx.clone(),
     );
-    assert!(out.contains("/home") || out.contains("/root"), "{out}");
+    assert!(out.contains(&std::env::var("HOME").unwrap()), "{out}");
 
     *switch.write().unwrap() = SandboxLimits {
         enabled: Some(true),

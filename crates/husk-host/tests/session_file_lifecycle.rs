@@ -138,7 +138,7 @@ async fn approve_after<F: FnOnce()>(root: &std::path::Path, patch: &str, between
     write_script(&provider, patch);
     let (mut actor, mut channels) = SessionActor::spawn_with_id(cfg(root, provider), id);
     let tx = actor.command_sender();
-    let decision = actor.decision_writer();
+    let approvals = actor.approvals();
     let task = tokio::spawn(async move { actor.run().await });
     tx.send(UiCommand::Prompt { text: "go".into() })
         .await
@@ -154,13 +154,25 @@ async fn approve_after<F: FnOnce()>(root: &std::path::Path, patch: &str, between
     .await
     .unwrap();
     between();
-    *decision.lock().unwrap() = Some((
-        request_id,
-        agent_kernel::tools::registry::ToolVerdict {
+    assert!(
+        matches!(approvals.pending(), Some(UiEvent::ApprovalRequested { request_id: id, .. }) if id == request_id)
+    );
+    tokio::task::spawn_blocking(move || {
+        let verdict = agent_kernel::tools::registry::ToolVerdict {
             approved: true,
             action: None,
-        },
-    ));
+        };
+        assert!(approvals
+            .deliver(request_id + 1, verdict.clone(), None)
+            .is_err());
+        approvals
+            .deliver(request_id, verdict.clone(), None)
+            .unwrap();
+        assert!(approvals.pending().is_none());
+        assert!(approvals.deliver(request_id, verdict, None).is_err());
+    })
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(event) = channels.event_rx.recv().await {
             if matches!(

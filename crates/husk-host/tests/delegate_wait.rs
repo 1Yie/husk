@@ -161,10 +161,7 @@ impl LlmProvider for ReviewProvider {
                         text(SUMMARY)
                     }
                 }
-                5 if self.mode == "plan" || (self.mode == "goal" && !self.question) => {
-                    text(SUMMARY)
-                }
-                7 if self.mode == "goal" && self.question => text(SUMMARY),
+                5 if self.mode == "plan" => text(SUMMARY),
                 _ => anyhow::bail!("unexpected parent sampling round {stage}"),
             }
         };
@@ -279,8 +276,8 @@ async fn waiting_parent(mode: &'static str, question: bool) {
     assert_eq!(
         provider.parent_calls.load(Ordering::SeqCst),
         if question {
-            7
-        } else if mode != "build" {
+            6
+        } else if mode == "plan" {
             5
         } else {
             4

@@ -275,7 +275,7 @@ async fn screenshot_stages_a_png_and_returns_the_frame() {
     assert!(entries[0].to_string_lossy().ends_with(".png"));
     // …and the frame is attached for a vision model to read.
     assert_eq!(res.images.len(), 1);
-    assert_eq!(res.images[0].path, entries[0]);
+    assert_eq!(res.images[0].path, entries[0].canonicalize().unwrap());
     assert!(
         res.images[0].data_url().is_some(),
         "frame must be wire-encodable"
