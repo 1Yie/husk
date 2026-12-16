@@ -16,7 +16,7 @@
 
 ## 简介
 
-Husk 是一个在本机运行的编码 Agent。它能读代码、改代码、跑测试、查资料。写操作需要你确认，命令在沙箱里执行。
+Husk 是一个在本机运行的编码 Agent。它能读代码、改代码、跑测试、查资料。写操作遵循会话权限与审批规则。普通命令是否隔离取决于沙箱设置和可用后端。
 
 编排逻辑都在一个和界面无关的 Rust 内核里，桌面端和 CLI 是接在内核上的两个适配层。
 
@@ -55,7 +55,7 @@ Husk 是一个在本机运行的编码 Agent。它能读代码、改代码、跑
 
 - 单个任务默认可写，加上 `readonly: true` 后只读。
 - 同时派发 2 到 3 个并行任务时，一律只读。
-- 预算为 48 轮工具调用或 5 分钟。
+- 子代理遵循父作用域的取消信号、期限和宿主配置的调用上限。单次 `codemode` 调用另有执行时限。
 - 自定义子代理写成 `<name>.md`，放在 `.husk/agents/` 或 `~/.config/husk/agents/`，也兼容 `.agents/agents/` 和 `.claude/agents/`。内置了 `review`、`test`、`ui-design` 三个。
 
 ### 模型接入
@@ -100,7 +100,9 @@ invariants = ["工具输出必须经过截断预算"]
 
 权限分五档，从宽到严依次为 `bypassPermissions`、`auto`、`acceptEdits`、`default`、`dontAsk`。规则优先级为 `deny > ask > allow`。
 
-`bash` 和测试运行器都通过 `SandboxBackend::run_command` 执行，这一层做了以下限制。
+普通命令的沙箱开关在新配置下默认关闭，旧配置沿用迁移后的设置。编程会话在隔离运行时可用时默认增加 `codemode` 工具。Office 和缺少运行时的会话仍可直接调用普通工具。切换模式会保留会话偏好。
+
+`bash` 和测试运行器通过 `SandboxBackend` 执行。具体隔离能力由平台和后端决定。
 
 - 环境变量走白名单，`*_KEY`、`*_TOKEN`、`*_SECRET` 一律拦截。
 - 设有资源上限，超时后会清理整个进程树。
@@ -116,20 +118,17 @@ invariants = ["工具输出必须经过截断预算"]
 
 ## 架构
 
+Husk 在 `husk-host` 装配会话、执行策略和工作区视图，在 `agent-coding` 定义编程、计划和目标契约。`agent-context` 负责上下文、写入追踪与记忆，`agent-store` 负责历史、执行审计与发布记录。
+
+```text
+Tauri → SessionManager → SessionActor → Engine ↔ agent-llm
+                                          ├─ 普通工具 → 调用网关
+                                          └─ codemode → QuickJS → 同一调用网关
 ```
-┌──────────────────────── 前端 ─────────────────────────┐
-│                  husk (Tauri 2 + React)               │
-└────────────────┬─────────────────────────────────────┘
-                 │  agent-ipc
-                 │  UiCommand / UiEvent
-┌────────────────▼─────────────────────────────────────┐
-│                     agent-kernel                      │
-│  ReAct 循环 · 工具注册表 · 权限门 · 压缩 · 会话 · 技能   │
-└───┬──────────────┬──────────────┬──────────────┬──────┘
-    │              │              │              │
-agent-llm    agent-sandbox   agent-context   agent-plugin
- provider 适配器  bwrap / 审计   工作区 / git      MCP / hooks
-```
+
+模型可以直接调用工具，也可以在 [`codemode`](crates/husk-host/README.md#code-mode-runtime) 里用 JavaScript 并行读取和筛选结果。脚本和普通调用使用相同的权限、审批和工作区。已完成的编辑立即生效，脚本后续报错不会自动撤销。聊天记录中可以查看本次脚本的输出，旧会话中未发布的私有改动仍可单独处理。
+
+通用内核来自 [korei](https://github.com/1Yie/korei)，沙箱、Code Mode 和工具来自 [korei-ext](https://github.com/1Yie/korei-ext)。根清单和锁文件固定 Git 提交，独立构建无需同级检出。联调内核可使用 `scripts/check-local-korei.sh`。
 
 ## 快速开始
 

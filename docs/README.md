@@ -11,6 +11,12 @@
 当前文档只陈述现状；实现或约束改变时直接改写相应事实。同一事实只在一个位置维护，
 其余位置使用链接；代码或配置已有的事实引用其来源，不再复制一份清单。
 
+## 架构决策与目标
+
+`docs/adr/` 记录架构选择、理由和代价，`docs/goals/` 持续跟踪目标、阶段进度和验收证据。
+
+- 编排器与普通会话的职责 · [ADR 0002](./adr/0002-orch-session-routing.md) · [配置与使用](../crates/husk-host/README.md#编排器) · [目标与验收](./goals/orch.md)
+
 ## 记录
 
 `docs/research/` 保存调研资料。调研记录描述其日期时的发现，不随系统现状改写。
@@ -20,6 +26,7 @@
 
 当前提案：
 
+- [`cognitive-memory`](./proposals/proposed/2026-12-15-cognitive-memory/proposal.md) 区分事实生效时间与获知时间，按证据修订记忆、复核依赖，并在发送前检查权限和有效性。
 - [`code-mode`](./proposals/proposed/2026-11-12-code-mode/proposal.md)：受限 JavaScript 执行策略、共享内核调用入口与安全前置范围；[调查报告](./research/code-mode/README.md)记录执行链路与 Runtime 比较。
 - [`code-mode-session-view`](./proposals/proposed/2026-11-13-code-mode-session-view/proposal.md)：会话共享执行视图保留跨调用服务，服务停止后进入工作区发布流程。
 - [`windows-native-backdrop`](./proposals/proposed/2026-11-01-windows-native-backdrop/proposal.md)：在 Windows 11 上启用内嵌外框与原生窗外材质。
@@ -28,6 +35,24 @@
 
 已实施提案：
 
+- [dock 视觉语法](./proposals/implemented/2026-12-16-dock-visual-grammar/proposal.md)记录改动/文件/产物/后台/子代理统一工具条、行、药丸与内嵌面，以及固定工具条的验收。
+
+- [会话标题](./proposals/implemented/2026-12-15-session-titles/proposal.md)记录回合结束后的自动命名、手动命名保护和侧栏刷新验收。
+- [Ultra Fast](./proposals/implemented/2026-12-15-ultra-fast/proposal.md)记录模型加速配置、会话选择与闪电动效的验收。
+- [`codemode-tool-parity`](./proposals/implemented/2026-12-15-codemode-tool-parity/proposal.md) 让脚本和普通会话共享角色权限、工具参数与编排反馈，支持排队提问、长时间等待、大结果和多图。
+- [`responses-item-arguments`](./proposals/implemented/2026-12-15-responses-item-arguments/proposal.md)：入站 SSE 修补为缺 `arguments` 的工具调用起始项补空串，避免该帧被当作协议错误结束整轮。
+- [滚动边缘阴影](./proposals/implemented/2026-12-15-scroll-edge-shadows/proposal.md)记录聊天、设置和系统弹窗的固定阴影与回弹验证。
+- [可点击控件指针](./proposals/implemented/2026-12-15-click-cursors/proposal.md)记录状态栏按钮及各类控件的鼠标反馈。
+- [会话活动概况](./proposals/implemented/2026-12-15-activity-summary/proposal.md)、[显示位置](./proposals/implemented/2026-12-15-activity-placement/proposal.md)与[自适应侧卡](./proposals/implemented/2026-12-15-adaptive-session-activity/proposal.md)记录聊天区侧卡、外观偏好和收放动效的选择。
+
+- [`orch-observations`](./proposals/implemented/2026-12-15-orch-observations/proposal.md) 结合当前工作和已完成的工具结果选模，区分临时查询、持续探索和多份材料分析。
+- [`orch-session-routing`](./proposals/implemented/2026-12-14-orch-session-routing/proposal.md) 普通会话负责执行和收尾，编排器按任务需要切换模型，减少重复输入。
+- [`model-settings`](./proposals/implemented/2026-12-14-model-settings/proposal.md) 模型管理和编排器各用一个标签，切换时保留角色草稿。
+- [`orch-picker`](./proposals/implemented/2026-12-14-orch-picker/proposal.md) 精简聊天中的编排器入口，隐藏逐次路由和计费提示。
+- [`orch-runtime`](./proposals/implemented/2026-12-14-orch-runtime/proposal.md) 记录编排器首版实现。现行职责与完成规则见 [ADR 0002](./adr/0002-orch-session-routing.md)。
+- [`delegation-ownership`](./proposals/implemented/2026-12-14-delegation-ownership/proposal.md)：子代理按父会话实例隔离，等待结果与通知交付同步。
+- [`extension-settings`](./proposals/implemented/2026-12-14-extension-settings/proposal.md)：按来源编辑和删除配置，保留混合插件能力与连接器参数。
+- [`workspace-plugin-runtime`](./proposals/implemented/2026-12-14-workspace-plugin-runtime/proposal.md)：插件与钩子按工作区恢复，连接器重连和工具刷新更新实际调用。
 - [`linked-workspaces`](./proposals/implemented/2026-12-14-linked-workspaces/proposal.md)：关联目录选择、两层存储与菜单同步。
 - [`session-navigation`](./proposals/implemented/2026-12-14-session-navigation/proposal.md)：桌面端工作区切换、会话归属与消息投递一致性。
 
