@@ -13,11 +13,32 @@
 //! Calls must happen on a window that is NOT yet realized (before `show()`):
 //! `gtk_layer_init_for_window` rejects an already-mapped window.
 //!
-//! Uses `gtk-layer-shell-sys` (FFI) directly: the safe 0.8 wrapper keeps its
-//! functions crate-private, so only `is_supported` is reachable through it.
+//! The unmaintained gtk-layer-shell-sys crate requires gtk-sys 0.18.
+//! Use the GTK 3 C ABI with Tauri's own GtkWindow type instead.
 
 use gtk::prelude::*;
-use gtk_layer_shell_sys as ffi;
+
+mod ffi {
+    use gtk::ffi::GtkWindow;
+    use std::ffi::{c_char, c_int};
+
+    pub const GTK_LAYER_SHELL_EDGE_LEFT: c_int = 0;
+    pub const GTK_LAYER_SHELL_EDGE_RIGHT: c_int = 1;
+    pub const GTK_LAYER_SHELL_EDGE_TOP: c_int = 2;
+    pub const GTK_LAYER_SHELL_EDGE_BOTTOM: c_int = 3;
+    pub const GTK_LAYER_SHELL_LAYER_OVERLAY: c_int = 3;
+
+    // gtk-layer-shell.h, linked via pkg-config in build.rs.
+    unsafe extern "C" {
+        pub fn gtk_layer_is_supported() -> c_int;
+        pub fn gtk_layer_init_for_window(window: *mut GtkWindow);
+        pub fn gtk_layer_set_namespace(window: *mut GtkWindow, namespace: *const c_char);
+        pub fn gtk_layer_set_layer(window: *mut GtkWindow, layer: c_int);
+        pub fn gtk_layer_set_exclusive_zone(window: *mut GtkWindow, zone: c_int);
+        pub fn gtk_layer_set_anchor(window: *mut GtkWindow, edge: c_int, anchor: c_int);
+        pub fn gtk_layer_set_margin(window: *mut GtkWindow, edge: c_int, margin: c_int);
+    }
+}
 
 /// True when this is a Wayland session whose compositor supports layer-shell.
 /// Must run on the GTK main thread (Tauri's main thread).

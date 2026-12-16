@@ -1,6 +1,6 @@
 [package]
 name = "husk"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 description = "Husk — Tauri desktop shell: React + Tailwind frontend over the shared kernel wiring"
 license = "MIT"
@@ -34,21 +34,21 @@ agent-paths = { workspace = true }
 agent-sandbox = { workspace = true }
 dirs.workspace = true
 base64.workspace = true
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2.13", features = ["tray-icon"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
-rfd = "0.15"
-png = "0.17"
+rfd = "0.18"
+png = "0.18"
 portable-pty = "0.9"
-fontdb = "0.23"
+fontdb = "0.24"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-single-instance = "2"
 xxhash-rust.workspace = true
 futures.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 tracing.workspace = true
 tracing-subscriber = "0.3"
 # Private per-download staging directories (0700 on Unix) that auto-clean on
@@ -75,14 +75,10 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 # menu). `ksni` exposes `Activate` — left click — separately from the DBusMenu
 # the shell opens on right click.
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
+gtk = "0.19"
 # WebKitWebView handle (via Tauri's `with_webview`) for `web-process-terminated`
-# recovery. Same pinned version/features wry builds against; features are additive.
-webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }
-# Wayland overlay placement (computer-use HUD/glow): GTK3 layer-shell, system lib.
-# FFI only: the safe 0.8 wrapper keeps its functions crate-private (see
-# backend/ipc/layer_shell.rs). System lib is 0.10.0.
-gtk-layer-shell-sys = { version = "0.7", features = ["v0_6"] }
+# recovery. Match the GTK bindings used by Tauri 2.13.
+webkit2gtk = { version = "3.1", features = ["v2_38"] }
 ksni = { version = "0.3", features = ["blocking"] }
 
 [features]
@@ -105,4 +101,5 @@ semantic = ["husk-host/semantic"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+pkg-config = "0.3"
+tauri-build = { version = "2.8", features = [] }

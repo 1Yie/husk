@@ -7,6 +7,12 @@ fn main() {
     // tauri_build only watches the Tauri config and resources, so a change to
     // the sibling Info.plist alone would leave its embedded copy stale.
     println!("cargo:rerun-if-changed=Info.plist");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        pkg_config::Config::new()
+            .atleast_version("0.6")
+            .probe("gtk-layer-shell-0")
+            .expect("Wayland overlays require gtk-layer-shell development files");
+    }
     link_compiler_rt_on_macos();
     tauri_build::build()
 }

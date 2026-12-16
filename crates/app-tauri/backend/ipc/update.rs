@@ -771,9 +771,22 @@ fn parse_digest(digest: Option<&str>) -> Option<String> {
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("无法校验安装包: {e}"))?;
+    use std::io::{BufRead, BufReader};
+
+    let file = std::fs::File::open(path).map_err(|e| format!("无法校验安装包: {e}"))?;
+    let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|e| format!("无法校验安装包: {e}"))?;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("无法校验安装包: {e}")),
+            Ok([]) => break,
+            Ok(chunk) => chunk,
+        };
+        hasher.update(chunk);
+        let len = chunk.len();
+        reader.consume(len);
+    }
     Ok(hasher
         .finalize()
         .iter()
