@@ -66,7 +66,7 @@ function enqueue(surface: Surface | null, settle: Update['settle']) {
 	return queue.revision;
 }
 
-export function useSidebarGlass(ref: RefObject<HTMLDivElement>) {
+export function useSidebarGlass(ref: RefObject<HTMLDivElement | null>) {
 	useEffect(() => {
 		const shell = ref.current;
 		if (!shell || !framedShell || !isTauri()) return;

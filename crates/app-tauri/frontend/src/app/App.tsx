@@ -15,6 +15,7 @@ import {
 	activeViewNow,
 	isRunningNow,
 	refreshAgentChips,
+	restoreInteractions,
 	useAgentStore,
 	useRunningKeys,
 	viewNow,
@@ -44,7 +45,7 @@ import {
 import { onOpenSettings, type SettingsTarget } from '@/lib/settings-bus';
 import {
 	getWorkspaceInfo,
-	pickWorkspace,
+	type WorkspaceLinkDraft,
 	switchWorkspace,
 	removeWorkspace,
 	forkSession,
@@ -74,6 +75,10 @@ import { MainLayout } from '@/app/layout/main-layout/index';
 import { ChatPage } from '@/features/chat/pages/chat/index';
 import { SettingsPage } from '@/features/settings/pages/index';
 import { RawHistoryDialog } from '@/features/chat/components/raw-history-dialog/index';
+import {
+	CreateWorkspaceDialog,
+	type PrimaryDraft,
+} from '@/components/linked-roots';
 import { UpdateDialog } from '@/features/update/update-dialog';
 import { useStartupUpdateCheck } from '@/features/update/use-update';
 import { WorkspaceLoadingVeil } from '@/features/chat/components/workspace-loading-veil/index';
@@ -368,10 +373,17 @@ export function App() {
 			// reported — the kernel's live registry is the only description left.
 			// Read before the fold: a `delegate` call history never answered is an
 			// interrupted child only when nothing is still running.
+			const revision = viewNow(root, id)?.interactionRevision ?? 0;
 			const live = await activeChildren(root, id).catch(() => ({
 				children: [],
+				approvals: [],
 			}));
-			const running = live.children.length > 0 || isRunningNow(root, id);
+			const liveChildIds = new Set(live.children.map((c) => c.child_id));
+			const running =
+				live.children.length > 0 ||
+				('parent_approval' in live && !!live.parent_approval) ||
+				('question' in live && !!live.question) ||
+				isRunningNow(root, id);
 			// The changes panel is a session-level summary, not a page-level one: the
 			// mounted page is only the newest slice, so the file list is rebuilt from
 			// the whole log — in parallel, and a failure keeps the page-derived list
@@ -387,6 +399,7 @@ export function App() {
 			const [folded, feed, childRows] = await Promise.all([
 				viewFromHistoryChunked(r.history, r.usage, historyStart, {
 					dangling: !running,
+					liveChildIds,
 				}),
 				paged ? changesFeed(id, SUMMARY_TOOLS).catch(() => null) : null,
 				// The 子代理 sidebar is a session-level list, and the page is only the
@@ -394,19 +407,15 @@ export function App() {
 				// child's `delegate` row and the `answer_child` that settles it can land
 				// on either side of the boundary. A failed read just leaves the list to
 				// the mounted page.
-				toolRowsFeed(id, ['delegate', 'answer_child']).catch(() => null),
+				toolRowsFeed(
+					id,
+					['delegate', 'answer_child', 'subagent_notice'],
+					root
+				).catch(() => null),
 			]);
 			if (feed) applyChangesFeed(folded, feed.rows);
-			// With nothing running, a feed child still reading running died with its
-			// process — no notice will ever settle it, so it reads as cancelled.
-			if (childRows) {
-				const feed = childrenFromFeed(childRows.rows);
-				folded.feedChildren = running
-					? feed
-					: feed.map((c) =>
-							c.status === 'running' ? { ...c, status: 'aborted' as const } : c
-						);
-			}
+			if (childRows)
+				folded.feedChildren = childrenFromFeed(childRows.rows, liveChildIds);
 			// Cold view rebuild — the parked queue is session state persisted in
 			// SessionMeta; seed it so the composer shows the same rows the actor
 			// still holds (live updates continue via QueuedPrompts events).
@@ -421,6 +430,19 @@ export function App() {
 				runTotal: r.run_total,
 				taskTotal: r.task_total,
 			});
+			const currentRevision = viewNow(root, id)?.interactionRevision ?? 0;
+			if (revision === currentRevision)
+				restoreInteractions(root, id, revision, live);
+			else {
+				// A card was answered or replaced while history was folding.
+				// Re-read once without blocking the first paint.
+				void activeChildren(root, id)
+					.then((fresh) => {
+						if (seq === navigation.current.seq)
+							restoreInteractions(root, id, currentRevision, fresh);
+					})
+					.catch(() => {});
+			}
 			releaseLoading();
 			// A delegated child's own stream was live-only: the rebuilt page carries
 			// its report, and its body arrives from the kernel afterwards. Off the
@@ -437,6 +459,7 @@ export function App() {
 			if (live.children.length > 0 && viewNow(root, id)) {
 				const seeded = live.children.map((c) => ({
 					childId: c.child_id,
+					background: c.background,
 					name: c.label,
 					task: c.task,
 					waiting: c.waiting ?? undefined,
@@ -530,58 +553,50 @@ export function App() {
 
 	// The manager has one active workspace. Order the mutating calls as well
 	// as their UI commits: dropping a late reply cannot undo a host switch.
-	const navigate = (
-		request:
-			| {
-					root: string;
-					id?: number;
-					veil?: boolean;
-					create?: boolean;
-					boot?: boolean;
-			  }
-			| 'pick'
-	) => {
+	const [workspaceSetup, setWorkspaceSetup] = useState<boolean | PrimaryDraft>(
+		false
+	);
+	const navigate = (request: {
+		root: string;
+		id?: number;
+		veil?: boolean;
+		create?: boolean;
+		boot?: boolean;
+		links?: WorkspaceLinkDraft;
+	}) => {
 		const nav = navigation.current;
 		const seq = ++nav.seq;
 		const current = () => seq === nav.seq;
 		bootLoaded.current = true;
 		invalidate();
 		setViewLoading(true);
-		setSwitchVeil(request !== 'pick' && !!request.veil);
+		setSwitchVeil(!!request.veil);
 		const run = async () => {
 			if (!current()) return;
 			const { workspaceRoot: previousRoot, activeId: previousId } =
 				useAgentStore.getState();
 			const root = nav.hostRoot ?? previousRoot;
 			try {
-				const picked = request === 'pick';
-				const switched = picked
-					? await pickWorkspace()
-					: request.root && request.root !== root
-						? await switchWorkspace(request.root)
+				const switched =
+					request.links || (request.root && request.root !== root)
+						? await switchWorkspace(request.root, request.links)
 						: null;
 				if (switched) nav.hostRoot = switched.root;
 				if (!current()) return;
-				if (picked && !switched) {
-					if (nav.hostRoot && nav.hostRoot !== previousRoot)
-						throw new Error('工作区已切换');
-					releaseLoading();
-					return;
-				}
-
+				if (request.links) setWorkspaceSetup(false);
 				const selected = switched?.root ?? root;
-				const id = picked ? undefined : request.id;
+				const id = request.id;
 				const result =
 					id !== undefined
 						? await openSession(selected, id)
-						: !picked && request.create
+						: request.create
 							? { active: (await newSession()).id, history: [] }
 							: switched;
 				if (!current()) return;
 				if (!result || (id !== undefined && result.active !== id)) {
 					throw new Error('未能打开所选会话');
 				}
-				if (id !== undefined && !picked && !request.boot) {
+				if (id !== undefined && !request.boot) {
 					loadStamp('ipc:openSession');
 					markSessionRead(selected, id);
 				}
@@ -606,7 +621,7 @@ export function App() {
 						.catch((e) => console.error('workspace_info failed:', e));
 				}
 				if (switched && id === undefined) void refresh({ force: true });
-				if (result.history.length)
+				if (result.active > 0)
 					await mountLoadedView(selected, result.active, result, seq);
 				else releaseLoading();
 			} catch (e) {
@@ -621,7 +636,7 @@ export function App() {
 					activeId: ws?.active ?? 0,
 				});
 				void refresh({ force: true });
-				toast.error(`切换会话失败：${e}`);
+				toast.error(request.links ? String(e) : `切换会话失败：${e}`);
 				releaseLoading();
 			}
 		};
@@ -629,7 +644,7 @@ export function App() {
 		return nav.tail;
 	};
 
-	const handlePickWorkspace = () => navigate('pick');
+	const handlePickWorkspace = () => setWorkspaceSetup(true);
 	const handleSwitchWorkspace = (path: string, { veil = false } = {}) => {
 		if (!path || (path === workspace.root && !viewLoading)) return;
 		return navigate({ root: path, veil });
@@ -696,7 +711,7 @@ export function App() {
 				// If the deleted session was on screen, the backend already
 				// switched to another — follow it and rebuild its view.
 				setActiveId(r.active);
-				if (r.history.length > 0) mountLoadedView(workspace.root, r.active, r);
+				if (r.active > 0) mountLoadedView(workspace.root, r.active, r);
 				else releaseLoading();
 			})
 			.catch(() => setViewLoading(false));
@@ -888,7 +903,7 @@ export function App() {
 				}
 				void refresh({ force: true });
 				setActiveId(r.id);
-				if (r.history.length > 0) mountLoadedView(workspace.root, r.id, r);
+				if (r.id > 0) mountLoadedView(workspace.root, r.id, r);
 				else releaseLoading();
 			})
 			.catch(() => setViewLoading(false));
@@ -947,6 +962,7 @@ export function App() {
 						onOpenSession={handleOpenSession}
 						actions={sessionActions}
 						onPickWorkspace={handlePickWorkspace}
+						onPrimary={setWorkspaceSetup}
 						onSwitchWorkspace={(path) => void handleSwitchWorkspace(path)}
 						onSwitchMode={(path) => void handleSwitchMode(path)}
 						onRemoveWorkspace={requestRemoveWorkspace}
@@ -999,6 +1015,15 @@ export function App() {
 			)}
 
 			<UpdateDialog />
+			{workspaceSetup && (
+				<CreateWorkspaceDialog
+					initial={
+						typeof workspaceSetup === 'object' ? workspaceSetup : undefined
+					}
+					onClose={() => setWorkspaceSetup(false)}
+					onCreate={(root, links) => navigate({ root, links })}
+				/>
+			)}
 
 			{/* Raw-JSON history viewer — opened from the title-bar icon. */}
 			<RawHistoryDialog

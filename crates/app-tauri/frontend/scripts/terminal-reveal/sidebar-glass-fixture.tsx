@@ -80,6 +80,18 @@ const projects = [
 		last_opened: 0,
 		sessions: rows,
 	},
+	{
+		root: '/next',
+		name: 'Next project',
+		current: false,
+		last_opened: 0,
+		sessions: rows.map((row) => ({
+			...row,
+			active: false,
+			title: `Next ${row.id}`,
+			updated_at: 0,
+		})),
+	},
 ];
 useLayoutStore.setState({ sidebarOpen: true });
 applyAppearance(config);

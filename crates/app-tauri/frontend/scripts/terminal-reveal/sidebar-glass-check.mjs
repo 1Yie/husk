@@ -399,6 +399,51 @@ if (process.argv.includes('--build')) {
 		await page.keyboard.press('Escape');
 		await page.getByRole('menu').waitFor({ state: 'hidden' });
 		const scroll = page.getByTestId('sidebar-project-scroll');
+		// Open without scrolling the off-screen heading into focus.
+		await scroll
+			.getByRole('button', { name: /^Next project/ })
+			.evaluate((el) => el.click());
+		await scroll
+			.locator('.sidebar-heading')
+			.nth(1)
+			.waitFor({ state: 'attached' });
+		const handoff = await scroll.evaluate(async (el) => {
+			const [first, next] = el.querySelectorAll('.sidebar-heading');
+			const edge = el.getBoundingClientRect().top;
+			const boundary = next.getBoundingClientRect().top - edge + el.scrollTop;
+			const samples = [];
+			for (const y of [
+				0,
+				18,
+				boundary - 12,
+				boundary,
+				boundary + 18,
+				boundary - 12,
+				0,
+			]) {
+				el.scrollTop = y;
+				await new Promise(requestAnimationFrame);
+				await new Promise(requestAnimationFrame);
+				const masked = (heading) =>
+					getComputedStyle(heading.nextElementSibling).maskImage !== 'none';
+				samples.push([
+					el.hasAttribute('data-fade-top'),
+					el.hasAttribute('data-fade-bottom'),
+					masked(first),
+					masked(next),
+				]);
+			}
+			return samples;
+		});
+		assert.deepEqual(handoff, [
+			[false, true, false, false],
+			[true, true, true, false],
+			[true, true, true, false],
+			[true, true, true, false],
+			[true, true, true, true],
+			[true, true, true, false],
+			[false, true, false, false],
+		]);
 		await scroll.hover();
 		await page.mouse.wheel(0, 400);
 		await page.waitForFunction(

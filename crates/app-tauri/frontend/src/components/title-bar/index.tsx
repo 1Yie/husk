@@ -12,7 +12,7 @@ import {
 	RightSidebarToggle,
 } from '@/components/layout-controls';
 import { useCurrencySymbol } from '@/lib/appearance';
-import { framedShell } from '@/lib/platform';
+import { framedShell, isMac } from '@/lib/platform';
 import { cn } from '@/lib/utils';
 import {
 	INK_OVERLAY_ERROR,
@@ -29,7 +29,8 @@ import {
 	Database,
 	Receipt,
 } from '@keyline-icons/react';
-import { parseTodos } from '@/features/chat/components/todo-view/index';
+import { extractLatestTodos } from '@/features/chat/components/todo-view';
+import { SessionActivity } from './session-activity';
 import { extractRunningChildren } from '@/features/chat/hooks/running-children';
 import {
 	CardBody,
@@ -57,6 +58,7 @@ interface TitleBarProps {
 	>;
 	title?: string;
 	view?: SessionView;
+	activityHost?: HTMLDivElement | null;
 	gitInfo?: GitInfo | null;
 	/** Active model's context window — used as the meter denominator before
 	 * the first `Usage` event arrives. */
@@ -262,6 +264,7 @@ function turnCost(
 export function TitleBar({
 	title = '新会话',
 	view,
+	activityHost,
 	gitInfo,
 	contextWindowHint,
 	modelCost,
@@ -351,22 +354,10 @@ export function TitleBar({
 	// A manual `/compact` can't start mid-turn, and a running pass blocks another.
 	const busy = view?.streaming ?? false;
 	const compacting = view?.state === 'Compacting';
-	// Which modules show, in what order — the reader's stored layout, else the
-	// built-in order (see `strip.tsx`).
-	// The task list as the model last wrote it: the newest `todo` tool row wins,
-	// which is the same rule the composer's strip uses.
-	const todos = useMemo(() => {
-		const items = view?.items ?? [];
-		for (let i = items.length - 1; i >= 0; i--) {
-			const it = items[i];
-			if (it.kind !== 'tool') continue;
-			const text = it.content ?? '';
-			if (!text || (it.name !== 'todo' && it.uiType !== 'todo')) continue;
-			const parsed = parseTodos(text);
-			if (parsed.items.length > 0) return parsed;
-		}
-		return null;
-	}, [view?.items]);
+	const todos = useMemo(
+		() => (view ? extractLatestTodos(view.items) : null),
+		[view?.items]
+	);
 	const children = useMemo(
 		() => (view ? extractRunningChildren(view) : []),
 		[view]
@@ -724,7 +715,8 @@ export function TitleBar({
 			ref={barRef}
 			data-tauri-drag-region={isPreview ? undefined : 'deep'}
 			className={cn(
-				'flex h-9 flex-none select-none items-center justify-between px-3',
+				'flex h-9 flex-none select-none items-center justify-between pl-0.5',
+				isMac || isPreview ? 'pr-0.5' : 'pr-3',
 				framedShell || isPreview
 					? 'bg-transparent'
 					: `border-b
@@ -733,7 +725,7 @@ export function TitleBar({
 			)}
 		>
 			{isPreview ? (
-				<span {...{ inert: '' }} aria-hidden>
+				<span inert aria-hidden>
 					<LeftSidebarToggle />
 				</span>
 			) : (
@@ -780,7 +772,7 @@ export function TitleBar({
 				// high. 1px down puts the row's visual mass on the same line as the
 				// minimise/maximise/close icons.
 				<div
-					className="mr-2 flex min-w-0 flex-none translate-y-[1px] items-center
+					className="mr-1 flex min-w-0 flex-none translate-y-[1px] items-center
 						gap-0.5"
 				>
 					{editableStrip ?? (
@@ -789,8 +781,11 @@ export function TitleBar({
 				</div>
 			)}
 
+			{activityHost && view && !isPreview && !noWorkspace && !noSession && (
+				<SessionActivity host={activityHost} todos={todos} jobs={view.bgJobs} />
+			)}
 			{isPreview ? (
-				<span {...{ inert: '' }} aria-hidden>
+				<span inert aria-hidden>
 					<RightSidebarToggle />
 				</span>
 			) : (

@@ -181,7 +181,7 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 				const rail = aside.querySelector('[data-settings-nav]');
 				const back = aside.querySelector('button');
 				const title = aside.firstElementChild.firstElementChild;
-				const content = root.lastElementChild;
+				const content = root.querySelector('[data-settings-content]');
 				const items = [...rail.querySelectorAll('button')];
 				const rect = rail.getBoundingClientRect();
 				const lastItem = items.at(-1).getBoundingClientRect();
@@ -290,8 +290,7 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 			const railAtFocus = await readRail();
 			const railScroll = railAtFocus.railScrollTop;
 			await page.evaluate(() => {
-				document.querySelector('.settings-layout').lastElementChild.scrollTop =
-					80;
+				document.querySelector('[data-settings-content]').scrollTop = 80;
 			});
 			await page.waitForTimeout(80);
 			const railAfterContentScroll = await readRail();
@@ -329,8 +328,8 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 		await page.waitForTimeout(150);
 		await page.getByRole('button', { name: '常规', exact: true }).click();
 		await page.getByRole('heading', { name: '常规', exact: true }).waitFor();
-		await page.locator('.settings-layout').evaluate((el) => {
-			el.lastElementChild.scrollTop = 0;
+		await page.locator('[data-settings-content]').evaluate((el) => {
+			el.scrollTop = 0;
 		});
 
 		// 快捷键 page: shared list rows, in-place capture, and the global listener.
@@ -477,7 +476,7 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 		await page.getByRole('button', { name: '启动模式', exact: true }).click();
 		await menu.waitFor();
 		await page.keyboard.press('Escape');
-		await page.waitForTimeout(120);
+		await menu.waitFor({ state: 'detached' });
 		report.menuEscape = {
 			settingsOpen:
 				(await page
@@ -489,17 +488,38 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 		if (!report.menuEscape.settingsOpen)
 			await page.evaluate(() => window.settingsShellFixture.open());
 		await page.getByRole('heading', { name: '常规', exact: true }).waitFor();
-		await page.evaluate(() => {
-			const content =
-				document.querySelector('.settings-layout').lastElementChild;
-			content.scrollTop = 300;
+		const content = page.locator('[data-settings-content]');
+		await content.evaluate((el) => {
+			el.scrollTop = 300;
 		});
-		assert.ok(
-			await page
-				.locator('.settings-layout > div')
-				.last()
-				.evaluate((el) => el.scrollTop > 0)
-		);
+		await page.waitForFunction(() => {
+			const frame = document.querySelector(
+				'[data-settings-content]'
+			).parentElement;
+			return getComputedStyle(frame, '::before').opacity === '1';
+		});
+		const edges = await content.evaluate((el) => {
+			const frame = el.parentElement;
+			const top = getComputedStyle(frame, '::before');
+			return {
+				scrolled: el.scrollTop > 0,
+				position: top.position,
+				offset:
+					frame.getBoundingClientRect().top +
+					frame.clientTop +
+					parseFloat(top.top) -
+					el.getBoundingClientRect().top,
+				pointer: top.pointerEvents,
+				bottom: getComputedStyle(frame, '::after').content,
+			};
+		});
+		assert.deepEqual(edges, {
+			scrolled: true,
+			position: 'absolute',
+			offset: 0,
+			pointer: 'none',
+			bottom: 'none',
+		});
 		await page.getByRole('button', { name: '外观', exact: true }).click();
 		await page.getByRole('button', { name: '深色', exact: true }).click();
 		await page.waitForFunction(() =>
@@ -513,8 +533,7 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 			),
 			glass: window.settingsShellMetrics.glass,
 			maxInFlight: window.settingsShellMetrics.maxInFlight,
-			scroll:
-				document.querySelector('.settings-layout').lastElementChild.scrollTop,
+			scroll: document.querySelector('[data-settings-content]').scrollTop,
 		}));
 		report.appearance = appearance;
 		assert.ok(

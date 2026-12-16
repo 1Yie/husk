@@ -60,8 +60,11 @@ const settle = (page) =>
 		await Promise.all(
 			document
 				.getAnimations()
+				// Scroll-driven effects (sidebar-cover) cannot finish at rest.
 				.filter(
-					(animation) => animation.effect?.getTiming().iterations !== Infinity
+					(animation) =>
+						animation.timeline === document.timeline &&
+						animation.effect?.getTiming().iterations !== Infinity
 				)
 				.map((animation) => animation.finished.catch(() => {}))
 		);
@@ -82,11 +85,13 @@ export async function checkAppearance(page) {
 		archiveToggle: sidebar.getByRole('button', { name: /^已归档\s+\d+$/ }),
 		officeTab: sidebar.getByRole('tab', { name: '切换到工作模式' }),
 	};
+	const legacyDefault = '-apple-system, BlinkMacSystemFont, "Segoe UI"';
 	const runs = [],
 		typography = new Map();
 	for (const font of [
 		'"Inter", "MiSans", system-ui, sans-serif',
 		'system-ui, sans-serif',
+		legacyDefault,
 	]) {
 		for (const mode of ['dark', 'light']) {
 			await page.evaluate(
@@ -98,6 +103,17 @@ export async function checkAppearance(page) {
 			const expectedFont = await page
 				.locator('#root')
 				.evaluate((node) => getComputedStyle(node).fontFamily);
+			if (font === legacyDefault) {
+				assert.match(expectedFont, /^["']?MiSans["']?,/);
+				assert.ok(
+					await page.evaluate(() =>
+						[...document.fonts].some(
+							(face) => face.family === 'MiSans' && face.status === 'loaded'
+						)
+					),
+					'The bundled MiSans face must load for the default UI'
+				);
+			}
 			const readings = Object.fromEntries(
 				await Promise.all(
 					Object.entries(targets).map(async ([key, locator]) => [

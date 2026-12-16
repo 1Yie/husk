@@ -191,7 +191,9 @@ This scenario keeps the real MainLayout, ChatPage and xterm mounted beneath the
 production-shaped fixed settings wrapper. It checks light/dark/custom-font
 geometry, transparent frame and opaque card surfaces, the retained private
 sidebar width and DOM/renderer identities, navigation, scrolling, shared menu
-hover/keyboard/Escape, terminal input and appearance-save calls. At 840, 600 and
+hover/keyboard/Escape, terminal input and appearance-save calls. The settings
+content casts a shadow only at its top edge. The check verifies that the shadow
+stays on the frame, starts at the viewport edge and lets pointer events through. At 840, 600 and
 480px heights it also measures the navigation rail: the rail must scroll on its
 own, keep the title strip and return button in place, keep the return button as
 wide as the navigation rows, leave no horizontal overflow and stay independent

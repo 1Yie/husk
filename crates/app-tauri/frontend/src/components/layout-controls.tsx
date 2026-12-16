@@ -1,10 +1,4 @@
-import {
-	PanelLeftClose,
-	PanelLeftOpen,
-	PanelRightClose,
-	PanelRightOpen,
-	SquareTerminal,
-} from 'lucide-react';
+import { PanelLeft, PanelRight, SquareTerminal } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useLayoutStore } from '@/app/layout/layout-store';
 import { useDockStore } from '@/features/chat/components/dock/state';
@@ -52,21 +46,16 @@ export function LeftSidebarToggle() {
 	const open = useLayoutStore((state) => state.sidebarOpen);
 	const toggle = useLayoutStore((state) => state.toggleSidebar);
 	const label = open ? '收起会话侧栏' : '展开会话侧栏';
-	const Icon = open ? PanelLeftClose : PanelLeftOpen;
 	return (
-		// macOS: with the session sidebar collapsed, the title bar starts at the
-		// window's edge, under the traffic lights — the same 55px lane the
-		// sidebar's header reserves clears them (both inside a `px-3` bar). It
-		// eases on the sidebar's own 300ms curve, so the button never passes
-		// under the lights mid-slide (the inset dropping at once while the
-		// sidebar was still near zero width did exactly that).
+		// Match the sidebar header's 12px inset + 55px traffic-light lane.
+		// The title bar supplies 2px and the rest eases with the sidebar.
 		<div
 			className={cn(
-				'mr-2 flex flex-none items-center',
+				'mr-1 flex flex-none items-center',
 				isMac &&
 					`transition-[padding] duration-300 ease-out
 					motion-reduce:transition-none`,
-				isMac && !open ? 'pl-[55px]' : 'pl-0'
+				isMac && !open ? 'pl-[65px]' : 'pl-0'
 			)}
 		>
 			<TooltipSimple
@@ -83,7 +72,7 @@ export function LeftSidebarToggle() {
 					aria-controls="session-navigation"
 					onClick={toggle}
 				>
-					<Icon size={16} aria-hidden="true" />
+					<PanelLeft size={16} aria-hidden="true" />
 				</button>
 			</TooltipSimple>
 		</div>
@@ -93,7 +82,6 @@ export function LeftSidebarToggle() {
 export function RightSidebarToggle() {
 	const open = useDockStore((state) => state.open);
 	const label = open ? '收起工具侧栏' : '展开工具侧栏';
-	const Icon = open ? PanelRightClose : PanelRightOpen;
 	return (
 		<TooltipSimple
 			content={<ShortcutHint action="tools-sidebar">{label}</ShortcutHint>}
@@ -103,13 +91,13 @@ export function RightSidebarToggle() {
 				type="button"
 				data-nodrag
 				data-tauri-drag-region="false"
-				className={`${BUTTON} mr-1`}
+				className={BUTTON}
 				aria-label={label}
 				aria-expanded={open}
 				aria-controls="workspace-tools-sidebar"
 				onClick={() => useDockStore.getState().toggle()}
 			>
-				<Icon size={16} aria-hidden="true" />
+				<PanelRight size={16} aria-hidden="true" />
 			</button>
 		</TooltipSimple>
 	);

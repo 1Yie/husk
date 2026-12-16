@@ -1,3 +1,4 @@
+import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactNode } from 'react';
 import {
 	act,
@@ -7,6 +8,8 @@ import {
 	waitFor,
 } from '@testing-library/react';
 import { beforeEach, expect, test, vi } from 'vitest';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { useSshProjects } from '@/features/terminal/ssh-projects';
 import { App } from '../App';
 import { useAgentStore } from '@/stores/agent-store';
 import { emptyView } from '@/features/chat/hooks/stream-view';
@@ -412,7 +415,7 @@ test('even a workspace-less welcome waits for a successful summary instead of fl
 	render(<App />);
 	await flush();
 	expect(
-		screen.queryByRole('button', { name: '打开工作区…' })
+		screen.queryByRole('button', { name: '创建项目…' })
 	).not.toBeInTheDocument();
 	await act(async () => {
 		startup.resolve({
@@ -422,9 +425,7 @@ test('even a workspace-less welcome waits for a successful summary instead of fl
 			active: null,
 		});
 	});
-	expect(
-		screen.getByRole('button', { name: '打开工作区…' })
-	).toBeInTheDocument();
+	expect(screen.getByRole('button', { name: '创建项目…' })).toBeInTheDocument();
 	expect(screen.queryByTestId('composer')).not.toBeInTheDocument();
 });
 
@@ -499,4 +500,341 @@ test('renaming a bounded sidebar title reads and saves the complete Unicode titl
 			payload: { title: fullTitle },
 		})
 	);
+});
+
+test('workspace creation stays in the form until confirmed and submits one complete selection', async () => {
+	install();
+	const user = userEvent.setup();
+	const primary = vi.fn(() => ({
+		path: '/fresh',
+		name: '已有项目',
+		links: saved,
+	}));
+	const switchProject = vi.fn(() => ({
+		root: '/fresh',
+		name: 'fresh',
+		active: 1,
+		history: [],
+	}));
+	const saved = [{ path: '/saved', access: 'read' }];
+	mockCommand('agent_session', primary, 'pick_workspace_dir');
+
+	mockCommand('agent_session', () => '/extra', 'pick_link_dir');
+	mockCommand('agent_session', switchProject, 'switch_workspace');
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	const click = async (name: string) =>
+		user.click(await screen.findByRole('button', { name }));
+	await click('创建项目');
+	expect(primary).not.toHaveBeenCalled();
+	expect(screen.getByRole('button', { name: '创建' })).toBeDisabled();
+	await click('添加');
+	await screen.findByText('saved');
+	await click('添加文件夹');
+	await screen.findByText('extra');
+	expect(screen.getByLabelText('项目名称')).toHaveValue('已有项目');
+	await click('移除主目录及列表中的关联目录');
+	expect(screen.queryByText('extra')).not.toBeInTheDocument();
+	expect(screen.getByRole('button', { name: '创建' })).toBeDisabled();
+	await click('取消');
+	expect(switchProject).not.toHaveBeenCalled();
+	await click('创建项目');
+	expect(screen.queryByText('extra')).not.toBeInTheDocument();
+	await user.type(screen.getByLabelText('项目名称'), '  编辑器  ');
+	await click('添加');
+	await screen.findByText('saved');
+	await click('添加文件夹');
+	await click('/extra 的权限');
+	await user.click(await screen.findByRole('menuitemradio', { name: '只读' }));
+	expect(switchProject).not.toHaveBeenCalled();
+	await click('创建');
+	await waitFor(() =>
+		expect(switchProject).toHaveBeenCalledWith({
+			op: 'switch_workspace',
+			path: '/fresh',
+			payload: {
+				sidebar: true,
+				links: {
+					name: '编辑器',
+					before: saved,
+					after: [...saved, { path: '/extra', access: 'read' }],
+				},
+			},
+		})
+	);
+	expect(
+		screen.queryByRole('dialog', { name: '创建项目' })
+	).not.toBeInTheDocument();
+});
+
+test('project source menu keeps addresses separate and waits for the selected directory', async () => {
+	install();
+	const user = userEvent.setup();
+	const pick = vi
+		.fn((): string | null => null)
+		.mockReturnValueOnce('/mnt/work')
+		.mockReturnValueOnce('/src');
+	const prepare = vi.fn((args?: Record<string, unknown>) => ({
+		path: args?.path === '/src' ? '/src/repo' : args?.path,
+		name: null,
+		links: [],
+	}));
+	mockCommand('agent_session', prepare, 'prepare_workspace_dir');
+	mockCommand('agent_session', pick, 'pick_workspace_dir');
+	const activate = vi.fn();
+	mockCommand('agent_session', activate, 'switch_workspace');
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	const click = async (name: string | RegExp) =>
+		user.click(await screen.findByRole('button', { name }));
+	const choose = async (name: string) => {
+		await click(/^工作区来源/);
+		await user.click(await screen.findByRole('menuitemradio', { name }));
+	};
+	await click('创建项目');
+	const expectPrompt = (prompt: string) =>
+		expect(
+			screen.getByRole('button', { name: /^工作区来源/ })
+		).toHaveTextContent(prompt);
+	expectPrompt('在此电脑上添加文件夹');
+	await choose('SSH');
+	expectPrompt('通过 SSH 连接远程文件夹');
+	expect(screen.queryByText('选择本地空文件夹')).not.toBeInTheDocument();
+	await click('挂载到本地');
+	expect(screen.getByRole('button', { name: '挂载并添加' })).toBeDisabled();
+	await click('选择本地空文件夹');
+	expect(pick).toHaveBeenLastCalledWith({
+		op: 'pick_workspace_dir',
+		payload: { source: 'ssh' },
+	});
+	expect(screen.getByText('/mnt/work')).toBeInTheDocument();
+	await user.type(screen.getByLabelText('SSH 目录地址'), 'dev@build:/work');
+	await choose('Git');
+	expectPrompt('从 Git 仓库克隆到本地');
+	expect(screen.getByLabelText('Git 仓库地址')).toHaveValue('');
+	await user.type(
+		screen.getByLabelText('Git 仓库地址'),
+		' https://example.org/repo.git '
+	);
+	expect(screen.getByRole('button', { name: '克隆并添加' })).toBeDisabled();
+	await click('选择本地父目录');
+	expect(pick).toHaveBeenLastCalledWith({
+		op: 'pick_workspace_dir',
+		payload: { source: 'git' },
+	});
+	await click(/更改/);
+	expect(screen.getByRole('button', { name: /更改/ })).toHaveTextContent(
+		'/src/repo'
+	);
+	expect(prepare).not.toHaveBeenCalled();
+	await click('克隆并添加');
+	expect(prepare).toHaveBeenLastCalledWith({
+		op: 'prepare_workspace_dir',
+		path: '/src',
+		payload: { source: 'git', address: 'https://example.org/repo.git' },
+	});
+	await screen.findByText('repo');
+	await choose('SSH');
+	expect(screen.getByText('/mnt/work')).toBeInTheDocument();
+	await click('挂载并添加');
+	expect(prepare).toHaveBeenLastCalledWith({
+		op: 'prepare_workspace_dir',
+		path: '/mnt/work',
+		payload: { source: 'ssh', address: 'dev@build:/work' },
+	});
+	await screen.findByText('work');
+	await choose('网络共享');
+	expectPrompt('从网络共享添加文件夹');
+	expect(screen.getByRole('region', { name: '工作区' })).toBeInTheDocument();
+	await click('已挂载');
+	await click('选择已挂载的文件夹');
+	expect(pick).toHaveBeenLastCalledWith({
+		op: 'pick_workspace_dir',
+		payload: { source: 'remote' },
+	});
+	expect(screen.getByRole('button', { name: '创建' })).toBeEnabled();
+	expect(activate).not.toHaveBeenCalled();
+});
+
+test('promoting a folder reads its grants and keeps newly chosen siblings', async () => {
+	install();
+	const user = userEvent.setup();
+	const saved = [{ path: '/other', access: 'read' }];
+	mockCommand(
+		'agent_session',
+		() => ({
+			path: '/one',
+			name: null,
+			links: [{ path: '/old', access: 'readwrite' }],
+		}),
+		'pick_workspace_dir'
+	);
+	mockCommand(
+		'agent_session',
+		vi.fn().mockReturnValueOnce('/two').mockReturnValueOnce('/three'),
+		'pick_link_dir'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({ path: '/two', name: '新主目录', links: saved }),
+		'workspace_setup'
+	);
+	const activate = vi.fn(() => ({
+		root: '/two',
+		name: '新主目录',
+		active: 1,
+		history: [],
+	}));
+	mockCommand('agent_session', activate, 'switch_workspace');
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	const click = async (name: string) =>
+		user.click(await screen.findByRole('button', { name }));
+	await click('创建项目');
+	await click('添加');
+	await click('添加文件夹');
+	await click('添加文件夹');
+	await click('将 /two 设为主目录');
+	await screen.findByDisplayValue('新主目录');
+	expect(activate).not.toHaveBeenCalled();
+	await click('创建');
+	expect(activate).toHaveBeenCalledWith({
+		op: 'switch_workspace',
+		path: '/two',
+		payload: {
+			sidebar: true,
+			links: {
+				before: saved,
+				after: [
+					...saved,
+					{ path: '/one', access: 'read' },
+					{ path: '/three', access: 'readwrite' },
+				],
+			},
+		},
+	});
+});
+test('remote SSH opens the saved terminal directly without picking or activating a local folder', async () => {
+	install();
+	const user = userEvent.setup();
+	const pick = vi.fn();
+	const activate = vi.fn();
+	mockCommand('agent_session', pick, 'pick_workspace_dir');
+	mockCommand('agent_session', activate, 'switch_workspace');
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	await user.click(await screen.findByRole('button', { name: '创建项目' }));
+	await user.click(await screen.findByRole('button', { name: /^工作区来源/ }));
+	await user.click(await screen.findByRole('menuitemradio', { name: 'SSH' }));
+	await user.type(screen.getByLabelText('SSH 目录地址'), 'dev@build:/work');
+	await user.click(screen.getByRole('button', { name: '连接远程终端' }));
+	expect(useSshProjects.getState().pending).toEqual({
+		address: 'dev@build:/work',
+		name: 'work',
+	});
+	expect(pick).not.toHaveBeenCalled();
+	expect(activate).not.toHaveBeenCalled();
+	await user.click(
+		await screen.findByRole('button', { name: '移除 SSH 项目 work' })
+	);
+	expect(useSshProjects.getState().projects).toHaveLength(0);
+});
+
+test('the project menu previews the new primary without switching or granting access on cancel', async () => {
+	install();
+	const user = userEvent.setup();
+	const activate = vi.fn();
+	const grant = vi.fn();
+	mockCommand('agent_session', activate, 'switch_workspace');
+	mockCommand('agent_session', grant, 'link_root');
+	mockCommand(
+		'agent_session',
+		() => [{ path: '/b', access: 'read' }],
+		'linked_roots'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({ path: '/b', name: 'Project B', links: [] }),
+		'workspace_setup'
+	);
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	const row = await screen.findByRole('button', { name: 'a 100' });
+	await user.pointer({ target: row, keys: '[MouseRight]' });
+	await user.click(await screen.findByRole('menuitem', { name: '关联工作区' }));
+	await user.click(
+		await screen.findByRole('button', { name: '将 /b 设为主目录' })
+	);
+	await screen.findByRole('dialog', { name: '设置主目录' });
+	expect(screen.getByLabelText('项目名称')).toHaveValue('Project B');
+	expect(screen.getByRole('button', { name: '/a 的权限' })).toHaveTextContent(
+		'只读'
+	);
+	await user.click(screen.getByRole('button', { name: '取消' }));
+	expect(activate).not.toHaveBeenCalled();
+	expect(grant).not.toHaveBeenCalled();
+});
+
+test('Remote waits for a folder selection after handing SMB sign-in to the system', async () => {
+	install();
+	const user = userEvent.setup();
+	const handoff = vi.fn();
+	const pick = vi.fn(() => ({
+		path: '/Volumes/projects/demo',
+		name: null,
+		links: [],
+	}));
+	const activate = vi.fn();
+	mockCommand('agent_session', handoff, 'open_workspace_share');
+	mockCommand('agent_session', pick, 'pick_workspace_dir');
+	mockCommand('agent_session', activate, 'switch_workspace');
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	const click = async (name: string | RegExp) =>
+		user.click(await screen.findByRole('button', { name }));
+	await click('创建项目');
+	await click(/^工作区来源/);
+	await user.click(
+		await screen.findByRole('menuitemradio', { name: '网络共享' })
+	);
+	expect(screen.getByRole('button', { name: '在系统中连接' })).toBeDisabled();
+	await user.type(
+		screen.getByLabelText('SMB 共享地址'),
+		' smb://nas/projects '
+	);
+	await click('在系统中连接');
+	expect(handoff).toHaveBeenCalledWith({
+		op: 'open_workspace_share',
+		payload: { address: 'smb://nas/projects' },
+	});
+	expect(pick).not.toHaveBeenCalled();
+	expect(screen.getByRole('button', { name: '创建' })).toBeDisabled();
+	await click('选择已挂载的文件夹');
+	await screen.findByText('demo');
+	expect(screen.getByRole('button', { name: '创建' })).toBeEnabled();
+	expect(activate).not.toHaveBeenCalled();
 });

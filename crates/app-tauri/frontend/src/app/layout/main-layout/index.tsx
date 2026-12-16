@@ -208,7 +208,7 @@ export function MainLayout({
 			<div
 				id="session-navigation"
 				aria-hidden={!sidebarOpen}
-				{...(!sidebarOpen ? { inert: '' } : {})}
+				inert={!sidebarOpen}
 				className="h-full flex-none overflow-hidden transition-[width]
 					duration-300 ease-out motion-reduce:transition-none"
 				style={{

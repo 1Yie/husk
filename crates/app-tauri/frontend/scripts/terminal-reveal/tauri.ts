@@ -1,6 +1,6 @@
 // Simulate the desktop boundary, not xterm. Real DOM/canvas/font layout and
 // the actual terminal/session code run in the browser.
-import type { LinkedRootLayers, ModelInfo } from '@/lib/agent-ipc/sessions';
+import type { LinkedRoot, ModelInfo } from '@/lib/agent-ipc/sessions';
 import type { UiCommand } from '@/types';
 
 export class Channel {
@@ -11,26 +11,14 @@ let fixtureModels: ModelInfo = {
 	active_model: 'fixture',
 	models: [],
 };
-let fixtureLinks: LinkedRootLayers = { workspace: [], session: [] };
+let fixtureLinks: LinkedRoot[] = [];
 let fixturePickedDir: string | null = null;
-
-function fixtureListing(): LinkedRootLayers {
-	const { workspace, session } = structuredClone(fixtureLinks);
-	const unique = session.filter((row) => {
-		const shared = workspace.find((other) => other.path === row.path);
-		if (!shared) return true;
-		shared.scope = 'both';
-		if (row.access === 'readwrite') shared.access = row.access;
-		return false;
-	});
-	return { workspace, session: unique };
-}
 
 Object.assign(window, {
 	popupBackendFixture: {
 		configure: (data: {
 			models?: ModelInfo;
-			links?: LinkedRootLayers;
+			links?: LinkedRoot[];
 			pickedDir?: string | null;
 		}) => {
 			if (data.models) fixtureModels = structuredClone(data.models);
@@ -408,12 +396,12 @@ export async function invoke(command: string, args: Args = {}) {
 			return { success: true, path: '/fixture/connectors/manifest.json' };
 		if (args.op === 'reload_mcp') return { plugins: [] };
 		if (args.op === 'set_fast_mode') {
-			fixtureModels.active_fast_mode = args.payload?.enabled === true;
+			fixtureModels.active_fast_mode = args.payload?.tier;
 			return { fast_mode: fixtureModels.active_fast_mode };
 		}
 		if (args.op === 'git_info') return { repo: true, branch: 'main', dirty: 0 };
 		if (args.op === 'workspace_changes') return { repo: false, files: [] };
-		if (args.op === 'linked_roots') return fixtureListing();
+		if (args.op === 'linked_roots') return structuredClone(fixtureLinks);
 		if (args.op === 'pick_link_dir') return fixturePickedDir;
 		if (
 			args.op === 'set_link_access' ||
@@ -422,33 +410,15 @@ export async function invoke(command: string, args: Args = {}) {
 		) {
 			const linkedPath = args.payload?.path;
 			if (!linkedPath) throw new Error('A linked path is required');
-			if (args.op === 'unlink_root') {
-				fixtureLinks.workspace = fixtureLinks.workspace.filter(
-					(root) => root.path !== linkedPath
-				);
-				fixtureLinks.session = fixtureLinks.session.filter(
-					(root) => root.path !== linkedPath
-				);
-			} else {
+			const others = fixtureLinks.filter((r) => r.path !== linkedPath);
+			if (args.op === 'unlink_root') fixtureLinks = others;
+			else {
 				const access = args.payload?.access;
 				if (access !== 'read' && access !== 'readwrite')
 					throw new Error('Invalid linked access');
-				if (args.op === 'set_link_access') {
-					const update = (rows: LinkedRootLayers['workspace']) =>
-						rows.map((root) =>
-							root.path === linkedPath ? { ...root, access } : root
-						);
-					fixtureLinks.workspace = update(fixtureLinks.workspace);
-					fixtureLinks.session = update(fixtureLinks.session);
-				} else {
-					const scope = args.payload?.persist ? 'workspace' : 'session';
-					fixtureLinks[scope] = [
-						...fixtureLinks[scope].filter((root) => root.path !== linkedPath),
-						{ path: linkedPath, access, scope },
-					];
-				}
+				fixtureLinks = [...others, { path: linkedPath, access }];
 			}
-			return fixtureListing();
+			return structuredClone(fixtureLinks);
 		}
 		if (
 			args.op?.startsWith('list_') ||

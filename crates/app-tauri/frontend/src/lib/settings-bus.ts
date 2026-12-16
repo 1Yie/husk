@@ -6,7 +6,7 @@
 
 /** The pages a local command can land on. */
 export type SettingsTarget =
-	'general' | 'model' | 'skills' | 'memory' | 'terminal';
+	'general' | 'model' | 'orch' | 'skills' | 'memory' | 'terminal';
 
 const EVENT = 'husk:open-settings';
 

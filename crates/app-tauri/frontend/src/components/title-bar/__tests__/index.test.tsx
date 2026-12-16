@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { EyeOff, Inbox, ListCheck, Terminal } from '@keyline-icons/react';
 
 vi.mock('@/lib/appearance', () => ({
 	useCurrencySymbol: () => '$',
@@ -20,6 +21,8 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { TitleBar } from '../index';
 import { emptyView } from '@/features/chat/hooks/stream-view';
 import { mockCommand } from '@/test/tauri';
+import { TestResizeObserver } from '@/test/dom';
+import { useLayoutStore } from '@/app/layout/layout-store';
 import { DEFAULT_STATUS_ITEMS } from '../strip';
 
 function viewWith() {
@@ -48,7 +51,7 @@ function renderBar(
 		branch: 'main',
 		dirty: 2,
 	},
-	extra: { onCompact?: () => void } = {}
+	extra: { onCompact?: () => void; activityHost?: HTMLDivElement } = {}
 ) {
 	return render(
 		<TooltipProvider>
@@ -386,6 +389,197 @@ describe('TitleBar status strip order', () => {
 			expect(chips[1]).toMatch(/^Git 分支/);
 			expect(chips.some((l) => l.startsWith('Token 用量'))).toBe(false);
 		});
+	});
+});
+
+describe('session activity', () => {
+	const host = document.createElement('div');
+	const activityBar = (view = activityView()) =>
+		renderBar(view, null, { activityHost: host });
+
+	it('opens even an empty card by default when it fits and uses a popover in a smaller chat', () => {
+		const room = document.createElement('div');
+		const size = vi.spyOn(room, 'clientWidth', 'get').mockReturnValue(1034);
+		document.documentElement.style.fontSize = '16px';
+		const { unmount, rerender } = renderBar(emptyView(), null, {
+			activityHost: room,
+		});
+		const update = (view: ReturnType<typeof emptyView>) =>
+			rerender(
+				<TooltipProvider>
+					<TitleBar view={view} activityHost={room} />
+				</TooltipProvider>
+			);
+		try {
+			const trigger = screen.getByRole('button', { name: '会话活动' });
+			expect(trigger.getAttribute('aria-expanded')).toBe('true');
+			const card = within(room).getByRole('complementary');
+			expect(within(card).getByText('暂无会话活动')).toBeTruthy();
+			expect(card.style.width).toBe('10rem');
+			update(activityView());
+			expect(card.style.width).toBe('');
+			const slot = card.parentElement!;
+			const animate = vi.fn(() => ({ cancel: vi.fn() }));
+			Object.defineProperty(slot, 'animate', { value: animate });
+			expect(within(room).getByText('test')).toBeTruthy();
+			expect(screen.queryByRole('dialog', { name: '会话活动' })).toBeNull();
+			fireEvent.click(trigger);
+			expect(within(room).queryByRole('complementary')).toBeNull();
+			fireEvent.click(trigger);
+			expect(within(room).getByText('1 运行中')).toBeTruthy();
+			expect(animate).toHaveBeenCalledTimes(2);
+			const [hide, show] = animate.mock.calls;
+			fireEvent.click(
+				within(room).getByRole('button', { name: '查看活动详情' })
+			);
+			size.mockReturnValue(927);
+			act(() => TestResizeObserver.resize(room));
+			expect(within(room).queryByRole('complementary')).toBeNull();
+			expect(screen.queryByRole('dialog', { name: '会话活动' })).toBeNull();
+			expect(animate.mock.calls[2]).toEqual(hide);
+			expect(openActivity().getByText('running checks')).toBeTruthy();
+			size.mockReturnValue(928);
+			act(() => TestResizeObserver.resize(room));
+			expect(animate.mock.calls[3]).toEqual(show);
+			expect(within(room).getByText('running checks')).toBeTruthy();
+			expect(screen.queryByRole('dialog', { name: '会话活动' })).toBeNull();
+
+			// A manually opened card stays visible when the last activity clears.
+			update(emptyView());
+			const empty = within(room).getByText('暂无会话活动');
+			expect(empty.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
+			expect(within(room).getByRole('complementary').style.width).toBe('10rem');
+			expect(slot.style.width).toBe('calc(11rem)');
+		} finally {
+			unmount();
+			size.mockRestore();
+			document.documentElement.style.removeProperty('font-size');
+		}
+	});
+
+	function activityView() {
+		const view = emptyView();
+		view.items = [
+			{
+				kind: 'tool',
+				name: 'todo',
+				args: '{}',
+				ok: true,
+				content: '1/2 done\n[x] #1 inspect\n  [~] #1-1 test — running checks',
+			},
+		];
+		view.bgJobs = [
+			{
+				id: 'job-1',
+				command: 'pnpm test',
+				state: { kind: 'running' },
+				started_at_ms: 1,
+				elapsed_ms: 0,
+				notify: false,
+				has_own_sink: true,
+			},
+		];
+		return view;
+	}
+
+	function openActivity() {
+		fireEvent.click(screen.getByRole('button', { name: '会话活动' }));
+		return within(screen.getByRole('dialog', { name: '会话活动' }));
+	}
+
+	it('updates the activity icon without opening the panel', () => {
+		const bar = activityBar(emptyView());
+		const trigger = screen.getByRole('button', { name: '会话活动' });
+		const expectIcon = (Icon: typeof Inbox) => {
+			const expected = render(<Icon aria-hidden />);
+			expect(trigger.querySelector('svg')).toEqual(
+				expected.container.firstChild
+			);
+			expected.unmount();
+		};
+		const update = (view: ReturnType<typeof emptyView>) =>
+			bar.rerender(
+				<TooltipProvider>
+					<TitleBar view={view} activityHost={host} />
+				</TooltipProvider>
+			);
+		expectIcon(Inbox);
+		update(activityView());
+		expectIcon(ListCheck);
+		update({ ...activityView(), items: [] });
+		expectIcon(Terminal);
+		update(emptyView());
+		expectIcon(Inbox);
+		const { setActivity } = useLayoutStore.getState();
+		try {
+			act(() => setActivity({ activityTodos: false, activityJobs: false }));
+			expectIcon(EyeOff);
+		} finally {
+			act(() => setActivity({ activityTodos: true, activityJobs: true }));
+		}
+	});
+
+	it('follows the current list and jobs while open, including a cleared list', () => {
+		const view = activityView();
+		const bar = activityBar(view);
+		const panel = openActivity();
+		expect(panel.getByText('1/2')).toBeTruthy();
+		expect(panel.getByText('test')).toBeTruthy();
+		expect(panel.queryByText('pnpm test')).toBeNull();
+		expect(panel.queryByText('running checks')).toBeNull();
+		fireEvent.click(panel.getByRole('button', { name: '查看活动详情' }));
+		expect(panel.getByText('#1-1')).toBeTruthy();
+		expect(panel.getByText('running checks')).toBeTruthy();
+		expect(panel.getByText('pnpm test')).toBeTruthy();
+		expect(panel.getByText('运行中')).toBeTruthy();
+
+		const updated = activityView();
+		updated.items.push({
+			kind: 'tool',
+			name: 'todo',
+			args: '{}',
+			ok: true,
+			content: 'Cleared 2 todos.',
+		});
+		updated.bgJobs[0].state = { kind: 'paused' };
+		const update = (next: typeof view) =>
+			bar.rerender(
+				<TooltipProvider>
+					<TitleBar view={next} activityHost={host} />
+				</TooltipProvider>
+			);
+		update(updated);
+		expect(panel.queryByText('running checks')).toBeNull();
+		expect(panel.getByText('已暂停')).toBeTruthy();
+		fireEvent.click(panel.getByRole('button', { name: '返回活动概况' }));
+		expect(panel.queryByText('pnpm test')).toBeNull();
+		expect(panel.getByText('1 已暂停')).toBeTruthy();
+		update(emptyView());
+		expect(panel.queryByText('pnpm test')).toBeNull();
+		const empty = panel.getByText('暂无会话活动');
+		expect(empty.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
+		const dialog = screen.getByRole('dialog', { name: '会话活动' });
+		expect(dialog.style.width).toBe('10rem');
+	});
+
+	it('follows the section choices from Appearance without extra settings in the card', () => {
+		const { setActivity } = useLayoutStore.getState();
+		activityBar();
+		const panel = openActivity();
+		try {
+			expect(panel.queryByRole('switch')).toBeNull();
+			expect(panel.queryByText('自定义显示')).toBeNull();
+			act(() => setActivity({ activityTodos: false }));
+			expect(panel.queryByText('test')).toBeNull();
+			expect(panel.getByText('1 运行中')).toBeTruthy();
+			act(() => setActivity({ activityJobs: false }));
+			expect(panel.getByText('已隐藏所有活动')).toBeTruthy();
+			act(() => setActivity({ activityTodos: true }));
+			expect(panel.getByText('test')).toBeTruthy();
+			expect(panel.queryByText('后台任务')).toBeNull();
+		} finally {
+			act(() => setActivity({ activityTodos: true, activityJobs: true }));
+		}
 	});
 });
 

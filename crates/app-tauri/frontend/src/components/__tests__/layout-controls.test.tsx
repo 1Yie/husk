@@ -112,9 +112,37 @@ test('on macOS the collapsed toggle clears the traffic lights, easing with the s
 	await userEvent
 		.setup()
 		.click(screen.getByRole('button', { name: '收起会话侧栏' }));
-	expect(lane).toHaveClass('pl-[55px]');
+	expect(lane).toHaveClass('pl-[65px]');
 	view.unmount();
 	vi.doUnmock('@/lib/platform');
+});
+
+test('activity preferences survive sidebar changes and a reload of an older layout', async () => {
+	localStorage.setItem(
+		'husk.layout.v1',
+		JSON.stringify({ sidebarOpen: false })
+	);
+	vi.resetModules();
+	const { useLayoutStore: store } = await import('@/app/layout/layout-store');
+	expect(store.getState()).toMatchObject({
+		sidebarOpen: false,
+		activityPlacement: 'sidebar',
+		activityTodos: true,
+		activityJobs: true,
+	});
+	store
+		.getState()
+		.setActivity({ activityPlacement: 'composer', activityJobs: false });
+	store.getState().toggleSidebar();
+	vi.resetModules();
+	const { useLayoutStore: restored } =
+		await import('@/app/layout/layout-store');
+	expect(restored.getState()).toMatchObject({
+		sidebarOpen: true,
+		activityPlacement: 'composer',
+		activityTodos: true,
+		activityJobs: false,
+	});
 });
 
 test('the right toggle changes visibility without selecting a different tab', async () => {

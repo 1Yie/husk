@@ -255,7 +255,7 @@ export function StripPreview({
 
 	const renderChip = (id: string) => (
 		<span
-			{...{ inert: '' }}
+			inert
 			aria-hidden
 			className="pointer-events-none contents"
 		>

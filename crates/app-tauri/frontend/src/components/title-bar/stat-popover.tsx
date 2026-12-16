@@ -28,6 +28,17 @@ const StatPopoverContext = React.createContext<{
 
 export const StatPopoverGroup = StatPopoverContext.Provider;
 
+export function useStatPopover() {
+	const id = React.useId();
+	const group = React.useContext(StatPopoverContext);
+	if (!group) throw new Error('StatPopover requires a StatPopoverGroup');
+	const open = group.active === id;
+	const setOpen = (next: boolean) => {
+		group.setActive((active) => (next ? id : active === id ? null : active));
+	};
+	return { open, setOpen };
+}
+
 export function StatPopover({
 	label,
 	trigger,
@@ -40,13 +51,7 @@ export function StatPopover({
 	children: React.ReactNode;
 	className?: string;
 }) {
-	const id = React.useId();
-	const group = React.useContext(StatPopoverContext);
-	if (!group) throw new Error('StatPopover requires a StatPopoverGroup');
-	const open = group.active === id;
-	const setOpen = (next: boolean) => {
-		group.setActive((active) => (next ? id : active === id ? null : active));
-	};
+	const { open, setOpen } = useStatPopover();
 	const [pinned, setPinned] = React.useState(false);
 	const triggerRef = React.useRef<HTMLButtonElement>(null);
 	const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -109,7 +114,7 @@ export function StatPopover({
 						}
 					}}
 					className={cn(
-						`flex h-6 flex-none cursor-default items-center gap-1.5 rounded-md
+						`flex h-6 flex-none cursor-pointer items-center gap-1.5 rounded-md
 						px-1.5 text-[11px] tabular-nums leading-none transition-colors`,
 						INK_OVERLAY_SECONDARY,
 						`outline-none focus-visible:ring-2

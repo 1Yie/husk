@@ -2,19 +2,60 @@ import { create } from 'zustand';
 
 const STORAGE_KEY = 'husk.layout.v1';
 
-function loadSidebar(): boolean {
+export type ActivityPlacement = 'composer' | 'sidebar';
+
+interface SavedLayout {
+	sidebarOpen: boolean;
+	activityPlacement: ActivityPlacement;
+	activityTodos: boolean;
+	activityJobs: boolean;
+}
+
+const defaults: SavedLayout = {
+	sidebarOpen: true,
+	activityPlacement: 'sidebar',
+	activityTodos: true,
+	activityJobs: true,
+};
+
+function loadLayout(): SavedLayout {
 	try {
-		return (
-			JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}').sidebarOpen !==
-			false
-		);
+		const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
+		return {
+			sidebarOpen: saved.sidebarOpen !== false,
+			activityPlacement:
+				saved.activityPlacement === 'composer' ? 'composer' : 'sidebar',
+			activityTodos: saved.activityTodos !== false,
+			activityJobs: saved.activityJobs !== false,
+		};
 	} catch {
-		return true;
+		return defaults;
 	}
 }
 
-interface LayoutState {
-	sidebarOpen: boolean;
+function saveLayout({
+	sidebarOpen,
+	activityPlacement,
+	activityTodos,
+	activityJobs,
+}: SavedLayout) {
+	try {
+		localStorage.setItem(
+			STORAGE_KEY,
+			JSON.stringify({
+				sidebarOpen,
+				activityPlacement,
+				activityTodos,
+				activityJobs,
+			})
+		);
+	} catch {
+		/* optional preference */
+	}
+}
+
+interface LayoutState extends SavedLayout {
+	setActivity: (patch: Partial<Omit<SavedLayout, 'sidebarOpen'>>) => void;
 	terminalOpen: boolean;
 	setSidebarOpen: (open: boolean) => void;
 	toggleSidebar: () => void;
@@ -23,16 +64,16 @@ interface LayoutState {
 }
 
 export const useLayoutStore = create<LayoutState>((set, get) => ({
-	sidebarOpen: loadSidebar(),
+	...loadLayout(),
 	// Opening a shell is a user action, not a persisted startup side effect.
 	terminalOpen: false,
 	setSidebarOpen: (sidebarOpen) => {
 		set({ sidebarOpen });
-		try {
-			localStorage.setItem(STORAGE_KEY, JSON.stringify({ sidebarOpen }));
-		} catch {
-			/* optional preference */
-		}
+		saveLayout(get());
+	},
+	setActivity: (patch) => {
+		set(patch);
+		saveLayout(get());
 	},
 	toggleSidebar: () => get().setSidebarOpen(!get().sidebarOpen),
 	setTerminalOpen: (terminalOpen) => set({ terminalOpen }),
