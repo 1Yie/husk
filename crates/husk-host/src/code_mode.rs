@@ -12,6 +12,7 @@ use std::{
 
 use agent_capabilities::WorkspaceCtx;
 mod native;
+mod script;
 
 use agent_code_mode::{
     BridgeRequestContext, CodeModeError, CodeModeLimits, ControllerStopCause, ErrorKind,
@@ -270,17 +271,68 @@ impl CachedRun {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunKey {
+    request_id: u64,
+    digest: u128,
+}
+
 struct InflightRun {
-    call_id: String,
+    key: RunKey,
     waiters: Vec<oneshot::Sender<CachedRun>>,
 }
 
 struct RunBook {
     inflight: Option<InflightRun>,
-    done: VecDeque<(String, CachedRun)>,
+    done: VecDeque<(RunKey, CachedRun)>,
 }
 
 impl RunBook {
+    fn admit(&mut self, key: RunKey) -> Admit {
+        if let Some((previous, run)) = self
+            .done
+            .iter()
+            .rev()
+            .find(|(id, _)| id.request_id == key.request_id)
+        {
+            if *previous != key {
+                return Admit::Conflict;
+            }
+            return Admit::Cached(run.clone());
+        }
+        if let Some(run) = self.inflight.as_mut() {
+            if run.key.request_id == key.request_id {
+                if run.key != key {
+                    return Admit::Conflict;
+                }
+                let (tx, rx) = oneshot::channel();
+                run.waiters.push(tx);
+                return Admit::Wait(rx);
+            }
+            return Admit::Busy;
+        }
+        self.inflight = Some(InflightRun {
+            key,
+            waiters: Vec::new(),
+        });
+        Admit::Start
+    }
+
+    fn finish_run(&mut self, key: RunKey, outcome: &CodeModeOutcome) {
+        let cached = CachedRun::from_outcome(outcome);
+        if self.inflight.as_ref().is_some_and(|run| run.key == key) {
+            if let Some(run) = self.inflight.take() {
+                for waiter in run.waiters {
+                    let _ = waiter.send(cached.clone());
+                }
+            }
+        }
+        self.done.push_back((key, cached));
+        while self.done.len() > 16 {
+            self.done.pop_front();
+        }
+    }
+
     fn new() -> Self {
         Self {
             inflight: None,
@@ -290,6 +342,7 @@ impl RunBook {
 }
 
 enum Admit {
+    Conflict,
     Start,
     Busy,
     Cached(CachedRun),
@@ -408,6 +461,7 @@ impl HostCodeModeHandler {
         let schema_budget = SchemaBudget::new(config.limits.max_concurrent)
             .map_err(|e| anyhow::anyhow!(e.message))?;
         let restored = if restore {
+            cleanup_closed_view(&store, session_id, &config.storage_root);
             restore_retained_view(&store, session_id)
         } else {
             RestoredView {
@@ -440,12 +494,21 @@ impl HostCodeModeHandler {
     }
 
     pub fn has_unresolved_view(&self) -> bool {
-        self.state
-            .try_lock()
-            .map_or(true, |s| s.view.is_some() || s.pending.is_some())
+        self.state.try_lock().map_or(true, |s| {
+            s.view_id.is_some() || s.view.is_some() || s.pending.is_some()
+        })
     }
 
     pub async fn status(&self, ctx: &ToolCtx) -> Result<Value> {
+        let mut status = self.recovery_status(ctx).await?;
+        status["remaining"] = serde_json::to_value(
+            self.store
+                .execution_capacity(self.session_id, &self.config.audit_limits)?,
+        )?;
+        Ok(status)
+    }
+
+    pub(crate) async fn recovery_status(&self, ctx: &ToolCtx) -> Result<Value> {
         let mut state = self.state.lock().await;
         let control = self.store.execution_view_control(self.session_id)?;
         if let Some(control) = control
@@ -554,15 +617,21 @@ impl HostCodeModeHandler {
                     SnapshotState::RecoveryRequired => ExecutionViewPhase::RecoveryRequired,
                     _ => ExecutionViewPhase::AwaitingDecision,
                 };
-                self.persist_view(
+                if let Err(error) = self.persist_view(
                     &mut state,
                     Some(&result),
                     phase.clone(),
                     ExecutionViewAuthority::UserDecision,
-                )?;
+                ) {
+                    if !report.applied.is_empty() {
+                        bail!("{} paths already applied. Check publication_report before continuing. Do not retry: {error}",report.applied.len());
+                    }
+                    return Err(error);
+                }
                 if phase == ExecutionViewPhase::Closed {
                     state.view.take();
                     state.view_id.take();
+                    cleanup_closed_view(&self.store, self.session_id, &self.config.storage_root);
                 }
                 Ok(result)
             }
@@ -576,6 +645,7 @@ impl HostCodeModeHandler {
                 )?;
                 state.view.take().unwrap().rollback()?;
                 state.view_id.take();
+                cleanup_closed_view(&self.store, self.session_id, &self.config.storage_root);
                 Ok(result)
             }
         }
@@ -623,6 +693,7 @@ impl HostCodeModeHandler {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        accounting.execution_id = Some(execution_id.clone());
         emit_stage(
             accounting.audit.as_deref(),
             &ctx,
@@ -780,7 +851,9 @@ impl HostCodeModeHandler {
             tracing::info!(
                 execution_id,
                 source_entries = snapshot.stats().prepared_entries,
-                source_bytes = snapshot.stats().prepared_bytes,
+                source_bytes = snapshot.stats().prepared_bytes / 2,
+                native_cow_files = snapshot.stats().native_cow_files,
+                private_copy_files = snapshot.stats().private_copy_files,
                 duration_ms = prepare_ms as u64,
                 "code_mode snapshot_committed"
             );
@@ -840,6 +913,15 @@ impl HostCodeModeHandler {
             let view = state.view.as_ref().unwrap();
             let mut bound =
                 view.bind(ctx.tool_ctx.with_cancel(Arc::new(AtomicBool::new(false))))?;
+            // Keep the policy's logical workspace tracker. Staged writes
+            // become session changes only through the publication report.
+            bound
+                .ext
+                .insert(Arc::new(agent_tools_fs::commit::WriteObserverSlot(
+                    Arc::new(agent_coding::tracker::WriteTracker::new(
+                        agent_context::TrackingMode::AgentOnly,
+                    )),
+                )));
             let lease = bound
                 .workspace_lease()
                 .context("prepared view lease missing")?;
@@ -1308,6 +1390,7 @@ impl HostCodeModeHandler {
             }
         };
         state.publication = Some(publication.clone());
+        accounting.publication = Some(publication.clone());
         let mut result = json!({
             "execution_id": execution_id,
             "summary": summary,
@@ -1360,6 +1443,7 @@ impl HostCodeModeHandler {
         if published {
             state.view.take();
             state.view_id.take();
+            cleanup_closed_view(&self.store, self.session_id, &self.config.storage_root);
         }
         state.pending.take();
         emit_stage(
@@ -1392,26 +1476,6 @@ impl HostCodeModeHandler {
             attempted_calls: attempted,
             stop_reason,
         })
-    }
-
-    async fn admit(&self, call_id: &str) -> Admit {
-        let mut book = self.runs.lock().await;
-        if let Some((_, run)) = book.done.iter().rev().find(|(id, _)| id == call_id) {
-            return Admit::Cached(run.clone());
-        }
-        if let Some(run) = book.inflight.as_mut() {
-            if run.call_id == call_id {
-                let (tx, rx) = oneshot::channel();
-                run.waiters.push(tx);
-                return Admit::Wait(rx);
-            }
-            return Admit::Busy;
-        }
-        book.inflight = Some(InflightRun {
-            call_id: call_id.to_owned(),
-            waiters: Vec::new(),
-        });
-        Admit::Start
     }
 
     async fn cancelled_outcome(
@@ -1455,26 +1519,6 @@ impl HostCodeModeHandler {
             attempted_calls: 0,
             stop_reason: Some(InvocationStopReason::Cancelled),
         })
-    }
-
-    async fn finish_run(&self, call_id: &str, outcome: &CodeModeOutcome) {
-        let cached = CachedRun::from_outcome(outcome);
-        let mut book = self.runs.lock().await;
-        if book
-            .inflight
-            .as_ref()
-            .is_some_and(|run| run.call_id == call_id)
-        {
-            if let Some(run) = book.inflight.take() {
-                for waiter in run.waiters {
-                    let _ = waiter.send(cached.clone());
-                }
-            }
-        }
-        book.done.push_back((call_id.to_owned(), cached));
-        while book.done.len() > 16 {
-            book.done.pop_front();
-        }
     }
 
     fn retain_for_user_decision(&self, state: &mut SessionState) {
@@ -1623,7 +1667,7 @@ fn restore_retained_view(store: &SessionStore, session_id: i64) -> RestoredView 
         return RestoredView {
             view: None,
             view_id: None,
-            revision: 0,
+            revision: control.revision,
         };
     }
     let Some(name) = control.manifest.as_deref() else {
@@ -1807,7 +1851,52 @@ fn decode_retained_view(value: &Value) -> Result<SessionExecutionView> {
         .get("needs_user_decision")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let record = RetainedSnapshot {
+    let record = decode_snapshot(value)?;
+    SessionExecutionView::reopen_retained(&workspace, &record, decision)
+}
+
+// Only a durable Closed transition permits reclamation. Recheck it on
+// startup in case the host exited between committing and removing the copy.
+fn cleanup_closed_view(store: &SessionStore, session_id: i64, storage: &std::path::Path) {
+    let cleanup = || -> Result<()> {
+        let Some(control) = store.execution_view_control(session_id)? else {
+            return Ok(());
+        };
+        if control.phase != ExecutionViewPhase::Closed
+            || control.needs_user_decision
+            || control.in_flight_execution.is_some()
+        {
+            return Ok(());
+        }
+        let Some(name) = control.manifest.as_deref() else {
+            return Ok(());
+        };
+        let value = store.execution_view_manifest(session_id, name)?;
+        let record = decode_snapshot(&value)?;
+        if record.container.parent() != Some(storage.canonicalize()?.as_path())
+            || !record
+                .container
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".korei-execution-"))
+        {
+            bail!("unexpected closed snapshot location");
+        }
+        if record.container.try_exists()? {
+            WorkspaceSnapshot::discard_retained(&record)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = cleanup() {
+        tracing::warn!(%error,session_id,"closed snapshot cleanup deferred");
+    }
+}
+
+fn decode_snapshot(value: &Value) -> Result<RetainedSnapshot> {
+    if value["version"].as_u64() != Some(2) {
+        bail!("unsupported snapshot manifest");
+    }
+    Ok(RetainedSnapshot {
         container: native_path(value.get("container").context("missing container")?)?,
         container_identity: identity_pair(
             value
@@ -1858,8 +1947,7 @@ fn decode_retained_view(value: &Value) -> Result<SessionExecutionView> {
             .iter()
             .map(decode_root)
             .collect::<Result<_>>()?,
-    };
-    SessionExecutionView::reopen_retained(&workspace, &record, decision)
+    })
 }
 
 fn decode_root(value: &Value) -> Result<RetainedRoot> {
@@ -1935,10 +2023,27 @@ fn identity_pair(value: &Value) -> Result<(u64, u64)> {
 #[async_trait]
 impl CodeModeHandler for HostCodeModeHandler {
     async fn execute(&self, request: CodeModeRequest, ctx: CodeModeContext<'_>) -> CodeModeOutcome {
+        if ctx.control_call.name == agent_kernel::code_mode::SCRIPT_TOOL_NAME {
+            return self.execute_script(request, ctx).await;
+        }
         let call_id = ctx.control_call.id.clone();
         let request_id = ctx.request_id;
         let ui = ctx.io.ui_tx.clone();
-        match self.admit(&call_id).await {
+        let key = RunKey {
+            request_id,
+            digest: xxhash_rust::xxh3::xxh3_128(
+                &serde_json::to_vec(&request).expect("JSON request"),
+            ),
+        };
+        let admission = self.runs.lock().await.admit(key);
+        match admission {
+            Admit::Conflict => {
+                return host_failure(
+                    "queued",
+                    "CODE_MODE_REQUEST_CONFLICT",
+                    "request identity reused with different inputs",
+                )
+            }
             Admit::Cached(run) => return run.into_outcome(),
             Admit::Wait(rx) => {
                 return match rx.await {
@@ -1961,12 +2066,20 @@ impl CodeModeHandler for HostCodeModeHandler {
         }
         let started = Instant::now();
         let mut accounting = Accounting::default();
-        let outcome = match self.execute_inner(ctx, request, &mut accounting).await {
+        let mut outcome = match self.execute_inner(ctx, request, &mut accounting).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 let detail = format!("{error:#}");
                 let stage = stage_of(&detail);
-                let code = error_code(&detail);
+                let exhausted = session_limit(&error);
+                if exhausted {
+                    accounting.stop_reason = Some(InvocationStopReason::SessionCapacity);
+                }
+                let code = if exhausted {
+                    "SESSION_CAPACITY"
+                } else {
+                    error_code(&detail)
+                };
                 tracing::error!(
                     tool_call_id = %call_id,
                     session_id = self.session_id,
@@ -1975,12 +2088,17 @@ impl CodeModeHandler for HostCodeModeHandler {
                     duration_ms = started.elapsed().as_millis() as u64,
                     "code_mode execution_failed"
                 );
-                if let Some(execution_id) = execution_id_of(&detail).or_else(|| {
-                    accounting
-                        .audit
-                        .as_ref()
-                        .map(|audit| audit.execution_id.as_str())
-                }) {
+                if let Some(execution_id) = accounting
+                    .execution_id
+                    .as_deref()
+                    .or_else(|| execution_id_of(&detail))
+                    .or_else(|| {
+                        accounting
+                            .audit
+                            .as_ref()
+                            .map(|audit| audit.execution_id.as_str())
+                    })
+                {
                     emit_failed(
                         &ui,
                         execution_id,
@@ -2032,23 +2150,42 @@ impl CodeModeHandler for HostCodeModeHandler {
                     }
                     "none"
                 };
-                let mut reason = format!("{error:#}").replace('\n', " ");
-                if reason.chars().count() > 300 {
-                    reason = reason.chars().take(300).collect();
-                }
-                CodeModeOutcome {
-                    model_result: json!({
-                        "execution_id":accounting.audit.as_ref().map(|audit|audit.execution_id.as_str()),
-                        "invocation": "failed",
-                        "publication": publication,
-                        "stage": stage,
-                        "error_code": code,
-                        "reason": reason
-                    })
-                    .to_string(),
-                    is_error: true,
-                    attempted_calls: accounting.attempted,
-                    stop_reason: accounting.stop_reason,
+                if let Some(report) = accounting
+                    .publication
+                    .as_ref()
+                    .filter(|v| v["applied"].as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    let mut result = json!({"execution_id":accounting.execution_id,"invocation":"completed",
+                        "view":report, "audit_error":true, "error_code":"PUBLICATION_RECOVERY",
+                        "reason":"Changes already applied. Check publication_report before continuing. Do not retry."});
+                    if let Some(audit) = &accounting.audit {
+                        attach_replay(&mut result, audit);
+                    }
+                    CodeModeOutcome {
+                        model_result: result.to_string(),
+                        is_error: true,
+                        attempted_calls: accounting.attempted,
+                        stop_reason: Some(InvocationStopReason::PublicationRecovery),
+                    }
+                } else {
+                    let mut reason = format!("{error:#}").replace('\n', " ");
+                    if reason.chars().count() > 300 {
+                        reason = reason.chars().take(300).collect();
+                    }
+                    CodeModeOutcome {
+                        model_result: json!({
+                            "execution_id":accounting.execution_id,
+                            "invocation": "failed",
+                            "publication": publication,
+                            "stage": stage,
+                            "error_code": code,
+                            "reason": reason
+                        })
+                        .to_string(),
+                        is_error: true,
+                        attempted_calls: accounting.attempted,
+                        stop_reason: accounting.stop_reason,
+                    }
                 }
             }
         };
@@ -2060,10 +2197,15 @@ impl CodeModeHandler for HostCodeModeHandler {
             if !audit.finished() && state.pending.is_none() {
                 let status = if outcome.stop_reason == Some(InvocationStopReason::Cancelled) {
                     ExecutionStatus::Cancelled
+                } else if outcome.stop_reason == Some(InvocationStopReason::PublicationRecovery) {
+                    ExecutionStatus::Completed
                 } else {
                     ExecutionStatus::Failed
                 };
-                if let Err(error) = audit.finish(status, &json!({"result":outcome.model_result})) {
+                if let Err(error) = audit.finish(
+                    status,
+                    &json!({"view":accounting.publication, "attempted_calls":accounting.attempted}),
+                ) {
                     self.retain_for_user_decision(&mut state);
                     state.pending = Some(PendingExecution {
                         scope: None,
@@ -2100,7 +2242,18 @@ impl CodeModeHandler for HostCodeModeHandler {
                 }
             }
         }
-        self.finish_run(&call_id, &outcome).await;
+        if outcome.stop_reason.is_none()
+            && accounting.audit.as_ref().is_some_and(|audit| {
+                audit
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .capacity_exhausted
+            })
+        {
+            outcome.stop_reason = Some(InvocationStopReason::SessionCapacity);
+        }
+        self.runs.lock().await.finish_run(key, &outcome);
         outcome
     }
 }
@@ -2156,6 +2309,8 @@ struct Accounting {
     stop_reason: Option<InvocationStopReason>,
     audit: Option<Arc<ExecutionAudit>>,
     created_view: bool,
+    execution_id: Option<String>,
+    publication: Option<Value>,
 }
 
 fn count_outcome(
@@ -2216,11 +2371,17 @@ impl ToolBridge for GatewayBridge<'_, '_> {
         )
     }
 
-    async fn describe(&self, _: &BridgeRequestContext, name: &str) -> Result<Value, CodeModeError> {
-        let tool = self
-            .gateway
-            .describe(name)
-            .map_err(|_| tool_error("tool is unavailable"))?;
+    async fn describe(
+        &self,
+        context: &BridgeRequestContext,
+        name: &str,
+    ) -> Result<Value, CodeModeError> {
+        let tool = if context.operation() == agent_code_mode::BridgeOperation::Call {
+            self.gateway.describe_for_dispatch(name)
+        } else {
+            self.gateway.describe(name)
+        }
+        .map_err(|_| tool_error("tool is unavailable"))?;
         Ok(
             json!({"name": tool.metadata.name,"description":tool.metadata.description,
             "input_schema":tool.parameters,"readonly":tool.metadata.readonly}),
@@ -2357,9 +2518,29 @@ fn record_completed_operation(
     Ok(())
 }
 
+fn publication_summary(view: &Value) -> Value {
+    let count = |field: &str| view[field].as_array().map_or(0, Vec::len);
+    json!({
+        "publication":view["publication"].as_str().map(|s|s.chars().take(48).collect::<String>()),
+        "applied_count":count("applied"),"conflict_count":count("conflicts"),
+        "recovery_count":count("recovery_required"), "cancelled":view["cancelled"].as_bool()
+    })
+}
+
 fn attach_replay(result: &mut Value, audit: &ExecutionAudit) {
     if let Some(ui) = audit.last_payload() {
         result["ui"] = ui;
+    }
+    const MAX: usize = agent_kernel::code_mode::MAX_MODEL_RESULT_BYTES;
+    if result.to_string().len() > MAX {
+        result["view"] = publication_summary(&result["view"]);
+        result["details_omitted"] = json!(true);
+    }
+    for key in ["ui", "result", "summary", "expected_effect"] {
+        if result.to_string().len() <= MAX {
+            break;
+        }
+        result[key] = Value::Null;
     }
 }
 
@@ -2564,6 +2745,12 @@ fn error_code(detail: &str) -> &'static str {
         "SOURCE_CHANGED_DURING_COPY"
     } else if detail.contains("snapshot preparation timed out") {
         "SNAPSHOT_PREPARATION_TIMED_OUT"
+    } else if detail.contains("snapshot source byte budget exceeded") {
+        "SNAPSHOT_SOURCE_BUDGET_EXCEEDED"
+    } else if detail.contains("sync snapshot file")
+        || detail.contains("snapshot file sync worker panicked")
+    {
+        "SNAPSHOT_SYNC_FAILED"
     } else if detail.contains("timed out") {
         "EXECUTION_TIMED_OUT"
     } else if stage_of(detail) == "queued" {
@@ -2577,6 +2764,68 @@ fn error_code(detail: &str) -> &'static str {
 mod trace_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn only_identical_retransmissions_share_a_result() {
+        let mut book = RunBook::new();
+        let key = RunKey {
+            request_id: 1,
+            digest: 12,
+        };
+        let conflict = RunKey { digest: 13, ..key };
+        let next = RunKey {
+            request_id: 2,
+            ..key
+        };
+        assert!(matches!(book.admit(key), Admit::Start));
+        let Admit::Wait(rx) = book.admit(key) else {
+            panic!("missing waiter")
+        };
+        assert!(matches!(book.admit(conflict), Admit::Conflict));
+        assert!(matches!(book.admit(next), Admit::Busy));
+        book.finish_run(
+            key,
+            &CodeModeOutcome {
+                model_result: "result".into(),
+                is_error: false,
+                attempted_calls: 1,
+                stop_reason: None,
+            },
+        );
+        assert_eq!(rx.await.unwrap().model_result, "result");
+        assert!(matches!(book.admit(key), Admit::Cached(_)));
+        assert!(matches!(book.admit(conflict), Admit::Conflict));
+        assert!(matches!(book.admit(next), Admit::Start));
+    }
+
+    #[test]
+    fn terminal_record_survives_oversized_optional_display_and_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStore::open(dir.path()).unwrap());
+        store
+            .upsert_meta(agent_store::SessionMeta {
+                id: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let limits = ExecutionLimits {
+            page_bytes: 4096,
+            ..Default::default()
+        };
+        let audit =
+            ExecutionAudit::begin(store.clone(), 1, "terminal".into(), "main".into(), &limits)
+                .unwrap();
+        audit.state.lock().unwrap().last_payload = Some(json!({"message":"x".repeat(8192)}));
+        let mut result = json!({"view":{"publication":"published","applied":vec!["long-path";3000]},"result":"x".repeat(2000)});
+        audit.finish(ExecutionStatus::Completed, &result).unwrap();
+        assert_eq!(
+            store.execution_info(audit.scope()).unwrap().status,
+            ExecutionStatus::Completed
+        );
+        attach_replay(&mut result, &audit);
+        assert!(result.to_string().len() <= agent_kernel::code_mode::MAX_MODEL_RESULT_BYTES);
+        assert_eq!(result["view"]["applied_count"], 3000);
+    }
+
     #[test]
     fn failure_detail_keeps_the_stage_and_error_code() {
         let detail = "stage=snapshot_preparation execution_id=abc\nsource changed during snapshot preparation";
@@ -2585,6 +2834,14 @@ mod trace_tests {
         assert_eq!(
             error_code("stage=snapshot_preparation snapshot preparation timed out"),
             "SNAPSHOT_PREPARATION_TIMED_OUT"
+        );
+        assert_eq!(
+            error_code("stage=snapshot_preparation snapshot source byte budget exceeded"),
+            "SNAPSHOT_SOURCE_BUDGET_EXCEEDED"
+        );
+        assert_eq!(
+            error_code("stage=snapshot_preparation sync snapshot file: input/output error"),
+            "SNAPSHOT_SYNC_FAILED"
         );
         assert_eq!(stage_of("worker_start_failed"), "execution");
         assert_eq!(error_code("worker_start_failed"), "CODE_MODE_FAILED");
@@ -2976,8 +3233,14 @@ impl WorkerProcess for IsolatedWorker {
     }
 }
 
+fn session_limit(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<agent_store::ExecutionError>(),
+        Some(agent_store::ExecutionError::Limit { resource, .. }) if *resource == "execution_count" || resource.starts_with("session_"))
+}
+
 struct AuditState {
     error: Option<String>,
+    capacity_exhausted: bool,
     finished: bool,
     display: Value,
     last_payload: Option<Value>,
@@ -3006,6 +3269,7 @@ impl ExecutionAudit {
             agent_id,
             state: Mutex::new(AuditState {
                 error: None,
+                capacity_exhausted: false,
                 finished: false,
                 display: json!({"version":1,"stage":"execution.started","summary":"","expected_effect":"","elapsed_ms":0,"program":null,"response":null,"error":null,"view_id":null}),
                 last_payload: None,
@@ -3038,6 +3302,7 @@ impl ExecutionAudit {
         match operation() {
             Ok(value) => Ok(value),
             Err(error) => {
+                state.capacity_exhausted = session_limit(&error);
                 state.error = Some(error.to_string());
                 Err(error)
             }
@@ -3102,10 +3367,16 @@ impl ExecutionAudit {
     }
     fn finish(&self, status: ExecutionStatus, value: &Value) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut terminal = value.clone();
-        if let Some(error) = &state.error {
-            terminal["audit_error"] = json!(error);
-        }
+        // The store reserves one 4096-byte frame. Only host-generated scalars
+        // and references belong here. Program output and paths live in the
+        // response artifact and the durable publication manifest.
+        let mut terminal = json!({
+            "execution_id": self.execution_id,
+            "attempted_calls": value["attempted_calls"].as_u64(),
+            "output": state.display["response"],
+            "view": publication_summary(&value["view"]),
+            "audit_error": state.error.is_some(),
+        });
         if let Some(mut payload) = state.last_payload.clone() {
             let ok = status == ExecutionStatus::Completed;
             payload["phase"] = json!("finished");
@@ -3119,10 +3390,13 @@ impl ExecutionAudit {
             });
             state.display["stage"] = payload["summary"].clone();
             payload["display"] = state.display.clone();
-            self.store.append_execution_event(
-                self.scope(),
-                &json!({"kind":"display","payload":payload}),
-            )?;
+            if let Err(error) = self
+                .store
+                .append_execution_event(self.scope(), &json!({"kind":"display","payload":payload}))
+            {
+                tracing::warn!(%error, "terminal display omitted");
+                terminal["display_omitted"] = json!(true);
+            }
             state.last_payload = Some(payload);
         }
         if let Err(error) = self

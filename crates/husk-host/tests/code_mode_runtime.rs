@@ -78,9 +78,13 @@ struct Harness {
 
 impl Harness {
     fn restart_handler(&mut self) {
+        self.install_handler(config(self.root.parent().unwrap().join("private")));
+    }
+
+    fn install_handler(&mut self, config: HostCodeModeConfig) {
         let host = Arc::new(
             HostCodeModeHandler::new(
-                config(self.root.parent().unwrap().join("private")),
+                config,
                 self.store.clone(),
                 1,
                 &self.ctx,
@@ -124,6 +128,9 @@ impl Harness {
         ctx.install_linked_roots(grants.clone());
         agent_tools_shell::services::install_registry(&mut ctx);
         ctx.install_ui(ui_tx.clone());
+        ctx.install_ask(Arc::new(agent_kernel::tools::registry::AskChannel::new(
+            Some(ui_tx.clone()),
+        )));
         let mut registry = ToolRegistry::new();
         registry.register(ToolSpec {
             name: "write_private",
@@ -177,6 +184,9 @@ impl Harness {
                 Ok(ToolResult::text("prepared"))
             })),
         });
+        registry.register(agent_kernel::tools::ask::spec());
+        registry.register(agent_kernel::tools::batch::spec());
+        registry.register(agent_coding::observe::read(agent_tools_fs::fs_read::spec()));
         registry.register(agent_tools_shell::bash::spec::<ToolCtx>());
         registry.register(agent_tools_shell::services::spec::<ToolCtx>());
         if let Some(child_provider) = child_provider {
@@ -204,6 +214,8 @@ impl Harness {
             );
             registry.register(agent_kernel::tools::delegate::spec());
         }
+        agent_coding::tracker::WriteTracker::new(agent_context::TrackingMode::AgentOnly)
+            .install(&mut ctx);
         let ctx = Arc::new(ctx);
         let host = Arc::new(
             HostCodeModeHandler::new(
@@ -253,7 +265,8 @@ impl Harness {
         self.provider.push_script(vec![
             StreamChunk::ToolCallDelta {
                 slot: 0,
-                id: Some(format!("control-{}", self.history.len())),
+                // Providers may recycle ids after every response.
+                id: Some("control-reused".into()),
                 name: Some("code_mode".into()),
                 args_delta: json!({"code":code,"params":params}).to_string(),
             },
@@ -269,7 +282,7 @@ impl Harness {
     async fn run(&mut self, code: &str, params: Value) -> Value {
         self.script(code, params);
         tokio::time::timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(30),
             self.engine
                 .run_turn(&mut self.io, &mut self.history, "run".into()),
         )
@@ -920,6 +933,12 @@ async fn partial_publication_report_survives_restart_and_keeps_recovery_material
     let recovery = report["recovery_required"][0]["directory"]
         .as_str()
         .unwrap();
+    let tracker = h
+        .ctx
+        .ext
+        .get::<agent_coding::tracker::WriteTracker>()
+        .unwrap();
+    assert_eq!(tracker.touched_this_turn(), vec![h.root.join("a")]);
     let backup = PathBuf::from(recovery).join("original");
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original-a");
     assert_eq!(
@@ -1262,19 +1281,11 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         command::UiCommand,
         session::{SessionActor, SessionConfig},
     };
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
-    let root = base.join("workspace");
+    let mut legacy = Harness::new();
+    let root = legacy.root.clone();
+    let base = root.parent().unwrap().to_path_buf();
     let storage = base.join("private");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::create_dir(&storage).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    std::fs::write(root.join("file"), "original").unwrap();
-    let store = SessionStore::open(&root).unwrap();
+    let store = Arc::new(SessionStore::open(&root).unwrap());
     store
         .upsert_meta(SessionMeta {
             id: 1,
@@ -1282,32 +1293,30 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         })
         .unwrap();
     let provider = Arc::new(ScriptedProvider::new());
-    let (mut actor, _) = SessionActor::spawn_with_id(
-        SessionConfig {
-            workspace_root: root.clone(),
-            paths: agent_paths::AppPaths::for_tests("code-mode-actor"),
-            provider: provider.clone(),
-            provider_name: "test".into(),
-            model: "test".into(),
-            temperature: 0.0,
-            permission_mode: "bypassPermissions".into(),
-            agent_mode: "build".into(),
-            track_dirty: false,
-            thinking_level: None,
-            thinking_level_map: None,
-            context_window: None,
-            compact_at: None,
-            approval_timeout: None,
-            question_timeout: None,
-            model_input: vec![],
-            model_params: None,
-            plugins: None,
-            queued_prompts: vec![],
-            memory_enabled: false,
-            memory_distill: false,
-        },
-        1,
-    );
+    let make_config = || SessionConfig {
+        workspace_root: root.clone(),
+        paths: agent_paths::AppPaths::for_tests("code-mode-actor"),
+        provider: provider.clone(),
+        provider_name: "test".into(),
+        model: "test".into(),
+        temperature: 0.0,
+        permission_mode: "bypassPermissions".into(),
+        agent_mode: "build".into(),
+        track_dirty: false,
+        thinking_level: None,
+        thinking_level_map: None,
+        context_window: None,
+        compact_at: None,
+        approval_timeout: None,
+        question_timeout: None,
+        model_input: vec![],
+        model_params: None,
+        plugins: None,
+        queued_prompts: vec![],
+        memory_enabled: false,
+        memory_distill: false,
+    };
+    let (mut actor, _) = SessionActor::spawn_with_id(make_config(), 1);
     async fn control(
         actor: &mut SessionActor,
         root: &std::path::Path,
@@ -1328,7 +1337,7 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         &mut actor,
         &root,
         1,
-        HostExecutionAction::InstallRuntime(config(storage)),
+        HostExecutionAction::InstallRuntime(config(storage.clone())),
     )
     .await
     .unwrap();
@@ -1352,8 +1361,14 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         .is_err());
     provider.push_script(vec![
         StreamChunk::ToolCallDelta {
-            slot: 0, id: Some("actor-control".into()), name: Some("code_mode".into()),
-            args_delta: json!({"code":"await fs.writeText('file','actor-private'); throw Error('retain');","params":{}}).to_string(),
+            slot: 0, id: Some("actor-control".into()), name: Some("codemode".into()),
+            args_delta: json!({"code":r#"const secret = 'AUDIT_PARAMETER';
+                await tools.apply_patch({patch:"*** Begin Patch\n*** Add File: new.txt\n+real edit\n*** End Patch"});
+                text("partial result"); throw Error("after edit");"#}).to_string(),
+        },
+        StreamChunk::ToolCallDelta {
+            slot: 1, id: Some("ordinary".into()), name: Some("smart_read".into()),
+            args_delta: json!({"path":"new.txt"}).to_string(),
         },
         StreamChunk::Done { prompt_tokens: None, completion_tokens: None, cached_tokens: None },
     ]);
@@ -1361,6 +1376,66 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
     tokio::time::timeout(
         Duration::from_secs(15),
         actor.handle(UiCommand::Prompt { text: "run".into() }),
+    )
+    .await
+    .unwrap();
+    let names = provider.tool_names.lock().unwrap()[0].clone();
+    for name in ["codemode", "smart_read", "apply_patch", "bash"] {
+        assert!(names.iter().any(|n| n == name), "{names:?}");
+    }
+    assert!(!names.iter().any(|n| n == "code_mode"));
+    let persisted = serde_json::to_string(&store.load_history(1).unwrap()).unwrap();
+    let reopened = SessionStore::open(&root).unwrap();
+    let (page, _, _, _) = reopened.load_history_page(1, None, 50).unwrap();
+    let row = page
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("actor-control"))
+        .unwrap();
+    let replay = reopened
+        .script_replay(1, row)
+        .unwrap()
+        .expect("script display artifact");
+    assert!(replay.source.contains("tools.apply_patch"));
+    assert_eq!(replay.calls.len(), 1);
+    assert_eq!(replay.calls[0].name, "apply_patch");
+    assert!(replay.calls[0].ok);
+    assert!(reopened
+        .tool_results(1, &["apply_patch"])
+        .unwrap()
+        .iter()
+        .any(|(_, _, output)| output.contains("new.txt")));
+    assert!(!persisted.contains("AUDIT_PARAMETER"));
+    assert!(
+        persisted.contains("partial result") && persisted.contains("after edit"),
+        "{persisted}"
+    );
+    assert!(persisted.contains("real edit"), "{persisted}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt"))
+            .unwrap()
+            .trim(),
+        "real edit"
+    );
+    assert!(store.execution_view_control(1).unwrap().is_none());
+    actor.handle(UiCommand::UndoLastTurn).await;
+    assert!(!root.join("new.txt").exists());
+
+    // Simulate a pending view written by an older version. New sessions
+    // never run this strategy, but recovery still checks identity/revision.
+    legacy.store = store.clone();
+    legacy.restart_handler();
+    legacy
+        .run(
+            "await fs.writeText('file','actor-private'); throw Error('retain');",
+            Value::Null,
+        )
+        .await;
+    drop(legacy.host);
+    control(
+        &mut actor,
+        &root,
+        1,
+        HostExecutionAction::InstallRuntime(config(storage.clone())),
     )
     .await
     .unwrap();
@@ -1419,6 +1494,14 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         std::fs::read_to_string(root.join("file")).unwrap(),
         "actor-private"
     );
+    let persisted = serde_json::to_string(&store.load_history(1).unwrap()).unwrap();
+    assert!(!persisted.contains("await fs.writeText"));
+    assert!(!persisted.contains("AUDIT_PARAMETER"));
+    actor.handle(UiCommand::UndoLastTurn).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("file")).unwrap(),
+        "original"
+    );
     assert!(control(
         &mut actor,
         &root,
@@ -1443,6 +1526,29 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         store.meta(1).unwrap().execution_strategy.as_deref(),
         Some("react")
     );
+    actor
+        .handle(UiCommand::SetAgentMode {
+            mode: "plan".into(),
+        })
+        .await;
+    let status = control(&mut actor, &root, 1, HostExecutionAction::Status)
+        .await
+        .unwrap();
+    assert_eq!(status["execution_strategy"], "react");
+    assert_eq!(status["requested_strategy"], "react");
+    drop(actor);
+    let (mut resumed, _) = SessionActor::resume(make_config(), 1, store.load_history(1).unwrap());
+    let restored = control(
+        &mut resumed,
+        &root,
+        1,
+        HostExecutionAction::InstallRuntime(config(storage)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored["runtime_available"], true);
+    assert_eq!(restored["execution_strategy"], "react");
+    assert_eq!(restored["requested_strategy"], "react");
     assert!(serde_json::from_value::<UiCommand>(json!({
         "Prompt": {"text": "ordinary command"}
     }))
@@ -1451,4 +1557,736 @@ async fn actor_control_preserves_strategy_and_requires_exact_pending_view_identi
         "HostExecution": {"root": root, "session_id": 1, "action": "Status"}
     }))
     .is_err());
+}
+
+#[tokio::test]
+async fn large_failed_run_retains_decision_view_after_tool_calls() {
+    let mut h = Harness::new();
+    let suffix = "x".repeat(230);
+    for index in 0..1_500 {
+        std::fs::write(h.root.join(format!("{index:04}-{suffix}")), b"").unwrap();
+    }
+
+    let mut large = config(h.root.parent().unwrap().join("private"));
+    large.snapshot_budget.max_entries = 8_192;
+    large.snapshot_preference = SnapshotPreference::NativePreferred;
+    let host = Arc::new(
+        HostCodeModeHandler::new(large, h.store.clone(), 1, &h.ctx, HookChain::new(), None)
+            .unwrap(),
+    );
+    h.engine.set_code_mode_handler(host.clone());
+    h.host = host;
+
+    let outcome = h
+        .run(
+            r#"
+await tools.call("read_private", {});
+await tools.call("read_private", {});
+throw new Error("intentional");
+"#,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(outcome["invocation"], "failed", "{outcome}");
+    assert_eq!(outcome["attempted_calls"], 2, "{outcome}");
+    assert!(outcome.get("stage").is_none(), "{outcome}");
+
+    let control = h.store.execution_view_control(1).unwrap().unwrap();
+    assert!(control.needs_user_decision, "{control:?}");
+    assert_eq!(
+        control.phase,
+        agent_store::ExecutionViewPhase::AwaitingDecision
+    );
+    let name = control.manifest.expect("retained view manifest");
+    let manifest = h.store.execution_view_manifest(1, &name).unwrap();
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    assert!(
+        bytes.len() > 1024 * 1024,
+        "manifest was {} bytes",
+        bytes.len()
+    );
+    assert!(
+        bytes.len() <= 16 * 1024 * 1024,
+        "manifest was {} bytes",
+        bytes.len()
+    );
+}
+
+#[tokio::test]
+async fn code_mode_can_complete_maximum_audited_tool_calls() {
+    let mut h = Harness::new();
+    let mut limits = config(h.root.parent().unwrap().join("private"));
+    limits.limits.max_tool_calls = 64;
+    limits.limits.max_pending = 64;
+    limits.limits.deadline_ms = 30_000;
+    let host = Arc::new(
+        HostCodeModeHandler::new(limits, h.store.clone(), 1, &h.ctx, HookChain::new(), None)
+            .unwrap(),
+    );
+    h.engine.set_code_mode_handler(host.clone());
+    h.host = host;
+
+    let code = format!(
+        "{}return 1;",
+        "await tools.call('read_private', {});\n".repeat(64)
+    );
+    let outcome = h.run(&code, Value::Null).await;
+    assert_eq!(outcome["invocation"], "completed", "{outcome}");
+    assert_eq!(outcome["attempted_calls"], 64, "{outcome}");
+    let info = h
+        .store
+        .execution_info(ExecutionScope {
+            session_id: 1,
+            agent_id: "main",
+            execution_id: outcome["execution_id"].as_str().unwrap(),
+        })
+        .unwrap();
+    assert_eq!(info.artifact_count, 130, "{info:?}");
+}
+
+fn snapshots(h: &Harness) -> usize {
+    std::fs::read_dir(h.root.parent().unwrap().join("private"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.path().is_dir())
+        .count()
+}
+
+#[tokio::test]
+async fn repeated_provider_id_reads_current_workspace_and_reclaims_snapshots() {
+    let mut h = Harness::new();
+    let first = h
+        .run(
+            "return 'first-program';",
+            json!({"input":"AUDIT_PARAMETER"}),
+        )
+        .await;
+    let read = "return await fs.readText('file');";
+    let second = h.run(read, Value::Null).await;
+    std::fs::write(h.root.join("file"), "new-content").unwrap();
+    let third = h.run(read, Value::Null).await;
+    assert_ne!(first["execution_id"], second["execution_id"]);
+    assert_ne!(second["execution_id"], third["execution_id"]);
+    assert_eq!(second["result"], "original");
+    assert_eq!(third["result"], "new-content");
+    let history = serde_json::to_string(&h.history).unwrap();
+    assert!(!history.contains("AUDIT_PARAMETER"));
+    assert!(!history.contains("return 'first-program'"));
+    assert_eq!(snapshots(&h), 0);
+}
+
+#[tokio::test]
+async fn discarded_private_edits_never_reach_session_tracker() {
+    let mut h = Harness::new();
+    let tracker = h
+        .ctx
+        .ext
+        .get::<agent_coding::tracker::WriteTracker>()
+        .unwrap();
+    tracker.lock().begin_turn();
+    let result = h
+        .run(
+            "await fs.writeText('file','only private'); throw Error('stop');",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(result["invocation"], "failed", "{result}");
+    let status = h.host.status(&h.ctx).await.unwrap();
+    assert!(snapshots(&h) > 0);
+    h.host
+        .resolve(
+            &h.ctx,
+            status["view_id"].as_str().unwrap(),
+            status["revision"].as_u64().unwrap(),
+            UserPublicationDecision::Discard,
+        )
+        .await
+        .unwrap();
+    assert!(tracker.touched_this_turn().is_empty());
+    assert_eq!(snapshots(&h), 0);
+}
+
+#[tokio::test]
+async fn escaped_result_and_publication_fit_terminal_and_support_undo() {
+    let mut h = Harness::new();
+    let tracker = h
+        .ctx
+        .ext
+        .get::<agent_coding::tracker::WriteTracker>()
+        .unwrap();
+    let turn = tracker.lock().begin_turn();
+    let r=h.run("await fs.writeText('file','changed'); await fs.writeText('file','again'); await fs.writeText('created','new'); return JSON.stringify({items:Array(500).fill('x')});",Value::Null).await;
+    assert_eq!(r["invocation"], "completed", "{r}");
+    assert_eq!(r["view"]["publication"], "published");
+    assert_eq!(snapshots(&h), 0);
+    assert_eq!(
+        h.store
+            .execution_info(ExecutionScope {
+                session_id: 1,
+                agent_id: "main",
+                execution_id: r["execution_id"].as_str().unwrap()
+            })
+            .unwrap()
+            .status,
+        ExecutionStatus::Completed
+    );
+    let ops = tracker.lock().undo_plan(turn).unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].path, h.root.join("created"));
+    assert!(ops[0].restore_to.is_none());
+    assert_eq!(ops[1].path, h.root.join("file"));
+    assert_eq!(ops[1].restore_to.as_deref(), Some(b"original".as_slice()));
+    std::fs::write(h.root.join("file"), "user").unwrap();
+    tracker
+        .lock()
+        .mark_external_if_drifted(turn, |path| std::fs::read(path).ok());
+    assert_eq!(
+        tracker.lock().undo_plan_partial(turn).1,
+        vec![h.root.join("file")]
+    );
+}
+
+#[tokio::test]
+async fn exhausted_session_stops_before_another_model_sample() {
+    let mut h = Harness::new();
+    let mut limited = config(h.root.parent().unwrap().join("private"));
+    limited.audit_limits.execution_count = 1;
+    let host = Arc::new(
+        HostCodeModeHandler::new(limited, h.store.clone(), 1, &h.ctx, HookChain::new(), None)
+            .unwrap(),
+    );
+    h.engine.set_code_mode_handler(host.clone());
+    h.host = host;
+    h.run("return 1;", Value::Null).await;
+    let status = h.host.status(&h.ctx).await.unwrap();
+    assert_eq!(status["remaining"]["executions"], 0);
+    assert_eq!(status["remaining"]["near_limit"], true);
+    // The legacy journal limit must not gate scripts on resumed sessions.
+    let result = h.run_script_tool("return 'still available'").await;
+    assert!(result.ends_with("still available"), "{result}");
+    h.engine.set_strategy(EngineStrategy::CodeMode);
+    h.script("return 2;", Value::Null);
+    let reply = h
+        .engine
+        .run_turn(&mut h.io, &mut h.history, "run".into())
+        .await;
+    assert!(reply.err().unwrap().contains("容量"));
+    assert_eq!(h.provider.calls.lock().unwrap().len(), 5);
+}
+
+impl Harness {
+    fn prepare_script_tool(&mut self, code: &str) {
+        self.engine.set_strategy(EngineStrategy::ReAct);
+        self.engine.enable_script_tool(true);
+        self.provider.push_script(vec![
+            StreamChunk::ToolCallDelta {
+                slot: 0,
+                id: Some("script".into()),
+                name: Some("codemode".into()),
+                args_delta: json!({"code":code}).to_string(),
+            },
+            StreamChunk::Done {
+                prompt_tokens: None,
+                completion_tokens: None,
+                cached_tokens: None,
+            },
+        ]);
+        self.provider.script_text("finished");
+    }
+
+    async fn run_script_tool(&mut self, code: &str) -> String {
+        self.prepare_script_tool(code);
+        self.engine
+            .run_turn(&mut self.io, &mut self.history, "run".into())
+            .await
+            .unwrap();
+        self.history
+            .iter()
+            .rev()
+            .find(|m| m.tool_call_id.as_deref() == Some("script"))
+            .unwrap()
+            .content
+            .clone()
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn script_tool_filters_nested_results_and_commits_only_successful_store_updates() {
+    let mut h = Harness::new();
+    let result = h.run_script_tool(r#"
+        if (typeof globalThis.fs !== "undefined" || typeof globalThis.process !== "undefined") throw Error("native globals");
+        if (!ALL_TOOLS.some(t => t.name === "read_private")) throw Error("list");
+        if (!(await searchTools("read")).length || !(await api("read_private"))[0].input_schema) throw Error("schema");
+        const results = await Promise.all([tools.read_private({}), tools.ReadPrivate({})]);
+        store("count", results.length);
+        console.debug("diagnostic");
+        text("filtered");
+        return results.map(x => x.length);
+    "#).await;
+    assert!(
+        result.contains("Script completed")
+            && result.contains("filtered")
+            && result.contains("[8,8]")
+            && result.contains("diagnostic"),
+        "{result}"
+    );
+    assert!(!result.contains("original"));
+    let mut nested = 0;
+    while let Some(event) = h.events.try_recv() {
+        if matches!(event, agent_ipc::UiEvent::ToolCallFinished { parent: Some(parent), name, .. } if parent=="script" && name=="read_private")
+        {
+            nested += 1;
+        }
+    }
+    assert_eq!(nested, 2);
+    let result = h
+        .run_script_tool("store('count', 0); text('partial'); throw Error('oops')")
+        .await;
+    assert!(
+        result.contains("partial") && result.contains("oops"),
+        "{result}"
+    );
+    h.restart_handler();
+    let result = h
+        .run_script_tool("text(load('count')); exit(); throw Error('unreachable')")
+        .await;
+    assert!(result.ends_with("\n2"), "{result}");
+    assert_eq!(snapshots(&h), 0);
+    assert!(!h.host.has_unresolved_view());
+}
+
+#[tokio::test]
+async fn script_tool_filters_complete_reads_across_frames_and_keeps_batch_item_errors_local() {
+    let mut h = Harness::new();
+    std::fs::write(h.root.join("large.txt"), "x".repeat(70_000)).unwrap();
+    let result = h
+        .run_script_tool(
+            r#"
+        const read = await tools.smart_read({path:"large.txt",mode:"range",start:1,end:1});
+        return read.includes("x".repeat(70000));
+    "#,
+        )
+        .await;
+    assert!(result.ends_with("\ntrue"), "{result}");
+    let output = h
+        .run_script_tool(
+            r#"
+        return await tools.smart_read({path:"large.txt",mode:"range",start:1,end:1});
+    "#,
+        )
+        .await;
+    assert!(
+        output.contains("output exceeds byte limit") && output.len() < 1024,
+        "{output}"
+    );
+    for count in [70_000, 330_000] {
+        let text = format!("start{}end", "a中\"D\\".repeat(count));
+        std::fs::write(h.root.join("large.txt"), text).unwrap();
+        let result = h
+            .run_script_tool(&format!(
+                r#"
+            const read = await tools.smart_read({{path:"large.txt",mode:"range",start:1,end:1}});
+            return read.includes('start' + 'a中"D\\'.repeat({count}) + 'end');
+        "#
+            ))
+            .await;
+        assert!(result.ends_with("\ntrue"), "{result}");
+    }
+    let mut cfg = config(h.root.parent().unwrap().join("private"));
+    cfg.limits.memory_bytes = 8 * 1024 * 1024;
+    h.install_handler(cfg);
+    let oversized = h
+        .run_script_tool(
+            r#"
+        return await tools.smart_read({path:"large.txt",mode:"range",start:1,end:1});
+    "#,
+        )
+        .await;
+    assert!(
+        oversized.contains("tool result exceeds byte limit") && oversized.contains("limit=2097152"),
+        "{oversized}"
+    );
+    let result = h
+        .run_script_tool(
+            r#"
+        if ((await api("batch_execute"))[0].input_schema.type !== "object") throw Error("schema");
+        return await tools.batch_execute({calls:[{tool:"read_private",args:{}},{}]});
+    "#,
+        )
+        .await;
+    assert!(
+        result.contains("original") && result.contains("Script completed"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn script_tool_tracks_the_live_mcp_connection() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let paths =
+        agent_paths::AppPaths::new(dir.path().join("config"), dir.path().join("data"), ".husk");
+    let mut manager = agent_plugin::PluginManager::new(paths);
+    let mut manifest: agent_plugin::PluginManifest = serde_json::from_value(json!({
+        "id":"local", "name":"local", "kind":"mcp",
+        "entry":{"command":"/bin/sh", "args":["-c",r#"
+            while IFS= read -r line; do
+                id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                case "$line" in
+                    *notifications/initialized*) continue ;;
+                    *initialize*) result='{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"local","version":"1"}}' ;;
+                    *tools/list*) result='{"tools":[{"name":"status","inputSchema":{"type":"object","properties":{}}}]}' ;;
+                    *tools/call*) result='{"content":[{"type":"text","text":"connected"}]}' ;;
+                    *) continue ;;
+                esac
+                printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+            done
+        "#]}
+    })).unwrap();
+    manifest.dir = dir.path().to_path_buf();
+    manager.register_plugin(manifest, dir.path()).await.unwrap();
+    let runtime = Arc::new(std::sync::RwLock::new(Some(Arc::new(manager))));
+    h.engine
+        .set_plugins(husk_host::plugins::router_handle(runtime.clone()));
+    let result = h
+        .run_script_tool("return (await tools.local__status({})).trim()")
+        .await;
+    assert!(result.ends_with("\nconnected"), "{result}");
+    *runtime.write().unwrap() = None;
+    let result = h
+        .run_script_tool("return !tools.local__status && !await describeTool('local__status')")
+        .await;
+    assert!(result.ends_with("\ntrue"), "{result}");
+}
+
+#[tokio::test]
+async fn script_tool_preserves_single_images_and_can_select_or_emit_a_whole_gallery() {
+    use agent_kernel::plugins::{PluginHandle, PluginRouter};
+    struct Pictures;
+    #[async_trait::async_trait]
+    impl PluginRouter for Pictures {
+        fn exported_tools(&self) -> Vec<Value> {
+            vec![json!({"type":"function","function":{"name":"pictures__get",
+                "parameters":{"type":"object","properties":{"count":{"type":"integer",
+                    "description":"x".repeat(70_000)}}}}})]
+        }
+        async fn dispatch_tool_call(
+            &self,
+            _: &str,
+            args: Value,
+        ) -> Option<Result<ToolResult, String>> {
+            let mut result = ToolResult::text("description");
+            for i in 0..args["count"].as_u64().unwrap() {
+                result
+                    .images
+                    .push(agent_llm::types::ImageRef::for_path(format!("{i}.png").into()).unwrap());
+            }
+            Some(Ok(result))
+        }
+    }
+    let mut h = Harness::new();
+    let handle: PluginHandle = Default::default();
+    *handle.write().unwrap() = Some(Arc::new(Pictures));
+    h.engine.set_plugins(handle);
+    h.engine
+        .set_model_input(vec!["text".into(), "image".into()]);
+    let result = h.run_script_tool(r#"
+        text(ALL_TOOLS.map(t => t.name).sort());
+        const spec = await describeTool("pictures__get");
+        if (spec.input_schema.properties.count.description.length !== 70000) throw Error("incomplete schema");
+        const pair = await tools.pictures__get({count:2});
+        image(pair);
+        image(pair.images[1]);
+        image(await tools.pictures__get({count:1}));
+        return pair.note;
+    "#).await;
+    assert!(result.ends_with("\ndescription"), "{result}");
+    let mut direct = h.provider.tool_names.lock().unwrap()[0].clone();
+    direct.retain(|name| name != "codemode");
+    direct.sort();
+    let visible: Vec<String> = serde_json::from_str(result.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(visible, direct);
+    let msg = h
+        .history
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("script"))
+        .unwrap();
+    let paths: Vec<_> = msg
+        .images
+        .iter()
+        .map(|img| img.path.to_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["0.png", "1.png", "1.png", "0.png"]);
+    let result = h
+        .run_script_tool("image(await tools.pictures__get({count:17}))")
+        .await;
+    assert!(result.contains("16 images"), "{result}");
+    let result = h.run_script_tool("image({type:'image',index:0})").await;
+    assert!(result.contains("Unknown tool image"), "{result}");
+}
+
+#[tokio::test]
+async fn script_tool_waits_for_each_question_without_spending_its_execution_time() {
+    let mut h = Harness::new();
+    let mut cfg = config(h.root.parent().unwrap().join("private"));
+    cfg.limits.deadline_ms = 500;
+    h.install_handler(cfg);
+    h.prepare_script_tool(
+        r#"
+        return await Promise.all(["left","right"].map(question => tools.ask_question({question})));
+    "#,
+    );
+    let ask = h.ctx.ask().unwrap();
+    let respond = async {
+        let mut ids = Vec::new();
+        while let Some(event) = h.events.recv().await {
+            match event {
+                agent_ipc::UiEvent::QuestionAsked {
+                    request_id,
+                    question,
+                    ..
+                } => {
+                    if ids.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                    } else {
+                        assert!(!ask.answer(ids[0], "stale".into()));
+                    }
+                    assert!(ask.answer(request_id, format!("reply-{question}")));
+                    ids.push(request_id);
+                    if ids.len() == 2 {
+                        break;
+                    }
+                }
+                agent_ipc::UiEvent::ToolCallFinished { name, content, .. }
+                    if name == "codemode" =>
+                {
+                    panic!("script ended before the questions were answered: {content}")
+                }
+                _ => {}
+            }
+        }
+    };
+    let run = h.engine.run_turn(&mut h.io, &mut h.history, "run".into());
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, respond) })
+            .await
+            .unwrap();
+    outcome.unwrap();
+    let answer = h
+        .history
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("script"))
+        .unwrap();
+    let content = answer.content.as_deref().unwrap();
+    assert!(
+        content.contains("reply-left") && content.contains("reply-right"),
+        "{content}"
+    );
+    let spin = tokio::time::timeout(
+        Duration::from_secs(4),
+        h.run_script_tool(
+            r#"
+        const pending = tools.ask_question({question:"waiting"});
+        await tools.read_private({});
+        while (true) {}
+    "#,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(spin.contains("deadline exceeded"), "{spin}");
+}
+
+#[tokio::test]
+async fn script_tool_resumes_after_slow_approval_and_runs_a_child_in_the_same_turn() {
+    use agent_kernel::tools::registry::ToolVerdict;
+    let child = Arc::new(ScriptedProvider::new());
+    child.script_text("child finished");
+    let mut h = Harness::with_child(Some(child));
+    let mut cfg = config(h.root.parent().unwrap().join("private"));
+    cfg.limits.deadline_ms = 500;
+    h.install_handler(cfg);
+    h.engine
+        .set_permissions(PermissionGate::from_mode_str("default"));
+    h.prepare_script_tool(
+        r#"
+        await tools.write_private({text:'approved'});
+        return await tools.delegate({task:'report status'});
+    "#,
+    );
+    let decision = h.engine.decision_slot();
+    let respond = async {
+        let mut approvals = 0;
+        while let Some(event) = h.events.recv().await {
+            match event {
+                agent_ipc::UiEvent::ApprovalRequested { request_id, .. } => {
+                    approvals += 1;
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    *decision.lock().unwrap() = Some((
+                        request_id,
+                        ToolVerdict {
+                            approved: true,
+                            action: None,
+                        },
+                    ));
+                }
+                agent_ipc::UiEvent::ToolCallFinished { name, content, .. }
+                    if name == "codemode" =>
+                {
+                    assert!(content.contains("child finished"), "{content}");
+                    assert!(approvals > 0);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("script did not finish");
+    };
+    let run = h.engine.run_turn(&mut h.io, &mut h.history, "run".into());
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(run, respond) })
+            .await
+            .unwrap();
+    outcome.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("file")).unwrap(),
+        "approved"
+    );
+}
+
+#[tokio::test]
+async fn script_tool_preserves_the_parent_deadline_while_waiting_for_a_question() {
+    use agent_kernel::code_mode::{CodeModeContext, CodeModeHandler, CodeModeRequest};
+    use agent_kernel::invocation::{InvocationStopReason, InvocationTurn};
+    let h = Harness::new();
+    let call = agent_llm::ToolCall {
+        id: "outer".into(),
+        name: "codemode".into(),
+        arguments: json!({"code": "await tools.ask_question({question:'wait'})"}).to_string(),
+    };
+    let turn = InvocationTurn::default();
+    let mut images = Vec::new();
+    let run = h.host.execute(
+        CodeModeRequest::parse_script(&call.arguments).unwrap(),
+        CodeModeContext {
+            engine: &h.engine,
+            io: &h.io,
+            turn: &turn,
+            control_call: &call,
+            tool_ctx: &h.ctx,
+            parent_identity: None,
+            parent_deadline: Some(std::time::Instant::now() + Duration::from_millis(800)),
+            request_id: 1,
+            remaining_tool_calls: 8,
+            images: &mut images,
+        },
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(4), run)
+        .await
+        .unwrap();
+    assert_eq!(outcome.attempted_calls, 1, "{}", outcome.model_result);
+    assert_eq!(
+        outcome.stop_reason,
+        Some(InvocationStopReason::InvocationDeadline),
+        "{}",
+        outcome.model_result
+    );
+    assert!(!h.io.cancel.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn script_tool_cancel_releases_active_and_queued_questions() {
+    let mut h = Harness::new();
+    h.prepare_script_tool(
+        r#"
+        await Promise.all(["a","b"].map(question => tools.ask_question({question})));
+    "#,
+    );
+    let cancel = h.io.cancel.clone();
+    let ask = h.ctx.ask().unwrap();
+    let interrupt = async {
+        while let Some(event) = h.events.recv().await {
+            if let agent_ipc::UiEvent::QuestionAsked { request_id, .. } = event {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                return request_id;
+            }
+        }
+        panic!("missing question");
+    };
+    let run = h.engine.run_turn(&mut h.io, &mut h.history, "run".into());
+    let (outcome, id) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(run, interrupt)
+    })
+    .await
+    .unwrap();
+    assert!(outcome.is_err());
+    assert!(!ask.answer(id, "late".into()));
+    while let Some(event) = h.events.try_recv() {
+        assert!(!matches!(event, agent_ipc::UiEvent::QuestionAsked { .. }));
+    }
+}
+
+#[tokio::test]
+async fn script_tool_cannot_bypass_human_refusal_or_cancel_the_turn() {
+    use agent_kernel::tools::registry::ToolVerdict;
+    let mut h = Harness::new();
+    h.engine
+        .set_permissions(PermissionGate::from_mode_str("default"));
+    h.prepare_script_tool(
+        "try { await tools.write_private({text:'denied'}) } catch {} return 'ignored';",
+    );
+    let decision = h.engine.decision_slot();
+    let respond = async {
+        while let Some(event) = h.events.recv().await {
+            if let agent_ipc::UiEvent::ApprovalRequested { request_id, .. } = event {
+                *decision.lock().unwrap() = Some((request_id, ToolVerdict::default()));
+                return;
+            }
+        }
+    };
+    let run = h.engine.run_turn(&mut h.io, &mut h.history, "run".into());
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(run, respond)
+    })
+    .await
+    .unwrap();
+    outcome.unwrap();
+    assert!(!h.io.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("file")).unwrap(),
+        "original"
+    );
+    let output = h
+        .history
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("script"))
+        .unwrap();
+    assert_eq!(output.is_error, Some(true));
+    assert!(output.content.as_deref().unwrap().contains("UserRejected"));
+}
+
+#[tokio::test]
+async fn script_tool_cancel_stops_worker_without_publication() {
+    let mut h = Harness::new();
+    h.prepare_script_tool("await tools.read_private({}); while (true) {}");
+    let cancel = h.io.cancel.clone();
+    let interrupt = async {
+        while let Some(event) = h.events.recv().await {
+            if matches!(event, agent_ipc::UiEvent::ToolCallFinished { name, .. } if name=="read_private")
+            {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+        }
+    };
+    let run = h.engine.run_turn(&mut h.io, &mut h.history, "run".into());
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(run, interrupt)
+    })
+    .await
+    .unwrap();
+    assert!(outcome.is_err());
+    assert!(!h.host.has_unresolved_view());
+    assert_eq!(snapshots(&h), 0);
 }

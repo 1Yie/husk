@@ -539,3 +539,90 @@ async fn keepalive_is_forwarded_but_never_drafted() {
         "completed provider replay state must survive a crash-recovery draft"
     );
 }
+
+#[tokio::test]
+async fn script_replay_survives_reopen_without_changing_model_history() {
+    use agent_ipc::UiEvent;
+    let (dir, store, checkpoint, _output) = setup();
+    let system = ChatMessage::system("system");
+    checkpoint.begin(std::slice::from_ref(&system), "task", meta());
+    let mut issuer = ChatMessage::assistant("");
+    issuer.tool_calls = Some(vec![ToolCall {
+        name: "codemode".into(),
+        id: "outer".into(),
+        arguments: r#"{"code":"/* archived program */"}"#.into(),
+    }]);
+    let mut history = vec![system, ChatMessage::user("task"), issuer];
+    checkpoint.record_canonical(&history);
+    let result = "Script completed\nWall time: 0.15s\nfiltered";
+    for (id, args) in [
+        ("outer", "return 'private source'"),
+        ("one", "a.rs"),
+        ("two", "b.rs"),
+    ] {
+        let nested = id != "outer";
+        checkpoint
+            .ui
+            .send(UiEvent::ToolCallStarted {
+                name: if nested { "smart_read" } else { "codemode" }.into(),
+                call_id: id.into(),
+                args_preview: args.into(),
+                parent: nested.then(|| "outer".into()),
+                child_id: None,
+            })
+            .unwrap();
+    }
+    for (id, text) in [
+        ("two", "missing"),
+        ("one", "private result"),
+        ("outer", result),
+    ] {
+        let nested = id != "outer";
+        checkpoint
+            .ui
+            .send(UiEvent::ToolCallFinished {
+                name: if nested { "smart_read" } else { "codemode" }.into(),
+                call_id: id.into(),
+                ok: id != "two",
+                content: text.into(),
+                parent: nested.then(|| "outer".into()),
+                child_id: None,
+                ui_type: None,
+            })
+            .unwrap();
+    }
+    checkpoint.drain().await;
+    let (draft, _, _, _) = store.load_history_page(1, None, 1).unwrap();
+    assert!(store.script_replay(1, &draft[0]).unwrap().is_some());
+    history.push(ChatMessage::tool_result("outer", result).with_duration_ms(Some(150)));
+    checkpoint.end(&history).await;
+    store.snapshot(1, &history).unwrap();
+    drop(checkpoint);
+    drop(store);
+
+    let reopened = SessionStore::open_at(dir.path(), &dir.path().join("database")).unwrap();
+    let (page, total, _, _) = reopened.load_history_page(1, None, 1).unwrap();
+    assert_eq!(total, history.len());
+    let replay = reopened.script_replay(1, &page[0]).unwrap().unwrap();
+    assert_eq!(replay.source, "return 'private source'");
+    assert_eq!(replay.calls.len(), 2);
+    assert_eq!(replay.calls[0].args, "a.rs");
+    assert_eq!(replay.calls[0].content, "private result");
+    assert!(replay.calls[0].ok);
+    assert!(!replay.calls[1].ok);
+    assert_eq!(replay.calls[1].content, "missing");
+    let rows = reopened.tool_results(1, &["smart_read"]).unwrap();
+    assert_eq!(
+        rows,
+        vec![("smart_read".into(), "a.rs".into(), "private result".into())]
+    );
+    assert!(reopened.script_replay(2, &page[0]).unwrap().is_none());
+    let mut different = page[0].clone();
+    different.ts = Some(0);
+    assert!(reopened.script_replay(1, &different).unwrap().is_none());
+    assert!(!serde_json::to_string(&reopened.load_history(1).unwrap())
+        .unwrap()
+        .contains("private"));
+    reopened.remove(1).unwrap();
+    assert!(reopened.script_replay(1, &page[0]).unwrap().is_none());
+}

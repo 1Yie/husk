@@ -20,6 +20,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+mod scripts;
+
 const BARRIER: &str = "husk:checkpoint_barrier";
 
 /// How often a streaming draft is persisted. A larger window trades a little
@@ -80,6 +82,7 @@ struct LiveSettings {
 }
 
 struct ActiveTurn {
+    scripts: scripts::Scripts,
     history: Vec<ChatMessage>,
     request: Vec<ChatMessage>,
     meta: SessionMeta,
@@ -296,6 +299,17 @@ impl TurnCheckpoint {
     }
 
     fn observe(self: &Arc<Self>, event: &agent_ipc::UiEvent) {
+        if !matches!(
+            event,
+            agent_ipc::UiEvent::ToolCallStarted { .. }
+                | agent_ipc::UiEvent::ToolCallFinished { .. }
+        ) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = &mut state.active {
+            active.scripts.observe(event);
+        }
         let agent_ipc::UiEvent::ToolCallFinished {
             call_id,
             name,
@@ -308,7 +322,25 @@ impl TurnCheckpoint {
         else {
             return;
         };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Script containers bypass the registry. Their nested calls have their
+        // own hooks, but only the projected outer result belongs in history.
+        if name == agent_kernel::code_mode::SCRIPT_TOOL_NAME {
+            if let Some(call) = state
+                .active
+                .as_ref()
+                .and_then(|active| {
+                    active
+                        .history
+                        .iter()
+                        .rev()
+                        .flat_map(|m| m.tool_calls.iter().flatten())
+                        .find(|c| c.id == *call_id && c.name == *name)
+                })
+                .cloned()
+            {
+                state.dispatched.push_back(call);
+            }
+        }
         // A queued call can finish without owning a dispatch record.
         let Some(index) = state.dispatched.iter().position(|call| call.id == *call_id) else {
             tracing::debug!(tool = %name, call_id = %call_id, "tool result has no recorded dispatch; checkpoint skipped it");
@@ -365,6 +397,7 @@ impl TurnCheckpoint {
         state.notified = false;
         state.dispatched.clear();
         state.active = Some(ActiveTurn {
+            scripts: scripts::Scripts::default(),
             request: Vec::new(),
             history,
             meta,
@@ -372,8 +405,25 @@ impl TurnCheckpoint {
         self.save(state);
     }
 
-    pub(crate) fn end(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).active = None;
+    pub(crate) async fn end(&self, history: &[ChatMessage]) {
+        let active = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .take();
+        if let Some(mut active) = active {
+            let writes = active.scripts.pending(history);
+            if !writes.is_empty() {
+                let store = self.store.clone();
+                let id = active.meta.id;
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || scripts::save(&store, id, writes)).await
+                {
+                    tracing::warn!(%error, "Code Mode replay writer stopped");
+                }
+            }
+        }
     }
 
     /// Keep the plugin chain shared for reloads, but make the recovery hook
@@ -418,6 +468,16 @@ impl TurnCheckpoint {
             provider,
             checkpoint: self.clone(),
         })
+    }
+
+    pub(crate) fn record_canonical(self: &Arc<Self>, messages: &[ChatMessage]) {
+        self.request(messages, true);
+    }
+
+    pub(crate) async fn before_routed_tools(self: &Arc<Self>, messages: &[ChatMessage]) {
+        self.drain().await;
+        self.record_canonical(messages);
+        self.flush().await;
     }
 
     fn request(self: &Arc<Self>, messages: &[ChatMessage], native_tools: bool) -> Option<u64> {
@@ -499,7 +559,7 @@ impl TurnCheckpoint {
 
     /// Returns true for a bounded transient retry.
     fn save_snapshot(&self) -> bool {
-        let (history, recovery_rows, meta, expected) = {
+        let (history, recovery_rows, meta, expected, writes) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.failed {
                 return false;
@@ -534,8 +594,16 @@ impl TurnCheckpoint {
             let (runs, tasks) = crate::session::history_counts(&history);
             active.meta.runs = Some(runs);
             active.meta.tasks = Some(tasks);
-            (history, recovery_rows, active.meta.clone(), state.revision)
+            let writes = active.scripts.pending(&history);
+            (
+                history,
+                recovery_rows,
+                active.meta.clone(),
+                state.revision,
+                writes,
+            )
         };
+        scripts::save(&self.store, meta.id, writes);
         let result =
             self.store
                 .checkpoint_turn_checked_with_rows(&history, meta, expected, &recovery_rows);
@@ -663,6 +731,7 @@ fn recovery_history(history: &[ChatMessage]) -> (Vec<ChatMessage>, Vec<usize>) {
     let mut recovery_rows = Vec::new();
     for message in history {
         let mut message = message.clone();
+        archive_message(&mut message);
         if message.role == Role::Assistant {
             if let Some(text) = &mut message.content {
                 *text = crate::session::strip_call_echo(text);
@@ -742,6 +811,7 @@ impl LlmProvider for CheckpointProvider {
             checkpoint: self.checkpoint.clone(),
             generation,
             message: ChatMessage::assistant(""),
+            model: model.to_owned(),
             assembler: ToolCallAssembler::new(),
             reasoning_started: None,
             dirty: false,
@@ -756,6 +826,7 @@ struct CheckpointStream {
     checkpoint: Arc<TurnCheckpoint>,
     generation: u64,
     message: ChatMessage,
+    model: String,
     assembler: ToolCallAssembler,
     reasoning_started: Option<i64>,
     dirty: bool,
@@ -780,7 +851,10 @@ impl Stream for CheckpointStream {
             self.flush();
         }
         match self.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(chunk))) => {
+            Poll::Ready(Some(Ok(mut chunk))) => {
+                if let StreamChunk::ProviderState(state) = &mut chunk {
+                    archive_replay(state);
+                }
                 match &chunk {
                     StreamChunk::ContentDelta(text) => {
                         self.message
@@ -790,6 +864,9 @@ impl Stream for CheckpointStream {
                         self.dirty = true;
                     }
                     StreamChunk::ReasoningDelta(text) => {
+                        if self.reasoning_started.is_none() {
+                            self.message.reasoning_model = Some(self.model.clone());
+                        }
                         let now = now_ms();
                         let started = *self.reasoning_started.get_or_insert(now);
                         self.message
@@ -807,17 +884,18 @@ impl Stream for CheckpointStream {
                             .finish()
                             .into_iter()
                             .filter(|c| !c.name.trim().is_empty())
+                            .map(agent_kernel::code_mode::history_call)
                             .collect();
                         self.message.tool_calls = (!calls.is_empty()).then_some(calls);
                         self.dirty = true;
                         self.flush();
                     }
-                    StreamChunk::Error(_) => self.flush(),
+                    StreamChunk::Error(_) | StreamChunk::Interrupted { .. } => self.flush(),
                     StreamChunk::ProviderState(state) => {
                         self.message.provider_state = Some(state.clone());
                         self.dirty = true;
                     }
-                    StreamChunk::Keepalive => {}
+                    StreamChunk::Keepalive | StreamChunk::ToolCallPreview(_) => {}
                 }
                 if self.first_chunk {
                     self.first_chunk = false;
@@ -848,3 +926,77 @@ impl Drop for CheckpointStream {
 #[cfg(test)]
 #[path = "checkpoint_tests.rs"]
 mod tests;
+
+// Responses keeps full output items and Gemini keeps signed calls in the
+// provider sidecar. Project the same arguments in both copies of a call so
+// replay matching still sees the same envelope, without persisting source.
+fn archive_replay(state: &mut agent_llm::ProviderState) {
+    if !state.data.contains("code_mode") && !state.data.contains("codemode") {
+        return;
+    }
+    let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&state.data) else {
+        return;
+    };
+    let items = if data.is_array() {
+        data.as_array_mut()
+    } else {
+        data.get_mut("output").and_then(|v| v.as_array_mut())
+    };
+    let mut changed = false;
+    for item in items.into_iter().flatten() {
+        if matches!(
+            item["name"].as_str(),
+            Some(
+                agent_kernel::code_mode::CONTROL_TOOL_NAME
+                    | agent_kernel::code_mode::SCRIPT_TOOL_NAME
+            )
+        ) && item.get("arguments").is_some()
+        {
+            let call = agent_kernel::code_mode::history_call(agent_llm::ToolCall {
+                name: item["name"].as_str().unwrap().into(),
+                id: String::new(),
+                arguments: String::new(),
+            });
+            item["arguments"] = serde_json::Value::String(call.arguments);
+            changed = true;
+        }
+    }
+    if changed {
+        state.data = data.to_string();
+    }
+}
+
+pub(crate) fn archive_message(message: &mut ChatMessage) {
+    if let Some(calls) = message.tool_calls.take() {
+        message.tool_calls = Some(
+            calls
+                .into_iter()
+                .map(agent_kernel::code_mode::history_call)
+                .collect(),
+        );
+    }
+    if let Some(state) = message.provider_state.as_mut() {
+        archive_replay(state);
+    }
+}
+
+#[test]
+fn provider_replay_keeps_metadata_without_program_input() {
+    for name in ["codemode", "code_mode"] {
+        let call = serde_json::json!({"name":name,"id":"id","arguments":"AUDIT_PARAMETER","signature":"signed"});
+        for data in [
+            serde_json::json!([call]),
+            serde_json::json!({"version":1,"output":[call]}),
+        ] {
+            let mut state = agent_llm::ProviderState {
+                origin: "test".into(),
+                model: "test".into(),
+                data: data.to_string(),
+            };
+            archive_replay(&mut state);
+            assert!(!state.data.contains("AUDIT_PARAMETER"));
+            assert!(state.data.contains("signed"));
+            assert!(state.data.contains("archived program"));
+        }
+    }
+}

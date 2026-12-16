@@ -145,11 +145,6 @@ async fn execute(request: NativeRequest, ctx: Arc<ToolCtx>) -> Result<ToolResult
             };
             if output.is_timeout {
                 return Err(ToolError::Failed(
-                    "native process timed out after child cleanup".into(),
-                ));
-            }
-            if output.is_timeout {
-                return Err(ToolError::Failed(
                     "native process timed out after process-tree cleanup".into(),
                 ));
             }

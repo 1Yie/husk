@@ -274,6 +274,40 @@ impl SessionExecutionView {
         let report = self
             .snapshot
             .publish(|| cancelled() || paths.iter().any(|path| !writable(path)))?;
+        // A conflict can leave a strict subset applied. Use pinned images,
+        // never a fresh read of a workspace another editor may have changed.
+        if let (Some(tracker), Ok(changes)) = (
+            ctx.ext.get::<agent_coding::tracker::WriteTracker>(),
+            self.snapshot.diff(),
+        ) {
+            let applied: std::collections::BTreeSet<_> =
+                report.applied.iter().map(|c| (c.root, &c.path)).collect();
+            for (index, change) in changes.iter().enumerate() {
+                if !applied.contains(&(change.root, &change.path)) {
+                    continue;
+                }
+                let path = paths[index].clone();
+                match self
+                    .snapshot
+                    .file_images(index, agent_context::hunks::MAX_HUNK_CONTENT)
+                {
+                    Ok(Some(images)) => tracker.lock().record_change(
+                        path,
+                        images.before,
+                        images.after,
+                        "sandbox-merge",
+                        false,
+                    ),
+                    Ok(None) => (),
+                    Err(error) => {
+                        tracing::warn!(%error, path=%path.display(), "published file cannot be undone");
+                        tracker
+                            .lock()
+                            .record_change(path, None, None, "sandbox-merge", true);
+                    }
+                }
+            }
+        }
         if self.snapshot.state() == SnapshotState::Published {
             self.requires_publication_decision
                 .store(false, Ordering::Release);
