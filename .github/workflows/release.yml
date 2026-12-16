@@ -119,7 +119,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: crates/app-tauri/frontend/package-lock.json
 
@@ -213,6 +213,7 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "${images[0]}"
           trap 'hdiutil detach "$mnt"' EXIT
           app="$mnt/Husk.app"
+          test -x "$app/Contents/MacOS/husk-code-mode-worker"
           build=$(xcrun vtool -show-build "$app/Contents/MacOS/husk")
           printf '%s\n' "$build"
           sdk=$(awk '$1 == "sdk" {print $2}' <<<"$build")
@@ -234,6 +235,7 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
           trap 'hdiutil detach "$mnt" -force' EXIT
           app="$mnt/Husk.app"
+          test -x "$app/Contents/MacOS/husk-code-mode-worker"
           bin="$app/Contents/MacOS/husk"
           test -f "$app/Contents/Frameworks/libonnxruntime.1.dylib"
           # grep reads captured output: piping `otool -l` straight into `grep -q`
