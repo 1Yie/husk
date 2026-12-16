@@ -18,6 +18,7 @@ struct Request {
 #[derive(Default)]
 struct Recording {
     scripted: ScriptedProvider,
+    text_tools: bool,
     requests: Mutex<Vec<Request>>,
     entered: tokio::sync::Notify,
 }
@@ -26,6 +27,10 @@ struct Recording {
 impl LlmProvider for Recording {
     fn id(&self) -> &'static str {
         self.scripted.id()
+    }
+
+    fn native_tool_calls(&self) -> bool {
+        !self.text_tools
     }
 
     async fn chat_stream(
@@ -325,14 +330,14 @@ async fn notice_wake_reads_live_state_but_keeps_job_output_a_host_notice() {
 async fn compact_retry_clear_and_more_turns_do_not_persist_or_accumulate_state() {
     let f = Fixture::new();
     let mut cfg = f.config("goal");
-    cfg.context_window = Some(4_000);
+    cfg.context_window = Some(20_000);
     // Same bounded prefix as compaction_flow; the compactor shares the
     // foreground sampler but must not receive its goal/plan contract.
     let mut history = vec![ChatMessage::system("custom fixed prompt")];
     for i in 0..4 {
         history.push(ChatMessage::user(format!("q{i}")));
         history.push(ChatMessage::assistant(if i == 0 {
-            "A".repeat(8_000)
+            "A".repeat(24_000)
         } else {
             "answer".into()
         }));
@@ -389,11 +394,11 @@ async fn automatic_compaction_skips_the_parent_contract_then_resumes_live_sampli
     let f = Fixture::new();
     std::fs::write(f.root.join("large.txt"), "fixture evidence\n".repeat(200)).unwrap();
     let mut config = f.config("plan");
-    config.context_window = Some(4_000);
+    config.context_window = Some(16_000);
     let history = vec![
         ChatMessage::system("custom fixed prompt"),
         ChatMessage::user("old task"),
-        ChatMessage::assistant("A".repeat(12_000)),
+        ChatMessage::assistant("A".repeat(28_000)),
     ];
     let (mut actor, _channels) = SessionActor::resume(config, 9, history);
     f.provider
@@ -426,6 +431,215 @@ async fn automatic_compaction_skips_the_parent_contract_then_resumes_live_sampli
         .iter()
         .any(|m| m.notice == Some(agent_llm::types::NoticeKind::CompactedMemory)));
     assert_no_persisted_state(&actor);
+    assert!(requests[2]
+        .messages
+        .iter()
+        .any(|m| m.content.as_deref() == Some("read large.txt")));
+    assert!(requests[2].messages.iter().any(|m| m.role == Role::Tool
+        && m.content
+            .as_deref()
+            .is_some_and(|c| c.contains("fixture evidence"))));
+    assert!(!requests[2]
+        .messages
+        .iter()
+        .any(|m| m.content.as_deref() == Some("old task")));
+}
+
+#[tokio::test]
+async fn compaction_refuses_oversize_tasks_and_keeps_them_on_disk() {
+    let f = Fixture::new();
+    let mut cfg = f.config("build");
+    cfg.context_window = Some(20_000);
+    let (mut actor, _channels) = SessionActor::resume(cfg, 31, vec![ChatMessage::system("fixed")]);
+    let task = "requested changes ".repeat(4_500);
+    actor.handle(UiCommand::Prompt { text: task.clone() }).await;
+    assert!(
+        matches!(&actor.state, AgentState::Failed(reason) if reason.contains("message budget"))
+    );
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+    let stored = agent_store::SessionStore::open(&f.root)
+        .unwrap()
+        .load_history(31)
+        .unwrap();
+    assert!(stored.iter().any(|m| m.content.as_ref() == Some(&task)));
+}
+
+#[tokio::test]
+async fn compaction_keeps_oversized_tool_evidence_and_stops_before_resampling() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.root.join("large.txt"),
+        (0..200)
+            .map(|i| format!("evidence {i}: {}\n", "x".repeat(130)))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let mut cfg = f.config("build");
+    cfg.context_window = Some(16_000);
+    let (mut actor, _channels) = SessionActor::resume(cfg, 35, vec![ChatMessage::system("fixed")]);
+    f.provider
+        .scripted
+        .push_script(call("smart_read", serde_json::json!({"path":"large.txt"})));
+    actor
+        .handle(UiCommand::Prompt {
+            text: "read large.txt".into(),
+        })
+        .await;
+    assert!(
+        matches!(&actor.state, AgentState::Failed(reason) if reason.contains("message budget")),
+        "{:?}",
+        actor.state
+    );
+    assert_eq!(f.provider.requests.lock().unwrap().len(), 1);
+    let stored = agent_store::SessionStore::open(&f.root)
+        .unwrap()
+        .load_history(35)
+        .unwrap();
+    assert!(stored
+        .iter()
+        .any(|m| m.content.as_deref() == Some("read large.txt")));
+    assert!(stored.iter().any(|m| m.role == Role::Tool
+        && m.content
+            .as_deref()
+            .is_some_and(|s| s.contains("evidence 0"))));
+}
+
+#[tokio::test]
+async fn compaction_reopen_and_retry_project_the_note_and_preserve_the_task() {
+    let f = Fixture::new();
+    let mut cfg = f.config("build");
+    cfg.context_window = Some(20_000);
+    let history = vec![
+        ChatMessage::system("fixed"),
+        ChatMessage::user("original prompt"),
+        ChatMessage::assistant("K".repeat(24_000)),
+        ChatMessage::user("latest task"),
+        ChatMessage::assistant("answer"),
+    ];
+    let (mut actor, _channels) = SessionActor::resume(cfg, 32, history);
+    f.provider.scripted.script_text("decisions recorded");
+    prompt(&mut actor, "/compact").await;
+    let stored = agent_store::SessionStore::open(&f.root)
+        .unwrap()
+        .load_history(32)
+        .unwrap();
+    assert!(stored
+        .iter()
+        .any(|m| m.content.as_deref() == Some("original prompt")));
+    assert!(stored
+        .iter()
+        .any(|m| m.content.as_deref() == Some("latest task")));
+    drop(actor);
+    let mut cfg = f.config("build");
+    cfg.context_window = Some(20_000);
+    let (mut reopened, _channels) = SessionActor::resume(cfg, 32, stored);
+    f.provider.scripted.script_text("new answer");
+    reopened.handle(UiCommand::Retry).await;
+    let requests = f.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let sent = &requests[1].messages;
+    assert!(sent
+        .iter()
+        .any(|m| m.content.as_deref() == Some("latest task")));
+    assert!(sent.iter().any(|m| m
+        .content
+        .as_deref()
+        .is_some_and(|s| s.contains("decisions recorded"))));
+    assert!(!sent
+        .iter()
+        .any(|m| m.content.as_deref() == Some("original prompt")));
+    assert_eq!(
+        reopened
+            .history()
+            .iter()
+            .filter(|m| agent_store::counts_as_turn(m))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn compaction_retries_before_fitting_after_a_failed_summary() {
+    let f = Fixture::new();
+    let mut cfg = f.config("build");
+    cfg.context_window = Some(20_000);
+    // Leave room for schema size changes between the first attempt and the
+    // emergency retry at 88%. The final turn alone crosses that threshold.
+    cfg.compact_at = Some(0.70);
+    let history = vec![
+        ChatMessage::system("fixed"),
+        ChatMessage::user("old"),
+        ChatMessage::assistant("X".repeat(28_000)),
+    ];
+    let (mut actor, _channels) = SessionActor::resume(cfg, 33, history);
+    for response in [
+        "",
+        "first answer",
+        "second answer",
+        "recovered summary",
+        "third answer",
+    ] {
+        f.provider.scripted.script_text(response);
+    }
+    for text in ["task".to_string(), "B".repeat(1_200), "C".repeat(7_200)] {
+        prompt(&mut actor, &text).await;
+    }
+    let requests = f.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[0].tools.is_none() && requests[3].tools.is_none());
+    assert!(requests[4].messages.iter().any(|m| m
+        .content
+        .as_deref()
+        .is_some_and(|s| s.contains("recovered summary"))));
+    assert!(actor
+        .history()
+        .iter()
+        .any(|m| m.content.as_deref() == Some("old")));
+    let meter = agent_store::SessionStore::open(&f.root)
+        .unwrap()
+        .meta(33)
+        .unwrap()
+        .usage
+        .unwrap();
+    assert!(meter.prompt > 0);
+}
+
+#[tokio::test]
+async fn compaction_declines_an_oversized_summary_without_replacing_history() {
+    let f = Fixture::new();
+    let mut cfg = f.config("build");
+    cfg.context_window = Some(4_000);
+    let history = vec![
+        ChatMessage::system("fixed"),
+        ChatMessage::user("old"),
+        ChatMessage::assistant("X".repeat(4400)),
+        ChatMessage::user("new"),
+    ];
+    let (mut actor, _channels) = SessionActor::resume(cfg, 34, history.clone());
+    let response = (0..600)
+        .map(|i| format!("step {i:04}\n"))
+        .collect::<String>();
+    f.provider.scripted.script_text(&response);
+    actor
+        .handle(UiCommand::Prompt {
+            text: "/compact".into(),
+        })
+        .await;
+    assert!(actor.history().starts_with(&history));
+    assert!(!actor.history().iter().any(|m| matches!(
+        m.notice,
+        Some(
+            agent_llm::types::NoticeKind::CompactedMemory | agent_llm::types::NoticeKind::Compacted
+        )
+    )));
+    assert!(actor
+        .history()
+        .last()
+        .unwrap()
+        .content
+        .as_deref()
+        .unwrap()
+        .contains("摘要超出预算"));
 }
 
 /// Loopback wire fixture: reload/switch rebuild real adapters, so a factory
@@ -433,47 +647,71 @@ async fn automatic_compaction_skips_the_parent_contract_then_resumes_live_sampli
 async fn completion_server(
     count: usize,
 ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
-    let body = "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"wire answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    wire_server(count, response).await
+    wire_server(count, completion_response()).await
+}
+
+fn completion_response() -> String {
+    completion_with_text("wire answer")
+}
+
+fn completion_with_text(text: &str) -> String {
+    let delta = serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]});
+    let end = serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    let body = format!("data: {delta}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
 async fn wire_server(
     count: usize,
     response: String,
 ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    wire_responses(vec![response; count]).await
+}
+
+async fn read_wire_request(
+    listener: &tokio::net::TcpListener,
+) -> (tokio::net::TcpStream, serde_json::Value) {
+    use tokio::io::AsyncReadExt;
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut bytes = Vec::new();
+    let (header_end, length) = loop {
+        let mut chunk = [0; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&chunk[..n]);
+        if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&bytes[..at]).to_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .expect("request content length");
+            break (at + 4, length);
+        }
+    };
+    while bytes.len() < header_end + length {
+        let mut chunk = [0; 4096];
+        let n = socket.read(&mut chunk).await.unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    let request = serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+    (socket, request)
+}
+
+async fn wire_responses(
+    responses: Vec<String>,
+) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for _ in 0..count {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let (header_end, length) = loop {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-                if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&bytes[..at]).to_lowercase();
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.strip_prefix("content-length:")
-                                .map(|v| v.trim().parse::<usize>().unwrap())
-                        })
-                        .expect("request content length");
-                    break (at + 4, length);
-                }
-            };
-            while bytes.len() < header_end + length {
-                let mut chunk = [0; 4096];
-                let n = socket.read(&mut chunk).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-            }
-            requests.push(serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap());
+        for response in responses {
+            let (mut socket, request) = read_wire_request(&listener).await;
+            requests.push(request);
             socket.write_all(response.as_bytes()).await.unwrap();
         }
         requests
@@ -615,6 +853,502 @@ async fn adapters_keep_live_contract_trusted_and_job_output_at_user_privilege() 
             "{kind:?}: live state was lowered to user privilege"
         );
     }
+}
+
+#[tokio::test]
+async fn orch_read_only_role_rejects_the_code_mode_entry_before_host_execution() {
+    use crate::orch::{self, Mode};
+    use agent_llm::config::orch::{Function, ToolAccess};
+    let f = Fixture::new();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    let mut policy = orch::tests::policy("test", "test-model");
+    policy.roles.get_mut(&Function::Execution).unwrap().tools = ToolAccess::ReadOnly;
+    let (url,requests)=wire_responses(vec![{
+        let frame=serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"script","index":0,"type":"function","function":{"name":"code_mode","arguments":"{}"}}]},"finish_reason":null}]});
+        let body=format!("data: {frame}\n\ndata: [DONE]\n\n");
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    }, completion_response()]).await;
+    let provider = agent_llm::ProviderConfig {
+        // This gateway ends the tool turn with [DONE] alone.
+        compat: Some(agent_llm::ProviderCompat {
+            supports_finish_reason: Some(false),
+            ..Default::default()
+        }),
+        base_url: url,
+        api_key: "fixture".into(),
+        models: vec!["test-model".into()],
+        ..Default::default()
+    };
+    actor.orch.configure_app(&agent_llm::AppConfig {
+        providers: [("test".into(), provider)].into(),
+        orch: Some(policy),
+        ..Default::default()
+    });
+    *actor.orch.mode.write().unwrap() = Mode::On;
+    actor
+        .engine
+        .set_strategy(agent_kernel::code_mode::EngineStrategy::CodeMode);
+    actor
+        .handle(UiCommand::Prompt {
+            text: "inspect".into(),
+        })
+        .await;
+    assert_eq!(
+        actor.history().last().unwrap().content.as_deref(),
+        Some("wire answer"),
+        "{:?}",
+        actor.state()
+    );
+    let requests = requests.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.get("tools").is_none()));
+    assert!(
+        actor
+            .history()
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("script")
+                && m.is_error == Some(true)
+                && m.content
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("role does not permit")),
+        "{:?}",
+        actor.state()
+    );
+}
+
+#[tokio::test]
+async fn orch_switches_deployments_on_the_wire_without_replacing_the_manual_session() {
+    use crate::orch::{self, Mode};
+    use agent_llm::config::orch::Function;
+    let f = Fixture::new();
+    std::fs::create_dir(f.root.join("src")).unwrap();
+    let lookup = serde_json::json!({
+        "id":"fixture","object":"chat.completion.chunk","created":0,"model":"test-model",
+        "choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[
+            {"id":"list-1","index":0,"type":"function","function":{
+                "name":"list_dir","arguments":serde_json::json!({"path":"."}).to_string()
+            }},
+            {"id":"list-2","index":1,"type":"function","function":{
+                "name":"list_dir","arguments":serde_json::json!({"path":"src"}).to_string()
+            }}
+        ]},"finish_reason":null}]
+    });
+    let end = serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+    let body = format!("data: {lookup}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+    let (first,execution)=wire_server(1,format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())).await;
+    let (second, browse) = wire_responses(vec![
+        completion_response(),
+        completion_with_text("Review code"),
+    ])
+    .await;
+    let mut policy = orch::tests::policy("test", "test-model");
+    let role = policy.roles.get_mut(&Function::Browse).unwrap();
+    role.target.provider = "archive".into();
+    let mut cfg = agent_llm::AppConfig {
+        orch: Some(policy),
+        ..Default::default()
+    };
+    for (key, url) in [("test", first), ("archive", second)] {
+        cfg.providers.insert(
+            key.into(),
+            agent_llm::ProviderConfig {
+                base_url: url,
+                api_key: "fixture".into(),
+                models: vec![agent_llm::ModelConfig {
+                    id: "test-model".into(),
+                    max_tokens: Some(1536),
+                    ..Default::default()
+                }
+                .into()],
+                ..Default::default()
+            },
+        );
+    }
+    agent_llm::AppConfig::save_to(&f.paths.config_dir.join("config.toml"), &cfg).unwrap();
+    let (mut actor, _channels) = SessionActor::spawn_with_id(f.config("build"), 11);
+    actor.handle(UiCommand::ReloadModel).await;
+    *actor.orch.mode.write().unwrap() = Mode::On;
+    let id = actor.session_id();
+    prompt(&mut actor, "Check one objective").await;
+    assert_eq!(
+        actor.history().last().unwrap().content.as_deref(),
+        Some("wire answer"),
+        "{:?}",
+        actor.state()
+    );
+    let first = execution.await.unwrap().remove(0);
+    wait_for_title(actor.store.as_ref().unwrap(), id, "Review code").await;
+    let mut browsed = browse.await.unwrap();
+    let second = browsed.remove(0);
+    let title = &browsed[0];
+    assert_eq!(title["model"], "test-model");
+    assert!(title.get("reasoning_effort").is_none());
+    let title_input = wire_text(&title["messages"]);
+    assert!(title_input.contains("Check one objective"));
+    assert!(title_input.contains("wire answer"));
+    assert!(!title_input.contains("list-1"));
+    assert_eq!(first["model"], "test-model");
+    assert_eq!(first["model"], second["model"]);
+    assert!(first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "list_dir"));
+    assert!(!first.to_string().contains("orch_next"));
+    assert!(!second.to_string().contains("orch_next"));
+    assert!(second["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "smart_read"));
+    assert!(!second["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "apply_patch"));
+    assert_eq!(
+        second
+            .get("max_tokens")
+            .or_else(|| second.get("max_completion_tokens")),
+        Some(&serde_json::json!(1536))
+    );
+    let text = wire_text(&second["messages"]);
+    assert_eq!(text.matches("Check one objective").count(), 1);
+    assert_eq!(text.matches(CURRENT).count(), 1);
+    for id in ["list-1", "list-2"] {
+        assert!(second["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == id));
+    }
+    let store = actor.store.as_ref().unwrap();
+    let rounds: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.read_state(id, "husk:orch_rounds").unwrap().unwrap())
+            .unwrap();
+    assert_eq!(rounds.len(), 2);
+    assert_eq!(rounds[0]["provider"], "test");
+    assert_eq!(rounds[1]["provider"], "archive");
+    assert_eq!(rounds[1]["role"], "browse");
+    assert_eq!(rounds[1]["switched"], true);
+    let restored = store.load_history(id).unwrap();
+    assert!(!restored.iter().any(|m| m
+        .content
+        .as_deref()
+        .is_some_and(|text| text.contains(CURRENT)
+            || text.contains("Current execution state for this same task"))));
+    assert_eq!(restored.iter().filter(|m| m.role == Role::Tool).count(), 2);
+    assert_eq!(actor.session_id(), id);
+    assert_eq!(
+        *actor.model_writer().read().unwrap(),
+        ("test".into(), "test-model".into())
+    );
+}
+
+#[tokio::test]
+async fn orch_return_to_same_named_manual_model_excludes_other_deployments_reasoning() {
+    use crate::orch::{self, Mode};
+    let f = Fixture::new();
+    let (manual, captured) = completion_server(1).await;
+    let body = concat!(
+        "data: {\"id\":\"r\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"private trace\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"r\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"portable evidence\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"r\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    );
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let (other, same_origin) = wire_server(2, response).await;
+    let mut cfg = agent_llm::AppConfig {
+        orch: Some(orch::tests::policy("other", "test-model")),
+        ..Default::default()
+    };
+    for (key, base_url) in [("test", manual), ("other", other)] {
+        cfg.providers.insert(
+            key.into(),
+            agent_llm::ProviderConfig {
+                base_url,
+                api_key: "fixture".into(),
+                models: vec!["test-model".into()],
+                compat: Some(agent_llm::compat::ProviderCompat {
+                    requires_thinking_as_text: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    agent_llm::AppConfig::save_to(&f.paths.config_dir.join("config.toml"), &cfg).unwrap();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    actor.handle(UiCommand::ReloadModel).await;
+    *actor.orch.mode.write().unwrap() = Mode::On;
+    prompt(&mut actor, "First objective").await;
+    assert_eq!(
+        actor.history().last().unwrap().reasoning.as_deref(),
+        Some("private trace")
+    );
+    prompt(&mut actor, "Continue at this deployment").await;
+    let same = same_origin.await.unwrap();
+    *actor.orch.mode.write().unwrap() = Mode::Off;
+    prompt(&mut actor, "Back to manual").await;
+    let sent = wire_text(&captured.await.unwrap()[0]["messages"]);
+    assert!(sent.contains("portable evidence"));
+    assert!(!sent.contains("private trace"));
+    assert!(wire_text(&same[1]["messages"]).contains("private trace"));
+    assert!(actor
+        .history()
+        .iter()
+        .any(|m| m.reasoning.as_deref() == Some("private trace")));
+}
+
+#[tokio::test]
+async fn orch_ignores_an_obsolete_task_ledger_on_wake_and_new_objective() {
+    use crate::orch::{self, Mode};
+    let f = Fixture::new();
+    let (url, requests) = completion_server(3).await;
+    let policy = orch::tests::policy("test", "test-model");
+    let provider = agent_llm::ProviderConfig {
+        base_url: url,
+        api_key: "fixture".into(),
+        models: vec!["test-model".into()],
+        ..Default::default()
+    };
+    let cfg = agent_llm::AppConfig {
+        providers: [("test".into(), provider)].into(),
+        orch: Some(policy),
+        ..Default::default()
+    };
+    let (mut first, _channels) = SessionActor::spawn(f.config("build"));
+    first.orch.configure_app(&cfg);
+    *first.orch.mode.write().unwrap() = Mode::On;
+    prompt(&mut first, "one objective").await;
+    let id = first.session_id();
+    let legacy = serde_json::json!({
+        "spent":1000, "iteration":600, "role":"perspective",
+        "pending":[{"id":"old","objective":"obsolete task"}], "candidate":"unapproved"
+    });
+    first
+        .store
+        .as_ref()
+        .unwrap()
+        .write_state(id, "husk:orch_task", &serde_json::to_vec(&legacy).unwrap())
+        .unwrap();
+    let history = first.store.as_ref().unwrap().load_history(id).unwrap();
+    drop(first);
+    let (mut resumed, _channels) = SessionActor::resume(f.config("build"), id, history);
+    resumed.orch.configure_app(&cfg);
+    *resumed.orch.mode.write().unwrap() = Mode::On;
+    resumed.notice_writer().try_send("job done".into()).unwrap();
+    resumed.run_notice_wake().await;
+    assert_eq!(
+        resumed.history().last().unwrap().content.as_deref(),
+        Some("wire answer")
+    );
+    prompt(&mut resumed, "new objective").await;
+    assert_eq!(resumed.orch.report().len(), 1);
+    assert!(resumed.orch.report()[0].get("task_usd").is_none());
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(3), requests)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.len(), 3);
+    assert!(wire_text(&sent[2]["messages"]).contains("new objective"));
+    assert!(!wire_text(&sent[1]["messages"]).contains("obsolete task"));
+}
+
+async fn wait_for_title(store: &agent_store::SessionStore, id: i64, expected: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.meta(id).unwrap().title != expected {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "expected {expected:?}, got {:?}",
+            store.meta(id).unwrap().title
+        )
+    });
+}
+
+#[tokio::test]
+async fn session_title_stays_with_its_session_and_survives_unsuccessful_responses() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{timeout, Duration};
+    let f = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut app = agent_llm::AppConfig::default();
+    app.providers.insert(
+        "test".into(),
+        agent_llm::ProviderConfig {
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            api_key: "fixture-key-not-a-secret".into(),
+            ..Default::default()
+        },
+    );
+    let (mut actor, _channels) = SessionActor::spawn_with_id(f.config("build"), 71);
+    actor.orch.configure_app(&app);
+    let store = actor.store.as_ref().unwrap().clone();
+    store.set_last_active(71).unwrap();
+    let deadline = Duration::from_secs(5);
+    f.provider.scripted.script_text("First answer");
+    timeout(deadline, prompt(&mut actor, "Initial request"))
+        .await
+        .unwrap();
+    let (mut slow, _) = timeout(deadline, read_wire_request(&listener))
+        .await
+        .unwrap();
+    assert_eq!(store.meta(71).unwrap().title, "Initial request");
+    store
+        .upsert_meta(agent_store::SessionMeta {
+            id: 72,
+            title: "Other".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.set_last_active(72).unwrap();
+    slow.write_all(completion_with_text("First topic").as_bytes())
+        .await
+        .unwrap();
+    wait_for_title(&store, 71, "First topic").await;
+    assert_eq!(store.last_active(), Some(72));
+    assert_eq!(store.meta(72).unwrap().title, "Other");
+
+    store.set_last_active(71).unwrap();
+    for (task, response) in [
+        (
+            "HTTP error",
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        ),
+        ("Blank result", completion_with_text("   ")),
+        ("Fresh request", completion_with_text("Final topic")),
+    ] {
+        f.provider.scripted.script_text("Successful answer");
+        timeout(deadline, prompt(&mut actor, task)).await.unwrap();
+        let (mut socket, request) = timeout(deadline, read_wire_request(&listener))
+            .await
+            .unwrap();
+        let input = wire_text(&request["messages"]);
+        assert!(input.contains("First topic") && input.contains(task));
+        assert_eq!(store.meta(71).unwrap().title, "First topic");
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+    wait_for_title(&store, 71, "Final topic").await;
+    assert_eq!(store.meta(71).unwrap().preview, "Successful answer");
+}
+
+#[tokio::test]
+async fn session_title_uses_the_lowest_mapped_effort_and_stays_out_of_the_dialogue() {
+    let f = Fixture::new();
+    let (base_url, server) = wire_responses(vec![
+        completion_response(),
+        completion_with_text("new subject"),
+        completion_with_text("Next topic"),
+    ])
+    .await;
+    let mut app = agent_llm::AppConfig::default();
+    let model = agent_llm::ModelConfig {
+        id: "test-model".into(),
+        reasoning: Some(true),
+        thinking_level_map: Some(
+            [
+                ("minimal".into(), None),
+                ("low".into(), Some("minimal".into())),
+                ("high".into(), Some("high".into())),
+            ]
+            .into(),
+        ),
+        sampling_params: Some(serde_json::json!({"reasoning_effort":"high"})),
+        ..Default::default()
+    };
+    app.providers.insert(
+        "test".into(),
+        agent_llm::ProviderConfig {
+            base_url,
+            api_key: "fixture-key-not-a-secret".into(),
+            models: vec![model.clone().into()],
+            ..Default::default()
+        },
+    );
+    let mut cfg = f.config("build");
+    cfg.thinking_level_map = model.thinking_level_map;
+    cfg.thinking_level = Some("high".into());
+    let (mut actor, _channels) = SessionActor::spawn_with_id(cfg, 71);
+    actor.orch.configure_app(&app);
+    actor.set_secrets(app.resolved_secrets());
+    let store = actor.store.as_ref().unwrap().clone();
+    f.provider.scripted.script_text("First answer");
+    prompt(&mut actor, "First request fixture-key-not-a-secret").await;
+    wait_for_title(&store, 71, "wire answer").await;
+    let first = store.meta(71).unwrap();
+    assert!(!first.renamed);
+    assert_eq!(first.preview, "First answer");
+    assert_eq!(first.thinking_level.as_deref(), Some("high"));
+    actor
+        .notice_writer()
+        .try_send("job completed".into())
+        .unwrap();
+    f.provider.scripted.script_text("notice reply");
+    actor.run_notice_wake().await;
+    assert_eq!(store.meta(71).unwrap().title, "wire answer");
+    f.provider
+        .scripted
+        .push_script(vec![StreamChunk::Error("HTTP 400: invalid request".into())]);
+    actor
+        .handle(UiCommand::Prompt {
+            text: "Failed request".into(),
+        })
+        .await;
+    assert!(matches!(actor.state(), AgentState::Failed(_)));
+    assert_eq!(store.meta(71).unwrap().title, "wire answer");
+    f.provider.scripted.script_text("Second answer");
+    prompt(&mut actor, "Second request").await;
+    wait_for_title(&store, 71, "new subject").await;
+    assert_eq!(
+        agent_store::SessionStore::open(&f.root)
+            .unwrap()
+            .meta(71)
+            .unwrap()
+            .title,
+        "new subject"
+    );
+    assert!(!store.load_history(71).unwrap().iter().any(|message| {
+        message
+            .content
+            .as_deref()
+            .is_some_and(|text| text.contains("wire answer"))
+    }));
+    store.rename(71, "My title").unwrap();
+    f.provider.scripted.script_text("Third answer");
+    prompt(&mut actor, "Third request").await;
+    assert_eq!(store.meta(71).unwrap().title, "My title");
+    store.rename(71, "").unwrap();
+    prompt(&mut actor, "/clear").await;
+    assert_eq!(store.meta(71).unwrap().title, "已清空历史");
+    f.provider.scripted.script_text("Fourth answer");
+    prompt(&mut actor, "Fourth request").await;
+    wait_for_title(&store, 71, "Next topic").await;
+    let sent = server.await.unwrap();
+    for request in &sent {
+        assert_eq!(request["model"], "test-model");
+        assert_eq!(request["reasoning_effort"], "minimal");
+        assert!(request
+            .get("tools")
+            .is_none_or(|tools| tools == &serde_json::json!([])));
+        let text = wire_text(&request["messages"]);
+        assert!(!text.contains("fixture-key-not-a-secret"));
+        assert!(!text.contains(CURRENT));
+    }
+    let first = wire_text(&sent[0]["messages"]);
+    assert!(first.contains("First request") && first.contains("First answer"));
+    let second = wire_text(&sent[1]["messages"]);
+    assert!(second.contains("wire answer"));
+    assert!(second.contains("Second request") && second.contains("Second answer"));
+    assert!(!second.contains("First request"));
+    let last = wire_text(&sent[2]["messages"]);
+    assert!(last.contains("Fourth request"));
+    assert!(!last.contains("My title") && !last.contains("Third request"));
+    assert!(!last.contains("new subject"));
 }
 
 #[tokio::test]
@@ -888,19 +1622,40 @@ async fn completed_foreground_usage_persists_the_final_wire_breakdown() {
 }
 
 #[tokio::test]
-async fn independent_compaction_cannot_replace_the_foreground_breakdown() {
+async fn independent_compaction_cannot_replace_the_foreground_breakdown_or_checkpoint() {
     use futures::StreamExt;
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    Arc::get_mut(&mut f.provider).unwrap().text_tools = true;
     let (actor, _channels) = SessionActor::spawn(f.config("plan"));
     let provider = foreground_provider(
         f.provider.clone(),
         &actor.live_context,
         actor.checkpoint.as_ref(),
     );
+    let mut ask = ChatMessage::assistant("checking evidence");
+    ask.tool_calls = Some(vec![agent_llm::ToolCall {
+        id: "read".into(),
+        name: "smart_read".into(),
+        arguments: "{}".into(),
+    }]);
     let foreground = vec![
         actor.history()[0].clone(),
+        ChatMessage::user("original task"),
+        ChatMessage::assistant("original result"),
+        ChatMessage::compacted_memory("earlier summary"),
         ChatMessage::user("current task"),
+        ask,
+        ChatMessage::tool_result("read", "evidence"),
     ];
+    let checkpoint = actor.checkpoint.as_ref().unwrap();
+    checkpoint.begin(
+        &foreground[..4],
+        "current task",
+        agent_store::SessionMeta {
+            id: actor.session_id(),
+            ..Default::default()
+        },
+    );
     let compaction = vec![
         ChatMessage::system("independent compactor"),
         ChatMessage::user("summarize a different history"),
@@ -913,7 +1668,23 @@ async fn independent_compaction_cannot_replace_the_foreground_breakdown() {
             .unwrap();
         while stream.next().await.is_some() {}
     }
+    checkpoint.drain().await;
+    let recovered = actor
+        .store
+        .as_ref()
+        .unwrap()
+        .load_history(actor.session_id())
+        .unwrap();
+    assert!(recovered.starts_with(&foreground));
     let requests = f.provider.requests.lock().unwrap();
+    let sent = &requests[0].messages;
+    assert!(!sent.contains(&foreground[1]));
+    assert!(sent.contains(&foreground[3]));
+    assert!(sent.iter().all(|m| m.tool_calls.is_none()));
+    assert!(sent.iter().any(|m| m
+        .content
+        .as_deref()
+        .is_some_and(|text| text.contains("[call: smart_read("))));
     assert_eq!(requests[1].messages, compaction);
     let expected = crate::context_breakdown::estimate(
         &requests[0].messages,
@@ -1337,5 +2108,213 @@ async fn links_downgrade_and_revoke_even_when_no_notice_is_delivered() {
             }
         }
         assert_no_persisted_state(&actor);
+    }
+}
+
+#[tokio::test]
+async fn resume_refreshes_new_instructions_and_skills_without_consuming_marker_examples() {
+    let f = Fixture::new();
+    let (original, _) = SessionActor::spawn(f.config("build"));
+    let history = original.history().to_vec();
+    drop(original);
+    let rule = "project-only instruction <!-- /skills --> <!-- /blueprint --> <!-- /memory -->";
+    std::fs::write(f.root.join("AGENTS.md"), rule).unwrap();
+    let skill = f.root.join(".agents/skills/resume-probe");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: resume-probe\ndescription: restored catalog entry\n---\nbody",
+    )
+    .unwrap();
+    for legacy in [true, false] {
+        let mut saved = history.clone();
+        let text = saved[0].content.as_mut().unwrap();
+        if legacy {
+            *text = format!(
+                "You are Husk, an expert agentic software engineer\n{}",
+                text.trim_start_matches(HOST_PROMPT)
+            );
+        }
+        *text = text.replace("- Date:", "- STALE DATE:");
+        let (mut actor, _channels) = SessionActor::resume(f.config("build"), 7, saved);
+        actor.set_blueprint_enabled(false);
+        f.provider.scripted.script_text("ok");
+        prompt(&mut actor, "continue").await;
+        let requests = f.provider.requests.lock().unwrap();
+        let fixed = requests.last().unwrap().messages[0]
+            .content
+            .as_deref()
+            .unwrap();
+        assert!(fixed.starts_with(HOST_PROMPT));
+        assert!(!fixed.contains("STALE DATE"));
+        assert!(fixed.contains("restored catalog entry"));
+        assert_eq!(fixed.matches(rule).count(), 1);
+        assert!(fixed.contains("### Recalled memory"));
+    }
+}
+
+#[tokio::test]
+async fn mode_contracts_and_optional_tools_match_the_actual_request() {
+    for mode in ["build", "plan", "office", "goal"] {
+        let f = Fixture::new();
+        let (mut actor, _channels) = SessionActor::spawn(f.config(mode));
+        actor.set_blueprint_enabled(false);
+        script_answer(&f.provider, mode);
+        prompt(&mut actor, "hello").await;
+        let requests = f.provider.requests.lock().unwrap();
+        let request = &requests[0];
+        let fixed = request.messages[0].content.as_deref().unwrap();
+        assert!(fixed.contains("audit, explanation and review as read-only"));
+        assert!(!fixed.contains("before reading code"));
+        assert!(!fixed.contains("expert agentic software engineer"));
+        let state = current(request);
+        assert_eq!(
+            state.contains("`fuzzy_patch`"),
+            matches!(mode, "build" | "goal")
+        );
+        assert_eq!(state.contains("`submit_plan`"), mode == "plan");
+        assert_eq!(state.contains("`goal_complete`"), mode == "goal");
+        assert_eq!(state.contains("`officecli`"), mode == "office");
+        let tools = request.tools.as_ref().unwrap().as_array().unwrap();
+        for hidden in ["remember", "memory_search", "blueprint", "blueprint_edit"] {
+            assert!(
+                !tools.iter().any(|t| t["function"]["name"] == hidden),
+                "{mode}: {hidden}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn tool_advertising_tracks_switches_between_requests() {
+    let f = Fixture::new();
+    std::fs::create_dir(f.root.join(".blueprint")).unwrap();
+    std::fs::write(
+        f.root.join(".blueprint/core.md"),
+        "+++\nowns = [\"src/**\"]\n+++\nCore.",
+    )
+    .unwrap();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    for enabled in [false, true, false] {
+        actor.set_blueprint_enabled(enabled);
+        actor
+            .handle(UiCommand::SetMemory {
+                enabled,
+                distill: false,
+            })
+            .await;
+        f.provider.scripted.script_text("ok");
+        prompt(&mut actor, "check").await;
+        let requests = f.provider.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        let tools = request.tools.as_ref().unwrap().as_array().unwrap();
+        let turn = agent_kernel::invocation::InvocationTurn::default();
+        let gateway = actor
+            .engine
+            .invocation_gateway(&actor.io, &turn, None)
+            .with_script_parent("test-script".into());
+        let catalog = gateway.list().unwrap();
+        for name in ["remember", "memory_search", "blueprint", "blueprint_edit"] {
+            assert_eq!(catalog.iter().any(|tool| tool.name == name), enabled);
+            assert_eq!(gateway.describe(name).is_ok(), enabled);
+            assert_eq!(
+                tools.iter().any(|t| t["function"]["name"] == name),
+                enabled,
+                "{name}"
+            );
+        }
+        assert_eq!(current(request).contains("Memory is enabled"), enabled);
+        assert_eq!(
+            request.messages[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("before reading code"),
+            enabled
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_session_refreshes_rules_without_reinterpreting_workspace_data() {
+    let f = Fixture::new();
+    let literal = "{{SKILLS_BLOCK}}-{{BLUEPRINT_BLOCK}}.txt";
+    std::fs::write(f.root.join(literal), "").unwrap();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    let agents = f.root.join("AGENTS.md");
+    let rules = crate::rules::workspace_rules_dir(&f.root, &f.paths);
+    std::fs::create_dir_all(&rules).unwrap();
+    let rule = rules.join("live.md");
+    let example = "<!-- mode -->example<!-- /mode --> {{DATE}} <!-- /skills -->";
+    for step in 0..4 {
+        match step {
+            0 => {
+                std::fs::write(&agents, example).unwrap();
+                std::fs::write(&rule, "FIRST-RULE").unwrap();
+            }
+            1 => std::fs::write(&rule, "SECOND-RULE").unwrap(),
+            2 => {
+                std::fs::remove_file(&agents).unwrap();
+                std::fs::remove_file(&rule).unwrap();
+            }
+            _ => {}
+        }
+        f.provider.scripted.script_text("ok");
+        prompt(&mut actor, "inspect").await;
+        let requests = f.provider.requests.lock().unwrap();
+        let fixed = requests.last().unwrap().messages[0]
+            .content
+            .as_deref()
+            .unwrap();
+        assert!(fixed.contains(literal));
+        assert_eq!(fixed.matches(example).count(), usize::from(step < 2));
+        assert_eq!(fixed.contains("FIRST-RULE"), step == 0);
+        assert_eq!(fixed.contains("SECOND-RULE"), step == 1);
+        if step == 3 {
+            assert_eq!(requests[2].messages[0], requests[3].messages[0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn report_host_prompt_costs_without_counting_user_installed_catalogs() {
+    // Measure only host-controlled content. Keep the full request data in
+    // the test output for comparisons, without pinning a user's skill count.
+    for (mode, ceiling) in [
+        ("build", 10500),
+        ("plan", 7000),
+        ("goal", 11000),
+        ("office", 15500),
+    ] {
+        let f = Fixture::new();
+        let (mut actor, _channels) = SessionActor::spawn(f.config(mode));
+        actor.set_blueprint_enabled(false);
+        script_answer(&f.provider, mode);
+        prompt(&mut actor, "hello").await;
+        let requests = f.provider.requests.lock().unwrap();
+        let r = &requests[0];
+        let core = r.messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .split_once("## Session context")
+            .unwrap()
+            .0;
+        let cost = crate::context_breakdown::estimate(
+            &[ChatMessage::system(core), ChatMessage::system(current(r))],
+            r.tools.as_ref(),
+            is_memory_context,
+        );
+        let full =
+            crate::context_breakdown::estimate(&r.messages, r.tools.as_ref(), is_memory_context);
+        eprintln!(
+            "{mode}: core + live {}, tools {}, actual system {}",
+            cost.system, cost.tools, full.system
+        );
+        assert!(
+            cost.system + cost.tools <= ceiling,
+            "{mode} host overhead grew to {}",
+            cost.system + cost.tools
+        );
     }
 }

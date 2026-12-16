@@ -409,8 +409,7 @@ fn assistant_calls(ids: &[&str]) -> ChatMessage {
 
 async fn assert_oversized_latest_round_is_rejected(mut messages: Vec<ChatMessage>, native: bool) {
     if !native {
-        // Exactly the wire-only transform the engine applies before calling a
-        // native_tool_calls=false provider: no structured calls remain to find.
+        // A text-protocol wire copy has no structured calls left to find.
         agent_kernel::compaction::flatten_tool_calls_for_wire(&mut messages);
     }
     let context = context(&messages[0]);
@@ -563,7 +562,7 @@ fn budget_fitting_accepts_the_mandatory_set_at_the_budget_boundary() {
     let mut messages = vec![fixed, task, ChatMessage::assistant("old".repeat(2_000))];
     messages.extend(round);
     let wire = context
-        .request_messages(&messages)
+        .request_messages(messages.clone(), None, None)
         .expect("fitter hysteresis must not reject a mandatory set that fits");
     // The host creates a new state row on each request; only its timestamp is
     // nondeterministic. Every caller-owned message must match byte-for-byte.
@@ -571,7 +570,7 @@ fn budget_fitting_accepts_the_mandatory_set_at_the_budget_boundary() {
     assert_eq!(wire, mandatory, "only disposable history should be removed");
     assert!(agent_kernel::compaction::estimate_tokens(&wire) <= window * 9 / 10);
     context.set_context_window(window - 2);
-    assert!(context.request_messages(&messages).is_err());
+    assert!(context.request_messages(messages, None, None).is_err());
 }
 
 #[tokio::test]

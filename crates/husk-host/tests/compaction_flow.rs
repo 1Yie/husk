@@ -1,11 +1,4 @@
-//! Compaction acceptance: `/compact` must actually rewrite the context.
-//!
-//! Regression guard for the "button does nothing" shape: the command used
-//! to only *report* a threshold (and the trigger estimate was never
-//! re-based), so the history — and therefore the persisted snapshot the
-//! raw-JSON viewer reads — did not change. This drives the real actor on a
-//! scripted provider and asserts the rewrite, the card event, and the
-//! persisted snapshot.
+//! Compaction retains the transcript and projects bounded model requests.
 
 use std::sync::Arc;
 
@@ -24,7 +17,7 @@ const SESSION_ID: i64 = 7;
 
 /// History with one big prefix turn: ≈2000 tokens in `a1`, then three tiny
 /// turns. Against a 4k window the ~25% suffix keeps the tiny tail and folds
-/// `q1`/`a1` — and the 80% trigger stays clear, so only `/compact` can fire.
+/// `q1`/`a1` into the summary on a manual pass.
 fn seeded_history() -> Vec<ChatMessage> {
     vec![
         ChatMessage::system("kernel"),
@@ -76,7 +69,7 @@ fn spawn(
 }
 
 #[tokio::test]
-async fn manual_compact_rewrites_the_context_and_persists_it() {
+async fn manual_compact_preserves_history_and_persists_the_request_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Arc::new(ScriptedProvider::new());
     // The only sample this test allows: the compactor's own call.
@@ -96,29 +89,20 @@ async fn manual_compact_rewrites_the_context_and_persists_it() {
         })
         .await;
 
-    // (1) The context actually shrank.
-    let after_tokens = estimate_tokens(actor.history());
-    assert!(
-        after_tokens < before_tokens / 2,
-        "compaction must rewrite the context: {before_tokens} → {after_tokens}"
-    );
+    let projected = agent_kernel::compaction::model_history(actor.history());
+    let after_tokens = estimate_tokens(&projected);
+    assert!(after_tokens < before_tokens / 2);
+    assert_eq!(actor.history()[1].content.as_deref(), Some("q1"));
+    assert_eq!(projected[0].content.as_deref(), Some("kernel"));
+    assert_eq!(projected[1].notice, Some(NoticeKind::CompactedMemory));
+    assert!(projected[1].content.as_deref().unwrap().contains(SUMMARY));
 
-    // (2) The model continues from the summary note at index 1 — the kernel
-    //     system prompt at index 0 survives.
-    assert_eq!(actor.history()[0].content.as_deref(), Some("kernel"));
-    assert_eq!(actor.history()[1].notice, Some(NoticeKind::CompactedMemory));
-    assert!(actor.history()[1]
-        .content
-        .as_deref()
-        .unwrap()
-        .contains(SUMMARY));
-
-    // (3) The display card is persisted as a trailing row.
-    let card = actor.history().last().unwrap();
-    assert_eq!(card.notice, Some(NoticeKind::Compacted));
+    // The trailing status has no duplicate of the hidden summary.
+    let status = actor.history().last().unwrap();
+    assert_eq!(status.notice, Some(NoticeKind::Compacted));
     let payload: serde_json::Value =
-        serde_json::from_str(card.content.as_deref().unwrap()).unwrap();
-    assert_eq!(payload["note"], SUMMARY);
+        serde_json::from_str(status.content.as_deref().unwrap()).unwrap();
+    assert!(payload.get("note").is_none());
     assert_eq!(payload["removed_messages"], 2);
     assert!(payload["before_tokens"].as_u64().unwrap() > payload["after_tokens"].as_u64().unwrap());
 
@@ -132,15 +116,28 @@ async fn manual_compact_rewrites_the_context_and_persists_it() {
         Some(NoticeKind::Compacted),
         "the persisted snapshot must carry the post-compaction history"
     );
-    assert!(estimate_tokens(&persisted) < before_tokens / 2);
+    assert_eq!(
+        agent_kernel::compaction::model_history(&persisted),
+        projected
+    );
+    assert_eq!(
+        persisted
+            .iter()
+            .filter(|m| agent_store::counts_as_turn(m))
+            .count(),
+        4
+    );
+    assert!(persisted
+        .iter()
+        .any(|m| m.content.as_deref().is_some_and(|v| v.len() == 8000)));
 
-    // (5) The live card event carries the same accounting.
+    // Live and persisted usage must agree.
     channels.event_rx.close();
     let mut events = Vec::new();
     while let Some(ev) = channels.event_rx.recv().await {
         events.push(ev);
     }
-    let card_event = events
+    let event = events
         .iter()
         .find_map(|e| match e {
             UiEvent::Compacted {
@@ -160,28 +157,36 @@ async fn manual_compact_rewrites_the_context_and_persists_it() {
             _ => None,
         })
         .expect("/compact must emit UiEvent::Compacted");
-    assert_eq!(card_event.4, SUMMARY);
-    assert!(card_event.0 > card_event.1);
-    assert_eq!(card_event.2, 2);
+    assert_eq!(event.4, SUMMARY);
+    assert_eq!(payload["before_tokens"], event.0);
+    assert_eq!(payload["after_tokens"], event.1);
+    assert_eq!(
+        event.1,
+        store.meta(SESSION_ID).unwrap().usage.unwrap().prompt
+    );
+    assert!(event.0 > event.1);
+    assert_eq!(event.2, 2);
     // A user-run pass is tagged manual — the UI renders it as its own block
     // instead of folding it into the previous answer.
-    assert!(card_event.3, "a `/compact` pass must be flagged manual");
+    assert!(event.3, "a `/compact` pass must be flagged manual");
     assert_eq!(payload["manual"], true);
-    // (6) The in-flight phase is published before the card — without it the
-    //     UI had nothing to show while the summarization sample ran.
+    // The progress phase precedes the completed status.
     let compacting_at = events
         .iter()
         .position(|e| matches!(e, UiEvent::StateChanged(AgentState::Compacting)))
         .expect("/compact must announce the Compacting phase");
-    let card_at = events
+    let completed_at = events
         .iter()
         .position(|e| matches!(e, UiEvent::Compacted { .. }))
         .unwrap();
-    assert!(compacting_at < card_at, "the phase must precede the card");
+    assert!(
+        compacting_at < completed_at,
+        "the phase must precede the completed status"
+    );
     // ...and the phase is restored after the pass (settled again).
     let restored = events
         .iter()
-        .skip(card_at + 1)
+        .skip(completed_at + 1)
         .any(|e| matches!(e, UiEvent::StateChanged(s) if !s.is_active()));
     assert!(
         restored,
@@ -315,9 +320,8 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
             track_dirty: false,
             thinking_level: None,
             thinking_level_map: None,
-            // 80% trigger = 3200; the seeded prefix sits just below it, and
-            // the tool result is what crosses it.
-            context_window: Some(4_000),
+            // The registered tools and live state share the input allowance.
+            context_window: Some(20_000),
             compact_at: None,
             approval_timeout: None,
             question_timeout: None,
@@ -333,7 +337,7 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
         vec![
             ChatMessage::system("kernel"),
             ChatMessage::user("q1"),
-            ChatMessage::assistant("A".repeat(12_000)), // ≈3000 tokens
+            ChatMessage::assistant("A".repeat(24_000)),
         ],
     );
 
@@ -370,9 +374,9 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
     assert_eq!(
         auto_manual,
         Some(false),
-        "the mid-turn pass must emit the card, flagged automatic"
+        "the mid-turn pass must report automatic completion"
     );
-    // The running-card signal precedes it and carries the same origin.
+    // Progress and completion report the same origin.
     assert!(events
         .iter()
         .any(|e| matches!(e, UiEvent::CompactionStarted { manual: false })));
@@ -380,8 +384,14 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
         .iter()
         .any(|e| matches!(e, UiEvent::StateChanged(AgentState::Compacting))));
 
-    // The rewritten history keeps the note + card row, and the tool result
-    // (with its call) survives in the verbatim suffix — never orphaned.
+    assert!(actor
+        .history()
+        .iter()
+        .any(|m| m.content.as_deref() == Some("read big.txt")));
+    let projected = agent_kernel::compaction::model_history(actor.history());
+    assert!(projected
+        .iter()
+        .any(|m| m.content.as_deref() == Some("read big.txt")));
     assert!(actor
         .history()
         .iter()
@@ -401,12 +411,12 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
 /// override, so a live actor has to pick it up from `SetCompactAt`.
 #[tokio::test]
 async fn compact_ratio_change_applies_to_a_live_session() {
-    // ≈2880 tokens: above 70% of a 4k window (2800), below 80% (3200).
+    // With the tool schema and live state the request is between 70% and 80%.
     let seeded = || {
         vec![
             ChatMessage::system("kernel"),
             ChatMessage::user("q1"),
-            ChatMessage::assistant("A".repeat(11_500)),
+            ChatMessage::assistant("A".repeat(22_500)),
         ]
     };
     let config = |root: &std::path::Path, stub: Arc<ScriptedProvider>| SessionConfig {
@@ -420,7 +430,7 @@ async fn compact_ratio_change_applies_to_a_live_session() {
         track_dirty: false,
         thinking_level: None,
         thinking_level_map: None,
-        context_window: Some(4_000),
+        context_window: Some(20_000),
         compact_at: None,
         approval_timeout: None,
         question_timeout: None,
@@ -456,7 +466,7 @@ async fn compact_ratio_change_applies_to_a_live_session() {
         events_a
             .iter()
             .all(|e| !matches!(e, UiEvent::Compacted { .. })),
-        "the 80% default must not fire at ~72% fill"
+        "the 80% default must not fire below 80% fill"
     );
 
     // Retuned live: 70% → the very next turn compacts before its first sample.

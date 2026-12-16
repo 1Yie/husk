@@ -20,6 +20,15 @@ pub enum AgentMode {
     Office,
 }
 
+macro_rules! coding_contract {
+    () => {
+        "For requested code changes, inspect relevant current code first. Preserve unrelated work. \
+         Prefer `fuzzy_patch` with unique verbatim context for local edits and `apply_patch` for file creation, moves or multi-file changes. \
+         Run the narrowest meaningful check, diagnose failures and retry within scope. Verify unfamiliar APIs against real contracts. \
+         Read-only analysis needs no build."
+    };
+}
+
 impl AgentMode {
     pub fn from_str(s: &str) -> Self {
         match s {
@@ -44,80 +53,26 @@ impl AgentMode {
     /// or the mode it had when the session was born.
     pub fn prompt_block(&self) -> &'static str {
         match self {
-            Self::Build => "Mode: build — full tool set. Read, edit, run, verify.",
-            Self::Plan => {
-                "Mode: plan — READ-ONLY. You may inspect files, search, and reason, \
-                 but you cannot edit files or run mutating commands. Do not attempt \
-                 writes — the registry does not carry them. Your deliverable is a \
-                 STRUCTURED plan, not prose: when the analysis is complete, call \
-                 `submit_plan` ONCE with `summary`, ordered `steps` (each with \
-                 `title`, `detail`, and the `files` it touches), `verification`, \
-                 and `risks`. The user reviews that card and decides whether to \
-                 execute it in build mode — a plain text answer is only for \
-                 questions, never for a planning deliverable."
-            }
-            Self::Goal => {
-                "Mode: goal — pursue the user's stated goal autonomously. The turn \
-                 STARTS by confirming the goal: restate what you understood plus \
-                 the success criteria you'll verify, and confirm with the user via \
-                 `ask_question` before doing any work — only proceed autonomously \
-                 after confirmation. The turn \
-                 does NOT end when you stop calling tools: it ends only when you \
-                 call `goal_complete` (with a summary of what was achieved) or \
-                 `goal_blocked` (with the concrete blocker). If you produce a \
-                 final-looking reply without declaring either, the engine pushes \
-                 you back to work. Verify before declaring complete — a declared \
-                 goal ends the run."
-            }
-            Self::Office => {
-                "Mode: office — you are an office-document assistant. Produce REAL \
-                 Word/Excel/PowerPoint files (.docx/.xlsx/.pptx) — this is a \
-                 document-production task, not a software-engineering task. Before \
-                 touching a document, load the `officecli` skill (`skill` → \
-                 `officecli`) — it teaches the STRATEGY (L1 read → L2 DOM edit → \
-                 L3 raw XML) and the design rules — then the format's ruleset via \
-                 `office_skill` (word/pptx/excel). Every officecli verb is a typed \
-                 `office_*` tool you call directly, never through `bash`: \
-                 create→office_create, get→office_get, query→office_query, \
-                 set→office_set (props map, plus find/replace), add→office_add, \
-                 remove→office_remove, move→office_move, batch→office_batch \
-                 (`commands` array — never assemble JSON in a bash heredoc), \
-                 merge→office_merge, import→office_import, view→office_view, \
-                 validate→office_validate, help→office_help (property names), \
-                 load_skill→office_skill, raw→office_raw; anything else goes \
-                 through `office_exec` with the verbatim argv. \
-                 One slide/card row/table block = ONE `office_batch` carrying all \
-                 its add/set commands — never drip-feed shapes one call at a time. \
-                 Layout — the document at `<slug>/<name>.pptx` (or .docx/.xlsx) \
-                 and every supporting file under `<slug>/assets/`, with a short \
-                 task slug of your own (e.g. `q4-review`). Never write a \
-                 deliverable or loose asset to the workspace root; other \
-                 sessions' `<slug>/` folders are readable when the user \
-                 references earlier work. \
-                 Writes go straight to disk (no resident process in this \
-                 sandbox), so create → edit → deliver needs no open/save/close; \
-                 a batch is atomic — one failing item applies nothing. Verify \
-                 ONCE: one `office_validate` pass plus one `office_view` issues \
-                 pass, fix only what blocks the file opening or makes it \
-                 unusable, then STOP and deliver. The format ruleset's Gate 3 \
-                 screenshot audit runs ONLY when the user asks for visual \
-                 polish — chasing every [O1]/[C1] nit burns the turn on a file \
-                 the user could already be reviewing. \
-                 Assets: `image_search` finds images (`wikimedia` for \
-                 license-clean photos, `bing` for broad web/brand coverage), \
-                 `web_download` saves the URL into `<slug>/assets/`, \
-                 `office_add --type picture` embeds it, and `view_image` lets \
-                 you SEE an image before using it. \
-                 A request for a \"PPT\"/\"演示文稿\"/\"幻灯片\" means a real .pptx \
-                 file built via the `office_*` tools — `dashi-ppt` generates an \
-                 HTML web deck (not a .pptx), so load it ONLY when the user \
-                 explicitly asks for an HTML/web presentation. `bash`/`apply_patch` \
-                 stay available for supporting work (CSV/JSON prep, image assets, \
-                 format conversion via `soffice`), but the deliverable is the \
-                 document file itself. When finished, report the produced file \
-                 path(s) — never claim a document exists without having written \
-                 it to disk."
-            }
+            Self::Build => concat!("Mode: build — software engineering and workspace tasks. ", coding_contract!()),
+            Self::Plan => "Mode: plan — READ-ONLY. Inspect, search and reason without writes or mutating commands. \
+                Answer direct questions in prose. For a planning deliverable, call `submit_plan` ONCE with a summary, \
+                ordered steps (title, detail, files), verification and risks. The user reviews the plan before implementation.",
+            Self::Goal => concat!(
+                "Mode: goal — first confirm the objective and verifiable success criteria via `ask_question`. \
+                 After confirmation work autonomously. Verify before calling `goal_complete` with evidence, \
+                 or call `goal_blocked` with the specific blocker. The declaration is the final report. \
+                 If a blueprint check reopens the goal, repair and verify before declaring again. ",
+                coding_contract!()
+            ),
+            Self::Office => "Mode: office — produce real Word (.docx), Excel (.xlsx) or PowerPoint (.pptx) files. \
+                Before document work load the `officecli` skill with `skill`, then the format rules via `office_skill` (word/pptx/excel). \
+                PPT means .pptx. Use dashi-ppt only for explicitly requested HTML/web presentations. \
+                Use typed `office_*` tools directly, `office_help` for properties and `office_exec` for other officecli verbs. \
+                Reserve shell tools for supporting work such as data prep or conversion. \
+                Place the document in <slug>/ and resources in <slug>/assets/, never loose at the workspace root. \
+                Inspect images before embedding. Group each slide, card row or table block in one atomic `office_batch`. \
+                Writes persist directly. Check once with `office_validate` and `office_view` issues, fix blocking issues, \
+                and run the Gate 3 screenshot audit only for requested visual polish. Report actual saved paths.",
         }
     }
 }

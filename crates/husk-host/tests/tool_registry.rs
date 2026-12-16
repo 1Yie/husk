@@ -117,6 +117,7 @@ fn children_exclude_parent_capabilities() {
     for name in [
         "delegate",
         "remember",
+        "memory_search",
         "computer",
         "ask_question",
         "goal_complete",
@@ -193,8 +194,7 @@ async fn a_real_batch_runs_and_isolates_a_shapeless_item() {
     assert!(text.contains("could not be parsed"), "{text}");
 }
 
-/// Husk's `batch_execute` keeps the description its models were tuned on and
-/// still recognises nameless items by their argument signature.
+/// Batching stays available alongside scripts without dictating tool choice.
 #[test]
 fn husk_batch_keeps_its_description_and_signature_inference() {
     let reg = base_registries().0;
@@ -202,11 +202,24 @@ fn husk_batch_keeps_its_description_and_signature_inference() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(description.len(), 1055, "{description}");
-    assert!(description.contains("Use an object with a `calls` array and a `tool` string naming an available observation tool on each item as the canonical form, e.g."), "{description}");
-    assert!(description
-        .starts_with("The DEFAULT way to issue 2+ INDEPENDENT observation calls (smart_read"));
-    assert!(description.ends_with("goal signals, and nested batch_execute."));
+    assert!(!description.contains("DEFAULT way"));
+    let example = description
+        .split_once("Example: ")
+        .unwrap()
+        .1
+        .split_once(". Up to")
+        .unwrap()
+        .0;
+    let example: serde_json::Value = serde_json::from_str(example).unwrap();
+    let calls = example["calls"].as_array().unwrap();
+    assert!(calls.len() >= 2);
+    for call in calls {
+        let tool = reg.spec(call["tool"].as_str().unwrap()).unwrap();
+        assert_eq!(tool.class, ToolClass::Observation);
+        assert!(call["args"].is_object());
+    }
+    assert!(description.contains("No mutations"));
+    assert!(description.contains("nested batches"));
 }
 
 #[tokio::test]
