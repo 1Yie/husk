@@ -289,43 +289,48 @@ fn agent_session_inner(
         }
         return Ok(serde_json::Value::Null);
     }
-    // The pick itself is the dialog half; only `switch_workspace` and the
-    // response reads need the manager — lock after the user answers.
-    if op == "pick_workspace" {
-        let picked = dialog_on_main(&app, || {
-            rfd::FileDialog::new()
-                .set_title("Open Workspace Directory")
-                .pick_folder()
-        })
-        .flatten();
-        let Some(target) = picked else {
-            return Ok(serde_json::json!(null));
+    if op == "open_workspace_share" {
+        let address = payload
+            .as_ref()
+            .and_then(|p| p.get("address")?.as_str())
+            .ok_or("请填写共享地址")?;
+        super::workspace_source::open_share(address)?;
+        return Ok(serde_json::Value::Null);
+    }
+    if op == "workspace_setup" {
+        let root = path.ok_or("缺少工作区")?;
+        if !std::path::Path::new(&root).is_dir() {
+            return Err("主目录不可用".into());
+        }
+        let hub = state.lock().map_err(|e| e.to_string())?.links_hub(&root);
+        let (name, links) = hub.setup()?;
+        return Ok(serde_json::json!({"path":hub.root(),"name":name,"links":links}));
+    }
+    // Choosing a directory must not activate it before the form is submitted.
+    if matches!(op.as_str(), "pick_workspace_dir" | "prepare_workspace_dir") {
+        let source: super::workspace_source::Source = match payload {
+            Some(data) => serde_json::from_value(data).map_err(|e| e.to_string())?,
+            None => Default::default(),
         };
-        let mut mgr = state.lock().map_err(|e| e.to_string())?;
-        mgr.switch_workspace(target).map_err(|e| e.to_string())?;
-        let name = mgr
-            .workspace_root
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let (history, total, turns, turn_from) = mgr
-            .store_history_page(mgr.active_id, None, HISTORY_PAGE)
-            .map_err(|e| e.to_string())?;
-        let persisted = PersistedSeed::of(&mgr, mgr.active_id);
-        return Ok(serde_json::json!({
-            "root": mgr.workspace_root.to_string_lossy(),
-            "name": name,
-            "active": mgr.active_id,
-            "history": history,
-            "history_total": total,
-            "turn_total": turns,
-            "turn_offset": turn_from,
-            "run_total": persisted.runs,
-            "task_total": persisted.tasks,
-            "usage": persisted.usage,
-            "queued_prompts": persisted.queued,
-            "sessions": workspace_switch_sessions(&mgr, payload.as_ref()),
-        }));
+        let path = if op == "prepare_workspace_dir" {
+            let target = std::path::PathBuf::from(path.ok_or("请选择本地文件夹")?);
+            source.prepare(&target)?
+        } else {
+            let picker = source.picker();
+            let Some(target) = dialog_on_main(&app, move || picker.pick_folder()).flatten() else {
+                return Ok(serde_json::Value::Null);
+            };
+            if let Some(destination) = source.select(target.clone())? {
+                return Ok(serde_json::json!(destination));
+            }
+            target
+        };
+        let hub = state
+            .lock()
+            .map_err(|e| e.to_string())?
+            .links_hub(&path.to_string_lossy());
+        let (name, links) = hub.setup()?;
+        return Ok(serde_json::json!({"path":hub.root(), "name":name, "links":links}));
     }
     // Same reason: filesystem work that has nothing to do with the running
     // session must not block behind the kernel lock.
@@ -347,6 +352,11 @@ fn agent_session_inner(
         husk_host::session_manager::SessionManager::remove_plugin(
             &root,
             &id,
+            payload
+                .as_ref()
+                .and_then(|p| p.get("source"))
+                .and_then(|v| v.as_str())
+                .ok_or("缺少配置来源，请刷新列表")?,
             &crate::kernel::app_paths(),
         )?;
         return Ok(serde_json::json!({ "success": true }));
@@ -570,7 +580,17 @@ fn agent_session_inner(
         if tools.is_empty() {
             return Err("tool_rows_feed needs tools".into());
         }
-        let store = state.lock().map_err(|e| e.to_string())?.active_store();
+        let store = {
+            let manager = state.lock().map_err(|e| e.to_string())?;
+            if let Some(root) = path.as_deref() {
+                if !manager.workspace_active
+                    || !workspace_paths_match(root, &manager.workspace_root)
+                {
+                    return Err("工作区已切换，请重新选择会话".into());
+                }
+            }
+            manager.active_store()
+        };
         let rows = match store {
             Some(store) => store.tool_rows(id, &tools).map_err(|e| e.to_string())?,
             None => Vec::new(),
@@ -616,15 +636,28 @@ fn agent_session_inner(
     // has no children, so the answer is empty rather than stale.
     if op == "active_children" {
         let id = id.ok_or("active_children needs id")?;
-        let children = {
+        let (children, approvals, parent_approval, question) = {
             let m = state.lock().map_err(|e| e.to_string())?;
             let root = match path.as_deref().filter(|p| !p.is_empty()) {
                 Some(given) => given.to_string(),
                 None => m.workspace_root.to_string_lossy().into_owned(),
             };
-            m.active_children(&root, id)
+            let approvals = m
+                .handle_at(&root, id)
+                .map(|h| agent_kernel::tools::delegate::pending_child_approvals(h.child_owner))
+                .unwrap_or_default();
+            let handle = m.handle_at(&root, id);
+            (
+                m.active_children(&root, id),
+                approvals,
+                handle.and_then(|h| h.approvals.pending()),
+                handle.and_then(|h| h.ask.pending_question()),
+            )
         };
         return Ok(serde_json::json!({
+            "approvals": approvals,
+            "parent_approval": parent_approval,
+            "question": question,
             "children": children
                 .iter()
                 .map(|c| serde_json::json!({
@@ -637,10 +670,7 @@ fn agent_session_inner(
                 .collect::<Vec<_>>(),
         }));
     }
-    // Linked workspaces: the dirs this session may reach beyond its own root.
-    // The manager keeps both layers (workspace-level grants survive the
-    // session, session-level ones do not) and pushes the merged list into the
-    // live actor, so a grant applies to the next tool call — no restart.
+    // Workspace grants are independent of the foreground project and its sessions.
     if matches!(
         op.as_str(),
         "linked_roots" | "link_root" | "unlink_root" | "set_link_access" | "pick_link_dir"
@@ -657,48 +687,28 @@ fn agent_session_inner(
                 .map(|p| serde_json::json!(p.to_string_lossy()))
                 .unwrap_or(serde_json::Value::Null));
         }
-        let id = id
-            .filter(|id| *id > 0)
-            .ok_or_else(|| format!("{op} needs id"))?;
-        let root = path
-            .filter(|root| !root.is_empty())
-            .ok_or_else(|| format!("{op} needs workspace"))?;
-        let mut mgr = state.lock().map_err(|e| e.to_string())?;
-        let field = |name: &str| payload.as_ref().and_then(|p| p.get(name));
-        let target = match op.as_str() {
-            "link_root" => {
-                let dir = field("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or("link_root needs path")?;
-                let access = field("access").and_then(|v| v.as_str()).unwrap_or("read");
-                let persist = field("persist").and_then(|v| v.as_bool()).unwrap_or(false);
-                Some(mgr.link_root(&root, id, std::path::Path::new(dir), access, persist))
-            }
-            "unlink_root" => {
-                let dir = field("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or("unlink_root needs path")?;
-                Some(mgr.unlink_root(&root, id, std::path::Path::new(dir)))
-            }
-            "set_link_access" => {
-                let dir = field("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or("set_link_access needs path")?;
-                let access = field("access").and_then(|v| v.as_str()).unwrap_or("read");
-                Some(mgr.set_link_access(&root, id, std::path::Path::new(dir), access))
-            }
-            _ => None,
-        };
-        if let Some(result) = target {
-            // A refusal (`/`, `$HOME`, a system dir, an ancestor of the app's
-            // own data) reaches the caller as the reason to show.
-            result?;
+        if id.is_some() || payload.as_ref().and_then(|p| p.get("persist")).is_some() {
+            return Err("请从项目菜单管理关联工作区".into());
         }
-        let (workspace, session): (Vec<_>, Vec<_>) = mgr
-            .linked_entries(&root, id)?
-            .into_iter()
-            .partition(|entry| entry.scope != "session");
-        return Ok(serde_json::json!({ "workspace": workspace, "session": session }));
+        let root = path.filter(|root| !root.is_empty()).ok_or("缺少工作区")?;
+        let hub = state.lock().map_err(|e| e.to_string())?.links_hub(&root);
+        if op != "linked_roots" {
+            let field = |name: &str| {
+                payload
+                    .as_ref()
+                    .and_then(|p| p.get(name))
+                    .and_then(|v| v.as_str())
+            };
+            let dir = std::path::Path::new(field("path").ok_or("缺少目录")?);
+            let access = field("access").unwrap_or("read");
+            match op.as_str() {
+                "link_root" => hub.grant_directory(dir, access)?,
+                "unlink_root" => hub.revoke(dir)?,
+                "set_link_access" => hub.set_access(dir, access)?,
+                _ => unreachable!(),
+            }
+        }
+        return Ok(serde_json::json!(hub.listing()?));
     }
     // Background jobs: only the registry handle is taken under the kernel
     // lock. `bg_control kill` waits for the monitor to reap the job (up to a
@@ -827,7 +837,7 @@ fn agent_session_inner(
             // on scroll-up via `history_page`. `history_total` lets the
             // webview compute `loadedStart = total - history.len()`.
             let (history, total, turns, turn_from) = mgr
-                .store_history_page(id, None, HISTORY_PAGE)
+                .display_history_page(id, None, HISTORY_PAGE)
                 .map_err(|e| e.to_string())?;
             let persisted = PersistedSeed::of(&mgr, id);
             // `usage` is the persisted last-turn meter — seeds the header
@@ -899,7 +909,7 @@ fn agent_session_inner(
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize);
             let (history, total, turns, turn_from) = mgr
-                .store_history_page(id, before, HISTORY_PAGE)
+                .display_history_page(id, before, HISTORY_PAGE)
                 .map_err(|e| e.to_string())?;
             Ok(
                 serde_json::json!({ "history": history, "history_total": total, "turn_total": turns, "turn_offset": turn_from }),
@@ -912,7 +922,7 @@ fn agent_session_inner(
             let id = id.ok_or("delete needs id")?;
             mgr.delete_session(id);
             let (history, total, turns, turn_from) = mgr
-                .store_history_page(mgr.active_id, None, HISTORY_PAGE)
+                .display_history_page(mgr.active_id, None, HISTORY_PAGE)
                 .map_err(|e| e.to_string())?;
             let persisted = PersistedSeed::of(&mgr, mgr.active_id);
             Ok(
@@ -928,7 +938,7 @@ fn agent_session_inner(
             match mgr.fork_session(id) {
                 Some(new_id) => {
                     let (history, total, turns, turn_from) = mgr
-                        .store_history_page(new_id, None, HISTORY_PAGE)
+                        .display_history_page(new_id, None, HISTORY_PAGE)
                         .map_err(|e| e.to_string())?;
                     let persisted = PersistedSeed::of(&mgr, new_id);
                     Ok(serde_json::json!({
@@ -1001,14 +1011,7 @@ fn agent_session_inner(
             Ok(serde_json::json!({ "renamed": ok }))
         }
         "workspace_info" => {
-            let name = if mgr.workspace_active {
-                mgr.workspace_root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let name = mgr.workspace_name();
             // 「最近打开」is the fallback for an EMPTY sidebar 项目 list —
             // when the sidebar already lists the recents the grid is a
             // duplicate, and a removed project's store stays on disk so
@@ -1067,15 +1070,26 @@ fn agent_session_inner(
         }
         "switch_workspace" => {
             let p = path.ok_or("switch_workspace needs path")?;
+            if let Some(links) = payload.as_ref().and_then(|v| v.get("links")) {
+                #[derive(serde::Deserialize)]
+                struct Draft {
+                    name: Option<String>,
+                    before: Vec<husk_host::links::LinkEntry>,
+                    after: Vec<husk_host::links::LinkEntry>,
+                }
+                if !std::path::Path::new(&p).is_dir() {
+                    return Err("主目录不可用".into());
+                }
+                let draft: Draft =
+                    serde_json::from_value(links.clone()).map_err(|e| e.to_string())?;
+                mgr.links_hub(&p)
+                    .configure(&draft.before, &draft.after, draft.name.as_deref())?;
+            }
             mgr.switch_workspace(std::path::PathBuf::from(p))
                 .map_err(|e| e.to_string())?;
-            let name = mgr
-                .workspace_root
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let name = mgr.workspace_name();
             let (history, total, turns, turn_from) = mgr
-                .store_history_page(mgr.active_id, None, HISTORY_PAGE)
+                .display_history_page(mgr.active_id, None, HISTORY_PAGE)
                 .map_err(|e| e.to_string())?;
             let persisted = PersistedSeed::of(&mgr, mgr.active_id);
             Ok(serde_json::json!({
@@ -1093,13 +1107,28 @@ fn agent_session_inner(
                 "sessions": workspace_switch_sessions(&mgr, payload.as_ref()),
             }))
         }
+        "set_orch" => {
+            let mode = serde_json::from_value(
+                payload
+                    .as_ref()
+                    .and_then(|p| p.get("mode"))
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+            .map_err(|e| e.to_string())?;
+            mgr.set_orch(id, path.as_deref(), mode)?;
+            Ok(serde_json::json!({"mode":mode}))
+        }
         "set_fast_mode" => {
-            let enabled = payload
-                .as_ref()
-                .and_then(|p| p.get("enabled"))
-                .and_then(serde_json::Value::as_bool)
-                .ok_or("set_fast_mode needs boolean payload.enabled")?;
-            let fast_mode = mgr.set_fast_mode(id, path.as_deref(), enabled)?;
+            let tier = serde_json::from_value(
+                payload
+                    .as_ref()
+                    .and_then(|p| p.get("tier"))
+                    .cloned()
+                    .ok_or("set_fast_mode needs payload.tier")?,
+            )
+            .map_err(|e| e.to_string())?;
+            let fast_mode = mgr.set_fast_mode(id, path.as_deref(), tier)?;
             Ok(serde_json::json!({ "fast_mode": fast_mode }))
         }
         "model_info" => {
@@ -1143,7 +1172,7 @@ fn agent_session_inner(
             };
             Ok(serde_json::json!({
                 "plugins": husk_host::session_manager::SessionManager::trust_plugin_detached(
-                    &parts, &id,
+                    &parts, &id, payload.as_ref().and_then(|p| p.get("source")).and_then(|v| v.as_str()).ok_or("缺少配置来源，请刷新列表")?,
                 )?,
             }))
         }
@@ -1172,7 +1201,7 @@ fn agent_session_inner(
             };
             Ok(serde_json::json!({
                 "plugins": husk_host::session_manager::SessionManager::set_plugin_enabled_detached(
-                    &parts, &id, enabled,
+                    &parts, &id, payload.as_ref().and_then(|p| p.get("source")).and_then(|v| v.as_str()).ok_or("缺少配置来源，请刷新列表")?, enabled,
                 )?,
             }))
         }
@@ -1204,6 +1233,9 @@ fn agent_session_inner(
                         "model": a.model,
                         "thinking": a.thinking,
                         "builtin": a.path.is_empty(),
+                        "editable": a.path.is_empty() || husk_host::subagents::managed_agent(
+                            &mgr.workspace_root, &crate::kernel::app_paths(), std::path::Path::new(&a.path),
+                        ),
                     }))
                     .collect::<Vec<_>>(),
                 // Rule files: standing constraints, one row per name (a
@@ -1340,9 +1372,18 @@ fn agent_session_inner(
                 .unwrap_or("")
                 .trim()
                 .to_lowercase();
-            // A builtin has no file — the editor opens it from its spec and
-            // saving writes an override manifest that shadows it.
-            let Some(path) = subagent_file(&mgr.workspace_root, &name) else {
+            let paths = crate::kernel::app_paths();
+            let Some(source) = payload
+                .as_ref()
+                .and_then(|p| p.get("source"))
+                .and_then(|v| v.as_str())
+            else {
+                if husk_host::subagents::discover_subagents(&mgr.workspace_root, &paths)
+                    .iter()
+                    .any(|a| a.name == name)
+                {
+                    return Err("子代理来源已变更，请刷新列表".into());
+                }
                 let (n, d, p) = husk_host::subagents::builtin_subagent(&name)
                     .ok_or_else(|| format!("找不到子代理 {name}"))?;
                 return Ok(serde_json::json!({
@@ -1356,6 +1397,9 @@ fn agent_session_inner(
                     "readonly": husk_host::subagents::builtin_readonly(&n),
                 }));
             };
+            let path =
+                husk_host::subagents::selected_agent(&mgr.workspace_root, &paths, &name, source)
+                    .map_err(|e| e.to_string())?;
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let (_, desc, body) = husk_host::subagents::split_agent(&text);
             let fm = husk_host::subagents::agent_frontmatter(&text);
@@ -1382,7 +1426,17 @@ fn agent_session_inner(
                 .unwrap_or("")
                 .trim()
                 .to_lowercase();
-            let path = subagent_file(&mgr.workspace_root, &name).ok_or("内置子代理不可删除")?;
+            let path = husk_host::subagents::selected_agent(
+                &mgr.workspace_root,
+                &crate::kernel::app_paths(),
+                &name,
+                payload
+                    .as_ref()
+                    .and_then(|p| p.get("source"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("缺少配置来源，请刷新列表")?,
+            )
+            .map_err(|e| e.to_string())?;
             std::fs::remove_file(&path).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "success": true }))
         }
@@ -1502,9 +1556,6 @@ fn agent_session_inner(
             std::fs::remove_file(&path).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "success": true }))
         }
-        // `add_mcp` — write `~/.config/husk/mcp/<id>/manifest.json`
-        // (entry {command, args}|{url}); the bridge loads on next session
-        // spawn. MCP lives in its own tree, separate from plugins/.
         "add_mcp" => {
             let id = payload
                 .as_ref()
@@ -1538,21 +1589,21 @@ fn agent_session_inner(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let args: Vec<String> = payload
+            let args = payload
                 .as_ref()
                 .and_then(|p| p.get("args"))
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
+                .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+                .transpose()
+                .map_err(|_| "参数必须是字符串数组")?
                 .unwrap_or_default();
-            let headers: serde_json::Map<String, serde_json::Value> = payload
+            let headers = payload
                 .as_ref()
                 .and_then(|p| p.get("headers"))
-                .and_then(|v| v.as_object())
-                .cloned()
+                .map(|v| {
+                    serde_json::from_value::<std::collections::BTreeMap<String, String>>(v.clone())
+                })
+                .transpose()
+                .map_err(|_| "请求头格式无效")?
                 .unwrap_or_default();
             if !valid_slug(&id) {
                 return Err("插件 ID 只能是小写字母/数字/-/ _".into());
@@ -1565,7 +1616,7 @@ fn agent_session_inner(
                 }
                 let mut e = serde_json::json!({ "url": url });
                 if !headers.is_empty() {
-                    e["headers"] = serde_json::Value::Object(headers);
+                    e["headers"] = serde_json::json!(headers);
                 }
                 e
             } else {
@@ -1574,23 +1625,18 @@ fn agent_session_inner(
                 }
                 serde_json::json!({ "command": command, "args": args })
             };
-            let dir = dirs::config_dir()
-                .map(|d| d.join("husk/mcp").join(&id))
-                .ok_or("no config dir")?;
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            // No `version`: the manifest's is a placeholder that means nothing
-            // for a remote server, and the card shows the server's own version
-            // (`mcp_probe`). The struct default keeps old files parsing.
-            let manifest = new_mcp_manifest(&id, &name, entry);
-            let path = dir.join("manifest.json");
-            std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap())
-                .map_err(|e| e.to_string())?;
+            let source = payload
+                .as_ref()
+                .and_then(|p| p.get("source"))
+                .and_then(|v| v.as_str());
+            let path = husk_host::plugins::save_connector(
+                &mgr.workspace_root,
+                &crate::kernel::app_paths(),
+                source,
+                new_mcp_manifest(&id, &name, entry),
+            )?;
             Ok(serde_json::json!({ "success": true, "path": path.to_string_lossy() }))
         }
-        // `create_subagent` — write `<name>.md` under `.husk/agents/` (project)
-        // or `~/.config/husk/agents/` (global); `delegate { agent: "<name>" }`
-        // resolves it at call time. A same-named manifest in the other dir is
-        // the same profile: it is moved, not duplicated (see `save_manifest`).
         "create_subagent" => {
             let name = payload
                 .as_ref()
@@ -1617,11 +1663,15 @@ fn agent_session_inner(
                 .as_ref()
                 .and_then(|p| p.get("thinking"))
                 .and_then(|v| v.as_str());
-            let global = payload
+            let global = match payload
                 .as_ref()
                 .and_then(|p| p.get("scope"))
                 .and_then(|v| v.as_str())
-                == Some("global");
+            {
+                Some("global") => true,
+                Some("workspace") if mgr.workspace_active => false,
+                _ => return Err("请选择可用的子代理位置".into()),
+            };
             // 权限: `true` = read-only registry, `false` = may write, absent =
             // leave whatever the manifest already said.
             let readonly = payload
@@ -1639,6 +1689,10 @@ fn agent_session_inner(
                 &mgr.workspace_root,
                 &paths,
                 &name,
+                payload
+                    .as_ref()
+                    .and_then(|p| p.get("source"))
+                    .and_then(|v| v.as_str()),
                 global,
                 desc,
                 model,
@@ -1855,21 +1909,15 @@ fn agent_session_inner(
                 "episodes": 0,
             });
             if let Some(s) = open_memory(&mgr) {
-                out["persona"] =
-                    serde_json::to_value(s.all_persona().unwrap_or_default()).unwrap_or_default();
-                out["facts"] = s
-                    .list_facts(200)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|f| {
-                        serde_json::json!({
-                            "id": f.id,
-                            "text": f.text,
-                            "confidence": f.confidence,
-                            "created_at": f.created_at,
-                        })
-                    })
-                    .collect();
+                let active = s.active_preferences()?;
+                out["persona"]=s.all_persona()?.into_iter().map(|p|{
+                    let confirmed=active.iter().any(|a|a.key==p.key && a.scope==p.scope && a.value==p.value);
+                    serde_json::json!({"key":p.key,"value":p.value,"scope":p.scope,"confirmed":confirmed})
+                }).collect();
+                out["facts"] = s.review_rows()?.into_iter().map(|f|serde_json::json!({
+                    "id":f.id,"text":f.text(),"confidence":f.confidence,"created_at":f.recorded_at,
+                    "version":f.tx.to_string(),"state":f.state,"layer":f.layer,"basis":f.basis
+                })).collect();
                 out["episodes"] = serde_json::json!(s.count_episodes().unwrap_or(0));
             } else {
                 // Honest failure — an empty array would masquerade as
@@ -1903,6 +1951,39 @@ fn agent_session_inner(
         "semantic_remove" => Ok(serde_json::json!({
             "removed": agent_context::memory::semantic::remove_model(),
         })),
+        "memory_explain" | "memory_review" | "memory_correct" => {
+            let data = payload.as_ref().ok_or("missing memory request")?;
+            let id = data["id"].as_u64().ok_or("missing memory id")?;
+            let store = open_memory(&mgr).ok_or("memory store unavailable")?;
+            if op == "memory_explain" {
+                return serde_json::to_value(store.explain(id)?).map_err(|e| e.to_string());
+            }
+            let expected = data["version"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or("missing memory version")?;
+            let effective = data
+                .get("effective")
+                .map(|t| t.as_u64().ok_or("invalid effective time"))
+                .transpose()?;
+            let result = if op == "memory_correct" {
+                let value = data["value"].as_str().ok_or("missing replacement")?;
+                let until = data
+                    .get("until")
+                    .map(|t| t.as_u64().ok_or("invalid end time"))
+                    .transpose()?;
+                store.correct(id, expected, value, effective, until)?
+            } else {
+                let decision =
+                    serde_json::from_value(data["decision"].clone()).map_err(|e| e.to_string())?;
+                let view = data["view"]
+                    .as_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("missing review snapshot")?;
+                store.review_at(id, expected, decision, effective, Some(view))?
+            };
+            Ok(serde_json::json!({"id":result.id,"version":result.tx.to_string()}))
+        }
         "memory_set" => {
             let p = payload.clone().ok_or("memory_set needs payload")?;
             let key = p
@@ -2723,22 +2804,6 @@ fn skill_is_writable(workspace_root: &std::path::Path, path: &std::path::Path) -
         .any(|base| name_dir.parent() == Some(base.as_path()))
 }
 
-/// `<name>.md` in the workspace or global agent dir — `None` for a builtin,
-/// which has no file to edit or delete.
-fn subagent_file(workspace_root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    if !valid_slug(name) {
-        return None;
-    }
-    let paths = crate::kernel::app_paths();
-    let ws = husk_host::subagents::workspace_agent_dir(workspace_root, &paths)
-        .join(format!("{name}.md"));
-    if ws.is_file() {
-        return Some(ws);
-    }
-    let gl = husk_host::subagents::global_agent_dir(&paths).join(format!("{name}.md"));
-    gl.is_file().then_some(gl)
-}
-
 /// Everything after the `---` front-matter block, for the edit dialogs.
 fn strip_front_matter(text: &str) -> String {
     let trimmed = text.strip_prefix("---").unwrap_or(text);
@@ -2756,7 +2821,7 @@ fn strip_front_matter(text: &str) -> String {
 /// back to disk.
 fn normalize_config_payload(val: &serde_json::Value) -> Result<agent_llm::AppConfig, String> {
     let mut cfg = match serde_json::from_value::<agent_llm::AppConfig>(val.clone()) {
-        Ok(c) if !c.providers.is_empty() => return Ok(c),
+        Ok(c) if !c.providers.is_empty() => return validate_config_payload(c),
         Ok(c) => c,
         Err(e) => return Err(format!("config payload: {e}")),
     };
@@ -2770,6 +2835,7 @@ fn normalize_config_payload(val: &serde_json::Value) -> Result<agent_llm::AppCon
                     | "activeModel"
                     | "fallback_chain"
                     | "fallbackChain"
+                    | "orch"
                     | "providers"
             ) {
                 continue;
@@ -2781,6 +2847,13 @@ fn normalize_config_payload(val: &serde_json::Value) -> Result<agent_llm::AppCon
     }
     if cfg.providers.is_empty() {
         return Err("config has no providers — refusing to write".into());
+    }
+    validate_config_payload(cfg)
+}
+
+fn validate_config_payload(cfg: agent_llm::AppConfig) -> Result<agent_llm::AppConfig, String> {
+    if let Some(orch) = &cfg.orch {
+        orch.validate(&cfg)?;
     }
     Ok(cfg)
 }
@@ -3157,10 +3230,53 @@ mod tests {
         assert!(workspace_paths_match(&alias.to_string_lossy(), &workspace));
     }
 
-    /// A local stdio server is sandboxed by default — the declared block is what
-    /// turns the process sandbox on, so its absence re-opens the home directory.
-    /// A field of the wrong type must surface as an error, not as an empty
-    /// document that then overwrites the user's file.
+    #[test]
+    fn config_payload_orch_preserves_masked_keys_and_validates_all_targets() {
+        let mut value = serde_json::json!({
+            "active_provider":"p","active_model":"manual",
+            "providers":{"p":{"kind":"openai_completions","base_url":"https://example.invalid","api_key":"fixture","models":["manual","shared"]}},
+            "orch":{"strategy":"balanced","dynamic":true,"shared_context":true,"shared_workspace":true,"cache_aware":true,"compression":"relevant","max_iterations":40,
+            "auto_validate":true,"recovery":true,"delegation":false,"termination":"on_completion","roles":{}}
+        });
+        for name in [
+            "browse",
+            "reasoning",
+            "execution",
+            "dispatch",
+            "perspective",
+        ] {
+            value["orch"]["roles"][name] = serde_json::json!({"target":{"provider":"p","model":"shared"},"context_window":64000,"max_output_tokens":2048,"tools":"read_only","timeout_seconds":90,"retries":1});
+        }
+        let original = normalize_config_payload(&value).unwrap();
+        mask_config_keys(&mut value);
+        assert_eq!(value["providers"]["p"]["api_key"], KEY_MASK);
+        value["orch"]["roles"]["execution"]["tools"] = serde_json::json!("session");
+        unmask_config_keys(&mut value, &original);
+        let loaded = normalize_config_payload(&value).unwrap();
+        assert_eq!(loaded.providers["p"].api_key, "fixture");
+        assert_eq!(loaded.active_model.as_deref(), Some("manual"));
+        let orch = loaded.orch.unwrap();
+        assert_eq!(orch.roles.len(), 4);
+        let clean = serde_json::to_value(&orch).unwrap();
+        assert_eq!(clean.as_object().unwrap().len(), 1);
+        assert!(clean["roles"].get("perspective").is_none());
+        assert_eq!(clean["roles"]["execution"]["tools"], "session");
+        assert_eq!(clean["roles"]["execution"].as_object().unwrap().len(), 2);
+        let mut missing = value.clone();
+        missing["orch"]["roles"]
+            .as_object_mut()
+            .unwrap()
+            .remove("browse");
+        assert!(normalize_config_payload(&missing)
+            .unwrap_err()
+            .contains("Browse"));
+        value["orch"]["roles"]["execution"]["target"]["provider"] = serde_json::json!("gone");
+        assert!(normalize_config_payload(&value)
+            .unwrap_err()
+            .contains("gone"));
+    }
+
+    /// A field of the wrong type must surface as an error before a save.
     #[test]
     fn config_payload_type_error_is_reported_not_swallowed() {
         let bad = serde_json::json!({
@@ -3388,7 +3504,7 @@ mod tests {
         let mut reader = png::Decoder::new(std::io::Cursor::new(&png))
             .read_info()
             .unwrap();
-        let mut buf = vec![0; reader.output_buffer_size()];
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!((info.width, info.height), (2, 1));
         assert_eq!(
@@ -3420,21 +3536,20 @@ mod tests {
     }
 }
 
-/// Connect one MCP server and report what it actually is (live name/version +
-/// tool names, or the reason it failed). See `SessionManager::mcp_probe`.
+/// Reconnect the selected server and return its newly published router status.
 #[tauri::command]
 pub async fn mcp_probe(
     state: State<'_, KernelState>,
     id: String,
+    source: String,
 ) -> Result<serde_json::Value, String> {
-    let root = {
-        let m = state.0.lock().map_err(|e| e.to_string())?;
-        m.workspace_root.clone()
-    };
-    Ok(husk_host::session_manager::SessionManager::mcp_probe(
-        &root,
-        &id,
-        &crate::kernel::app_paths(),
-    )
-    .await)
+    let runtime = state
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .plugin_reload_parts()
+        .ok_or("请先打开工作区")?;
+    tauri::async_runtime::spawn_blocking(move || runtime.reconnect(&id, &source))
+        .await
+        .map_err(|e| e.to_string())?
 }

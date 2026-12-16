@@ -45,7 +45,7 @@ fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
     ));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().expect("tray icon png header");
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("tray icon size")];
     let info = reader.next_frame(&mut buf).expect("tray icon png frame");
     buf.truncate(info.buffer_size());
     (buf, info.width, info.height)

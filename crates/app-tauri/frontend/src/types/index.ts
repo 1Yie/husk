@@ -53,6 +53,13 @@ export type CustomEvent =
 	| { kind: string; payload: unknown };
 
 export type UiEvent =
+	| {
+			StreamAttempt: {
+				id: number;
+				replaces?: number | null;
+				child_id?: number | null;
+			};
+	  }
 	| { StateChanged: AgentState }
 	| {
 			QuestionAsked: {
@@ -160,6 +167,16 @@ export type UiEvent =
 export type UiCommand =
 	| { Prompt: { text: string } }
 	| { Steer: { text: string } }
+	| 'StopChildren'
+	| { StopChild: { child_id: number } }
+	| {
+			ChildDecision: {
+				child_id: number;
+				request_id: number;
+				approved: boolean;
+				action?: string;
+			};
+	  }
 	| { SteerChild: { child_id: number; text: string } }
 	| {
 			ToolDecision: {
@@ -169,7 +186,7 @@ export type UiCommand =
 				action?: string;
 			};
 	  }
-	| { ApproveSessionTool: { tool_name: string } }
+	| { ApproveSessionTool: { request_id: number; tool_name: string } }
 	| { RevokeSessionTool: { tool_name: string } }
 	| { AnswerQuestion: { request_id: number; answer: string } }
 	| 'Cancel'
@@ -187,6 +204,8 @@ export type UiCommand =
  * parked workspace's still-running actors from colliding with a
  * same-numbered session in the active one. */
 export interface AgentEventEnvelope {
+	/** Same sequence on retransmission by the single native forwarder. */
+	seq?: number;
 	/** Canonical root of the workspace that spawned the actor — captured
 	 * at spawn, so a background workspace's events keep their identity
 	 * after a workspace switch. */
@@ -265,6 +284,20 @@ export interface SidebarPage {
  * `content` serializes as a plain string (None → ""), `tool_calls` uses the
  * OpenAI wire shape `{id, type:"function", function:{name, arguments}}`. */
 export interface ChatMessage {
+	/** Host-owned display artifact. Never part of the model transcript. */
+	script_replay?: {
+		source: string;
+		calls: {
+			id: string;
+			name: string;
+			args: string;
+			content: string;
+			ok: boolean;
+			ui_type: string | null;
+			started_at: number;
+			ts: number | null;
+		}[];
+	};
 	role: 'system' | 'user' | 'assistant' | 'tool';
 	content: string;
 	tool_calls?: {
@@ -278,7 +311,7 @@ export interface ChatMessage {
 	is_error?: boolean;
 	/** Set on `system` entries the live stream showed the user — `system`
 	 * renders as a plain line, `error` with a `⚠` prefix. `compacted`
-	 * carries the JSON card payload (`before/after/removed/note`), and
+	 * marks a completed pass with its usage metadata, and
 	 * `compacted_memory` is the model-facing summary note (hidden), and so is
 	 * `host` — a host notice (a background job finishing) whose event the UI
 	 * shows through its own channel (`husk:bg_jobs`).
@@ -314,6 +347,8 @@ export interface ChatMessage {
  * queue had to discard — control events (state machine, approvals, final
  * messages) are never dropped. */
 export interface UiStats {
+	ipc_retries?: number;
+	ipc_lost?: number;
 	sent: number;
 	coalesced: number;
 	dropped: number;

@@ -18,3 +18,4 @@ pub mod sidebar_glass;
 pub mod terminal;
 pub mod update;
 pub mod workspace_files;
+mod workspace_source;

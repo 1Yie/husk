@@ -3,13 +3,18 @@
 //! with a `{ root, session, event }` envelope. Session ids are per-workspace, so the
 //! root is what keeps a parked workspace's actors from colliding with the active one.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager};
 
 use agent_ipc::UiEvent;
 use husk_host::session_manager::SessionManager;
+
+pub(super) static EMIT_RETRIES: AtomicU64 = AtomicU64::new(0);
+pub(super) static EMIT_LOST: AtomicU64 = AtomicU64::new(0);
 
 pub fn spawn(
     app: AppHandle,
@@ -22,6 +27,7 @@ pub fn spawn(
             // The overlay is bound to the session that was granted `computer`
             // (`OverlayState`), not to "whatever is active": another session's
             // events, grants and turn ends never touch it.
+            let mut sequence = 0u64;
             while let Ok((root, session_id, ev)) = rx.recv() {
                 // Mirror the iced shell's `apply_session_event`: fold the
                 // live sidebar flags back into the handle BEFORE emitting.
@@ -33,12 +39,8 @@ pub fn spawn(
                 // manager mutex for every streamed delta made the stream queue
                 // behind any slow IPC op holding it (plugin reload, session
                 // switch), which is what stalled output.
-                let needs_handle = matches!(
-                    &ev,
-                    UiEvent::StateChanged(_)
-                        | UiEvent::AssistantMessage(_)
-                        | UiEvent::ApprovalRequested { .. }
-                );
+                let needs_handle =
+                    matches!(&ev, UiEvent::StateChanged(_) | UiEvent::AssistantMessage(_));
                 if let Some(mut m) = needs_handle.then(|| mgr.lock().ok()).flatten() {
                     // `handle_mut_at` resolves the handle in whichever
                     // workspace owns it — a parked workspace's actor keeps
@@ -48,22 +50,7 @@ pub fn spawn(
                         match &ev {
                             UiEvent::StateChanged(s) => {
                                 h.running = s.is_active();
-                                // The engine parks in `AwaitingToolConfirmation`
-                                // for one request and nowhere else, so leaving
-                                // that state means nothing is waiting.
-                                if !matches!(
-                                    s,
-                                    agent_ipc::AgentState::AwaitingToolConfirmation { .. }
-                                ) {
-                                    h.pending_approval
-                                        .store(0, std::sync::atomic::Ordering::Relaxed);
-                                }
                             }
-                            // Remember which request holds this session, so a
-                            // verdict sent later can be checked against it.
-                            UiEvent::ApprovalRequested { request_id, .. } => h
-                                .pending_approval
-                                .store(*request_id, std::sync::atomic::Ordering::Relaxed),
                             UiEvent::AssistantMessage(t) => {
                                 h.preview = t.chars().take(60).collect()
                             }
@@ -171,14 +158,24 @@ pub fn spawn(
                 }
                 // Small envelope so the frontend routes by workspace +
                 // session without re-parsing the payload.
-                let _ = app.emit(
-                    "agent://event",
-                    serde_json::json!({
-                        "root": root,
-                        "session": session_id,
-                        "event": ev,
-                    }),
-                );
+                sequence += 1;
+                let envelope = serde_json::json!({
+                    "seq": sequence,
+                    "root": root,
+                    "session": session_id,
+                    "event": ev,
+                });
+                if let Err(err) = app.emit("agent://event", &envelope) {
+                    let failed_emits = EMIT_RETRIES.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::warn!(session_id, failed_emits, %err, "UI event delivery failed");
+                    // Retry before advancing the ordered stream. Persisted
+                    // history and pending-card snapshots remain recoverable.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if let Err(err) = app.emit("agent://event", &envelope) {
+                        let lost = EMIT_LOST.fetch_add(1, Ordering::Relaxed) + 1;
+                        tracing::error!(session_id, lost, %err, "UI event retry failed");
+                    }
+                }
             }
         })
         .expect("spawn tauri event forwarder");

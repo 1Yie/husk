@@ -10,6 +10,7 @@ Husk 桌面端 Tauri 2 后端：内核之上的适配层与打包配置。
 
 ## 职责
 
+- `validate_config_payload` 恢复已掩码的提供商密钥，校验编排器角色的主备目标与权限。`ModelInfo` 返回 `orch_configured` 和 `active_orch`。`set_orch` 只切换目标会话，手选模型独立保存。`orch.route` 与 `orch.usage` 透传实际角色、部署、Token 和缓存统计。
 - IPC 命令桥（`backend/ipc`）：把前端调用转成 `UiCommand`、把 `UiEvent` 推给前端
 - 审批透传：`decide_tool` 把 `action` 一起送进 `ToolDecision`。判决仍然直写引擎的槽（绕过命令泵），因为卡住的那次调用等的是槽、不是命令队列
 - 子代理控制：`active_children` 回传内核活跃子代理的 `background` 状态；会话取消与全局取消先设置句柄的后台取消标记并终止所属子代理，再投递回合取消命令，所以父回合空闲时也能停止后台子代理。

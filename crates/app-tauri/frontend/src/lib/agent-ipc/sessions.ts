@@ -3,6 +3,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
 	ChatMessage,
+	UiEvent,
 	ProjectOverview,
 	SessionRow,
 	ProjectSessionRow,
@@ -80,6 +81,7 @@ export async function newSession() {
 /** Persisted last-turn usage — rides along on ops that return history so
  * a rebuilt view seeds the header meter instead of showing zeros. */
 export interface SessionUsage {
+	model?: string;
 	prompt: number;
 	completion: number;
 	context_window: number;
@@ -225,9 +227,14 @@ export interface ToolFeedRow {
  *  子代理 sidebar lists the whole session while `open` returns only its newest
  *  slice, so it rebuilds from here; `index` lets the caller point at the row the
  *  view already holds instead of duplicating its card. */
-export async function toolRowsFeed(id: number, tools: readonly string[]) {
+export async function toolRowsFeed(
+	id: number,
+	tools: readonly string[],
+	root: string
+) {
 	return invoke<{ rows: ToolFeedRow[] }>('agent_session', {
 		op: 'tool_rows_feed',
+		path: root,
 		id,
 		payload: { tools },
 	});
@@ -263,7 +270,12 @@ export interface RunningChildInfo {
 /** The session's running subagents. Empty when its actor is gone — a child
  *  cannot outlive the process that ran it. */
 export function activeChildren(root: string, id: number) {
-	return invoke<{ children: RunningChildInfo[] }>('agent_session', {
+	return invoke<{
+		children: RunningChildInfo[];
+		approvals?: Extract<UiEvent, { ApprovalRequested: unknown }>[];
+		parent_approval?: Extract<UiEvent, { ApprovalRequested: unknown }> | null;
+		question?: Extract<UiEvent, { QuestionAsked: unknown }> | null;
+	}>('agent_session', {
 		op: 'active_children',
 		id,
 		path: root,
@@ -428,59 +440,34 @@ export type LinkAccess = 'read' | 'readwrite';
 export interface LinkedRoot {
 	path: string;
 	access: LinkAccess | null;
-	scope: 'workspace' | 'session' | 'both';
 }
 
-/** Each path occurs once. Workspace includes rows shared with this session. */
-export interface LinkedRootLayers {
-	workspace: LinkedRoot[];
-	session: LinkedRoot[];
-}
-
-export function listLinkedRoots(root: string, id: number) {
-	return invoke<LinkedRootLayers>('agent_session', {
+export function listLinkedRoots(root: string) {
+	return invoke<LinkedRoot[]>('agent_session', {
 		op: 'linked_roots',
-		id,
 		path: root,
 	});
 }
 
-/** Grant a directory. `persist` remembers it for every session of this
- *  workspace; otherwise it applies to this session only. Refusals (`/`,
- *  `$HOME`, system dirs, the app's own data) come back as the reason. */
-export function linkRoot(
-	root: string,
-	id: number,
-	path: string,
-	access: LinkAccess,
-	persist: boolean
-) {
-	return invoke<LinkedRootLayers>('agent_session', {
+export function linkRoot(root: string, path: string, access: LinkAccess) {
+	return invoke<LinkedRoot[]>('agent_session', {
 		op: 'link_root',
-		id,
 		path: root,
-		payload: { path, access, persist },
+		payload: { path, access },
 	});
 }
 
-export function unlinkRoot(root: string, id: number, path: string) {
-	return invoke<LinkedRootLayers>('agent_session', {
+export function unlinkRoot(root: string, path: string) {
+	return invoke<LinkedRoot[]>('agent_session', {
 		op: 'unlink_root',
-		id,
 		path: root,
 		payload: { path },
 	});
 }
 
-export function setLinkAccess(
-	root: string,
-	id: number,
-	path: string,
-	access: LinkAccess
-) {
-	return invoke<LinkedRootLayers>('agent_session', {
+export function setLinkAccess(root: string, path: string, access: LinkAccess) {
+	return invoke<LinkedRoot[]>('agent_session', {
 		op: 'set_link_access',
-		id,
 		path: root,
 		payload: { path, access },
 	});
@@ -491,18 +478,64 @@ export function pickLinkDir() {
 	return invoke<string | null>('agent_session', { op: 'pick_link_dir' });
 }
 
-export function pickWorkspace() {
-	return invoke<WorkspaceSwitchResult | null>('agent_session', {
-		op: 'pick_workspace',
-		payload: { sidebar: true },
+export type WorkspaceSource = 'local' | 'remote' | 'ssh' | 'git';
+export interface WorkspaceSelection {
+	path: string;
+	name: string | null;
+	links: LinkedRoot[];
+}
+
+export function getWorkspaceSetup(path: string) {
+	return invoke<WorkspaceSelection>('agent_session', {
+		op: 'workspace_setup',
+		path,
 	});
 }
 
-export function switchWorkspace(path: string) {
+export function openWorkspaceShare(address: string) {
+	return invoke<void>('agent_session', {
+		op: 'open_workspace_share',
+		payload: { address: address.trim() },
+	});
+}
+
+export function pickWorkspaceDir(source: 'local' | 'remote' = 'local') {
+	return invoke<WorkspaceSelection | null>('agent_session', {
+		op: 'pick_workspace_dir',
+		...(source === 'remote' ? { payload: { source } } : {}),
+	});
+}
+
+export function pickWorkspaceDestination(source: 'git' | 'ssh') {
+	return invoke<string | null>('agent_session', {
+		op: 'pick_workspace_dir',
+		payload: { source },
+	});
+}
+
+export function prepareWorkspaceDir(
+	source: 'git' | 'ssh',
+	address: string,
+	path: string
+) {
+	return invoke<WorkspaceSelection>('agent_session', {
+		op: 'prepare_workspace_dir',
+		path,
+		payload: { source, address: address.trim() },
+	});
+}
+
+export interface WorkspaceLinkDraft {
+	name?: string;
+	before: LinkedRoot[];
+	after: LinkedRoot[];
+}
+
+export function switchWorkspace(path: string, links?: WorkspaceLinkDraft) {
 	return invoke<WorkspaceSwitchResult>('agent_session', {
 		op: 'switch_workspace',
 		path,
-		payload: { sidebar: true },
+		payload: { sidebar: true, ...(links ? { links } : {}) },
 	});
 }
 
@@ -514,9 +547,11 @@ export function removeWorkspace(path: string) {
 	});
 }
 
+export type FastTier = 'off' | 'fast' | 'ultra_fast';
+
 /** Explicit per-model wire mapping. Fast never implies a lower thinking tier. */
 export interface FastModeConfig {
-	mode: 'priority' | 'speed' | 'model' | 'custom';
+	mode: 'priority' | 'ultrafast' | 'speed' | 'model' | 'custom';
 	model?: string;
 	params?: Record<string, unknown>;
 	headers?: Record<string, string>;
@@ -530,6 +565,7 @@ export interface ModelItem {
 	thinking_level_map?: Record<string, string | null>;
 	available_levels?: string[];
 	supports_fast_mode?: boolean;
+	supports_ultra_fast_mode?: boolean;
 	context_window?: number;
 	/** $/1M tokens — from the model's config `cost` block. Absent when the
 	 * model carries no pricing; the header cost chip hides itself then. */
@@ -554,7 +590,9 @@ export interface ModelInfo {
 	active_provider: string;
 	active_model: string;
 	active_thinking_level?: string;
-	active_fast_mode?: boolean;
+	active_fast_mode?: FastTier;
+	active_orch?: OrchMode;
+	orch_configured?: boolean;
 	active_permission_mode?: string;
 	/** `build` | `plan` | `goal` — the composer's agent-mode picker. */
 	active_agent_mode?: string;
@@ -564,17 +602,28 @@ export interface ModelInfo {
 	models: ModelItem[];
 }
 
+export type OrchMode = 'off' | 'on';
+
+export function setOrch(mode: OrchMode, id?: number, root?: string) {
+	return invoke<{ mode: OrchMode }>('agent_session', {
+		op: 'set_orch',
+		id,
+		path: root,
+		payload: { mode },
+	});
+}
+
 export function getModelInfo() {
 	return invoke<ModelInfo>('agent_session', { op: 'model_info' });
 }
 
 /** Acknowledged by the host after applying the session preference. */
-export function setFastMode(enabled: boolean, id?: number, root?: string) {
-	return invoke<{ fast_mode: boolean }>('agent_session', {
+export function setFastMode(tier: FastTier, id?: number, root?: string) {
+	return invoke<{ fast_mode: FastTier }>('agent_session', {
 		op: 'set_fast_mode',
 		id,
 		path: root,
-		payload: { enabled },
+		payload: { tier },
 	});
 }
 
@@ -601,8 +650,7 @@ export interface PluginItem {
 		  }
 		| string
 		| null;
-	/** Tool names from the connection the app loaded at BOOT — reading this does
-	 *  not reconnect. Empty when the plugin is not loaded. */
+	/** Current live tools for this source, or its declared tools when offline. */
 	tools: string[];
 	/** Lifecycle hooks the plugin declares — a local command per event name
 	 *  (`before_tool_execute`, `on_user_input`, …). Present even when the plugin
@@ -627,8 +675,7 @@ export interface PluginItem {
 	}[];
 	sandboxed: boolean;
 	dir: string;
-	/** Registered at boot. `false` means it failed to load (`error` explains),
-	 *  or the app started before the manifest existed. */
+	/** Connection status from the owning workspace's live router. */
 	connected: boolean;
 	serverVersion?: string;
 	error?: string;
@@ -647,6 +694,7 @@ export interface SubagentItem {
 	/** Manifest path — custom agents only. */
 	path?: string;
 	global?: boolean;
+	editable?: boolean;
 	/** Manifest `model:` — `provider/model` (or a bare id under the parent's
 	 *  provider). Absent → the subagent default, then the parent's model. */
 	model?: string | null;
@@ -753,6 +801,7 @@ export function getUsageStats() {
 
 export function addMcp(p: {
 	id: string;
+	source?: string;
 	name: string;
 	transport: 'stdio' | 'http';
 	command?: string;
@@ -774,13 +823,11 @@ export interface McpProbe {
 	error?: string;
 }
 
-/** Connect one MCP server on demand and report what it actually serves. The
- *  stored manifest says nothing useful (version "1.0.0", no tool list). */
-export function probeMcp(id: string) {
-	return invoke<McpProbe>('mcp_probe', { id });
+/** Replace the live connection and return the status published by the router. */
+export function probeMcp({ id, dir: source }: PluginItem) {
+	return invoke<McpProbe>('mcp_probe', { id, source });
 }
 
-/** Drop a plugin directory — the settings card's delete action. */
 /** Re-read the plugin dirs and swap the live router. Sessions share the handle
  *  the engine reads per request, so a server added in settings reaches the agent
  *  on the next turn — no restart. */
@@ -791,31 +838,35 @@ export function reloadMcp() {
 /** Grant a repo-local plugin consent to load, then reload the router so it
  *  comes up without a restart. A plugin hook runs a local command, so this is
  *  the gate between a cloned repo and code execution. */
-export function trustMcp(id: string) {
+export function trustMcp({ id, dir: source }: PluginItem) {
 	return invoke<{ plugins: PluginItem[] }>('agent_session', {
 		op: 'trust_mcp',
-		payload: { id },
+		payload: { id, source },
 	});
 }
 
 /** Persist a plugin/MCP's on/off toggle (`plugin-state.json`) and reload —
  *  hooks stop firing / tools stop advertising on the next turn. */
-export function setPluginEnabled(id: string, enabled: boolean) {
+export function setPluginEnabled(
+	{ id, dir: source }: PluginItem,
+	enabled: boolean
+) {
 	return invoke<{ plugins: PluginItem[] }>('agent_session', {
 		op: 'set_plugin_enabled',
-		payload: { id, enabled },
+		payload: { id, source, enabled },
 	});
 }
 
-export function removeMcp(id: string) {
+export function removeMcp({ id, dir: source }: PluginItem) {
 	return invoke<{ success: boolean }>('agent_session', {
 		op: 'remove_mcp',
-		payload: { id },
+		payload: { id, source },
 	});
 }
 
 export function createSubagent(p: {
 	name: string;
+	source?: string;
 	description: string;
 	scope: 'workspace' | 'global';
 	prompt: string;
@@ -1146,13 +1197,85 @@ export function getSandboxInfo() {
 /* ------------------------- memory pane ------------------------- */
 
 export interface PersonaEntry {
+	confirmed?: boolean;
 	key: string;
 	value: string;
 	/** where the entry applies — omitted on older payloads, which are global. */
 	scope?: 'global' | 'workspace';
 }
 
+export type MemoryState =
+	| 'tentative'
+	| 'candidate'
+	| 'active'
+	| 'stale'
+	| 'disputed'
+	| 'superseded'
+	| 'archived'
+	| 'retracted';
+export type MemoryLayer =
+	'fact' | 'preference' | 'procedure' | 'assessment' | 'evidence' | 'episode';
+export type MemoryBasis =
+	'user' | 'observed' | 'inferred' | 'legacy' | 'unknown';
+export interface MemoryRevision {
+	id: number;
+	tx: number;
+	recorded_at: number;
+	valid_from: number | null;
+	valid_until: number | null;
+	subject: string;
+	predicate: string;
+	value: string;
+	layer: MemoryLayer;
+	basis: MemoryBasis;
+	state: MemoryState;
+	reason: string;
+	verified_at: number | null;
+	contradicts: number[];
+	conditions: Record<string, string>;
+}
+export interface MemoryExplanation {
+	view: string;
+	assessment?: { next: string; missing: number[] } | null;
+	current: MemoryRevision;
+	history: MemoryRevision[];
+	inputs: MemoryRevision[];
+}
+export function explainMemory(id: number) {
+	return invoke<MemoryExplanation>('agent_session', {
+		op: 'memory_explain',
+		payload: { id },
+	});
+}
+export type MemoryDecision =
+	'confirm' | 'replace' | 'retract' | 'archive' | 'invalidate' | 'recheck';
+export function reviewMemory(
+	id: number,
+	version: string,
+	decision: MemoryDecision,
+	view: string
+) {
+	return invoke<{ version: string }>('agent_session', {
+		op: 'memory_review',
+		payload: { id, version, decision, view },
+	});
+}
+export function correctMemory(
+	id: number,
+	version: string,
+	value: string,
+	effective?: number
+) {
+	return invoke<{ version: string }>('agent_session', {
+		op: 'memory_correct',
+		payload: { id, version, value, effective },
+	});
+}
 export interface FactRow {
+	version?: string;
+	state?: MemoryState;
+	layer?: MemoryLayer;
+	basis?: MemoryBasis;
 	id: number;
 	text: string;
 	confidence: number;
@@ -1393,17 +1516,17 @@ export interface SubagentDetail {
 }
 
 /** `*.md` body + scope for the edit dialog. */
-export function readSubagent(name: string) {
+export function readSubagent({ name, path, builtin }: SubagentItem) {
 	return invoke<SubagentDetail>('agent_session', {
 		op: 'read_subagent',
-		payload: { name },
+		payload: { name, source: builtin ? undefined : path },
 	});
 }
 
-export function deleteSubagent(name: string) {
+export function deleteSubagent({ name, path: source }: SubagentItem) {
 	return invoke<{ success: boolean }>('agent_session', {
 		op: 'delete_subagent',
-		payload: { name },
+		payload: { name, source },
 	});
 }
 

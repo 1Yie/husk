@@ -142,14 +142,20 @@ pub async fn paste_clipboard(
     crate::ipc::sessions::stage_clipboard_image(&png, &root)
 }
 
+#[derive(serde::Serialize)]
+pub struct DeliveryStats {
+    #[serde(flatten)]
+    queue: agent_kernel::channels::UiStatsSnapshot,
+    ipc_retries: u64,
+    ipc_lost: u64,
+}
+
 /// `get_ui_stats` — delivery counters for every live session's UI event
 /// queue. The status chip reads them so a lagging consumer (dropped deltas,
 /// deepening queue) is visible instead of silent. Control events are never
 /// dropped, so `dropped > 0` always means *text* was lost.
 #[tauri::command]
-pub async fn get_ui_stats(
-    state: State<'_, KernelState>,
-) -> Result<agent_kernel::channels::UiStatsSnapshot, String> {
+pub async fn get_ui_stats(state: State<'_, KernelState>) -> Result<DeliveryStats, String> {
     // The StreamHealth chip polls this on an interval — a SYNC command waits
     // on the main thread while a worker holds the manager through an MCP
     // handshake, freezing the UI. Same `spawn_blocking` rule as
@@ -157,7 +163,12 @@ pub async fn get_ui_stats(
     let kernel = state.inner().0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mgr = kernel.lock().map_err(|e| e.to_string())?;
-        Ok(mgr.ui_stats())
+        use std::sync::atomic::Ordering;
+        Ok(DeliveryStats {
+            queue: mgr.ui_stats(),
+            ipc_retries: super::forwarder::EMIT_RETRIES.load(Ordering::Relaxed),
+            ipc_lost: super::forwarder::EMIT_LOST.load(Ordering::Relaxed),
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -170,19 +181,13 @@ pub struct SessionTarget {
 }
 
 fn check_recipient(
-    cmd: &UiCommand,
+    _cmd: &UiCommand,
     target: Option<&SessionTarget>,
     root: &std::path::Path,
     id: i64,
 ) -> Result<(), String> {
-    if matches!(
-        cmd,
-        UiCommand::Prompt { .. }
-            | UiCommand::Steer { .. }
-            | UiCommand::SteerChild { .. }
-            | UiCommand::Enqueue { .. }
-            | UiCommand::SetQueued { .. }
-    ) && !target.is_some_and(|t| {
+    // Every command mutates the addressed actor, including settings and undo.
+    if !target.is_some_and(|t| {
         id > 0 && t.id == id && super::sessions::workspace_paths_match(&t.root, root)
     }) {
         return Err("当前会话已切换，请确认目标会话后重新发送".into());
@@ -199,11 +204,38 @@ fn submissions_require_the_active_workspace_and_session() {
         id: 7,
     };
     for cmd in [
+        UiCommand::Cancel,
+        UiCommand::ToolDecision {
+            request_id: 1,
+            approved: true,
+            action: None,
+        },
+        UiCommand::ApproveSessionTool {
+            request_id: 1,
+            tool_name: "computer".into(),
+        },
+        UiCommand::AnswerQuestion {
+            request_id: 1,
+            answer: "a".into(),
+        },
+        UiCommand::SetPermissionMode {
+            mode: "auto".into(),
+        },
+        UiCommand::Retry,
+        UiCommand::UndoLastTurn,
         UiCommand::Prompt { text: "p".into() },
         UiCommand::Steer { text: "s".into() },
         UiCommand::SteerChild {
             child_id: 2,
             text: "c".into(),
+        },
+        UiCommand::StopChild { child_id: 2 },
+        UiCommand::StopChildren,
+        UiCommand::ChildDecision {
+            child_id: 2,
+            request_id: 3,
+            approved: false,
+            action: None,
         },
         UiCommand::Enqueue { text: "q".into() },
         UiCommand::SetQueued { items: vec![] },
@@ -215,7 +247,6 @@ fn submissions_require_the_active_workspace_and_session() {
         );
         check_recipient(&cmd, Some(&target), root, 7).unwrap();
     }
-    check_recipient(&UiCommand::Cancel, None, root, 7).unwrap();
 }
 
 #[tauri::command]
@@ -243,10 +274,9 @@ fn agent_cmd_inner(
     let (
         cancel,
         background_cancel,
-        session_id,
+        child_owner,
         steer_tx,
-        decision,
-        pending_approval,
+        approvals,
         ask,
         permissions,
         agent_mode,
@@ -258,13 +288,20 @@ fn agent_cmd_inner(
         let Some(handle) = mgr.active() else {
             return Err("no active session".into());
         };
+        if matches!(&cmd, UiCommand::SetAgentMode { .. })
+            && handle
+                .code_mode
+                .as_ref()
+                .is_some_and(|h| h.has_unresolved_view())
+        {
+            return Err("请先处理待发布的工作区变更，再切换模式。".into());
+        }
         (
             handle.cancel.clone(),
             handle.background_cancel.clone(),
-            handle.id,
+            handle.child_owner,
             handle.steer_tx.clone(),
-            handle.decision.clone(),
-            handle.pending_approval.clone(),
+            handle.approvals.clone(),
             handle.ask.clone(),
             handle.permissions.clone(),
             handle.agent_mode.clone(),
@@ -283,7 +320,7 @@ fn agent_cmd_inner(
         // too: the flag catches a child that parks later, the abort the ones
         // already running.
         background_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        agent_kernel::tools::delegate::abort_children(session_id);
+        agent_kernel::tools::delegate::abort_children(child_owner);
         return Ok(());
     }
     if let UiCommand::Steer { text } = &cmd {
@@ -296,59 +333,76 @@ fn agent_cmd_inner(
         return Ok(());
     }
 
+    if let UiCommand::StopChild { child_id } = &cmd {
+        return agent_kernel::tools::delegate::abort_child(child_owner, *child_id)
+            .then_some(())
+            .ok_or_else(|| format!("子代理 #{child_id} 已结束"));
+    }
+    if matches!(cmd, UiCommand::StopChildren) {
+        agent_kernel::tools::delegate::abort_children(child_owner);
+        return Ok(());
+    }
+    if let UiCommand::ChildDecision {
+        child_id,
+        request_id,
+        approved,
+        action,
+    } = &cmd
+    {
+        return agent_kernel::tools::delegate::deliver_child_decision(
+            child_owner,
+            *child_id,
+            *request_id,
+            *approved,
+            action.clone(),
+        )
+        .then_some(())
+        .ok_or_else(|| format!("子代理审批 #{request_id} 已失效"));
+    }
     if let UiCommand::ToolDecision {
         request_id,
         approved,
         action,
     } = &cmd
     {
-        // A verdict is written into the ACTIVE session's slot, so one meant for
-        // a different conversation (the user switched away, or clicked a card
-        // whose turn already ended) lands where nothing is waiting and is then
-        // discarded as stale — silently, leaving the real approval parked until
-        // the engine's 300 s timeout. Say so instead: the UI turns the error
-        // into a visible retry. `0` means the shell has not seen the request
-        // yet, which must not block a fast click.
-        let waiting = pending_approval.load(std::sync::atomic::Ordering::Relaxed);
-        if waiting != 0 && waiting != *request_id {
-            return Err(format!(
-                "审批 #{request_id} 已失效，当前等待的请求是 #{waiting}"
-            ));
-        }
-        // A delegated child draws its card on this session's stream, so the
-        // click arrives here — but the engine waiting on it is the child's.
-        // Hand it over before the session's own slot: request ids are minted
-        // process-wide, so a hit is unambiguous.
-        if agent_kernel::tools::delegate::deliver_child_decision(
-            *request_id,
-            *approved,
-            action.clone(),
-        ) {
-            return Ok(());
-        }
-        // The pickup wait must not hold the kernel lock: the event forwarder
-        // takes it on every state change, so this very approval's transition
-        // would queue behind it.
         drop(mgr);
-        return husk_host::session_manager::deliver_decision(
-            &decision,
+        return approvals.deliver(
             *request_id,
-            *approved,
-            action.clone(),
+            agent_kernel::tools::registry::ToolVerdict {
+                approved: *approved,
+                action: action.clone(),
+            },
+            None,
+        );
+    }
+    if let UiCommand::ApproveSessionTool {
+        request_id,
+        tool_name,
+    } = &cmd
+    {
+        drop(mgr);
+        return approvals.deliver(
+            *request_id,
+            agent_kernel::tools::registry::ToolVerdict {
+                approved: true,
+                action: None,
+            },
+            Some(tool_name.clone()),
         );
     }
     if let UiCommand::AnswerQuestion { request_id, answer } = &cmd {
         // Only a matched answer resolves the parked card — `answer()` returns
         // false for a stale/duplicate request_id, and echoing that would drop
         // a *different* live question's card.
-        if ask.answer(*request_id, answer.clone()) {
-            // Echo the resolution so the frontend clears `pendingQuestion`
-            // from the view buffer — the answered card must not resurrect on
-            // the next session switch.
-            let _ = ui.send(UiEvent::QuestionAnswered {
-                request_id: *request_id,
-            });
+        if !ask.answer(*request_id, answer.clone()) {
+            return Err(format!("问题 #{request_id} 已失效或已回答"));
         }
+        // Echo the resolution so the frontend clears `pendingQuestion`
+        // from the view buffer — the answered card must not resurrect on
+        // the next session switch.
+        let _ = ui.send(UiEvent::QuestionAnswered {
+            request_id: *request_id,
+        });
         return Ok(());
     }
     // Queue ops bypass the pump too: the deque is shared with the actor, so
@@ -387,6 +441,21 @@ fn agent_cmd_inner(
     // SessionMeta. They deliberately do NOT touch the manager-level workspace
     // default (`mgr.set_*`) — that's what used to leak one session's
     // model/mode/level into every other session's display & spawn.
+    // The overlay's "停止" button — same direct-write path. Session-level
+    // revoke so the NEXT `computer` call drops back to Ask; any running
+    // call isn't retro-cancelled.
+    if let UiCommand::RevokeSessionTool { tool_name } = &cmd {
+        if let Ok(mut gate) = permissions.write() {
+            gate.revoke_tool_for_session(tool_name);
+        }
+        let _ = ui.send(UiEvent::SessionToolWhitelisted {
+            tool_name: tool_name.clone(),
+            stopped: true,
+        });
+        return Ok(());
+    }
+    // Reserve before any live mutation to avoid a half-applied mode change.
+    let permit = cmd_tx.try_reserve().map_err(|e| e.to_string())?;
     // `SetPermissionMode`/`SetAgentMode` still write the live handle slots here
     // so a mid-turn swap applies at the next dispatch rather than after the turn.
     if let UiCommand::SetPermissionMode { mode } = &cmd {
@@ -402,36 +471,6 @@ fn agent_cmd_inner(
                 .to_string();
         }
     }
-    // Per-session tool whitelisting (computer-use's "本会话允许"): write
-    // the live gate directly so the next dispatch sees it — forwarding
-    // through `cmd_tx` would only apply it at the actor's next `handle`,
-    // and a `computer` call paused in AwaitingToolConfirmation is waiting
-    // on the *decision* slot, not the command pump, so the gate has to be
-    // hot right now.
-    if let UiCommand::ApproveSessionTool { tool_name } = &cmd {
-        if let Ok(mut gate) = permissions.write() {
-            gate.allow_tool_for_session(tool_name);
-        }
-        // Notify the UI — the computer-use overlay mounts off this event.
-        let _ = ui.send(UiEvent::SessionToolWhitelisted {
-            tool_name: tool_name.clone(),
-            stopped: false,
-        });
-        return Ok(());
-    }
-    // The overlay's "停止" button — same direct-write path. Session-level
-    // revoke so the NEXT `computer` call drops back to Ask; any running
-    // call isn't retro-cancelled.
-    if let UiCommand::RevokeSessionTool { tool_name } = &cmd {
-        if let Ok(mut gate) = permissions.write() {
-            gate.revoke_tool_for_session(tool_name);
-        }
-        let _ = ui.send(UiEvent::SessionToolWhitelisted {
-            tool_name: tool_name.clone(),
-            stopped: true,
-        });
-        return Ok(());
-    }
     // `SetModel` still travels the pump (the provider rebuild belongs to the
     // actor), but the live slot is written as soon as it is queued: behind a
     // running turn the pump only drains at turn end, and until then every
@@ -441,7 +480,10 @@ fn agent_cmd_inner(
         UiCommand::SetModel { provider, model } => Some((provider.clone(), model.clone())),
         _ => None,
     };
-    cmd_tx.try_send(cmd).map_err(|e| e.to_string())?;
+    if pick.is_some() {
+        mgr.set_orch(None, None, husk_host::orch::Mode::Off)?;
+    }
+    permit.send(cmd);
     if let Some(pick) = pick {
         if let Ok(mut slot) = model.write() {
             *slot = pick;

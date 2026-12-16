@@ -11,7 +11,14 @@ import type { NotificationTarget } from '@/lib/agent-ipc/sessions';
 export function onAgentEvent(
 	handler: (envelope: AgentEventEnvelope) => void
 ): Promise<() => void> {
-	return listen<AgentEventEnvelope>('agent://event', (e) => handler(e.payload));
+	let lastSequence = 0;
+	return listen<AgentEventEnvelope>('agent://event', ({ payload }) => {
+		if (payload?.seq != null && Number.isSafeInteger(payload.seq)) {
+			if (payload.seq === lastSequence) return;
+			lastSequence = payload.seq;
+		}
+		handler(payload);
+	});
 }
 
 // Serialize navigation across listener replacements as well as event bursts.

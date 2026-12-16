@@ -162,8 +162,11 @@ fn installed_code_mode_runtime(
                 max_entries: 65536,
                 max_depth: 64,
             },
-            snapshot_preference: SnapshotPreference::PrivateCopy,
-            limits: Default::default(),
+            snapshot_preference: SnapshotPreference::NativePreferred,
+            limits: agent_code_mode::CodeModeLimits {
+                deadline_ms: 30_000,
+                ..Default::default()
+            },
             audit_limits: Default::default(),
             drain_timeout: std::time::Duration::from_secs(5),
         })

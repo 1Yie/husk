@@ -44,26 +44,29 @@ describe('Tauri command contract', () => {
 	});
 	test.each([
 		[
-			() => decideTool(7, false),
+			() => decideTool(target, 7, false),
 			{ ToolDecision: { request_id: 7, approved: false } },
 		],
 		[
-			() => approveSessionTool('computer'),
-			{ ApproveSessionTool: { tool_name: 'computer' } },
+			() => approveSessionTool(target, 7, 'computer'),
+			{ ApproveSessionTool: { request_id: 7, tool_name: 'computer' } },
 		],
 		[
-			() => answerQuestion(8, '选项一'),
+			() => answerQuestion(target, 8, '选项一'),
 			{ AnswerQuestion: { request_id: 8, answer: '选项一' } },
 		],
 		[
-			() => setModel('provider', 'model'),
+			() => setModel(target, 'provider', 'model'),
 			{ SetModel: { provider: 'provider', model: 'model' } },
 		],
-		[() => setThinkingLevel('high'), { SetThinkingLevel: { level: 'high' } }],
-		[() => cancelTurn(), 'Cancel'],
+		[
+			() => setThinkingLevel(target, 'high'),
+			{ SetThinkingLevel: { level: 'high' } },
+		],
+		[() => cancelTurn(target), 'Cancel'],
 	])('serializes %j through agent_cmd', async (send, cmd) => {
 		await (send as () => Promise<unknown>)();
-		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', { cmd });
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', { cmd, target });
 	});
 
 	test('native errors reach callers rather than becoming a successful no-op', async () => {
@@ -240,4 +243,20 @@ describe('notification activation', () => {
 		await expect(onNotificationClick(vi.fn())).rejects.toThrow('IPC failed');
 		expect(listenerCount(event)).toBe(0);
 	});
+});
+
+test('a retransmitted envelope is consumed only once', async () => {
+	const handler = vi.fn();
+	const stop = await onAgentEvent(handler);
+	const envelope = {
+		root: '/project',
+		session: 1,
+		seq: 42,
+		event: { TextDelta: { text: 'same' } },
+	};
+	emitAgentEvent(envelope);
+	emitAgentEvent(envelope);
+	emitAgentEvent({ ...envelope, seq: 43 });
+	expect(handler).toHaveBeenCalledTimes(2);
+	stop();
 });

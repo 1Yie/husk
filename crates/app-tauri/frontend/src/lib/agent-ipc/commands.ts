@@ -8,8 +8,8 @@ import type { UiCommand } from '@/types';
 
 export type SessionTarget = { root: string; id: number };
 
-function send(cmd: UiCommand, target?: SessionTarget) {
-	return invoke('agent_cmd', target ? { cmd, target } : { cmd });
+function send(cmd: UiCommand, target: SessionTarget) {
+	return invoke('agent_cmd', { cmd, target });
 }
 
 /** A fresh user prompt — starts a turn. */
@@ -43,57 +43,95 @@ export const enqueue = (text: string, target: SessionTarget) =>
  *  offered (`actions` on `ApprovalRequested`): the kernel hands it to the host,
  *  which applies the grant and then reruns the same call. */
 export const decideTool = (
+	target: SessionTarget,
 	requestId: number,
 	approved: boolean,
 	action?: string
-) => send({ ToolDecision: { request_id: requestId, approved, action } });
+) =>
+	send({ ToolDecision: { request_id: requestId, approved, action } }, target);
 
-/** Whitelist a tool for the rest of this session — pairs with
- *  `decideTool` on the computer-use approval modal: "本会话允许"
- *  writes the gate AND resolves the pending card. Never persisted; the
- *  kernel revokes a `computer` grant when the turn ends. */
-export const approveSessionTool = (toolName: string) =>
-	send({ ApproveSessionTool: { tool_name: toolName } });
+export const stopChild = (target: SessionTarget, childId: number) =>
+	send({ StopChild: { child_id: childId } }, target);
+export const stopChildren = (target: SessionTarget) =>
+	send('StopChildren', target);
+
+export const decideChildTool = (
+	target: SessionTarget,
+	childId: number,
+	requestId: number,
+	approved: boolean,
+	action?: string
+) =>
+	send(
+		{
+			ChildDecision: {
+				child_id: childId,
+				request_id: requestId,
+				approved,
+				action,
+			},
+		},
+		target
+	);
+
+/** Grant and accept one matching computer approval in a single IPC call. */
+export const approveSessionTool = (
+	target: SessionTarget,
+	requestId: number,
+	toolName: string
+) =>
+	send(
+		{ ApproveSessionTool: { request_id: requestId, tool_name: toolName } },
+		target
+	);
 
 /** Drop a tool from the session whitelist — the overlay's "停止" button.
  *  Session-scoped like the grant; the NEXT `computer` call falls back
  *  to Ask (which re-opens the approval modal). */
-export const revokeSessionTool = (toolName: string) =>
-	send({ RevokeSessionTool: { tool_name: toolName } });
+export const revokeSessionTool = (target: SessionTarget, toolName: string) =>
+	send({ RevokeSessionTool: { tool_name: toolName } }, target);
 
 /** Answer a pending `ask_question` card — option label or free text. */
-export const answerQuestion = (requestId: number, answer: string) =>
-	send({ AnswerQuestion: { request_id: requestId, answer } });
+export const answerQuestion = (
+	target: SessionTarget,
+	requestId: number,
+	answer: string
+) => send({ AnswerQuestion: { request_id: requestId, answer } }, target);
 
 /** Abort the in-flight turn. */
-export const cancelTurn = () => send('Cancel');
+export const cancelTurn = (target: SessionTarget) => send('Cancel', target);
 
 /** Reverse the last turn's file writes via the HunkTracker (the /undo
  *  slash command's programmatic form). Files modified externally after
  *  the agent's write are skipped, not clobbered. */
-export const undoLastTurn = () => send('UndoLastTurn');
+export const undoLastTurn = (target: SessionTarget) =>
+	send('UndoLastTurn', target);
 
 /** Hot-swap provider/model for the next turn. */
-export const setModel = (provider: string, model: string) =>
-	send({ SetModel: { provider, model } });
+export const setModel = (
+	target: SessionTarget,
+	provider: string,
+	model: string
+) => send({ SetModel: { provider, model } }, target);
 
 /** Switch the kernel permission mode (default / acceptEdits / auto /
  * dontAsk / bypassPermissions) — applies to the next tool dispatch. */
-export const setPermissionMode = (mode: string) =>
-	send({ SetPermissionMode: { mode } });
+export const setPermissionMode = (target: SessionTarget, mode: string) =>
+	send({ SetPermissionMode: { mode } }, target);
 
 /** Switch the agent mode (`build` | `plan` | `goal` | `office`) — swaps the
  * session's tool registry immediately (plan drops write tools; goal adds the
  * goal_complete contract; office adds the `office_*` document tools). */
-export const setAgentMode = (mode: string) => send({ SetAgentMode: { mode } });
+export const setAgentMode = (target: SessionTarget, mode: string) =>
+	send({ SetAgentMode: { mode } }, target);
 
 /** Set thinking / reasoning effort level (e.g. "off", "low", "medium", "high", "max"). */
-export const setThinkingLevel = (level: string) =>
-	send({ SetThinkingLevel: { level } });
+export const setThinkingLevel = (target: SessionTarget, level: string) =>
+	send({ SetThinkingLevel: { level } }, target);
 
 /** Regenerate the last turn — the kernel rewinds history to the last
  * user prompt and re-runs it (slash intercept + hooks included). */
-export const retryTurn = () => send('Retry');
+export const retryTurn = (target: SessionTarget) => send('Retry', target);
 
 /** Kernel UI-event queue counters — one `get_ui_stats` read for the status
  * chip. Cheap: atomics on the Rust side, no locking of session actors. */
