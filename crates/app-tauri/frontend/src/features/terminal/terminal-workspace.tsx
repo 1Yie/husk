@@ -6,6 +6,8 @@ import {
 	useState,
 } from 'react';
 import { Columns2, Minus, Plus, Rows2, Settings2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { useSshProjects, type SshProject } from './ssh-projects';
 import { openSettings } from '@/lib/settings-bus';
 import { TerminalVisibilityTooltip } from '@/components/layout-controls';
 import { TerminalTabStrip } from './terminal-tab-strip';
@@ -141,9 +143,20 @@ export function TerminalWorkspace({
 	onEmpty: () => void;
 }) {
 	const next = useRef(2);
+	const pending = useSshProjects((s) => s.pending);
+	const initial = useRef(pending);
+
 	const [workspace, setWorkspace] = useState<Workspace>(() => ({
 		groups: [
-			{ key: 1, focused: 1, layout: { kind: 'leaf', pane: { key: 1, cwd } } },
+			{
+				key: 1,
+				focused: 1,
+				name: pending ? 'SSH ' + pending.name : undefined,
+				layout: {
+					kind: 'leaf',
+					pane: { key: 1, cwd: pending?.address ?? cwd, ssh: pending?.address },
+				},
+			},
 		],
 		active: 1,
 		states: {},
@@ -284,7 +297,7 @@ export function TerminalWorkspace({
 		[commit]
 	);
 	const add = useCallback(
-		(sourceKey?: number) => {
+		(sourceKey?: number, remote?: SshProject) => {
 			if (!open) return;
 			const key = next.current++;
 			commit(() =>
@@ -298,6 +311,7 @@ export function TerminalWorkspace({
 						listPanes(source.layout).find(
 							(pane) => pane.key === source.focused
 						);
+					const ssh = remote?.address ?? sourcePane?.ssh;
 					const directory = sourcePane
 						? (previous.states[sourcePane.key]?.cwd ?? sourcePane.cwd)
 						: cwd;
@@ -309,7 +323,11 @@ export function TerminalWorkspace({
 							{
 								key,
 								focused: key,
-								layout: { kind: 'leaf', pane: { key, cwd: directory } },
+								name: remote ? 'SSH ' + remote.name : undefined,
+								layout: {
+									kind: 'leaf',
+									pane: { key, cwd: ssh ?? directory, ssh },
+								},
 							},
 						],
 					};
@@ -318,6 +336,17 @@ export function TerminalWorkspace({
 		},
 		[open, cwd, commit]
 	);
+	useEffect(() => {
+		if (!open || !pending || useSshProjects.getState().pending !== pending)
+			return;
+		useSshProjects.setState({ pending: undefined });
+		if (initial.current === pending) return;
+		if (count >= MAX_TERMINALS) {
+			toast.error('终端已满，请关闭一个终端后重新连接');
+			return;
+		}
+		add(undefined, pending);
+	}, [open, pending, count, add]);
 	const split = useCallback(
 		(key: number, direction: SplitDirection) => {
 			if (!open) return;
@@ -335,6 +364,7 @@ export function TerminalWorkspace({
 					if (!rect || !hasSplitSpace(rect, bounds, direction)) return previous;
 					const pane = {
 						key: paneKey,
+						ssh: rect.pane.ssh,
 						cwd: previous.states[target.focused]?.cwd ?? rect.pane.cwd ?? cwd,
 					};
 					const layout = splitPane(
@@ -577,7 +607,7 @@ export function TerminalWorkspace({
 							data-group-key={group.key}
 							aria-labelledby={`${id}-tab-${group.key}`}
 							hidden={!selected}
-							{...(open && selected ? {} : { inert: '' })}
+							inert={!open || !selected}
 						>
 							{/* Flat, keyed siblings: splitting changes rectangles, never
                   the parent of an existing xterm/PTY host. */}

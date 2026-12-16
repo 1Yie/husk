@@ -1,4 +1,4 @@
-export type TerminalPane = { key: number; cwd?: string };
+export type TerminalPane = { key: number; cwd?: string; ssh?: string };
 
 export type SplitDirection = 'columns' | 'rows';
 

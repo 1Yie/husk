@@ -56,6 +56,7 @@ async function readClipboard(): Promise<string | null> {
 }
 
 export function paneLabel(pane: TerminalPane, state?: SessionState): string {
+	if (pane.ssh) return 'SSH ' + pane.ssh.split(':')[0];
 	const path = state?.cwd ?? pane.cwd;
 	return (
 		state?.title ||
@@ -143,7 +144,7 @@ export const TerminalView = memo(function TerminalView({
 	onActivate: (group: number, pane: number) => void;
 }) {
 	const host = useRef<HTMLDivElement>(null);
-	const session = useRef<TerminalSession>();
+	const session = useRef<TerminalSession>(undefined);
 	const notify = useRef(onState);
 	notify.current = onState;
 	const visibleRef = useRef(false);
@@ -249,7 +250,8 @@ export const TerminalView = memo(function TerminalView({
 						update,
 						appearanceRef.current,
 						readClipboard,
-						canAutoFocus
+						canAutoFocus,
+						pane.ssh
 					);
 				} catch {
 					update({
@@ -302,7 +304,7 @@ export const TerminalView = memo(function TerminalView({
 			cancel();
 			dispose?.();
 		};
-	}, [pane.key, pane.cwd, attempt, started, canAutoFocus]);
+	}, [pane.key, pane.cwd, pane.ssh, attempt, started, canAutoFocus]);
 
 	useEffect(() => {
 		// Hidden renderers keep their PTY/output, but don't need repeated font
@@ -342,7 +344,7 @@ export const TerminalView = memo(function TerminalView({
 			data-focused={focused}
 			data-split={split || undefined}
 			hidden={!selected}
-			{...(visible ? {} : { inert: '' })}
+			inert={!visible}
 			style={{
 				left: `${x * 100}%`,
 				top: `${y * 100}%`,

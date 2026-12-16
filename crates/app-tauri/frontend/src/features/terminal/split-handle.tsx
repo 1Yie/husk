@@ -119,8 +119,8 @@ export function SplitHandle({
 		min: number;
 		max: number;
 		release: () => void;
-	}>();
-	const frame = useRef<number>();
+	}>(undefined);
+	const frame = useRef<number>(undefined);
 	const clamp = (ratio: number, min = 0.1, max = 0.9) =>
 		Math.max(min, Math.min(max, ratio));
 	const finish = useCallback(() => {

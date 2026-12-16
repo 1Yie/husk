@@ -103,7 +103,8 @@ export class TerminalSession {
 		appearance: TerminalAppearance,
 		private readonly readClipboard: () => Promise<string | null> = async () =>
 			null,
-		private readonly canAutoFocus: () => boolean = () => true
+		private readonly canAutoFocus: () => boolean = () => true,
+		ssh?: string
 	) {
 		this.state = { status: 'opening', cwd };
 		this.appearance = appearance;
@@ -154,7 +155,7 @@ export class TerminalSession {
 		const openingSize = { cols: this.terminal.cols, rows: this.terminal.rows };
 		// Install the channel callback before spawning; output may precede the reply.
 		void invoke<OpenResult>('terminal_open', {
-			...(cwd === undefined ? {} : { cwd }),
+			...(ssh ? { ssh } : cwd === undefined ? {} : { cwd }),
 			...openingSize,
 			output: this.output,
 		})

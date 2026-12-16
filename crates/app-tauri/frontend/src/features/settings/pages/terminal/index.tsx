@@ -224,7 +224,6 @@ export function TerminalSettings() {
 						</SettingRow>
 						<SettingRow
 							title="回滚行数"
-							description="每个终端保留的历史输出行数"
 							icon={<Layers className="h-4 w-4" />}
 							wideControl
 						>
@@ -240,7 +239,6 @@ export function TerminalSettings() {
 						</SettingRow>
 						<SettingRow
 							title="正常退出时关闭标签"
-							description="exit 或 Ctrl-D 结束 shell 后自动关闭终端面板"
 							icon={<PanelBottomCloseDashed className="h-4 w-4" />}
 						>
 							<Switch

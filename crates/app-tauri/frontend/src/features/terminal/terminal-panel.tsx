@@ -108,7 +108,7 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 	const shownHeight = clamp(height);
 	const targetHeight = useRef(shownHeight);
 	targetHeight.current = shownHeight;
-	const preview = useRef<ReturnType<typeof createTerminalResizePreview>>();
+	const preview = useRef<ReturnType<typeof createTerminalResizePreview>>(undefined);
 	if (!preview.current) {
 		preview.current = createTerminalResizePreview((next) => {
 			if (root.current) root.current.style.height = `${next + PANEL_GAP}px`;
@@ -225,7 +225,7 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 			}
 			aria-label="终端面板"
 			aria-hidden={!open}
-			{...(open ? {} : { inert: '' })}
+			inert={!open}
 			data-open={open}
 			style={{
 				height: open ? shownHeight + PANEL_GAP : 0,

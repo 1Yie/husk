@@ -1,3 +1,5 @@
+@reference '../../index.css';
+
 /* The screen takes the terminal scheme's own colours (`--terminal-bg/fg`, set
    on the panel from 设置 › 终端); the chrome around it stays the app's. */
 .terminal-panel {

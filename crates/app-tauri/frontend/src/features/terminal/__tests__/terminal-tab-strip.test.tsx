@@ -139,8 +139,10 @@ function pointer(
 		clientY: y,
 		bubbles: true,
 		cancelable: true,
+		pointerId: 1,
+		isPrimary: true,
+		...extra,
 	});
-	Object.assign(event, { pointerId: 1, isPrimary: true, ...extra });
 	fireEvent(target, event);
 }
 

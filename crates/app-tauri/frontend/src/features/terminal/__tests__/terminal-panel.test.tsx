@@ -8,6 +8,7 @@ import {
 import userEvent from '@testing-library/user-event';
 import { Profiler, useState } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { useSshProjects } from '../ssh-projects';
 import { TerminalPanel } from '../terminal-panel';
 import { TerminalDock } from '../terminal-dock';
 import { renderWithProviders as render } from '@/test/render';
@@ -18,6 +19,7 @@ import { DEFAULT_TERMINAL_PREFS, useTerminalPrefs } from '../preferences';
 import type { SessionState, TerminalAppearance } from '../terminal-session';
 
 type FakeSession = {
+	ssh?: string;
 	cwd?: string;
 	update: (state: SessionState) => void;
 	appearance: TerminalAppearance;
@@ -41,7 +43,10 @@ vi.mock('../terminal-session', () => ({
 			_host: HTMLElement,
 			public cwd: string | undefined,
 			public update: (state: unknown) => void,
-			public appearance: unknown
+			public appearance: unknown,
+			_clipboard: unknown,
+			_focus: unknown,
+			public ssh?: string
 		) {
 			sessions.push(this as unknown as FakeSession);
 			update({ status: 'running', cwd, shell: '/bin/sh' });
@@ -911,4 +916,17 @@ test('reordering split groups retains every renderer, process and the selected p
 	for (const session of sessions)
 		expect(session.dispose).not.toHaveBeenCalled();
 	expect(hosts.every((host) => host.isConnected)).toBe(true);
+});
+
+test('remote terminals use the requested SSH host in new tabs without a local shell', async () => {
+	const store = useSshProjects;
+	store.getState().open({ address: 'dev@build:/work', name: 'work' });
+	render(<TerminalDock cwd="/local" />);
+	await waitFor(() => expect(sessions).toHaveLength(1));
+	expect(sessions[0].ssh).toBe('dev@build:/work');
+	act(() => store.getState().open({ address: 'other:/src', name: 'src' }));
+	await waitFor(() => expect(sessions).toHaveLength(2));
+	expect(sessions[1].ssh).toBe('other:/src');
+	expect(sessions[0].dispose).not.toHaveBeenCalled();
+	store.setState({ projects: [], pending: undefined });
 });

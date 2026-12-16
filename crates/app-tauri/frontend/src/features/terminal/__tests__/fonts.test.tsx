@@ -144,7 +144,8 @@ test('settings use the native family for both stored selection and the live prev
 		container
 			.querySelector('[aria-hidden="true"][style]')
 			?.getAttribute('style')
-	).toContain('"Iosevka Nerd Font Mono", "Husk Terminal Mono", monospace');
+			?.replaceAll('"', '')
+	).toContain('Iosevka Nerd Font Mono, Husk Terminal Mono, monospace');
 	expect(
 		container
 			.querySelector('[aria-hidden="true"][style]')

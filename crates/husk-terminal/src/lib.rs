@@ -283,7 +283,59 @@ impl Drop for ReapChild {
     }
 }
 
+pub fn ssh_destination(address: &str) -> Result<(&str, &str), String> {
+    if let Some((host, path)) = address.split_once(':') {
+        if host.split('@').count() <= 2
+            && host.split('@').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('-')
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            && path.starts_with('/')
+            && !address.chars().any(char::is_control)
+        {
+            return Ok((host, path));
+        }
+    }
+    Err("请输入 user@host:/path 格式的 SSH 地址".into())
+}
+
+fn remote_shell(path: &str) -> String {
+    // Only the remote login shell interprets this command. Quote the path as one argument.
+    format!(
+        r#"cd '{}' && exec "$SHELL" -l"#,
+        path.replace('\'', "'\\''")
+    )
+}
+
 impl TerminalState {
+    pub fn open_ssh(
+        &self,
+        owner: String,
+        address: String,
+        cols: u32,
+        rows: u32,
+        sink: EventSink,
+    ) -> Result<OpenedTerminal, String> {
+        let (host, path) = ssh_destination(&address)?;
+        let mut cmd = CommandBuilder::new("ssh");
+        cmd.args(["-t", "--", host]);
+        cmd.arg(remote_shell(path));
+        cmd.env("TERM", "xterm-256color");
+        let mut opened = self.open_command(
+            owner,
+            working_directory(None)?,
+            size(cols, rows)?,
+            cmd,
+            "ssh".into(),
+            sink,
+        )?;
+        opened.cwd = address;
+        Ok(opened)
+    }
+
     pub fn open(
         &self,
         owner: String,
@@ -726,6 +778,27 @@ mod capacity_tests;
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn remote_ssh_addresses_and_quoted_paths() {
+        assert_eq!(
+            ssh_destination("dev@build:/path with spaces").unwrap(),
+            ("dev@build", "/path with spaces")
+        );
+        for invalid in [
+            "-x:/dir",
+            "dev@-host:/dir",
+            "host:relative",
+            "abc@@test:/dir",
+            "host:/dir\n",
+        ] {
+            assert!(ssh_destination(invalid).is_err());
+        }
+        assert_eq!(
+            remote_shell("/it's here"),
+            r#"cd '/it'\''s here' && exec "$SHELL" -l"#
+        );
+    }
+
     use super::*;
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;

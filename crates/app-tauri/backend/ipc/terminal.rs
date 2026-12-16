@@ -73,6 +73,7 @@ pub async fn terminal_open(
     window: WebviewWindow,
     state: State<'_, TerminalState>,
     cwd: Option<String>,
+    ssh: Option<String>,
     cols: u32,
     rows: u32,
     output: Channel,
@@ -80,15 +81,13 @@ pub async fn terminal_open(
     let owner = owner(&window)?;
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        state.open(
-            owner,
-            cwd,
-            cols,
-            rows,
-            std::sync::Arc::new(move |event| {
-                output.send(event_body(event)?).map_err(|e| e.to_string())
-            }),
-        )
+        let sink = std::sync::Arc::new(move |event| {
+            output.send(event_body(event)?).map_err(|e| e.to_string())
+        });
+        match ssh {
+            Some(address) => state.open_ssh(owner, address, cols, rows, sink),
+            None => state.open(owner, cwd, cols, rows, sink),
+        }
     })
     .await
     .map_err(|e| e.to_string())?
