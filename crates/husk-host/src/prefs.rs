@@ -249,8 +249,27 @@ fn default_execution_strategy() -> String {
 // The frontend reads it at boot and applies `dark` class + CSS vars.
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyDisplay {
+    #[default]
+    Auto,
+    Visual,
+    Markdown,
+}
+
+// Only the desktop shell installs a renderer. Other hosts keep plain responses.
+pub(crate) static REPLY_DISPLAY: std::sync::RwLock<Option<ReplyDisplay>> =
+    std::sync::RwLock::new(None);
+
+pub fn set_reply_display(value: ReplyDisplay) {
+    *REPLY_DISPLAY.write().unwrap_or_else(|e| e.into_inner()) = Some(value);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppearanceSettings {
+    #[serde(default)]
+    pub reply_display: ReplyDisplay,
     /// "system" | "light" | "dark" — `system` follows the OS via
     /// `prefers-color-scheme`, the others pin the class directly.
     #[serde(default = "default_theme_mode")]
@@ -331,6 +350,7 @@ fn default_currency() -> String {
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
+            reply_display: ReplyDisplay::default(),
             theme_mode: default_theme_mode(),
             theme_id: None,
             accent: default_accent(),

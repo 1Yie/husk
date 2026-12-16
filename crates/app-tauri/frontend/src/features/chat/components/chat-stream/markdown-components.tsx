@@ -23,8 +23,10 @@ function listClasses(className: string | undefined, base: string): string {
 	const markers = className?.includes('contains-task-list')
 		? 'pl-1 list-none'
 		: 'pl-5 list-disc';
-	// Ours last so `pl-*`/`list-*` win; the pipeline's own class is appended by
-	// `domProps`, never here.
+	// `contains-task-list` is the pipeline's only class here and it is not a
+	// utility, so these tokens are the sole ones setting the marker and its
+	// indent. Where they did compete, the order inside `class` would decide
+	// nothing — Tailwind's rule order does.
 	return [base, markers].filter(Boolean).join(' ');
 }
 
@@ -58,6 +60,31 @@ function firstFadeStyle(
 		found = firstFadeStyle(props.children);
 	});
 	return found;
+}
+
+/**
+ * Inline code pill. Its chrome comes from `index.css` (`code:not(pre code)`),
+ * which is the one declaration set every inline code in the app shares — the
+ * error boundary, the file preview and this map all render a bare `<code>`.
+ * Restating the pill here would be overridden by those `!important` rules, so
+ * the component carries only the streaming fade, and a surface that needs a
+ * different one tunes `--inline-code-size` / `--inline-code-fg` (see the
+ * reasoning variant).
+ */
+export function InlineCodePill({
+	children,
+	...props
+}: React.ComponentPropsWithoutRef<'code'>) {
+	const fade = firstFadeStyle(children);
+	const merged = domProps(props, '');
+	return (
+		<code
+			{...merged}
+			{...(fade ? { 'data-sd-animate': true, style: fade } : {})}
+		>
+			{children}
+		</code>
+	);
 }
 
 export const chatMarkdownComponents = {
@@ -145,7 +172,10 @@ export const chatMarkdownComponents = {
 	),
 
 	img: ({ src, alt, ...props }: React.ComponentPropsWithoutRef<'img'>) => (
-		<figure className="my-4 flex max-w-full flex-col items-center">
+		// A `<span>`, not a `<figure>`: the pipeline puts a lone image inside a
+		// paragraph, and a block element there is invalid nesting — the browser
+		// keeps it, but the paragraph's line box then shapes the caption row.
+		<span className="my-4 flex max-w-full flex-col items-center">
 			<img
 				src={src}
 				alt={alt}
@@ -159,43 +189,31 @@ export const chatMarkdownComponents = {
 				)}
 			/>
 			{alt && (
-				<figcaption
-					className="mt-2 text-center font-sans text-xs text-neutral-500"
-				>
+				<span className="mt-2 block text-center text-xs text-neutral-500">
 					{renderWithTwemoji(alt)}
-				</figcaption>
+				</span>
 			)}
-		</figure>
+		</span>
 	),
 
 	blockquote: ({
 		children,
 		...props
 	}: React.ComponentPropsWithoutRef<'blockquote'>) => (
+		// The quote's tone has to reach the paragraphs: every `p` in this map
+		// carries its own colour and size, so the quote states neither and hands
+		// both down through the child selector instead.
 		<blockquote
 			{...domProps(
 				props,
-				'my-3 border-l-2 border-neutral-300 bg-[color-mix(in_srgb,var(--husk-n50)_70%,transparent)] rounded-r-lg px-4 py-2 text-neutral-600 text-[14px] italic leading-relaxed'
+				'my-3 border-l-2 border-neutral-300 bg-[color-mix(in_srgb,var(--husk-n50)_70%,transparent)] rounded-r-lg px-4 py-2 italic leading-relaxed [&_p]:text-neutral-600'
 			)}
 		>
 			{renderWithTwemoji(children)}
 		</blockquote>
 	),
 
-	inlineCode: ({
-		children,
-		...props
-	}: React.ComponentPropsWithoutRef<'code'>) => {
-		const fade = firstFadeStyle(children);
-		const animated = {
-			...domProps(
-				props,
-				'bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)] text-neutral-800 px-1.5 py-[1px] rounded-[4px] text-[12px] font-mono border border-[color-mix(in_srgb,var(--husk-black)_7%,transparent)] font-normal mx-0.5 inline-block leading-snug align-baseline'
-			),
-			...(fade ? { 'data-sd-animate': true, style: fade } : {}),
-		};
-		return <code {...animated}>{children}</code>;
-	},
+	inlineCode: InlineCodePill,
 
 	pre: ({ children }: React.ComponentPropsWithoutRef<'pre'>) => {
 		if (React.isValidElement(children)) {
@@ -435,20 +453,16 @@ export const thinkingMarkdownComponents = {
 		</h4>
 	),
 
-	inlineCode: ({
-		children,
-		...props
-	}: React.ComponentPropsWithoutRef<'code'>) => {
-		const fade = firstFadeStyle(children);
-		const animated = {
-			...domProps(
-				props,
-				'bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)] text-neutral-600 px-1.5 py-[1px] rounded-[4px] text-[11.5px] font-mono border border-[color-mix(in_srgb,var(--husk-black)_7%,transparent)] font-normal mx-0.5 inline-block leading-snug align-baseline'
-			),
-			...(fade ? { 'data-sd-animate': true, style: fade } : {}),
-		};
-		return <code {...animated}>{children}</code>;
-	},
+	/** Reasoning keeps the same pill, one step smaller and muted — the two knobs
+	 *  `index.css` exposes, since that rule's `!important` set would otherwise
+	 *  pin every inline code in the app to the answer's 12px / prose tone. */
+	inlineCode: (props: React.ComponentPropsWithoutRef<'code'>) => (
+		<InlineCodePill
+			{...props}
+			className="[--inline-code-fg:var(--husk-n600)]
+				[--inline-code-size:11.5px]"
+		/>
+	),
 
 	blockquote: ({
 		children,
@@ -457,7 +471,7 @@ export const thinkingMarkdownComponents = {
 		<blockquote
 			{...domProps(
 				props,
-				'my-2.5 border-l-2 border-neutral-300 bg-[color-mix(in_srgb,var(--husk-n50)_70%,transparent)] rounded-r-lg px-3.5 py-1.5 text-neutral-500 text-[13px] italic leading-relaxed'
+				'my-2.5 border-l-2 border-neutral-300 bg-[color-mix(in_srgb,var(--husk-n50)_70%,transparent)] rounded-r-lg px-3.5 py-1.5 italic leading-relaxed [&_p]:text-neutral-500'
 			)}
 		>
 			{renderWithTwemoji(children)}

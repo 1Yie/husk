@@ -1,3 +1,4 @@
+import { copyAnswer } from '../openui/protocol';
 import {
 	memo,
 	createContext,
@@ -809,7 +810,7 @@ function TurnFooter({
  * thinking/tool rows excluded (copy = the answer, not the trace). */
 function assistantCopyText(turn: Turn): string {
 	return turn.steps
-		.flatMap((s) => (s.type === 'text' ? [s.text] : []))
+		.flatMap((s) => (s.type === 'text' ? [copyAnswer(s.text)] : []))
 		.join('\n\n')
 		.trim();
 }
@@ -1398,6 +1399,7 @@ function CappedAssistantText({
 				text={shown}
 				animating={animating}
 				streamFx="animate"
+				visualAnswers
 				workspaceRoot={workspaceRoot}
 				onOpenWorkspaceFile={onOpenWorkspaceFile}
 			/>

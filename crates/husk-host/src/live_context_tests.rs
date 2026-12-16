@@ -691,3 +691,51 @@ fn snapshot_removal_is_bounded_and_never_eats_rules_or_malformed_regions() {
         "fixed <!-- mode -->unclosed"
     );
 }
+
+#[test]
+fn visual_reply_guidance_is_optional_and_keeps_mode_contracts() {
+    use crate::prefs::ReplyDisplay::*;
+    for mode in [
+        AgentMode::Plan,
+        AgentMode::Build,
+        AgentMode::Goal,
+        AgentMode::Office,
+    ] {
+        let plain = reply_guidance(Markdown, mode);
+        assert!(!plain.contains("root =") && !plain.contains("Components ("));
+        let guidance = reply_guidance(Auto, mode);
+        assert_eq!(
+            guidance.contains("Prefer visual"),
+            mode == AgentMode::Office
+        );
+        let expected: &[&str] = match mode {
+            AgentMode::Build => &["Compare"],
+            AgentMode::Plan => &["Options"],
+            AgentMode::Goal => &["Targets"],
+            AgentMode::Office => &["Trend", "Share"],
+        };
+        for prompt in [&guidance, &reply_guidance(Visual, mode)] {
+            assert!(prompt.len() < 3000, "visual prompt: {} bytes", prompt.len());
+            assert!(prompt.contains("Skip cards") && prompt.contains("distinct question"));
+            for name in visual_catalog().cards.keys() {
+                assert_eq!(prompt.matches(&format!("- {name} (")).count(), 1);
+            }
+            let mut parts = prompt.split("```openui\n");
+            assert!(parts.next().unwrap().contains("Illustrative answer"));
+            for name in expected {
+                let (root, prose) = parts.next().unwrap().split_once("\n```").unwrap();
+                assert!(root.starts_with(&format!("root = {name}(")));
+                assert!(
+                    !prose.trim().is_empty(),
+                    "missing interpretation after {name}"
+                );
+            }
+            assert!(parts.next().is_none());
+        }
+        assert_eq!(guidance.contains("submit_plan"), mode == AgentMode::Plan);
+        assert_eq!(
+            guidance.contains("sheet and period"),
+            mode == AgentMode::Office
+        );
+    }
+}

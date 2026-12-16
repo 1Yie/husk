@@ -1,3 +1,4 @@
+import { OpenUIFence } from '../openui/fence';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { cjk } from '@streamdown/cjk';
 import { createMathPlugin } from '@streamdown/math';
@@ -30,37 +31,24 @@ export const streamdownIcons = {
 	CopyIcon: Copy,
 };
 
-/** streamdown's own labels are English (copy/download, table export, diagram controls) — untranslated they leak into a Chinese UI. */
+/** streamdown's own labels are English (copy/download, diagram controls) —
+ *  untranslated they leak into a Chinese UI. Only the controls that still mount
+ *  are listed: tables, images and links are drawn by `chatMarkdownComponents`,
+ *  which replaces the default components that owned those labels. */
 export const streamdownTranslations: Partial<StreamdownTranslations> = {
 	close: '关闭',
 	copied: '已复制',
 	copyCode: '复制代码',
-	copyLink: '复制链接',
-	copyTable: '复制表格',
-	copyTableAsCsv: '复制为 CSV',
-	copyTableAsMarkdown: '复制为 Markdown',
-	copyTableAsTsv: '复制为 TSV',
 	downloadDiagram: '下载图表',
 	downloadDiagramAsMmd: 'Mermaid 源码',
 	downloadDiagramAsPng: 'PNG 图片',
 	downloadDiagramAsSvg: 'SVG 图片',
 	downloadFile: '下载文件',
-	downloadImage: '下载图片',
-	downloadTable: '下载表格',
-	downloadTableAsCsv: '下载 CSV',
-	downloadTableAsMarkdown: '下载 Markdown',
 	exitFullscreen: '退出全屏',
-	externalLinkWarning: '即将离开本应用访问外部网站。',
-	imageNotAvailable: '图片无法显示',
 	mermaidFormatMmd: 'MMD',
 	mermaidFormatPng: 'PNG',
 	mermaidFormatSvg: 'SVG',
-	openExternalLink: '打开外部链接？',
-	openLink: '打开链接',
 	resetView: '重置缩放',
-	tableFormatCsv: 'CSV',
-	tableFormatMarkdown: 'Markdown',
-	tableFormatTsv: 'TSV',
 	viewFullscreen: '全屏查看',
 	zoomIn: '放大',
 	zoomOut: '缩小',
@@ -93,9 +81,9 @@ function DiffFence({ code, isIncomplete }: CustomRendererProps) {
 	if (isIncomplete) {
 		return (
 			<pre
-				className="w-full select-text whitespace-pre-wrap break-all rounded-xl
-					border border-neutral-200 bg-neutral-50 px-3 py-2.5 font-mono
-					text-[12px] leading-relaxed text-neutral-700"
+				className="w-full rounded-xl border border-neutral-200 bg-neutral-50
+					px-3 py-2.5 font-mono text-[12px] leading-relaxed break-all
+					whitespace-pre-wrap text-neutral-700 select-text"
 			>
 				{code}
 			</pre>
@@ -108,11 +96,11 @@ function DiffFence({ code, isIncomplete }: CustomRendererProps) {
 				type="button"
 				aria-label={copied ? '已复制' : '复制补丁'}
 				onClick={() => void copy()}
-				className="bg-panel/90 supports-[backdrop-filter]:bg-panel/70 absolute
-					right-2 top-2 z-10 flex cursor-pointer items-center gap-1 rounded-md
-					border border-hairline px-1.5 py-1 text-[11px] text-neutral-500
-					opacity-0 transition-opacity hover:text-neutral-800
-					group-hover/diff:opacity-100"
+				className="bg-panel/90 supports-[backdrop-filter]:bg-panel/70
+					border-hairline absolute top-2 right-2 z-10 flex cursor-pointer
+					items-center gap-1 rounded-md border px-1.5 py-1 text-[11px]
+					text-neutral-500 opacity-0 transition-opacity
+					group-hover/diff:opacity-100 hover:text-neutral-800"
 			>
 				{copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
 				<span>{copied ? '已复制' : '复制'}</span>
@@ -124,6 +112,20 @@ function DiffFence({ code, isIncomplete }: CustomRendererProps) {
 /** Fence language → component, for fences that are not code. */
 export const streamdownRenderers: CustomRenderer[] = [
 	{ language: ['diff', 'patch'], component: DiffFence },
+];
+
+const streamingRenderers: CustomRenderer[] = [
+	...streamdownRenderers,
+	{ language: 'openui', component: OpenUIFence },
+];
+// An interrupted response may end without a closing fence. Show its data
+// or source on replay instead of leaving a permanent loading indicator.
+const answerRenderers: CustomRenderer[] = [
+	...streamdownRenderers,
+	{
+		language: 'openui',
+		component: (props) => <OpenUIFence {...props} isIncomplete={false} />,
+	},
 ];
 
 /** `$$…$$` always renders; `$…$` is on because these models write inline math far more often than prices. */
@@ -169,6 +171,7 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 	animating,
 	components = chatMarkdownComponents,
 	streamFx = 'none',
+	visualAnswers = false,
 	workspaceRoot,
 	onOpenWorkspaceFile,
 }: {
@@ -179,6 +182,7 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 	components?: typeof chatMarkdownComponents;
 	/** Streaming fade for this surface. Off by default; the answer opts in. */
 	streamFx?: StreamFx;
+	visualAnswers?: boolean;
 	workspaceRoot?: string;
 	onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
 }) {
@@ -250,10 +254,14 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 			code: (animating
 				? codeHighlightPluginStreaming
 				: codeHighlightPlugin) as any,
-			renderers: streamdownRenderers,
+			renderers: visualAnswers
+				? animating
+					? streamingRenderers
+					: answerRenderers
+				: streamdownRenderers,
 			...(mermaidPlugin ? { mermaid: mermaidPlugin } : {}),
 		}),
-		[animating, mermaidPlugin]
+		[animating, mermaidPlugin, visualAnswers]
 	);
 	return (
 		<Streamdown

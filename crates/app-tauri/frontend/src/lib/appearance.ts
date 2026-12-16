@@ -31,6 +31,7 @@ function applyContrast(v: number) {
 
 export function applyAppearance(cfg: AppearanceConfig) {
 	const root = document.documentElement;
+	root.dataset.replyDisplay = cfg.reply_display ?? 'auto';
 	const dark = isDarkMode(cfg);
 	root.classList.toggle('dark', dark);
 	// Accent: a dark override wins in dark mode, else the user's accent —
@@ -48,7 +49,11 @@ export function applyAppearance(cfg: AppearanceConfig) {
 	const fg = dark ? cfg.dark_foreground : cfg.foreground;
 	if (fg) root.style.setProperty('--husk-fg', fg);
 	else root.style.removeProperty('--husk-fg');
-	root.style.setProperty('--husk-ui-font', cfg.ui_font);
+	// Older profiles persist the host's system stack even without a font choice.
+	const uiFont = cfg.ui_font.trim();
+	if (!uiFont || uiFont === '-apple-system, BlinkMacSystemFont, "Segoe UI"')
+		root.style.removeProperty('--husk-ui-font');
+	else root.style.setProperty('--husk-ui-font', uiFont);
 	root.style.setProperty('--husk-code-font', cfg.code_font);
 	applyContrast(cfg.contrast);
 
@@ -57,7 +62,6 @@ export function applyAppearance(cfg: AppearanceConfig) {
 	document.body.style.backgroundColor =
 		'var(--husk-document-background, var(--husk-bg))';
 	document.body.style.color = fg ?? '';
-	document.body.style.fontFamily = cfg.ui_font;
 }
 
 let listener: ((e: MediaQueryListEvent) => void) | null = null;

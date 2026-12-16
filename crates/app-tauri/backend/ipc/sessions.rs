@@ -2054,6 +2054,7 @@ fn agent_session_inner(
             let cur = husk_host::prefs::load_appearance_settings();
             let s = merge_appearance_settings(&cur, &p)?;
             husk_host::prefs::save_appearance_settings(&s).map_err(|e| e.to_string())?;
+            husk_host::prefs::set_reply_display(s.reply_display);
             Ok(serde_json::json!({ "success": true }))
         }
         "open_url" => {

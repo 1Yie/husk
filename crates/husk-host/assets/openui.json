@@ -1,0 +1,52 @@
+{
+  "Metrics": {
+    "purpose": "2–6 distinct headline facts. Put units in values.",
+    "columns": 2, "maxRows": 6, "chart": false,
+    "example": ["Test run", [["Passed", 42], ["Duration", "9 s"]]]
+  },
+  "Bars": {
+    "purpose": "Rank categories on one scale. Prefer 3–10.",
+    "columns": 2, "maxRows": 40, "chart": true,
+    "example": ["Queue", [["API", 8], ["Web", 5], ["CLI", 2]], "jobs"]
+  },
+  "Trend": {
+    "purpose": "3+ evenly spaced periods in order. Table for gaps.",
+    "columns": 2, "maxRows": 40, "chart": true,
+    "example": ["Q1 sales", [["Jan", 13], ["Feb", 9], ["Mar", 17]], "units", "Sales!Q1"]
+  },
+  "Compare": {
+    "purpose": "Nonnegative before/after pairs. Husk computes change.",
+    "columns": 3, "maxRows": 12, "chart": true,
+    "example": ["Build time", [["CI", 80, 45], ["Local", 32, 28]], "s", "build.log", "Median of 3 runs"]
+  },
+  "Table": {
+    "purpose": "Lookup or mixed units. Header first, equal widths, ≤8 columns.",
+    "columns": 0, "maxRows": 51, "chart": false,
+    "example": ["Upgrade", [["Package", "From", "To"], ["lib", "1.2", "2.0"]]]
+  },
+  "Steps": {
+    "purpose": "Ordered milestones and outcomes. Mark proposals.",
+    "columns": 2, "maxRows": 12, "chart": false,
+    "example": ["Release", [["Test", "Check regressions"], ["Stage", "Verify rollout"]]]
+  },
+  "Share": {
+    "purpose": "2+ disjoint parts of one whole. Nonnegative, positive sum.",
+    "columns": 2, "maxRows": 6, "chart": true,
+    "example": ["March sales", [["Retail", 10], ["Online", 7]], "units", "Sales!March"]
+  },
+  "Targets": {
+    "purpose": "Actual ≥0, goal >0. Higher is better.",
+    "columns": 3, "maxRows": 8, "chart": true,
+    "example": ["Migration", [["API", 12, 12], ["UI", 8, 10]], "checks", "test.log"]
+  },
+  "Timeline": {
+    "purpose": "Time, event, detail in order. Label forecasts.",
+    "columns": 3, "maxRows": 12, "chart": false,
+    "example": ["Incident", [["09:10", "Alert", "Timeouts"]]]
+  },
+  "Options": {
+    "purpose": "2+ alternatives: name, benefit, trade-off.",
+    "columns": 3, "maxRows": 4, "chart": false,
+    "example": ["Hosting", [["Local", "Private", "Upkeep"], ["Cloud", "Managed", "Vendor access"]]]
+  }
+}

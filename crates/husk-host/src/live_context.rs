@@ -302,6 +302,12 @@ impl LiveContext {
             out.push_str("\nMemory is enabled. Verify unverified_hint independently and report disputed evidence. \
                 Use `remember` only when available for explicit preferences. Quote the user's wording and say whether it was saved or held for review.\n");
         }
+        if let Some(display) = *crate::prefs::REPLY_DISPLAY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            out.push_str(&reply_guidance(display, AgentMode::from_str(&mode)));
+        }
         masker.scrub(&out).0
     }
 
@@ -341,6 +347,98 @@ impl LiveContext {
         .map_err(anyhow::Error::msg)?;
         Ok(wire)
     }
+}
+
+// Show row shapes once. Expand only the current mode's worked example,
+// using the same validated examples as the desktop renderer.
+struct VisualCatalog {
+    rows: String,
+    cards: std::collections::BTreeMap<String, String>,
+}
+
+fn visual_catalog() -> &'static VisualCatalog {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        purpose: String,
+        max_rows: usize,
+        example: Vec<serde_json::Value>,
+    }
+    static CATALOG: std::sync::OnceLock<VisualCatalog> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        use std::fmt::Write;
+        let entries: std::collections::BTreeMap<String, Entry> =
+            serde_json::from_str(include_str!("../assets/openui.json")).expect("OpenUI catalog");
+        let mut rows = String::from("Components (max rows), sample row and use:\n");
+        let mut cards = std::collections::BTreeMap::new();
+        for (kind, entry) in entries {
+            writeln!(
+                rows,
+                "- {kind} ({}) {} {}",
+                entry.max_rows, entry.example[1][0], entry.purpose
+            )
+            .unwrap();
+            let args = entry
+                .example
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fence = format!("```openui\nroot = {kind}({args})\n```");
+            cards.insert(kind, fence);
+        }
+        VisualCatalog { rows, cards }
+    })
+}
+
+fn reply_guidance(display: crate::prefs::ReplyDisplay, mode: AgentMode) -> String {
+    use crate::prefs::ReplyDisplay;
+    if display == ReplyDisplay::Markdown {
+        return "\nUse plain text or Markdown only. Do not emit OpenUI blocks.\n".into();
+    }
+    let preference = if display == ReplyDisplay::Visual || mode == AgentMode::Office {
+        "Prefer visual cards for suitable structured answers."
+    } else {
+        "Default to Markdown unless visualization clearly helps or is requested."
+    };
+    let catalog = visual_catalog();
+    let cards = &catalog.cards;
+    let (task, sample) = match mode {
+        AgentMode::Build => (
+            "Lead audits with findings and paths. Table for versions, Compare for matched runs, Timeline for incidents. Fence patches.",
+            format!(
+                "CI saw the largest speedup.\n\n{}\n\nCheck cold builds before changing the timeout.",
+                cards["Compare"]
+            ),
+        ),
+        AgentMode::Plan => (
+            "Show decision evidence only. Use submit_plan for the plan. Never duplicate its steps.",
+            format!(
+                "Choose local hosting if vendor access is prohibited.\n\n{}\n\nConfirm who can maintain the servers.",
+                cards["Options"]
+            ),
+        ),
+        AgentMode::Goal => (
+            "Preserve confirmation and goal declarations. Use measured results only. Never mirror the task board.",
+            format!(
+                "Migration is incomplete. Only UI checks remain.\n\n{}\n\nVerify the two outstanding checks before sign-off.",
+                cards["Targets"]
+            ),
+        ),
+        AgentMode::Office => (
+            "Cite sheet and period. A preview never replaces a requested file.",
+            format!(
+                "March was the strongest month of Q1.\n\n### Sales rebounded after February\n\n{}\n\n### March channel mix\n\nRetail accounted for most March sales.\n\n{}\n\nWe cannot attribute the rebound to retail without February's channel split. Compare both months by channel next.",
+                cards["Trend"], cards["Share"]
+            ),
+        ),
+    };
+    format!(
+        "\n{}{} {task}\n{}Illustrative answer only. Never reuse sample facts or sources.\n\n{sample}\n",
+        include_str!("../assets/openui.md"),
+        preference,
+        catalog.rows,
+    )
 }
 
 fn quoted_path(path: &Path, masker: &EgressMasker) -> String {

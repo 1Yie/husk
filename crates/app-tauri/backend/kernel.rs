@@ -192,6 +192,7 @@ impl KernelState {
                 SessionManager::spawn(paths)
             }
         };
+        husk_host::prefs::set_reply_display(husk_host::prefs::load_appearance_settings().reply_display);
         if std::env::args().any(|arg| arg == "--new-window") && mgr.workspace_active {
             mgr.new_session();
         }
