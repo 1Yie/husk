@@ -21,7 +21,6 @@ import {
 	Search,
 	ListCheck,
 	Wrench,
-	Check,
 	Image,
 	Paperclip,
 	X,
@@ -40,7 +39,10 @@ import {
 	BUILTIN_COMMANDS,
 	localCommandOf,
 } from '@/features/chat/components/composer-bar/commands';
-import { ModelPicker } from '@/features/chat/components/composer-bar/model-picker';
+import {
+	effectiveFastTier,
+	ModelPicker,
+} from '@/features/chat/components/composer-bar/model-picker';
 import {
 	toolbarDensity,
 	type ToolbarDensity,
@@ -54,8 +56,6 @@ import {
 import { useDockStore } from '@/features/chat/components/dock/state';
 import { openSettings } from '@/lib/settings-bus';
 import { AttachmentChips } from '@/features/chat/components/composer-bar/attachment-chips';
-import { CodeModePublication } from './code-mode-publication';
-import { useCodeMode } from '@/features/chat/hooks/use-code-mode';
 import { TokenMirror } from '@/features/chat/components/composer-bar/token-mirror';
 import {
 	ModePicker,
@@ -65,19 +65,21 @@ import {
 import { THINKING_LEVELS, normalizeThinkingLevel } from '@/lib/thinking';
 import { Orb } from '@/features/chat/components/agent-orb/index';
 import {
-	parseTodos,
-	type TodoItem,
-} from '@/features/chat/components/todo-view/index';
+	extractLatestTodos,
+	TodoProgress,
+	TodoStatusMark,
+} from '@/features/chat/components/todo-view';
 import * as agent from '@/lib/agent-ipc/index';
 import type { Attachment, FileItem, SkillItem } from '@/lib/agent-ipc/index';
 import type { SessionView } from '@/features/chat/hooks/stream-view';
 import type { PlanPayload } from '@/types';
+import { hasRunningChildren } from '@/features/chat/hooks/running-children';
 import { pendingApprovalOf } from '@/features/chat/hooks/stream-view';
 import { sameComposerView } from './composer-state';
 import { planToMarkdown } from '@/features/chat/components/chat-stream/plan-card';
 import { onQuoteRequest } from '@/lib/selection-bus';
 import { isLinux } from '@/lib/platform';
-import { useAgentStore } from '@/stores/agent-store';
+import { useAgentStore, refreshAgentChips } from '@/stores/agent-store';
 import { toast } from 'sonner';
 import {
 	ClipboardPaste,
@@ -96,39 +98,6 @@ import {
 	DialogTitle,
 } from '@/components/ui/dialog';
 
-export function extractLatestTodos(view: SessionView): {
-	items: TodoItem[];
-	doneCount: number;
-	totalCount: number;
-	allDone: boolean;
-} | null {
-	if (!view || !view.items || view.items.length === 0) return null;
-	for (let i = view.items.length - 1; i >= 0; i--) {
-		const it = view.items[i];
-		if (it.kind === 'tool') {
-			const text = it.content || '';
-			const isTodoTool =
-				it.name === 'todo' ||
-				it.uiType === 'todo' ||
-				(text.includes('done') && text.includes('[')) ||
-				/\[[ xX~]\]\s*#?\d+/i.test(text);
-
-			if (isTodoTool && text) {
-				const parsed = parseTodos(text);
-				if (parsed.items.length > 0) {
-					return {
-						items: parsed.items,
-						doneCount: parsed.doneCount,
-						totalCount: parsed.totalCount,
-						allDone:
-							parsed.totalCount > 0 && parsed.doneCount === parsed.totalCount,
-					};
-				}
-			}
-		}
-	}
-	return null;
-}
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -146,6 +115,7 @@ import {
 	TooltipTrigger,
 	TooltipSimple,
 } from '@/components/ui/tooltip';
+import { TruncatedText } from '@/components/ui/truncated-text';
 import { cn } from '@/lib/utils';
 import { INK_MUTED } from '@/lib/theme';
 
@@ -172,36 +142,6 @@ function toolIcon(name: string) {
 	return <Wrench className={cls} />;
 }
 
-function todoStatusMark(status: string) {
-	if (status === 'completed') {
-		return (
-			<span
-				className="inline-flex h-3.5 w-3.5 items-center justify-center
-					rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
-			>
-				<Check className="h-2 w-2 stroke-[3]" />
-			</span>
-		);
-	}
-	if (status === 'in_progress') {
-		return (
-			<span
-				className="inline-flex h-3.5 w-3.5 items-center justify-center
-					rounded-full border border-amber-500/70 bg-amber-500/10"
-			>
-				<span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-			</span>
-		);
-	}
-	return (
-		<span
-			className="inline-flex h-3.5 w-3.5 items-center justify-center
-				rounded-full border border-neutral-300 transition-colors
-				group-hover:border-neutral-400"
-		/>
-	);
-}
-
 function composerPlaceholder(streaming: boolean, officeMode?: boolean): string {
 	if (streaming) return '插入指示引导生成 (Steer)…';
 	if (officeMode) return '输入消息…';
@@ -214,17 +154,20 @@ export const ComposerBar = memo(
 		previous.workspaceRoot === next.workspaceRoot &&
 		previous.sessionKey === next.sessionKey &&
 		previous.officeMode === next.officeMode &&
+		previous.showTodos === next.showTodos &&
 		sameComposerView(previous.view, next.view)
 );
 
 function ComposerBarContent({
 	view,
+	showTodos = true,
 	workspaceRoot,
 	sessionKey,
 	officeMode = false,
 	onMentionOpenChange,
 }: {
 	view: SessionView;
+	showTodos?: boolean;
 	workspaceRoot?: string;
 	/** `root:id` — queued drafts belong to a session; switching drops them. */
 	sessionKey?: string;
@@ -238,8 +181,6 @@ function ComposerBarContent({
 }) {
 	const [text, setText] = useState('');
 	const [mode, setMode] = useState<string>('default');
-	// `root:id` → the id alone. The linked-workspace grant is per session, and
-	// the menu is the only place it can be given mid-turn.
 	const sessionId = useMemo(() => {
 		const tail = sessionKey?.split(':').pop();
 		const id = tail ? Number(tail) : NaN;
@@ -260,7 +201,6 @@ function ComposerBarContent({
 	const pendingSteers = view.pendingSteers ?? [];
 	// Capture the rendered recipient: the active store pointer can change during IPC.
 	const storeRoot = useAgentStore((s) => s.workspaceRoot);
-	const codeMode = useCodeMode(workspaceRoot || storeRoot, sessionId);
 	const steerSession = useMemo(
 		() => ({
 			root:
@@ -301,8 +241,7 @@ function ComposerBarContent({
 		editSeq.current++;
 		setEditing(null);
 	}, [sessionKey]);
-	// ask_question — the answered id hides the strip (no echo event comes
-	// back); the input holds a custom free-text answer.
+	// Hide the strip while the matching QuestionAnswered echo is in flight.
 	const [answeredId, setAnsweredId] = useState<number | null>(null);
 	const [questionInput, setQuestionInput] = useState('');
 	useEffect(() => {
@@ -322,7 +261,12 @@ function ComposerBarContent({
 	const [activeProvider, setActiveProvider] = useState<string>('');
 	const [models, setModels] = useState<agent.ModelItem[]>([]);
 	const [activeThinkingLevel, setActiveThinkingLevel] = useState<string>('off');
-	const [activeFastMode, setActiveFastMode] = useState(false);
+	const [orchMode, setOrchMode] = useState<agent.OrchMode>('off');
+	const [orchConfigured, setOrchConfigured] = useState(false);
+	const [orchPending, setOrchPending] = useState(false);
+	const orchSeq = useRef(0);
+	const [activeFastMode, setActiveFastMode] = useState<agent.FastTier>('off');
+	const [animateFastMode, setAnimateFastMode] = useState(false);
 	const [fastModePending, setFastModePending] = useState(false);
 	const fastModeSeq = useRef(0);
 
@@ -371,6 +315,8 @@ function ComposerBarContent({
 			if (forSession !== undefined && forSession !== sessionKeyRef.current)
 				return;
 			if (info) {
+				setOrchMode(info.active_orch ?? 'off');
+				setOrchConfigured(!!info.orch_configured);
 				if (info.configured === false) setModelConfigured(false);
 				else setModelConfigured(true);
 				if (info.active_model) setActiveModel(info.active_model);
@@ -386,9 +332,8 @@ function ComposerBarContent({
 						active?.available_levels
 					)
 				);
-				setActiveFastMode(
-					Boolean(info.active_fast_mode && active?.supports_fast_mode)
-				);
+				setAnimateFastMode(false);
+				setActiveFastMode(effectiveFastTier(active, info.active_fast_mode));
 				if (info.active_permission_mode) setMode(info.active_permission_mode);
 				if (info.active_agent_mode) setAgentMode(info.active_agent_mode);
 				if (info.models && Array.isArray(info.models)) {
@@ -396,13 +341,26 @@ function ComposerBarContent({
 				}
 			}
 		} catch (err) {
+			if (
+				forSession !== undefined &&
+				seq === fetchSeq.current &&
+				forSession === sessionKeyRef.current
+			) {
+				setAnimateFastMode(false);
+				setActiveFastMode('off');
+			}
 			console.warn('Could not load model_info from config:', err);
 		}
 	};
 
 	useEffect(() => {
 		++fastModeSeq.current;
-		setActiveFastMode(false);
+		++orchSeq.current;
+		setOrchConfigured(false);
+		setOrchPending(false);
+		setOrchMode('off');
+		// Keep the indicator with the displayed model until the new session resolves.
+		setAnimateFastMode(false);
 		setFastModePending(false);
 		void fetchModels(sessionKey);
 	}, [workspaceRoot, sessionKey]);
@@ -439,12 +397,40 @@ function ComposerBarContent({
 		availableLevelValues.includes(lvl.value)
 	);
 
+	const selectOrch = async (mode: agent.OrchMode) => {
+		const seq = ++orchSeq.current;
+		const key = sessionKeyRef.current;
+		++fetchSeq.current;
+		setOrchPending(true);
+		try {
+			const result = await agent.setOrch(
+				mode,
+				sessionId,
+				workspaceRoot || storeRoot
+			);
+			if (key === sessionKeyRef.current && seq === orchSeq.current) {
+				++fetchSeq.current;
+				setOrchMode(result.mode);
+				void fetchModels(key);
+				refreshAgentChips();
+			}
+		} catch (error) {
+			if (key === sessionKeyRef.current && seq === orchSeq.current)
+				toast.error(`切换编排器失败：${String(error)}`);
+		} finally {
+			if (key === sessionKeyRef.current && seq === orchSeq.current)
+				setOrchPending(false);
+		}
+	};
 	const handleSelectModel = async (provider: string, model: string) => {
 		// A refresh already in flight describes the old route and cannot undo
 		// this selection. The backend switches model + normalized level together.
 		++fetchSeq.current;
 		++fastModeSeq.current;
 		setFastModePending(false);
+		++orchSeq.current;
+		setOrchPending(false);
+		setOrchMode('off');
 		setActiveModel(model);
 		setActiveProvider(provider);
 		const target = models.find(
@@ -453,9 +439,8 @@ function ComposerBarContent({
 		setActiveThinkingLevel(
 			normalizeThinkingLevel(activeThinkingLevel, target?.available_levels)
 		);
-		setActiveFastMode(
-			(enabled) => enabled && Boolean(target?.supports_fast_mode)
-		);
+		setAnimateFastMode(false);
+		setActiveFastMode((tier) => effectiveFastTier(target, tier));
 		// SetModel is a fire-and-forget session command — getModelInfo can race
 		// it and hand back the OLD active model, so the chips are set straight
 		// from the list entry we already hold instead of re-reading the backend.
@@ -466,9 +451,10 @@ function ComposerBarContent({
 			}));
 		}
 		try {
-			await agent.setModel(provider, model);
+			await agent.setModel(steerSession, provider, model);
 		} catch (err) {
-			console.error('setModel failed:', err);
+			toast.error(`切换模型失败：${String(err)}`);
+			void fetchModels(sessionKeyRef.current);
 		}
 	};
 
@@ -478,31 +464,39 @@ function ComposerBarContent({
 		++fetchSeq.current;
 		setActiveThinkingLevel(level);
 		try {
-			await agent.setThinkingLevel(level);
+			await agent.setThinkingLevel(steerSession, level);
 		} catch (err) {
 			console.error('setThinkingLevel failed:', err);
+			toast.error(String(err));
+			void fetchModels(sessionKeyRef.current);
 		}
 	};
 
-	const handleSelectFastMode = async (enabled: boolean) => {
-		if (!currentModelObj?.supports_fast_mode || fastModePending) return;
+	const handleSelectFastMode = async (tier: agent.FastTier) => {
+		if (
+			fastModePending ||
+			!currentModelObj ||
+			effectiveFastTier(currentModelObj, tier) !== tier
+		)
+			return;
 		const seq = ++fastModeSeq.current;
 		const forSession = sessionKeyRef.current;
 		++fetchSeq.current;
 		setFastModePending(true);
 		try {
 			const result = await agent.setFastMode(
-				enabled,
+				tier,
 				sessionId,
 				workspaceRoot || storeRoot
 			);
 			if (seq !== fastModeSeq.current || forSession !== sessionKeyRef.current)
 				return;
 			++fetchSeq.current;
+			setAnimateFastMode(true);
 			setActiveFastMode(result.fast_mode);
 		} catch (err) {
 			if (seq === fastModeSeq.current && forSession === sessionKeyRef.current) {
-				toast.error(`切换 Fast 模式失败：${String(err)}`);
+				toast.error(`切换加速模式失败：${String(err)}`);
 			}
 		} finally {
 			if (seq === fastModeSeq.current && forSession === sessionKeyRef.current) {
@@ -740,6 +734,13 @@ function ComposerBarContent({
 	useEffect(() => () => onMentionOpenChange?.(false), [onMentionOpenChange]);
 
 	const streaming = view.streaming;
+	const stopChildren =
+		!streaming && hasRunningChildren(view)
+			? () =>
+					void agent
+						.stopChildren(steerSession)
+						.catch((e) => toast.error(String(e)))
+			: undefined;
 
 	const pick = async (kind: 'image' | 'text' | 'any') => {
 		try {
@@ -988,48 +989,36 @@ function ComposerBarContent({
 
 	const cancel = async () => {
 		try {
-			await agent.cancelTurn();
-		} catch {
-			/* no active turn */
+			await agent.cancelTurn(steerSession);
+		} catch (error) {
+			toast.error(String(error));
 		}
 	};
 
-	const pendingRequest = pendingApprovalOf(view);
-	// The request this composer already answered. Request ids are per engine —
-	// every actor (a new session, a reopened one) counts from 1 again — so the
-	// marker must not outlive the approval it answered, or a leftover `1` would
-	// swallow the next session's first click and leave the turn to the kernel's
-	// 300 s timeout. It clears when the approval leaves the view or the session
-	// changes.
-	//
-	// The ref is the authority, the state only drives the render: closing the
-	// computer-use dialog fires `onOpenChange` from a closure that still sees
-	// `pending`, and a deny dispatched there would overwrite the approval the
-	// click just sent.
-	const [decidedId, setDecidedId] = useState<number | null>(null);
-	const decidedRef = useRef<number | null>(null);
-	const remember = useCallback((id: number | null) => {
-		decidedRef.current = id;
-		setDecidedId(id);
+	// Several engines can be parked at once. Hide each answered request
+	// immediately, even before the corresponding tool finishes.
+	const decidedRef = useRef(new Set<number>());
+	const [answered, setAnswered] = useState(decidedRef.current);
+	const remember = useCallback((id: number, accepted = true) => {
+		const next = new Set(decidedRef.current);
+		if (accepted) next.add(id);
+		else next.delete(id);
+		decidedRef.current = next;
+		setAnswered(next);
 	}, []);
-	const pendingRequestId = pendingRequest?.requestId ?? null;
+	const pending = pendingApprovalOf(view, answered);
+	const hasRequests =
+		pending != null || (answered.size > 0 && pendingApprovalOf(view) !== null);
 	useEffect(() => {
-		if (pendingRequestId === null) remember(null);
-	}, [pendingRequestId, remember]);
+		if (!hasRequests && decidedRef.current.size) {
+			decidedRef.current = new Set();
+			setAnswered(decidedRef.current);
+		}
+	}, [hasRequests]);
 	useEffect(() => {
-		remember(null);
-	}, [sessionKey, remember]);
-	// An answered request leaves the strip at once: the kernel has moved on,
-	// and buttons left standing through a long tool run read as a dead click.
-	// Whether the verdict landed is the invoke's answer, not the event stream's:
-	// the shell resolves it only once the engine has taken the verdict and
-	// rejects it when nothing did. Events can trail far behind on a busy
-	// machine, so a timer on the stream reported failures for approvals that
-	// had already run.
-	const pending =
-		pendingRequest && pendingRequest.requestId !== decidedId
-			? pendingRequest
-			: null;
+		decidedRef.current = new Set();
+		setAnswered(decidedRef.current);
+	}, [sessionKey]);
 	const question =
 		view.pendingQuestion && view.pendingQuestion.requestId !== answeredId
 			? view.pendingQuestion
@@ -1041,28 +1030,41 @@ function ComposerBarContent({
 		if (!q || !t) return;
 		setAnsweredId(q.requestId);
 		try {
-			await agent.answerQuestion(q.requestId, t);
+			await agent.answerQuestion(steerSession, q.requestId, t);
 		} catch (e) {
 			console.error('answerQuestion failed:', e);
+			toast.error(typeof e === 'string' ? e : '回答未送达，请重试');
 			setAnsweredId(null);
 		}
 	};
-	const latestTodos = useMemo(() => extractLatestTodos(view), [view.items]);
-	const hasActiveTodos = Boolean(
-		latestTodos && latestTodos.totalCount > 0 && !latestTodos.allDone
+
+	const latestTodos = useMemo(
+		() => (showTodos ? extractLatestTodos(view.items) : null),
+		[showTodos, view.items]
 	);
+	const hasActiveTodos =
+		latestTodos && latestTodos.doneCount < latestTodos.totalCount;
 
 	const decide = async (approved: boolean, action?: string) => {
 		const req = pending;
 		// The ref guards re-entry from a stale closure (the dialog's own close
 		// handler); `pending` alone would let a deny overwrite the click's verdict.
-		if (!req || decidedRef.current === req.requestId) return;
+		if (!req || decidedRef.current.has(req.requestId)) return;
 		remember(req.requestId);
 		try {
-			await agent.decideTool(req.requestId, approved, action);
+			if (req.childId != null)
+				await agent.decideChildTool(
+					steerSession,
+					req.childId,
+					req.requestId,
+					approved,
+					action
+				);
+			else
+				await agent.decideTool(steerSession, req.requestId, approved, action);
 		} catch (e) {
 			console.error('decideTool failed:', e);
-			remember(null);
+			remember(req.requestId, false);
 			// A verdict that never reached the kernel leaves the turn parked until
 			// its 300 s timeout — say so instead of looking like a dead button. The
 			// shell names the real cause when it has one (the request was already
@@ -1077,20 +1079,17 @@ function ComposerBarContent({
 	// re-prompting on every click/type would defeat the flow), then resolves
 	// THIS pending call in one motion. The kernel ends the grant when the turn
 	// does, and `launch` is never covered by it.
-	const isComputerApproval = pending?.toolName === 'computer';
+	const isComputerApproval =
+		pending?.childId == null && pending?.toolName === 'computer';
 	const decideComputerSession = async () => {
 		const req = pending;
-		if (!req || decidedRef.current === req.requestId) return;
+		if (!req || decidedRef.current.has(req.requestId)) return;
 		remember(req.requestId);
 		try {
-			// Whitelist first, then resolve — if the gate write loses, the
-			// pending card still closes and the next call re-asks (same UX as
-			// a once-only approval, not a stuck modal).
-			await agent.approveSessionTool('computer');
-			await agent.decideTool(req.requestId, true);
+			await agent.approveSessionTool(steerSession, req.requestId, 'computer');
 		} catch (e) {
 			console.error('approveSessionTool/decideTool failed:', e);
-			remember(null);
+			remember(req.requestId, false);
 			toast.error('审批未送达，请重试');
 		}
 	};
@@ -1098,8 +1097,8 @@ function ComposerBarContent({
 	const switchMode = async (m: string) => {
 		setMode(m);
 		try {
-			await agent.setPermissionMode(m);
-			if (pending) {
+			await agent.setPermissionMode(steerSession, m);
+			if (pending && pending.childId == null && !pending.actions?.length) {
 				const isFileTool =
 					pending.toolName === 'fuzzy_patch' ||
 					pending.toolName === 'apply_patch' ||
@@ -1115,15 +1114,19 @@ function ComposerBarContent({
 			}
 		} catch (e) {
 			console.error('setPermissionMode failed:', e);
+			toast.error(String(e));
+			void fetchModels(sessionKeyRef.current);
 		}
 	};
 
 	const switchAgentMode = async (m: string) => {
 		setAgentMode(m);
 		try {
-			await agent.setAgentMode(m);
+			await agent.setAgentMode(steerSession, m);
 		} catch (e) {
 			console.error('setAgentMode failed:', e);
+			toast.error(String(e));
+			void fetchModels(sessionKeyRef.current);
 		}
 	};
 
@@ -1139,7 +1142,7 @@ function ComposerBarContent({
 	// only exists in the session that actually ran the plan — and only when the
 	// turn ended on a `submit_plan` card, not on any assistant message.
 	// The strip keys off the last DECISION item — system notices (model
-	// switch, thinking level, permission mode) and compaction cards land
+	// switch, thinking level, permission mode) and compaction statuses land
 	// after the plan without deciding anything, so a naive last-item check
 	// kills the approval strip the moment the user swaps models to execute.
 	// Only a new prompt or a fresh assistant answer supersedes a pending plan.
@@ -1202,13 +1205,6 @@ function ComposerBarContent({
 					className="pointer-events-auto mx-auto flex w-full max-w-3xl flex-col
 						gap-2"
 				>
-					<CodeModePublication
-						state={codeMode.state}
-						busy={codeMode.busy}
-						running={view.streaming}
-						error={codeMode.error}
-						resolve={codeMode.resolve}
-					/>
 					{planReady ||
 					(pending && !isComputerApproval) ||
 					question ||
@@ -1216,10 +1212,7 @@ function ComposerBarContent({
 					queued.length > 0 ||
 					pendingSteers.length > 0 ||
 					editing ? (
-						/* Outer container with attached banner: the plan handoff, approval
-               (Priority 1), ask_question and the active todo list (Priority 2)
-               all render as rows of this one panel, so the composer reads as a
-               single card with the session's outstanding work attached. */
+						/* Keep session controls and queued messages attached to the prompt. */
 						<div
 							className="flex w-full flex-col gap-2 rounded-[24px] bg-panel
 								pt-2.5 shadow-[0_2px_12px_rgba(0,0,0,0.025)]"
@@ -1358,6 +1351,9 @@ function ComposerBarContent({
 										{toolIcon(pending.toolName)}
 									</span>
 									<span className="shrink-0 font-medium text-neutral-800">
+										{pending.childId != null
+											? '子代理 #' + pending.childId + ' · '
+											: null}
 										{pending.actions?.length ? '需要访问' : '允许执行'}
 									</span>
 									<TooltipSimple
@@ -1367,7 +1363,7 @@ function ComposerBarContent({
 													whitespace-pre-wrap break-all font-mono text-xs
 													leading-relaxed"
 											>
-												{pending.args || pending.toolName}
+												{pending.args || pending.diff || pending.toolName}
 											</div>
 										}
 										side="top"
@@ -1383,7 +1379,7 @@ function ComposerBarContent({
 												transition-colors
 												hover:bg-[color-mix(in_srgb,var(--husk-black)_7%,transparent)]"
 										>
-											{pending.args || pending.toolName}
+											{pending.args || pending.diff || pending.toolName}
 										</span>
 									</TooltipSimple>
 									{/* A refusal the host can turn into a grant offers that
@@ -1450,26 +1446,17 @@ function ComposerBarContent({
 											>
 												任务清单
 											</span>
-											<div
-												className="h-1.5 w-16 shrink-0 overflow-hidden
-													rounded-full bg-neutral-200"
-											>
-												<div
-													className="h-full rounded-full bg-emerald-500
-														transition-all duration-300"
-													style={{
-														width: `${Math.round((latestTodos!.doneCount / latestTodos!.totalCount) * 100)}%`,
-													}}
-												/>
-											</div>
+											<TodoProgress
+												done={latestTodos.doneCount}
+												total={latestTodos.totalCount}
+											/>
 											<span
 												className="shrink-0 font-mono text-[11px]
 													text-neutral-500"
 											>
-												{latestTodos!.doneCount}/{latestTodos!.totalCount} (
+												{latestTodos.doneCount}/{latestTodos.totalCount} (
 												{Math.round(
-													(latestTodos!.doneCount / latestTodos!.totalCount) *
-														100
+													(latestTodos.doneCount / latestTodos.totalCount) * 100
 												)}
 												%)
 											</span>
@@ -1510,24 +1497,22 @@ function ComposerBarContent({
 												className="flex max-h-[140px] flex-col gap-1
 													overflow-y-auto pb-1 pt-1"
 											>
-												{latestTodos!.items.map((item) => (
+												{latestTodos.items.map((item) => (
 													<div
 														key={item.label}
 														className={cn(
-															`group flex items-center gap-2 rounded px-1 py-0.5
-																text-xs transition-colors`,
+															'flex items-center gap-2 px-1 py-0.5 text-xs',
 															item.depth > 0 && 'ml-4',
 															item.status === 'completed'
 																? 'text-neutral-500'
-																: `text-neutral-700
-																	hover:bg-[color-mix(in_srgb,var(--husk-black)_3%,transparent)]`
+																: 'text-neutral-700'
 														)}
 													>
 														<span
 															className="flex h-4 w-3.5 shrink-0 items-center
 																justify-center"
 														>
-															{todoStatusMark(item.status)}
+															<TodoStatusMark status={item.status} />
 														</span>
 														<span
 															className="shrink-0 select-none font-mono
@@ -1539,22 +1524,24 @@ function ComposerBarContent({
 															className="flex min-w-0 flex-1 items-baseline
 																gap-1.5"
 														>
-															<span
+															<TruncatedText
+																wrapTooltip
+																text={item.text}
+																side="top"
 																className={cn(
-																	'truncate',
+																	'min-w-0 truncate',
 																	item.status === 'completed' &&
 																		'line-through opacity-75'
 																)}
-															>
-																{item.text}
-															</span>
+															/>
 															{item.note && (
-																<span
-																	className="truncate text-[10.5px]
+																<TruncatedText
+																	wrapTooltip
+																	text={item.note}
+																	side="top"
+																	className="min-w-0 truncate text-[10.5px]
 																		text-neutral-500"
-																>
-																	{item.note}
-																</span>
+																/>
 															)}
 														</span>
 													</div>
@@ -1855,8 +1842,6 @@ function ComposerBarContent({
 									agentModeLabel={agentModeLabel}
 									switchAgentMode={switchAgentMode}
 									officeMode={officeMode}
-									workspaceRoot={workspaceRoot}
-									sessionId={sessionId}
 									modeLabel={modeLabel}
 									mode={mode}
 									switchMode={switchMode}
@@ -1869,7 +1854,14 @@ function ComposerBarContent({
 									hasReasoning={hasReasoning}
 									activeThinkingLevel={activeThinkingLevel}
 									activeFastMode={activeFastMode}
+									animateFastMode={animateFastMode}
 									fastModePending={fastModePending}
+									orch={{
+										mode: orchMode,
+										configured: orchConfigured,
+										pending: orchPending,
+										select: selectOrch,
+									}}
 									onSelectFastMode={handleSelectFastMode}
 									thinkingMap={currentModelObj?.thinking_level_map ?? undefined}
 									effectiveThinkingLevels={effectiveThinkingLevels}
@@ -1880,12 +1872,12 @@ function ComposerBarContent({
 									hasAttachments={attachments.length > 0}
 									onPick={(kind) => void pick(kind)}
 									submit={submit}
+									stopChildren={stopChildren}
 									cancel={cancel}
 								/>
 							</div>
 						</div>
 					) : (
-						/* Normal — single white card when no approval and no active todos. */
 						<div
 							className="flex w-full flex-col gap-2 rounded-[22px] border
 								border-hairline bg-white p-3
@@ -1923,8 +1915,6 @@ function ComposerBarContent({
 								agentModeLabel={agentModeLabel}
 								switchAgentMode={switchAgentMode}
 								officeMode={officeMode}
-								workspaceRoot={workspaceRoot}
-								sessionId={sessionId}
 								modeLabel={modeLabel}
 								mode={mode}
 								switchMode={switchMode}
@@ -1937,7 +1927,14 @@ function ComposerBarContent({
 								hasReasoning={hasReasoning}
 								activeThinkingLevel={activeThinkingLevel}
 								activeFastMode={activeFastMode}
+								animateFastMode={animateFastMode}
 								fastModePending={fastModePending}
+								orch={{
+									mode: orchMode,
+									configured: orchConfigured,
+									pending: orchPending,
+									select: selectOrch,
+								}}
 								onSelectFastMode={handleSelectFastMode}
 								thinkingMap={currentModelObj?.thinking_level_map ?? undefined}
 								effectiveThinkingLevels={effectiveThinkingLevels}
@@ -1948,6 +1945,7 @@ function ComposerBarContent({
 								hasAttachments={attachments.length > 0}
 								onPick={(kind) => void pick(kind)}
 								submit={submit}
+								stopChildren={stopChildren}
 								cancel={cancel}
 							/>
 						</div>
@@ -2590,8 +2588,6 @@ function ComposerToolbar({
 	agentModeLabel,
 	switchAgentMode,
 	officeMode,
-	workspaceRoot,
-	sessionId,
 	modeLabel,
 	mode,
 	switchMode,
@@ -2604,12 +2600,15 @@ function ComposerToolbar({
 	hasReasoning,
 	activeThinkingLevel,
 	activeFastMode,
+	animateFastMode,
 	fastModePending,
+	orch,
 	onSelectFastMode,
 	thinkingMap,
 	effectiveThinkingLevels,
 	onSelectThinkingLevel,
 	modelConfigured,
+	stopChildren,
 	streaming,
 	text,
 	hasAttachments,
@@ -2622,9 +2621,6 @@ function ComposerToolbar({
 	switchAgentMode: (m: string) => Promise<void>;
 	/** Office workspace —「工作」only appears in the mode dropdown there. */
 	officeMode?: boolean;
-	/** The pair naming the session the linked-workspace menu grants to. */
-	workspaceRoot?: string;
-	sessionId?: number;
 	modeLabel: string;
 	mode: string;
 	switchMode: (m: string) => Promise<void>;
@@ -2637,14 +2633,17 @@ function ComposerToolbar({
 	onModelPickerOpenChange: (open: boolean) => void;
 	hasReasoning: boolean;
 	activeThinkingLevel: string;
-	activeFastMode: boolean;
+	activeFastMode: agent.FastTier;
+	animateFastMode: boolean;
 	fastModePending: boolean;
-	onSelectFastMode: (enabled: boolean) => Promise<void>;
+	orch: React.ComponentProps<typeof ModelPicker>['orch'];
+	onSelectFastMode: (tier: agent.FastTier) => Promise<void>;
 	thinkingMap?: Record<string, string | null>;
 	effectiveThinkingLevels: readonly { value: string; token: string }[];
 	onSelectThinkingLevel: (level: string) => Promise<void>;
 	/** False when no provider is configured — the picker asks for one instead. */
 	modelConfigured: boolean;
+	stopChildren?: () => void;
 	streaming: boolean;
 	text: string;
 	hasAttachments: boolean;
@@ -2737,8 +2736,6 @@ function ComposerToolbar({
 					agentModeLabel={agentModeLabel}
 					switchAgentMode={switchAgentMode}
 					officeMode={officeMode}
-					workspaceRoot={workspaceRoot}
-					sessionId={sessionId}
 					mode={mode}
 					modeLabel={modeLabel}
 					switchMode={switchMode}
@@ -2757,16 +2754,35 @@ function ComposerToolbar({
 					hasReasoning={hasReasoning}
 					activeThinkingLevel={activeThinkingLevel}
 					activeFastMode={activeFastMode}
+					animateFastMode={animateFastMode}
 					fastModePending={fastModePending}
+					orch={orch}
 					onSelectFastMode={onSelectFastMode}
 					thinkingMap={thinkingMap}
 					effectiveThinkingLevels={effectiveThinkingLevels}
 					onSelectThinkingLevel={onSelectThinkingLevel}
 					density={density}
 					configured={modelConfigured}
-					onConfigureModel={() => openSettings('model')}
+					onConfigureModel={openSettings}
 				/>
 
+				{stopChildren && (
+					<Tooltip>
+						<TooltipTrigger asChild>
+							<button
+								type="button"
+								aria-label="停止全部子代理"
+								onClick={stopChildren}
+								className="flex h-8 w-8 shrink-0 cursor-pointer items-center
+									justify-center rounded-full bg-neutral-100 text-neutral-600
+									hover:bg-neutral-200 dark:bg-[var(--husk-hover)]"
+							>
+								<Square className="h-3 w-3 fill-current" />
+							</button>
+						</TooltipTrigger>
+						<TooltipContent side="top">停止全部子代理</TooltipContent>
+					</Tooltip>
+				)}
 				<ComposerSendControl
 					streaming={streaming}
 					canSubmit={canSubmit}

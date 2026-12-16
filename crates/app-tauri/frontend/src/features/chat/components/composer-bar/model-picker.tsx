@@ -1,8 +1,3 @@
-// ModelPicker — what answers and how hard it thinks, in one popover with two
-// levels: the root states the current pair, and each row drills into its own
-// list with a back arrow at the top-left. The trigger keeps the same summary
-// (model + tier) it always had.
-
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
 	DropdownMenu,
@@ -10,10 +5,13 @@ import {
 	DropdownMenuGroup,
 	DropdownMenuItem,
 	DropdownMenuLabel,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { TruncatedText } from '@/components/ui/truncated-text';
+import { useScrollEdges } from '@/components/ui/scroll-edges';
 import { ReasoningEffort } from '@/components/ui/reasoning-effort';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { THINKING_LEVELS, thinkingTone } from '@/lib/thinking';
@@ -32,6 +30,7 @@ import {
 	ChevronLeft,
 	ChevronRight,
 	ChevronsUpDown,
+	GitFork,
 	Zap,
 } from '@keyline-icons/react';
 import type * as agent from '@/lib/agent-ipc/index';
@@ -57,19 +56,68 @@ function tierLabel(value: string): string {
 
 const FAST_INK = 'text-purple-700 dark:text-purple-300';
 
-function FastIndicator({ className }: { className: string }) {
+const FAST_LABELS = {
+	off: '默认',
+	fast: 'Fast',
+	ultra_fast: 'Ultra Fast',
+} as const;
+
+export function effectiveFastTier(
+	model: agent.ModelItem | undefined,
+	tier: agent.FastTier = 'off'
+): agent.FastTier {
+	if (tier === 'fast' && model?.supports_fast_mode) return tier;
+	if (tier === 'ultra_fast' && model?.supports_ultra_fast_mode) return tier;
+	return 'off';
+}
+
+function FastIndicator({
+	tier,
+	toolbar = false,
+	animate = false,
+}: {
+	tier: agent.FastTier;
+	toolbar?: boolean;
+	animate?: boolean;
+}) {
+	const active = tier !== 'off';
+	const ultra = tier === 'ultra_fast';
+	const size = toolbar ? 'size-3' : 'size-3.5';
 	return (
 		<span
 			role="img"
-			aria-label="Fast 已开启"
-			className="inline-flex shrink-0 items-center"
+			aria-hidden={!active}
+			aria-label={active ? `${FAST_LABELS[tier]} 已开启` : undefined}
+			className={cn(
+				'inline-flex shrink-0 items-center overflow-hidden',
+				FAST_INK,
+				animate &&
+					`transition-[width,margin-left,opacity] duration-200 ease-out
+					motion-reduce:transition-none`,
+				toolbar && [
+					// Collapse the trigger's flex gap with the icon.
+					!active ? '-ml-1.5 w-0 opacity-0' : ultra ? 'w-5' : 'w-3',
+				]
+			)}
 		>
-			<Zap aria-hidden="true" className={cn(FAST_INK, className)} />
+			<Zap aria-hidden="true" className={cn('shrink-0', size)} />
+			{(toolbar || ultra) && (
+				<Zap
+					aria-hidden="true"
+					className={cn(
+						'-ml-1 shrink-0',
+						animate &&
+							`transition-opacity duration-200 ease-out
+							motion-reduce:transition-none`,
+						size,
+						!ultra && 'opacity-0'
+					)}
+				/>
+			)}
 		</span>
 	);
 }
 
-/** A row in the root level: label on the left, the current value on the right. */
 function SummaryRow({
 	icon,
 	label,
@@ -80,7 +128,7 @@ function SummaryRow({
 }: {
 	icon: React.ReactNode;
 	label: string;
-	value: string;
+	value?: string;
 	status?: React.ReactNode;
 	disabled?: boolean;
 	onOpen: () => void;
@@ -94,23 +142,41 @@ function SummaryRow({
 				e.preventDefault();
 				onOpen();
 			}}
-			className="flex min-w-0 cursor-pointer items-center gap-2 px-2 py-2"
+			className="min-w-0 cursor-pointer gap-2 text-xs"
 		>
 			<span className={cn('flex-none', INK_OVERLAY_SECONDARY)}>{icon}</span>
-			<span className={cn('flex-none text-xs', INK_OVERLAY_SECONDARY)}>
-				{label}
-			</span>
-			<span className="min-w-0 flex-1" />
-			<TruncatedText
-				side="left"
-				text={value}
-				className="min-w-0 truncate text-xs font-medium text-neutral-900"
-			/>
+			<span className="shrink-0 font-medium">{label}</span>
+			<span className="flex-1" />
+			{value && (
+				<TruncatedText
+					side="left"
+					text={value}
+					className={cn('min-w-0 truncate', INK_OVERLAY_SECONDARY)}
+				/>
+			)}
 			{status}
 			<ChevronRight
 				className={cn('size-3.5 flex-none', INK_OVERLAY_SECONDARY)}
 			/>
 		</DropdownMenuItem>
+	);
+}
+
+/** The picker's one scrolling list. It carries the same edge fade as the
+ *  session sidebar: a row dissolving under the header instead of being cut
+ *  mid-line by the separator above it. Mounted only while the 模型 level is
+ *  open, so the hook measures the list rather than a missing ref. */
+function ModelList({ children }: { children: React.ReactNode }) {
+	const ref = useRef<HTMLDivElement>(null);
+	useScrollEdges(ref, 'fade');
+	return (
+		<DropdownMenuGroup
+			ref={ref}
+			className="max-h-[min(14rem,calc(var(--radix-dropdown-menu-content-available-height)-3rem))]
+				overflow-y-auto overflow-x-hidden"
+		>
+			{children}
+		</DropdownMenuGroup>
 	);
 }
 
@@ -151,7 +217,7 @@ function LevelHeader({
 	);
 }
 
-type View = 'root' | 'models' | 'thinking';
+type View = 'root' | 'manual' | 'models' | 'thinking' | 'speed';
 
 /** Cross-fades between the picker's levels and animates the box height, so a
  *  drill-in grows out of the summary instead of hard-swapping from one size to
@@ -171,7 +237,7 @@ function LevelSwitch({
 	// The first measurement lands with the popover's own opening animation: no
 	// tween from zero.
 	const settled = useRef(false);
-	const targetHeight = useRef<number>();
+	const targetHeight = useRef<number>(undefined);
 	const moving = useRef(false);
 
 	useLayoutEffect(() => {
@@ -248,7 +314,9 @@ export function ModelPicker({
 	thinkingMap,
 	effectiveThinkingLevels,
 	onSelectThinkingLevel,
-	activeFastMode = false,
+	orch,
+	activeFastMode = 'off',
+	animateFastMode = false,
 	fastModePending = false,
 	onSelectFastMode,
 	open: openProp,
@@ -266,9 +334,16 @@ export function ModelPicker({
 	thinkingMap?: Record<string, string | null>;
 	effectiveThinkingLevels: readonly { value: string; token: string }[];
 	onSelectThinkingLevel: (level: string) => Promise<void>;
-	activeFastMode?: boolean;
+	orch?: {
+		mode: agent.OrchMode;
+		configured: boolean;
+		pending: boolean;
+		select: (mode: agent.OrchMode) => Promise<void>;
+	};
+	activeFastMode?: agent.FastTier;
+	animateFastMode?: boolean;
 	fastModePending?: boolean;
-	onSelectFastMode?: (enabled: boolean) => Promise<void>;
+	onSelectFastMode?: (tier: agent.FastTier) => Promise<void>;
 	/** Controlled open state — `/model` opens the picker from the panel, which
 	 *  the trigger alone cannot do. Uncontrolled when absent. */
 	open?: boolean;
@@ -278,10 +353,23 @@ export function ModelPicker({
 	/** False when no provider is configured: there is no model to pick, so the
 	 *  trigger asks for one instead of naming a placeholder. */
 	configured?: boolean;
-	/** Opens 设置 → 模型 — offered when `configured` is false. */
-	onConfigureModel?: () => void;
+	onConfigureModel?: (page: 'model' | 'orch') => void;
 }) {
-	const [view, setView] = useState<View>('root');
+	const automatic = configured && !!orch && orch.mode !== 'off';
+	// The active model's config entry — supplies the display name. `undefined`
+	// when the model isn't in the configured list (a hand-encoded `/model`
+	// target, or a config edited outside the app): the raw id is then the only
+	// thing we can show.
+	const activeItem = models.find(
+		(model) => model.model === activeModel && model.provider === activeProvider
+	);
+	const hasUltra = !!activeItem?.supports_ultra_fast_mode;
+	const [selectedView, setView] = useState<View>('root');
+	const view =
+		selectedView === 'speed' && !hasUltra ? 'thinking' : selectedView;
+	const trigger = useRef<HTMLButtonElement>(null);
+	const content = useRef<HTMLDivElement>(null);
+	const keyboardClose = useRef(false);
 	// True while the effort slider has the pointer: the popup must survive a drag
 	// that ends past its edge, so every outside-dismiss is cancelled meanwhile.
 	const effortDragging = useRef(false);
@@ -292,21 +380,27 @@ export function ModelPicker({
 	);
 	const [selfOpen, setSelfOpen] = useState(false);
 	const open = openProp ?? selfOpen;
+	useLayoutEffect(() => {
+		if (!open || !keyboardClose.current) return;
+		const selector =
+			view === 'speed'
+				? '[role="menuitemradio"][aria-checked="true"]'
+				: view === 'thinking'
+					? '[role="slider"], [role="switch"], [role="menuitem"]'
+					: '[role="menuitem"]:not([data-disabled])';
+		content.current
+			?.querySelector<HTMLElement>(selector)
+			?.focus({ preventScroll: true });
+	}, [open, view]);
 	const setOpen = (next: boolean) => {
 		setSelfOpen(next);
-		// A fresh open always starts at the summary — a half-drilled popover from
-		// a minute ago is not what the trigger's label promised.
 		if (!next) setView('root');
 		onOpenChange?.(next);
 	};
 
-	// The active model's config entry — supplies the display name. `undefined`
-	// when the model isn't in the configured list (a hand-encoded `/model`
-	// target, or a config edited outside the app): the raw id is then the only
-	// thing we can show.
-	const activeItem = models.find(
-		(model) => model.model === activeModel && model.provider === activeProvider
-	);
+	const manualLabel = activeItem
+		? modelLabel(activeItem)
+		: activeModel || '未选择';
 	const modelSections = useMemo(
 		() =>
 			groupOptions(
@@ -328,36 +422,63 @@ export function ModelPicker({
 		token: level.token,
 		label: tierLabel(level.value),
 	}));
-	const thinkingAvailable = hasReasoning && tiers.length > 0;
+	const thinkingAvailable = configured && hasReasoning && tiers.length > 0;
 	const fastAvailable = Boolean(
-		activeItem?.supports_fast_mode && onSelectFastMode
+		configured &&
+		(activeItem?.supports_fast_mode || hasUltra) &&
+		onSelectFastMode
 	);
-	const fastActive = fastAvailable && activeFastMode;
+	const fastActive = fastAvailable && activeFastMode !== 'off';
+	const fastLabel = FAST_LABELS[activeFastMode];
 	const fastToggle = fastAvailable ? (
 		<TooltipSimple
 			content="更快速的吐字模式，可能会产生额外费用"
-			onEscapeKeyDown={() => setOpen(false)}
+			onEscapeKeyDown={() => {
+				keyboardClose.current = true;
+				setOpen(false);
+			}}
 		>
 			<DropdownMenuItem
 				density="compact"
-				role="switch"
-				aria-checked={activeFastMode}
-				aria-label="Fast 模式"
+				role={hasUltra ? 'menuitem' : 'switch'}
+				aria-checked={hasUltra ? undefined : fastActive}
+				aria-label={hasUltra ? `加速模式，当前${fastLabel}` : 'Fast 模式'}
 				aria-busy={fastModePending}
-				disabled={fastModePending}
-				className="size-5 shrink-0 justify-center"
+				aria-disabled={fastModePending || undefined}
+				className={cn(
+					'h-5 shrink-0 justify-center',
+					hasUltra ? 'gap-1 px-1' : 'w-5'
+				)}
 				onSelect={(event) => {
 					event.preventDefault();
-					void onSelectFastMode?.(!activeFastMode);
+					if (fastModePending) return;
+					if (hasUltra) setView('speed');
+					else void onSelectFastMode?.(fastActive ? 'off' : 'fast');
 				}}
 			>
 				<Zap
 					aria-hidden="true"
 					className={cn(
 						'size-4',
-						activeFastMode ? FAST_INK : INK_OVERLAY_SECONDARY
+						fastActive ? FAST_INK : INK_OVERLAY_SECONDARY
 					)}
 				/>
+				{hasUltra && (
+					<>
+						<span
+							className={cn(
+								'text-xs',
+								fastActive ? FAST_INK : INK_OVERLAY_SECONDARY
+							)}
+						>
+							{fastLabel}
+						</span>
+						<ChevronRight
+							aria-hidden="true"
+							className={cn('size-3', INK_OVERLAY_SECONDARY)}
+						/>
+					</>
+				)}
 			</DropdownMenuItem>
 		</TooltipSimple>
 	) : null;
@@ -375,9 +496,13 @@ export function ModelPicker({
 		<DropdownMenu open={open} onOpenChange={setOpen}>
 			<DropdownMenuTrigger asChild>
 				<button
+					type="button"
+					ref={trigger}
 					aria-label={
 						configured
-							? `当前模型: ${activeItem ? modelLabel(activeItem) : activeModel || '未选择'} (${activeProvider}/${activeModel})${fastActive ? '，Fast 已开启' : ''}`
+							? automatic
+								? '当前模型: 编排器'
+								: `当前模型: ${manualLabel} (${activeProvider}/${activeModel})${fastActive ? `，${fastLabel} 已开启` : ''}`
 							: '当前模型: 未配置，点击设置模型'
 					}
 					className={cn(
@@ -389,6 +514,9 @@ export function ModelPicker({
 						density !== 'full' && 'shrink'
 					)}
 				>
+					{automatic && (
+						<GitFork aria-hidden="true" className="size-3.5 shrink-0" />
+					)}
 					<span
 						className={cn(
 							'min-w-0 truncate',
@@ -396,22 +524,15 @@ export function ModelPicker({
 							configured
 								? // No display name → the label IS the id; keep the old mono
 									// look instead of re-styling an identifier as prose.
-									(!activeItem || modelLabel(activeItem) === activeModel) &&
+									!automatic &&
+										(!activeItem || modelLabel(activeItem) === activeModel) &&
 										'font-mono text-[11.5px]'
 								: 'text-neutral-500'
 						)}
 					>
-						{configured
-							? activeItem
-								? modelLabel(activeItem)
-								: activeModel || '选择模型'
-							: '设置模型'}
+						{automatic ? '编排器' : configured ? manualLabel : '设置模型'}
 					</span>
-					{/* The thinking level rides with the model — one control picks both
-              what answers and how hard it thinks. Its word stays for as long as
-              the chip is there: the name truncates first, the chip gives way
-              only when the row folds into tight and the whole chip goes. */}
-					{thinkingAvailable && density !== 'tight' && (
+					{!automatic && thinkingAvailable && density !== 'tight' && (
 						<span
 							className="flex shrink-0 items-center gap-1 border-l
 								border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]
@@ -430,16 +551,41 @@ export function ModelPicker({
 							</span>
 						</span>
 					)}
-					{fastActive && <FastIndicator className="size-3" />}
+					<FastIndicator
+						toolbar
+						animate={animateFastMode && !automatic}
+						tier={!automatic && fastActive ? activeFastMode : 'off'}
+					/>
 					<ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
 				</button>
 			</DropdownMenuTrigger>
 
 			<DropdownMenuContent
+				ref={content}
 				align="end"
 				side="top"
-				className="max-h-[min(20rem,var(--radix-dropdown-menu-content-available-height))]
-					w-80 overflow-hidden"
+				className={cn(
+					`max-h-[min(20rem,var(--radix-dropdown-menu-content-available-height))]
+					max-w-[calc(100vw-1rem)] overflow-hidden`,
+					`transition-[width] duration-200 ease-out
+					motion-reduce:transition-none`,
+					!configured || view === 'thinking'
+						? 'w-80'
+						: view === 'root' || view === 'speed'
+							? 'w-44'
+							: 'w-60'
+				)}
+				onEscapeKeyDown={() => {
+					keyboardClose.current = true;
+				}}
+				onKeyDownCapture={(event) => {
+					keyboardClose.current = ['Enter', ' ', 'Escape'].includes(event.key);
+				}}
+				onCloseAutoFocus={() => {
+					if (keyboardClose.current)
+						trigger.current?.focus({ preventScroll: true });
+					keyboardClose.current = false;
+				}}
 				// A drag that starts on the effort slider is one gesture, wherever it
 				// ends: dismissing on the release would make the last tiers unreachable.
 				onPointerDownOutside={(e) => {
@@ -449,6 +595,7 @@ export function ModelPicker({
 					if (effortDragging.current) e.preventDefault();
 				}}
 				onInteractOutside={(e) => {
+					keyboardClose.current = false;
 					if (effortDragging.current) e.preventDefault();
 				}}
 			>
@@ -458,7 +605,7 @@ export function ModelPicker({
 						// `default` row here is exactly the entry nothing can delete.
 						<>
 							<DropdownMenuLabel className={OVERLAY_HEADING}>
-								模型与思考
+								模型设置
 							</DropdownMenuLabel>
 							<DropdownMenuSeparator />
 							<div
@@ -472,7 +619,7 @@ export function ModelPicker({
 									type="button"
 									onClick={() => {
 										setOpen(false);
-										onConfigureModel?.();
+										onConfigureModel?.('model');
 									}}
 									className={cn(
 										`self-start rounded-lg border border-neutral-200 px-2.5 py-1
@@ -487,51 +634,79 @@ export function ModelPicker({
 						</>
 					) : (
 						view === 'root' && (
-							<>
-								<DropdownMenuLabel className={OVERLAY_HEADING}>
-									模型与思考
-								</DropdownMenuLabel>
-								<DropdownMenuSeparator />
-								<DropdownMenuGroup>
-									<SummaryRow
-										icon={<Bot className="size-3.5" />}
-										label="模型"
-										value={
-											activeItem
-												? modelLabel(activeItem)
-												: activeModel || '未选择'
-										}
-										onOpen={() => setView('models')}
-									/>
-									<SummaryRow
-										icon={<Brain className="size-3.5" />}
-										label="思考"
-										value={
-											thinkingAvailable
-												? tierLabel(activeThinkingLevel)
-												: '该模型不支持思考等级'
-										}
-										status={
-											fastActive ? (
-												<FastIndicator className="size-3.5" />
-											) : undefined
-										}
-										disabled={!thinkingAvailable && !fastAvailable}
-										onOpen={() => setView('thinking')}
-									/>
-								</DropdownMenuGroup>
-							</>
+							<DropdownMenuGroup>
+								{orch && (
+									<DropdownMenuItem
+										aria-current={automatic || undefined}
+										disabled={orch.pending}
+										className="cursor-pointer gap-2 text-xs"
+										onSelect={() => {
+											if (!orch.configured) onConfigureModel?.('orch');
+											else if (orch.mode !== 'on') void orch.select('on');
+										}}
+									>
+										<GitFork
+											aria-hidden="true"
+											className={cn('size-3.5 shrink-0', INK_OVERLAY_SECONDARY)}
+										/>
+										<span className="flex-1 font-medium">编排器</span>
+										{!orch.configured ? (
+											<span className={INK_OVERLAY_SECONDARY}>去设置</span>
+										) : automatic ? (
+											<Check aria-hidden="true" className="size-3.5" />
+										) : null}
+									</DropdownMenuItem>
+								)}
+								<SummaryRow
+									icon={<Bot aria-hidden="true" className="size-3.5" />}
+									label="模型"
+									onOpen={() => setView('manual')}
+								/>
+							</DropdownMenuGroup>
 						)
+					)}
+
+					{view === 'manual' && (
+						<>
+							<LevelHeader title="模型与思考" onBack={() => setView('root')} />
+							<DropdownMenuSeparator />
+							<DropdownMenuGroup>
+								<SummaryRow
+									icon={<Bot className="size-3.5" />}
+									label="模型"
+									value={
+										activeItem
+											? modelLabel(activeItem)
+											: activeModel || '未选择'
+									}
+									onOpen={() => setView('models')}
+								/>
+								<SummaryRow
+									icon={<Brain className="size-3.5" />}
+									label="思考"
+									value={
+										thinkingAvailable
+											? tierLabel(activeThinkingLevel)
+											: '该模型不支持思考等级'
+									}
+									status={
+										fastActive ? (
+											<FastIndicator tier={activeFastMode} />
+										) : undefined
+									}
+									disabled={!thinkingAvailable && !fastAvailable}
+									onOpen={() => setView('thinking')}
+								/>
+							</DropdownMenuGroup>
+						</>
 					)}
 
 					{view === 'models' && (
 						<>
-							<LevelHeader title="模型" onBack={() => setView('root')} />
+							<LevelHeader title="模型" onBack={() => setView('manual')} />
 							<DropdownMenuSeparator />
 							{models.length > 0 ? (
-								<DropdownMenuGroup
-									className="max-h-[17rem] overflow-y-auto overflow-x-hidden"
-								>
+								<ModelList>
 									{/* One section per provider, alphabetical — the provider map
                     upstream carries no order of its own. */}
 									{modelSections.map((section, i) => (
@@ -549,6 +724,7 @@ export function ModelPicker({
 											)}
 											{section.items.map((item) => {
 												const active =
+													!automatic &&
 													item.model === activeModel &&
 													item.provider === activeProvider;
 												return (
@@ -587,7 +763,7 @@ export function ModelPicker({
 											})}
 										</div>
 									))}
-								</DropdownMenuGroup>
+								</ModelList>
 							) : (
 								<div
 									className={cn(
@@ -601,11 +777,48 @@ export function ModelPicker({
 						</>
 					)}
 
+					{view === 'speed' && (
+						<>
+							<LevelHeader
+								title="加速模式"
+								onBack={() => setView('thinking')}
+							/>
+							<DropdownMenuSeparator />
+							<DropdownMenuRadioGroup
+								value={activeFastMode}
+								aria-label="加速模式"
+								aria-busy={fastModePending}
+							>
+								{(['off', 'fast', 'ultra_fast'] as const).map((tier) =>
+									effectiveFastTier(activeItem, tier) === tier ? (
+										<DropdownMenuRadioItem
+											key={tier}
+											value={tier}
+											aria-label={FAST_LABELS[tier]}
+											aria-disabled={fastModePending || undefined}
+											onSelect={(event) => {
+												event.preventDefault();
+												if (!fastModePending && tier !== activeFastMode)
+													void onSelectFastMode?.(tier);
+											}}
+										>
+											<span className="flex-1">{FAST_LABELS[tier]}</span>
+											{tier !== 'off' && (
+												<span aria-hidden="true">
+													<FastIndicator tier={tier} />
+												</span>
+											)}
+										</DropdownMenuRadioItem>
+									) : null
+								)}
+							</DropdownMenuRadioGroup>
+						</>
+					)}
 					{view === 'thinking' && (
 						<>
 							<LevelHeader
 								title="思考"
-								onBack={() => setView('root')}
+								onBack={() => setView('manual')}
 								trailing={
 									<>
 										{thinkingOverride && (

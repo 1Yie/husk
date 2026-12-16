@@ -10,6 +10,7 @@ const config = {
 					context_window: 256000,
 					reasoning: true,
 					fastMode: { mode: 'priority' },
+					ultraFastMode: { mode: 'model', model: 'vendor-ultra' },
 				},
 			],
 		},

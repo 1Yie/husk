@@ -63,6 +63,7 @@ describe('composer toolbar density', () => {
 		await user.click(screen.getByRole('menuitem', { name: /计划/ }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SetAgentMode: { mode: 'plan' } },
+			target: { root: '/ws', id: 1 },
 		});
 	});
 

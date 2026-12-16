@@ -32,7 +32,7 @@ function lastSaved() {
 		.at(-1)?.[1]?.payload;
 }
 
-test('the chain is above providers and adding, reordering and removing preserve the rest of the config', async () => {
+test('the chain follows providers and adding, reordering and removing preserve the rest of the config', async () => {
 	const user = userEvent.setup();
 	const pending = deferred<{ success: boolean }>();
 	mockCommand(
@@ -53,7 +53,7 @@ test('the chain is above providers and adding, reordering and removing preserve 
 	await within(card).findByRole('button', { name: '下移 alpha' });
 	expect(
 		card.compareDocumentPosition(screen.getByText('模型提供商')) &
-			Node.DOCUMENT_POSITION_FOLLOWING
+			Node.DOCUMENT_POSITION_PRECEDING
 	).toBeTruthy();
 	await user.click(within(card).getByRole('button', { name: '下移 alpha' }));
 	expect(lastSaved()).toMatchObject({

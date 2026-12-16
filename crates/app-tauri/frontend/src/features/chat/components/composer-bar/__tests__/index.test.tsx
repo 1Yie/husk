@@ -38,20 +38,22 @@ describe('composer model and thinking controls', () => {
 		await loaded();
 		expect(modelButton()).toHaveTextContent('Low');
 		expect(modelButton()).not.toHaveTextContent(/xhigh/i);
+		expect(screen.queryByRole('button', { name: /^思考强度/ })).toBeNull();
 	});
 
 	test('selecting a model matches its tiers and dispatches one atomic model command', async () => {
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
-		// The popover opens on the summary; 模型 drills into the list.
 		await user.click(modelButton());
-		await user.click(screen.getByRole('menuitem', { name: /^模型/ }));
+		await user.click(screen.getByRole('menuitem', { name: '模型' }));
+		await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
 		await user.click(screen.getByRole('menuitem', { name: /Model B/ }));
 		expect(modelButton()).toHaveTextContent('Model B');
 		expect(modelButton()).toHaveTextContent('Med');
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SetModel: { provider: 'test', model: 'model-b' } },
+			target: { root: '/ws', id: 1 },
 		});
 		expect(
 			tauri.invoke.mock.calls.filter(
@@ -59,25 +61,30 @@ describe('composer model and thinking controls', () => {
 					cmd === 'agent_cmd' && 'SetThinkingLevel' in (args?.cmd as object)
 			)
 		).toHaveLength(0);
-		// 思考 drills into the stepped control; a gesture reports its tier.
 		await user.click(modelButton());
+		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 		await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
 		const slider = screen.getByRole('slider', { name: '思考等级' });
 		// End is the highest tier this model declares.
 		fireEvent.keyDown(slider, { key: 'End' });
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SetThinkingLevel: { level: 'xhigh' } },
+			target: { root: '/ws', id: 1 },
 		});
 	});
 
-	test('the summary level states the current pair and each row drills in', async () => {
+	test('manual effort is under model selection and Back retraces both levels', async () => {
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
-		const modelRow = screen.getByRole('menuitem', { name: /^模型/ });
+		await user.click(screen.getByRole('menuitem', { name: '模型' }));
+		expect(screen.getByText('模型与思考')).toBeInTheDocument();
+		expect(screen.getAllByRole('menuitem')).toHaveLength(2);
+		expect(screen.getByRole('menuitem', { name: /^模型\s*\S/ })).toHaveTextContent(
+			'Model A'
+		);
 		const thinkingRow = screen.getByRole('menuitem', { name: /^思考/ });
-		expect(modelRow).toHaveTextContent('Model A');
 		expect(thinkingRow).toHaveTextContent('Low');
 
 		// 思考 → the stepped control, with the tier's own wording.
@@ -90,9 +97,13 @@ describe('composer model and thinking controls', () => {
 		);
 		expect(rail).toHaveAttribute('aria-valuemax', '3');
 
-		// Back returns to the summary, not out of the popover.
 		await user.click(screen.getByRole('button', { name: '返回' }));
-		expect(screen.getByRole('menuitem', { name: /^模型/ })).toBeInTheDocument();
+		expect(screen.getByText('模型与思考')).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: '返回' }));
+		expect(
+			screen.getByRole('menuitem', { name: /^编排器/ })
+		).toBeInTheDocument();
+		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 
 		// Keyboard moves one stop at a time.
 		await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
@@ -101,6 +112,7 @@ describe('composer model and thinking controls', () => {
 		});
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SetThinkingLevel: { level: 'high' } },
+			target: { root: '/ws', id: 1 },
 		});
 	});
 
@@ -115,6 +127,7 @@ describe('composer model and thinking controls', () => {
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
+		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 		const row = screen.getByRole('menuitem', { name: /^思考/ });
 		expect(row).toHaveAttribute('data-disabled');
 		// Clicking it opens nothing: the session has no tiers to pick from.
@@ -171,6 +184,27 @@ describe('composer model and thinking controls', () => {
 });
 
 describe('composer message lifecycle', () => {
+	test('an active task list leaves the prompt free for input', async () => {
+		const view = emptyView();
+		view.items.push({
+			kind: 'tool',
+			name: 'todo',
+			args: '{}',
+			ok: true,
+			content: '0/1 done\n[~] #1 review changes',
+		});
+		const { rerender } = renderWithProviders(
+			<ComposerBar view={emptyView()} sessionKey="/ws:1" showTodos={false} />
+		);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await userEvent.setup().type(input, '下一步');
+		rerender(<ComposerBar view={view} sessionKey="/ws:1" showTodos={false} />);
+		expect(screen.queryByText('任务清单')).toBeNull();
+		expect(screen.getByRole('textbox')).toHaveFocus();
+		expect(input).toHaveValue('下一步');
+	});
+
 	test('a fresh message sends Prompt while streaming messages enqueue', async () => {
 		const user = userEvent.setup();
 		const view = emptyView();
@@ -196,7 +230,10 @@ describe('composer message lifecycle', () => {
 			target: { root: '/ws', id: 1 },
 		});
 		await user.click(screen.getByRole('button', { name: '中断回复' }));
-		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', { cmd: 'Cancel' });
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+			cmd: 'Cancel',
+			target: { root: '/ws', id: 1 },
+		});
 	});
 
 	test('a rejected send restores the draft and reports failure', async () => {
@@ -296,6 +333,7 @@ describe('composer message lifecycle', () => {
 		await user.click(screen.getByRole('button', { name: '允许' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { ToolDecision: { request_id: 12, approved: true } },
+			target: { root: '/ws', id: 1 },
 		});
 		expect(screen.getByRole('textbox')).toHaveValue('正在编辑的跟进');
 	});
@@ -316,6 +354,7 @@ describe('composer message lifecycle', () => {
 		await user.click(screen.getByRole('button', { name: /当前项目/ }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { AnswerQuestion: { request_id: 4, answer: '当前项目' } },
+			target: { root: '/ws', id: 1 },
 		});
 		expect(screen.queryByText('选择范围')).not.toBeInTheDocument();
 	});
@@ -351,6 +390,7 @@ describe('composer message lifecycle', () => {
 		await user.click(allow);
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { ToolDecision: { request_id: 21, approved: true } },
+			target: { root: '/ws', id: 1 },
 		});
 		// A second click on the still-mounted button cannot send the verdict
 		// again — a duplicate would overwrite the first one in the engine's slot.
@@ -605,6 +645,7 @@ describe('composer IME keyboard handling', () => {
 			});
 			expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 				cmd: { AnswerQuestion: { request_id: 4, answer: '当前项目' } },
+				target: { root: '/ws', id: 1 },
 			});
 			expect(commands()).toHaveLength(1);
 			expect(screen.queryByText('选择范围')).not.toBeInTheDocument();
@@ -625,8 +666,8 @@ describe('composer model picker sections', () => {
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
-		// The list lives one level down, behind the 模型 row.
-		await user.click(screen.getByRole('menuitem', { name: /^模型/ }));
+		await user.click(screen.getByRole('menuitem', { name: '模型' }));
+		await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
 		const menu = (await screen.findAllByRole('menu')).at(-1)!;
 		// `getAllBy*` returns document order, which is exactly what is under test.
 		const inMenu = (text: RegExp) =>
@@ -655,7 +696,7 @@ describe('slash command panel', () => {
 		expect(screen.getByText('<内容>')).toBeInTheDocument();
 		// A local command says what it does instead of promising an insert.
 		expect(
-			screen.getByRole('option', { name: /^\/diff 查看改动 打开$/ })
+			screen.getByRole('option', { name: /^\/diff\s*查看改动\s*打开$/ })
 		).toBeInTheDocument();
 	});
 
@@ -907,4 +948,68 @@ describe('composer with no model configured', () => {
 			window.removeEventListener('husk:open-settings', onSettings);
 		}
 	});
+});
+
+test('idle parent keeps send and stop-all and routes simultaneous child approvals', async () => {
+	const user = userEvent.setup();
+	const view = applyEvents(emptyView(), [
+		{
+			ToolCallStarted: {
+				name: 'worker',
+				args_preview: 'a',
+				child_id: 3,
+				parent: 'delegate',
+			},
+		},
+		{
+			ToolCallStarted: {
+				name: 'worker',
+				args_preview: 'b',
+				child_id: 4,
+				parent: 'delegate',
+			},
+		},
+		{
+			ApprovalRequested: {
+				request_id: 10,
+				tool_name: 'bash',
+				diff: 'first',
+				fuzzy: false,
+				child_id: 3,
+			},
+		},
+		{
+			ApprovalRequested: {
+				request_id: 11,
+				tool_name: 'bash',
+				diff: 'second',
+				fuzzy: false,
+				child_id: 4,
+			},
+		},
+		{ StateChanged: 'Finished' },
+	]);
+	renderWithProviders(<ComposerBar view={view} sessionKey="/ws:1" />);
+	await loaded();
+	const target = { root: '/ws', id: 1 };
+	expect(screen.getByText(/子代理 #4/)).toBeInTheDocument();
+	await user.click(screen.getByRole('button', { name: '允许' }));
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+		target,
+		cmd: { ChildDecision: { child_id: 4, request_id: 11, approved: true } },
+	});
+	expect(screen.getByText(/子代理 #3/)).toBeInTheDocument();
+	await user.click(screen.getByRole('button', { name: '拒绝' }));
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+		target,
+		cmd: { ChildDecision: { child_id: 3, request_id: 10, approved: false } },
+	});
+	expect(screen.queryByRole('button', { name: '允许' })).toBeNull();
+	await user.click(screen.getByRole('button', { name: '停止全部子代理' }));
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+		target,
+		cmd: 'StopChildren',
+	});
+	expect(screen.queryByRole('button', { name: '中断回复' })).toBeNull();
+	expect(screen.getByRole('textbox')).toBeEnabled();
 });

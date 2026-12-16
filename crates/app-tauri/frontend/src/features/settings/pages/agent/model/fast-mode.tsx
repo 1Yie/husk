@@ -3,7 +3,7 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Field, SettingSelect } from '@/features/settings/components';
 import { AdvancedFields } from '@/features/settings/components/advanced-fields';
-import type { FastModeConfig } from '@/lib/agent-ipc';
+import type { FastModeConfig, FastTier } from '@/lib/agent-ipc';
 
 /** Keep incomplete JSON and model IDs local until the model form is saved. */
 export interface FastModeDraft {
@@ -16,18 +16,23 @@ export interface FastModeDraft {
 
 export function fastModeDraft(
 	config?: FastModeConfig,
-	providerKind?: string
+	providerKind?: string,
+	tier: FastTier = 'fast'
 ): FastModeDraft {
+	const openai =
+		providerKind === 'openai_responses' ||
+		providerKind === 'openai_completions' ||
+		providerKind === 'openai_codex_responses';
 	return {
 		enabled: config != null,
 		mode:
 			config?.mode ??
 			(providerKind === 'anthropic'
 				? 'speed'
-				: providerKind === 'openai_responses' ||
-					  providerKind === 'openai_completions' ||
-					  providerKind === 'openai_codex_responses'
-					? 'priority'
+				: openai
+					? tier === 'ultra_fast'
+						? 'ultrafast'
+						: 'priority'
 					: 'custom'),
 		model: config?.model ?? '',
 		params:
@@ -55,29 +60,37 @@ function parseObject(
 }
 
 export function validateFastMode(
-	draft: FastModeDraft
+	draft: FastModeDraft,
+	label = 'Fast'
 ):
 	| { config?: FastModeConfig; error?: undefined }
 	| { error: string; config?: undefined } {
 	if (!draft.enabled) return {};
 	if (draft.mode === 'model' && !draft.model.trim()) {
-		return { error: '请填写同一提供商的快速版模型 ID' };
+		return { error: `请填写同一提供商的 ${label} 模型 ID` };
 	}
 	try {
-		const params = parseObject(draft.params, 'Fast 参数');
-		const headers = parseObject(draft.headers, 'Fast 请求头');
+		const params = parseObject(draft.params, `${label} 参数`);
+		const headers = parseObject(draft.headers, `${label} 请求头`);
 		if (
 			headers &&
 			Object.values(headers).some((value) => typeof value !== 'string')
 		) {
-			return { error: 'Fast 请求头的值必须全部为字符串' };
+			return { error: `${label} 请求头的值必须全部为字符串` };
 		}
-		if (params && ('fastMode' in params || 'fast_mode' in params)) {
-			return { error: 'Fast 参数不能包含应用内部配置 fastMode / fast_mode' };
+		if (
+			params &&
+			['fastMode', 'fast_mode', 'ultraFastMode', 'ultra_fast_mode'].some(
+				(key) => key in params
+			)
+		) {
+			return {
+				error: `${label} 参数不能包含应用内部配置 fastMode / fast_mode / ultraFastMode / ultra_fast_mode`,
+			};
 		}
 		if (params && 'model' in params) {
 			return {
-				error: '请使用「快速版模型」配置模型 ID，不要在 Fast 参数中设置 model',
+				error: `请在 ${label} 的模型 ID 字段中设置模型，不要在参数中设置 model`,
 			};
 		}
 		if (
@@ -92,14 +105,16 @@ export function validateFastMode(
 					)
 			)
 		) {
-			return { error: 'Fast 请求头名称必须有效，值不能包含换行或非法控制字符' };
+			return {
+				error: `${label} 请求头名称必须有效，值不能包含换行或非法控制字符`,
+			};
 		}
 		if (
 			draft.mode === 'custom' &&
 			!Object.keys(params ?? {}).length &&
 			!Object.keys(headers ?? {}).length
 		) {
-			return { error: '请填写非空的自定义 Fast 参数或请求头 JSON 对象' };
+			return { error: `请填写非空的自定义 ${label} 参数或请求头 JSON 对象` };
 		}
 		return {
 			config: {
@@ -117,20 +132,24 @@ export function validateFastMode(
 const MODE_OPTIONS = [
 	{ value: 'off', label: '不开启' },
 	{ value: 'priority', label: 'service_tier: priority' },
+	{ value: 'ultrafast', label: 'service_tier: ultrafast' },
 	{ value: 'speed', label: 'speed: fast' },
 	{ value: 'model', label: 'model' },
 	{ value: 'custom', label: '自定义参数' },
 ];
 
 export function FastModeFields({
+	label = 'Fast',
 	value,
 	onChange,
 }: {
+	label?: 'Fast' | 'Ultra Fast';
 	value: FastModeDraft;
 	onChange: (draft: FastModeDraft) => void;
 }) {
 	const errorId = useId();
-	const { error } = validateFastMode(value);
+	const { error } = validateFastMode(value, label);
+	const modelLabel = label === 'Fast' ? 'Fast 模型 ID' : 'Ultra Fast 模型 ID';
 	const update = (patch: Partial<FastModeDraft>) =>
 		onChange({ ...value, ...patch });
 	const custom = value.mode === 'custom';
@@ -138,7 +157,7 @@ export function FastModeFields({
 		<div className="flex min-w-0 flex-col gap-3">
 			<Field label={custom ? '请求参数' : '附加参数（可选）'}>
 				<Textarea
-					aria-label="Fast 参数 JSON"
+					aria-label={`${label} 参数 JSON`}
 					aria-describedby={error ? errorId : undefined}
 					value={value.params}
 					onChange={(event) => update({ params: event.target.value })}
@@ -149,7 +168,7 @@ export function FastModeFields({
 			</Field>
 			<Field label={custom ? '请求头' : '附加请求头（可选）'}>
 				<Textarea
-					aria-label="Fast 请求头 JSON"
+					aria-label={`${label} 请求头 JSON`}
 					aria-describedby={error ? errorId : undefined}
 					value={value.headers}
 					onChange={(event) => update({ headers: event.target.value })}
@@ -163,13 +182,15 @@ export function FastModeFields({
 
 	return (
 		<section
-			aria-label="Fast 模式配置"
+			aria-label={`${label} 模式配置`}
 			className="flex min-w-0 flex-col gap-2.5"
 		>
 			<div className="grid grid-cols-2 items-center gap-3">
-				<span className="text-xs font-medium text-neutral-700">Fast 模式</span>
+				<span className="text-xs font-medium text-neutral-700">
+					{label} 模式
+				</span>
 				<SettingSelect
-					ariaLabel="Fast 模式"
+					ariaLabel={`${label} 模式`}
 					value={value.enabled ? value.mode : 'off'}
 					onChange={(mode) =>
 						update(
@@ -185,9 +206,9 @@ export function FastModeFields({
 			{value.enabled ? (
 				<div className="flex min-w-0 flex-col gap-3">
 					{value.mode === 'model' && (
-						<Field label="快速版模型 ID">
+						<Field label={modelLabel}>
 							<Input
-								aria-label="快速版模型 ID"
+								aria-label={modelLabel}
 								aria-invalid={!value.model.trim()}
 								aria-describedby={error ? errorId : undefined}
 								value={value.model}

@@ -2,7 +2,7 @@
 // overlays this layer, which paints @file//cmd/$skill chips aligned to
 // the glyphs beneath.
 
-import type { RefObject } from 'react';
+import type { JSX, RefObject } from 'react';
 
 /** Chip background per token kind — painted by the composer mirror layer.
  * No horizontal padding: any extra width would desync the mirror from the
@@ -64,7 +64,7 @@ export function TokenMirror({
 	mirrorRef,
 }: {
 	value: string;
-	mirrorRef: RefObject<HTMLDivElement>;
+	mirrorRef: RefObject<HTMLDivElement | null>;
 }) {
 	return (
 		<div

@@ -1,8 +1,4 @@
-// Agent-mode / permission-mode pickers and the 关联工作区 grant menu — the left
-// side of the composer toolbar. A grant is not a mode, so it sits BESIDE the
-// permission picker rather than inside its choices, wearing the same pill chrome
-// so the row still reads as one group of controls.
-//
+// Agent and permission modes share the left side of the composer toolbar.
 // Every control follows the toolbar's density tier: labels when the row is wide,
 // icons when it is not, and one collapsed menu when even the icons would crowd
 // the row. Nothing shrinks below its icon — a squeezed pill is worse than none.
@@ -33,21 +29,12 @@ import {
 	Hammer,
 	Route,
 	Flag,
-	Plus,
-	Folders,
 	SlidersHorizontal,
 } from '@keyline-icons/react';
-import { Skeleton } from '@/components/ui/skeleton';
-import { useLinkedRoots } from '@/lib/linked-roots';
-import { LinkedRootRow } from '@/components/linked-roots';
 import { cn } from '@/lib/utils';
-import {
-	INK_OVERLAY_SECONDARY,
-	OVERLAY_HEADING,
-	SURFACE_OVERLAY_HOVER,
-} from '@/lib/theme';
+import { INK_OVERLAY_SECONDARY, OVERLAY_HEADING } from '@/lib/theme';
 import type { ToolbarDensity } from '@/features/chat/components/composer-bar/toolbar-density';
-import { useRef, useState } from 'react';
+import { useRef } from 'react';
 
 // Each mode carries its own icon so the trigger and the menu tell the modes
 // apart at a glance, instead of one shield for every choice.
@@ -57,30 +44,35 @@ export const PERMISSION_MODES = [
 		label: '默认',
 		desc: '编辑与命令均需手动确认',
 		icon: Shield,
+		tone: 'text-emerald-700 dark:text-emerald-400',
 	},
 	{
 		value: 'acceptEdits',
 		label: '接受编辑',
 		desc: '自动允许文件修改，终端命令仍需确认',
 		icon: PenLine,
+		tone: 'text-cyan-700 dark:text-cyan-400',
 	},
 	{
 		value: 'auto',
 		label: '自动',
 		desc: '自动执行修改与常规命令，仅高危指令确认',
 		icon: Zap,
+		tone: 'text-amber-700 dark:text-amber-400',
 	},
 	{
 		value: 'dontAsk',
 		label: '不询问',
 		desc: '仅允许只读操作，拒绝所有修改与命令',
 		icon: Ban,
+		tone: 'text-slate-600 dark:text-slate-300',
 	},
 	{
 		value: 'bypassPermissions',
 		label: '跳过权限',
 		desc: '完全信任，自动跳过所有确认',
 		icon: ShieldX,
+		tone: 'text-red-600 dark:text-red-400',
 	},
 ] as const;
 
@@ -92,29 +84,43 @@ export const AGENT_MODES = [
 		label: '构建',
 		desc: '完整工具集 — 读写、执行、验证',
 		icon: Hammer,
+		tone: 'text-blue-600 dark:text-blue-400',
 	},
 	{
 		value: 'plan',
 		label: '计划',
 		desc: '只读分析，产出实施方案，批准后执行',
 		icon: Route,
+		tone: 'text-violet-600 dark:text-violet-400',
 	},
 	{
 		value: 'goal',
 		label: '目标',
 		desc: '自主推进直到目标达成或明确受阻',
 		icon: Flag,
+		tone: 'text-orange-700 dark:text-orange-400',
 	},
 	{
 		value: 'office',
 		label: '工作',
 		desc: 'Word / Excel / PPT — 创建与编辑 Office 文档',
 		icon: FileText,
+		tone: 'text-blue-600 dark:text-blue-400',
 	},
 ] as const;
 
 type ModeSpec =
 	(typeof AGENT_MODES)[number] | (typeof PERMISSION_MODES)[number];
+
+function ModeIcon({ mode }: { mode: ModeSpec }) {
+	const Icon = mode.icon;
+	return (
+		<Icon
+			aria-hidden="true"
+			className={cn('h-3.5 w-3.5 shrink-0', mode.tone)}
+		/>
+	);
+}
 
 /** Pill chrome shared by every left-hand control. `shrink-0` at every tier: a
  *  pill allowed to shrink collapses into a bordered sliver with no label. */
@@ -134,7 +140,6 @@ function PickerTrigger({
 	iconLabel,
 	label,
 	icon,
-	buttonRef,
 }: {
 	labelled: boolean;
 	/** The short name the trigger carries while its label is on screen. */
@@ -143,13 +148,11 @@ function PickerTrigger({
 	iconLabel: string;
 	label: string;
 	icon: React.ReactNode;
-	buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
 	const trigger = (
 		<DropdownMenuTrigger asChild>
 			<button
 				type="button"
-				ref={buttonRef}
 				aria-label={labelled ? ariaLabel : iconLabel}
 				className={labelled ? PILL : ICON_PILL}
 			>
@@ -186,7 +189,6 @@ function ModeItem({
 	onSelect: (value: string) => void;
 	disabled?: boolean;
 }) {
-	const Icon = mode.icon;
 	return (
 		<DropdownMenuItem
 			onSelect={() => onSelect(mode.value)}
@@ -198,10 +200,7 @@ function ModeItem({
 					className="flex items-center gap-1.5 text-xs font-medium
 						text-neutral-800"
 				>
-					<Icon
-						aria-hidden="true"
-						className={cn('h-3.5 w-3.5 shrink-0', INK_OVERLAY_SECONDARY)}
-					/>
+					<ModeIcon mode={mode} />
 					{mode.label}
 				</span>
 				{active && <Check className="h-3.5 w-3.5 shrink-0 text-neutral-800" />}
@@ -224,8 +223,6 @@ export function ModePicker({
 	mode,
 	modeLabel,
 	switchMode,
-	workspaceRoot,
-	sessionId,
 	density = 'full',
 }: {
 	agentMode: string;
@@ -238,27 +235,18 @@ export function ModePicker({
 	mode: string;
 	modeLabel: string;
 	switchMode: (m: string) => Promise<void>;
-	/** A linked-workspace grant is per session, so the menu needs the pair that
-	 *  names one. Absent → the entry stays hidden. */
-	workspaceRoot?: string;
-	sessionId?: number;
 	/** The toolbar's own width tier (see toolbar-density.ts). */
 	density?: ToolbarDensity;
 }) {
-	const ModeIcon =
-		PERMISSION_MODES.find((m) => m.value === mode)?.icon ?? Shield;
-	const AgentModeIcon =
-		AGENT_MODES.find((m) => m.value === agentMode)?.icon ?? Hammer;
-	const links = useLinkedRoots(workspaceRoot, sessionId);
-	// Where a new grant lands: this session by default (a grant should not
-	// outlive the task unless the user says so), remembered on request.
-	const [addScope, setAddScope] = useState<'session' | 'workspace'>('session');
+	const permission =
+		PERMISSION_MODES.find((m) => m.value === mode) ?? PERMISSION_MODES[0];
+	const agent =
+		AGENT_MODES.find((m) => m.value === agentMode) ?? AGENT_MODES[0];
 	// `office` never appears in the agent-mode menu — it's a workspace-level mode
 	// switched from the sidebar tab, not a per-session pick.
 	const agentModes = AGENT_MODES.filter((m) => m.value !== 'office');
 	const labelled = density === 'full';
 	const collapsedTrigger = useRef<HTMLButtonElement>(null);
-	const linksTrigger = useRef<HTMLButtonElement>(null);
 	const restoreKeyboardFocus = useRef(false);
 	const trackKeyboardClose = (event: React.KeyboardEvent) => {
 		if (['Escape', 'Enter', ' '].includes(event.key))
@@ -270,10 +258,6 @@ export function ModePicker({
 	};
 	return (
 		<>
-			{/* The tightest row cannot carry three borders: both modes fold into one
-          menu, as labelled sections so either choice stays one click away.
-          关联工作区 keeps its own button below — its menu is a list of grants,
-          not a mode choice, and folding it in would need a second level. */}
 			{!officeMode && density === 'tight' && (
 				<DropdownMenu>
 					<Tooltip>
@@ -341,9 +325,7 @@ export function ModePicker({
 						ariaLabel="代理模式"
 						iconLabel={`代理模式：${agentModeLabel}`}
 						label={agentModeLabel}
-						icon={
-							<AgentModeIcon className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
-						}
+						icon={<ModeIcon mode={agent} />}
 					/>
 					<DropdownMenuContent align="start" side="top" className="w-64">
 						<DropdownMenuLabel className={OVERLAY_HEADING}>
@@ -371,9 +353,7 @@ export function ModePicker({
 						ariaLabel="权限模式"
 						iconLabel={`权限模式：${modeLabel}`}
 						label={modeLabel}
-						icon={
-							<ModeIcon className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
-						}
+						icon={<ModeIcon mode={permission} />}
 					/>
 					<DropdownMenuContent align="start" side="top" className="w-64">
 						<DropdownMenuLabel className={OVERLAY_HEADING}>
@@ -390,123 +370,6 @@ export function ModePicker({
 								/>
 							))}
 						</DropdownMenuGroup>
-					</DropdownMenuContent>
-				</DropdownMenu>
-			)}
-
-			{/* Other sessions and tools can grant access while the menu is closed. */}
-			{!officeMode && links.ready && (
-				<DropdownMenu
-					onOpenChange={(open) => {
-						if (open) void links.reload();
-					}}
-				>
-					<PickerTrigger
-						labelled={labelled}
-						buttonRef={linksTrigger}
-						ariaLabel="关联工作区"
-						iconLabel="关联工作区"
-						label="关联工作区"
-						icon={<Folders className="h-3.5 w-3.5 shrink-0 text-neutral-500" />}
-					/>
-					<DropdownMenuContent
-						align="start"
-						side="top"
-						className="w-[22rem] p-1"
-						onEscapeKeyDown={() => {
-							restoreKeyboardFocus.current = true;
-						}}
-						onCloseAutoFocus={() => restoreFocus(linksTrigger.current)}
-					>
-						<DropdownMenuLabel className={OVERLAY_HEADING}>
-							关联工作区
-						</DropdownMenuLabel>
-						<DropdownMenuSeparator />
-						{links.failed && (
-							<p
-								role="alert"
-								className={cn('px-2 py-1.5 text-[11px]', INK_OVERLAY_SECONDARY)}
-							>
-								关联目录读取失败，请重新打开菜单
-							</p>
-						)}
-						{links.loading ? (
-							<div
-								role="status"
-								aria-label="正在读取关联目录"
-								className="px-2 py-1.5"
-							>
-								<Skeleton className="h-4 w-full" />
-							</div>
-						) : links.all.length === 0 ? (
-							!links.failed && (
-								<p
-									className={cn(
-										'px-2 py-1.5 text-[11px]',
-										INK_OVERLAY_SECONDARY
-									)}
-								>
-									还没有关联目录。跨仓库的项目可以在这里把另一个仓库加进来。
-								</p>
-							)
-						) : (
-							links.all.map((r) => (
-								<LinkedRootRow
-									key={r.path}
-									root={r}
-									busy={links.busy}
-									onAccess={(root, access) =>
-										void links.setAccess(root.path, access)
-									}
-									onRemove={(path) => void links.remove(path)}
-								/>
-							))
-						)}
-						<DropdownMenuSeparator />
-						{/* One action, one line, left-to-right: the label hugs its text on
-                the left, the scope control sits at the right edge. */}
-						<div className="flex items-center justify-between gap-2 px-2 py-1.5">
-							<button
-								type="button"
-								disabled={links.busy}
-								onClick={() =>
-									void links.pickAndAdd('readwrite', addScope === 'workspace')
-								}
-								className={cn(
-									`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg
-									px-1.5 py-1 text-xs text-neutral-700 transition-colors`,
-									SURFACE_OVERLAY_HOVER
-								)}
-							>
-								<Plus
-									className={cn('h-3.5 w-3.5 shrink-0', INK_OVERLAY_SECONDARY)}
-								/>
-								添加目录
-							</button>
-							<div
-								className="flex shrink-0 items-center gap-0.5 rounded-full
-									bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)]
-									p-0.5"
-							>
-								{(['session', 'workspace'] as const).map((scope) => (
-									<button
-										key={scope}
-										type="button"
-										aria-pressed={addScope === scope}
-										onClick={() => setAddScope(scope)}
-										className={cn(
-											`cursor-pointer rounded-full px-2 py-0.5 text-[10px]
-											transition-colors`,
-											addScope === scope
-												? 'shadow-2xs bg-white text-neutral-900'
-												: 'text-neutral-800 hover:text-neutral-900'
-										)}
-									>
-										{scope === 'session' ? '本会话' : '本工作区'}
-									</button>
-								))}
-							</div>
-						</div>
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}

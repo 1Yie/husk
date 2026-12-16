@@ -19,6 +19,12 @@ const server = await createServer({
 	configFile: false,
 	root,
 	cacheDir: 'node_modules/.vite-fast-mode',
+	optimizeDeps: {
+		entries: [
+			'scripts/fast-mode/fixture.tsx',
+			'scripts/fast-mode/settings-fixture.tsx',
+		],
+	},
 	plugins: [
 		react(),
 		{
@@ -29,7 +35,7 @@ const server = await createServer({
 					res.end(
 						await vite.transformIndexHtml(
 							'/fast-mode',
-							'<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/scripts/fast-mode/fixture.tsx"></script></body></html>'
+							'<html><head><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/scripts/fast-mode/fixture.tsx"></script></body></html>'
 						)
 					);
 				});
@@ -57,14 +63,10 @@ const server = await createServer({
 });
 
 function luminance(color) {
-	const rgb = color
-		.match(/[\d.]+/g)
-		.slice(0, 3)
-		.map(Number)
-		.map((n) => {
-			const v = n / 255;
-			return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-		});
+	const rgb = color.map((n) => {
+		const v = n / 255;
+		return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+	});
 	return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
 }
 
@@ -117,9 +119,43 @@ try {
 		page.on('console', (message) => {
 			if (message.type() === 'error') console.error(message.text());
 		});
-		await navigate(page, `${server.resolvedUrls.local[0]}fast-mode`);
+		await navigate(page, `${server.resolvedUrls.local[0]}fast-mode?many=1`);
 		await page.getByRole('button', { name: /^当前模型:/ }).click();
+		const menu = page.getByRole('menu');
+		const menuWidth = () =>
+			menu.evaluate(async (node) => {
+				await new Promise(requestAnimationFrame);
+				await Promise.all(node.getAnimations().map((a) => a.finished));
+				return node.offsetWidth;
+			});
+		const rootWidth = await menuWidth();
+		await menu.evaluate((node) =>
+			node.addEventListener('transitionend', (e) => {
+				if (e.target === node && e.propertyName === 'width')
+					node.dataset.resized = 'true';
+			})
+		);
+		await page.getByRole('menuitem', { name: '模型' }).click();
+		const manualWidth = await menuWidth();
+		assert.ok(manualWidth > rootWidth);
+		assert.equal(await menu.getAttribute('data-resized'), 'true');
+		await page.getByRole('menuitem', { name: /^模型 / }).press('Enter');
+		const list = menu.getByRole('group');
+		assert.equal(await menuWidth(), manualWidth);
+		await list.getByRole('menuitem').first().press('End');
+		await page.waitForFunction(
+			() =>
+				document.querySelector('[role="menu"] [role="group"]')?.scrollTop > 0
+		);
+		assert.ok(
+			await list
+				.getByRole('menuitem')
+				.last()
+				.evaluate((node) => node === document.activeElement)
+		);
+		await page.getByRole('button', { name: '返回', exact: true }).click();
 		await page.getByRole('menuitem', { name: /^思考/ }).click();
+		assert.ok((await menuWidth()) > manualWidth);
 		const fast = page.getByRole('switch', { name: 'Fast 模式' });
 		const fill = page.locator('[data-fast-fill]');
 		const offset = () =>
@@ -252,6 +288,19 @@ try {
 				);
 				await page.getByRole('button', { name: /GPT 6.1 Sol/ }).click();
 				const dialog = page.getByRole('dialog');
+				const assertScrollEdges = async () => {
+					const bounds = await dialog.evaluate((node) => {
+						const frame = node.querySelector(':scope > [data-scroll-shadow]');
+						const viewport = frame.firstElementChild;
+						return {
+							inset: node.clientWidth - frame.offsetWidth,
+							gutter: frame.clientWidth - viewport.offsetWidth,
+							overflow: viewport.scrollWidth - viewport.clientWidth,
+						};
+					});
+					assert.deepEqual(bounds, { inset: 0, gutter: 0, overflow: 0 });
+				};
+				await assertScrollEdges();
 				const fast = dialog.locator('section[aria-label="Fast 模式配置"]');
 				await fast.screenshot({
 					path: path.join(output, `settings-${theme}-${width}.png`),
@@ -279,12 +328,15 @@ try {
 				);
 				assert.equal(
 					await dialog
-						.getByRole('textbox', { name: 'Fast 参数 JSON' })
+						.getByRole('textbox', { name: 'Fast 参数 JSON', exact: true })
 						.isVisible(),
 					false,
 					'optional protocol fields start collapsed'
 				);
-				const select = dialog.getByRole('button', { name: 'Fast 模式' });
+				const select = dialog.getByRole('button', {
+					name: 'Fast 模式',
+					exact: true,
+				});
 				const otherSelect = dialog
 					.getByText('推理/思考支持', { exact: true })
 					.locator('..')
@@ -315,7 +367,15 @@ try {
 						line: css.lineHeight,
 					};
 				};
-				const modelDisclosure = await dialog
+				const ultra = dialog.locator(
+					'section[aria-label="Ultra Fast 模式配置"]'
+				);
+				const disclosure = ultra.getByRole('button', {
+					name: '高级参数',
+					exact: true,
+				});
+				assert.equal(await disclosure.count(), 1);
+				const modelDisclosure = await fast
 					.getByRole('button', { name: '高级参数' })
 					.evaluate(disclosureStyle);
 				await page.screenshot({
@@ -325,26 +385,43 @@ try {
 				await page
 					.getByRole('menuitemradio', { name: 'model', exact: true })
 					.click();
+				// Radix keeps the exiting menu above the dialog until it unmounts.
+				await page.locator('[role="menu"]').waitFor({ state: 'detached' });
 				await dialog
-					.getByRole('textbox', { name: '快速版模型 ID' })
+					.getByRole('textbox', { name: 'Fast 模型 ID', exact: true })
 					.fill('vendor-highspeed');
-				await dialog.getByRole('button', { name: '高级参数' }).click();
+				await fast
+					.getByRole('button', { name: '高级参数', exact: true })
+					.click();
+				assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
 				assert.ok(
 					await dialog
-						.getByRole('textbox', { name: 'Fast 参数 JSON' })
+						.getByRole('textbox', { name: 'Fast 参数 JSON', exact: true })
 						.isVisible()
 				);
 				await dialog
-					.getByRole('textbox', { name: 'Fast 参数 JSON' })
+					.getByRole('textbox', { name: 'Fast 参数 JSON', exact: true })
 					.fill('{"latency":"low"}');
 				await page.screenshot({
 					path: path.join(output, `settings-${theme}-${width}-advanced.png`),
+				});
+				await disclosure.click();
+				await ultra
+					.getByRole('textbox', { name: 'Ultra Fast 参数 JSON' })
+					.waitFor();
+				assert.ok(
+					await ultra.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)
+				);
+				await ultra.screenshot({
+					path: path.join(output, `settings-${theme}-${width}-ultra.png`),
+					animations: 'disabled',
 				});
 				await page.keyboard.press('Escape');
 				await dialog.waitFor({ state: 'hidden' });
 				await page
 					.getByRole('button', { name: '编辑提供商', exact: true })
 					.click();
+				await assertScrollEdges();
 				const providerDisclosure = await page
 					.getByRole('button', { name: '兼容性与请求头' })
 					.evaluate(disclosureStyle);
@@ -383,22 +460,97 @@ try {
 					}
 				);
 				const trigger = page.getByRole('button', { name: /^当前模型:/ });
+				const menu = page.getByRole('menu');
+				const settled = async () => {
+					await menu.waitFor({ state: 'visible' });
+					await menu.evaluate(async (node) => {
+						await new Promise(requestAnimationFrame);
+						await Promise.all(
+							node.getAnimations().map((animation) => animation.finished)
+						);
+					});
+				};
+				assert.equal(
+					await page.getByRole('button', { name: /^思考强度/ }).count(),
+					0
+				);
+				await page.screenshot({
+					path: path.join(output, `${theme}-${width}-manual.png`),
+				});
 				await trigger.click({ timeout: 5000 });
-				await page.waitForTimeout(250);
-				const rootHeader = await page
-					.getByText('模型与思考', { exact: true })
-					.boundingBox();
+				await settled();
+				const choices = menu.getByRole('menuitem');
+				assert.equal(await choices.count(), 2);
+				assert.equal(await choices.first().innerText(), '编排器');
+				assert.equal(await choices.last().innerText(), '模型');
+				const automatic = menu.getByRole('menuitem', { name: '编排器' });
+				assert.ok(
+					await automatic.locator('svg[aria-hidden="true"]').isVisible()
+				);
+				const rootWidth = (await menu.boundingBox()).width;
+				await automatic.hover();
+				await menu.screenshot({
+					path: path.join(output, `${theme}-${width}-picker.png`),
+				});
+				await automatic.press('Enter');
+				await page.getByRole('button', { name: '当前模型: 编排器' }).waitFor();
+				assert.equal(await trigger.innerText(), '编排器');
+				await menu.waitFor({ state: 'hidden' });
+				await trigger.click();
+				await settled();
+				assert.equal(await automatic.getAttribute('aria-current'), 'true');
+				await menu.screenshot({
+					path: path.join(output, `${theme}-${width}-automatic.png`),
+				});
+				await menu.getByRole('menuitem', { name: '模型' }).press('Enter');
+				await settled();
+				const selectedModel = menu.getByRole('menuitem', { name: /^模型 / });
+				assert.equal(await choices.count(), 2);
+				assert.match(await choices.last().innerText(), /^思考/);
+				assert.ok(
+					await selectedModel.evaluate(
+						(node) => node === document.activeElement
+					)
+				);
+				await menu.screenshot({
+					path: path.join(output, `${theme}-${width}-summary.png`),
+				});
+				await page.keyboard.press('Enter');
+				await settled();
+				const list = await menu.boundingBox();
+				assert.ok(
+					await menu
+						.getByRole('group')
+						.evaluate(
+							(node) =>
+								node.scrollHeight <= node.clientHeight + 1 &&
+								node.clientHeight < 140
+						)
+				);
+				assert.ok(
+					rootWidth < list.width && list.width <= 256,
+					`Picker width ${rootWidth}, model list ${list.width}`
+				);
+				await menu.screenshot({
+					path: path.join(output, `${theme}-${width}-models.png`),
+				});
+				await menu.getByRole('menuitem', { name: /model-a/ }).click();
+				await page
+					.getByRole('button', { name: /当前模型: .*test\/model-a/ })
+					.waitFor();
+				await menu.waitFor({ state: 'hidden' });
+				await trigger.click();
+				await settled();
 				assert.equal(
 					await page.getByRole('switch', { name: 'Fast 模式' }).count(),
-					0,
-					'Fast is not on the outer menu'
+					0
 				);
-				await page.getByRole('menuitem', { name: /^模型 / }).click();
+				await choices.last().click();
+				await settled();
 				const modelHeader = await page
 					.getByRole('button', { name: '返回', exact: true })
 					.locator('..')
 					.boundingBox();
-				await page.getByRole('button', { name: '返回', exact: true }).click();
 				try {
 					await page
 						.getByRole('menuitem', { name: /^思考/ })
@@ -415,24 +567,23 @@ try {
 					});
 					throw error;
 				}
-				const menu = page.getByRole('menu');
+				await settled();
 				const thinkingHeader = page
 					.getByRole('button', { name: '返回', exact: true })
 					.locator('..');
 				const headerBox = await thinkingHeader.boundingBox();
 				assert.equal(
 					headerBox.height,
-					rootHeader.height,
-					`Thinking title must match root title height; root=${rootHeader.height}, thinking=${headerBox.height}`
-				);
-				assert.equal(
-					headerBox.height,
 					modelHeader.height,
 					'Model and thinking title rows have identical height'
 				);
+				assert.ok(
+					headerBox.width > modelHeader.width,
+					'The effort slider has room to expand'
+				);
 				assert.equal(
-					headerBox.width,
-					rootHeader.width,
+					(await menu.boundingBox()).width - headerBox.width,
+					list.width - modelHeader.width,
 					'Nested title has no additional horizontal inset'
 				);
 				const fast = page.getByRole('switch', { name: 'Fast 模式' });
@@ -495,22 +646,39 @@ try {
 					toggleBox.y < box.y + 55,
 					'Fast stays in the top-right header'
 				);
-				const colors = await fast.evaluate((node) => ({
-					text: getComputedStyle(node).color,
-					background: getComputedStyle(node).backgroundColor,
-					menu: getComputedStyle(node.closest('[role="menu"]')).backgroundColor,
-				}));
-				const background =
-					colors.background === 'rgba(0, 0, 0, 0)'
-						? colors.menu
-						: colors.background;
-				const values = [luminance(colors.text), luminance(background)].sort(
-					(a, b) => b - a
-				);
-				assert.ok(
-					(values[0] + 0.05) / (values[1] + 0.05) >= 4.5,
-					'Fast text contrast is at least 4.5:1'
-				);
+				const colors = await fast.evaluate(async (node) => {
+					await Promise.all(
+						node.getAnimations().map((animation) => animation.finished)
+					);
+					const ctx = document
+						.createElement('canvas')
+						.getContext('2d', { willReadFrequently: true });
+					const paint = (color) => {
+						ctx.fillStyle = color;
+						ctx.fillRect(0, 0, 1, 1);
+						return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3);
+					};
+					// Let Chrome composite translucent CSS colors in their declared color spaces.
+					const layers = [];
+					for (let el = node; el; el = el.parentElement)
+						layers.unshift(getComputedStyle(el).backgroundColor);
+					paint('white');
+					const background = layers.map(paint).at(-1);
+					return {
+						background,
+						text: paint(getComputedStyle(node).color),
+						icon: paint(getComputedStyle(node.querySelector('svg')).color),
+					};
+				});
+				for (const ink of [colors.text, colors.icon]) {
+					const values = [luminance(ink), luminance(colors.background)].sort(
+						(a, b) => b - a
+					);
+					assert.ok(
+						(values[0] + 0.05) / (values[1] + 0.05) >= 4.5,
+						`Fast contrast must reach 4.5:1: ${JSON.stringify({ theme, width, colors })}`
+					);
+				}
 				await menu.screenshot({
 					path: path.join(output, `${theme}-${width}.png`),
 				});
@@ -523,7 +691,7 @@ try {
 				assert.equal(
 					await page.getByRole('switch', { name: 'Fast 模式' }).count(),
 					0,
-					'the root menu only has a status indicator'
+					'model selection only shows Fast status'
 				);
 				await menu.screenshot({
 					path: path.join(output, `${theme}-${width}-summary.png`),
@@ -552,6 +720,116 @@ try {
 				await page.close();
 			}
 		}
+		for (const theme of ['light', 'dark']) {
+			const onlyUltra = theme === 'dark';
+			const page = await browser.newPage({
+				viewport: { width: onlyUltra ? 360 : 720, height: 500 },
+				reducedMotion: onlyUltra ? 'reduce' : 'no-preference',
+			});
+			const query = onlyUltra ? 'ultra-only&long&font&noReasoning' : 'ultra';
+			await navigate(
+				page,
+				`${server.resolvedUrls.local[0]}fast-mode?theme=${theme}&pending&${query}`
+			);
+			const trigger = page.getByRole('button', { name: /^当前模型:/ });
+			const menu = page.getByRole('menu');
+			await trigger.click();
+			await page.getByRole('menuitem', { name: '模型', exact: true }).click();
+			await page.getByRole('menuitem', { name: /^思考/ }).click();
+			await page
+				.getByRole('menuitem', { name: '加速模式，当前默认' })
+				.press('Enter');
+			const radio = (name) =>
+				page.getByRole('menuitemradio', { name, exact: true });
+			await radio('默认').waitFor();
+			assert.equal(await radio('Fast').count(), onlyUltra ? 0 : 1);
+			const focused = (label) =>
+				page
+					.locator(`[role="menuitemradio"][aria-label="${label}"]:focus`)
+					.waitFor();
+			await focused('默认');
+			if (!onlyUltra) {
+				await page.keyboard.press('ArrowDown');
+				await focused('Fast');
+			}
+			await page.keyboard.press('ArrowDown');
+			await focused('Ultra Fast');
+			await page.keyboard.press('Enter');
+			await menu.locator('[aria-busy="true"]').waitFor();
+			assert.ok(
+				await menu
+					.getByRole('menuitemradio')
+					.evaluateAll((items) =>
+						items.every(
+							(item) =>
+								getComputedStyle(item).opacity === '1' &&
+								item.getAttribute('aria-disabled') === 'true'
+						)
+					),
+				'waiting for the session leaves all options at full opacity'
+			);
+			assert.equal(await radio('默认').getAttribute('aria-checked'), 'true');
+			const acknowledge = async (start, end) => {
+				await menu.locator('[aria-busy="true"]').waitFor();
+				const widths = await trigger.evaluate(async (node, target) => {
+					const indicator = node.querySelector('[role="img"]');
+					const samples = [indicator.getBoundingClientRect().width];
+					window.dispatchEvent(new Event('acknowledge'));
+					for (let i = 0; i < 40; i++) {
+						await new Promise(requestAnimationFrame);
+						samples.push(indicator.getBoundingClientRect().width);
+						if (samples.at(-1) === target) break;
+					}
+					return samples;
+				}, end);
+				assert.equal(widths[0], start);
+				assert.equal(widths.at(-1), end);
+				assert.equal(
+					widths.some((w) => w !== start && w !== end),
+					!onlyUltra
+				);
+			};
+			await page.keyboard.press('Enter');
+			await acknowledge(0, 20);
+			assert.equal(
+				await radio('Ultra Fast').getAttribute('aria-checked'),
+				'true'
+			);
+			await page.mouse.move(0, 0);
+			await menu.screenshot({
+				path: path.join(output, `ultra-${theme}.png`),
+				animations: 'disabled',
+			});
+			assert.ok(
+				await menu.evaluate(
+					(el) => el.scrollWidth <= el.clientWidth + 1 && el.clientWidth <= 180
+				)
+			);
+			assert.doesNotMatch(await menu.innerText(), /额外费用/);
+			await radio('默认').click();
+			await acknowledge(20, 0);
+			await radio('Ultra Fast').click();
+			await acknowledge(0, 20);
+			await menu.getByRole('button', { name: '返回', exact: true }).click();
+			await menu
+				.getByRole('menuitem', { name: '加速模式，当前Ultra Fast' })
+				.waitFor();
+			await menu.screenshot({
+				path: path.join(output, `ultra-active-${theme}.png`),
+				animations: 'disabled',
+			});
+			await page.keyboard.press('Escape');
+			await menu.waitFor({ state: 'hidden' });
+			assert.match(
+				await trigger.getAttribute('aria-label'),
+				/Ultra Fast 已开启/
+			);
+			assert.equal(
+				await trigger.getByRole('img', { name: 'Ultra Fast 已开启' }).count(),
+				1
+			);
+			await page.close();
+		}
 		const page = await browser.newPage();
 		await navigate(
 			page,
@@ -562,6 +840,7 @@ try {
 			await page.getByRole('switch', { name: 'Fast 模式' }).count(),
 			0
 		);
+		await page.getByRole('menuitem', { name: '模型' }).click();
 		await page.getByRole('menuitem', { name: /^思考/ }).click();
 		await page.getByRole('switch', { name: 'Fast 模式' }).click();
 		assert.equal(
@@ -569,7 +848,7 @@ try {
 			'true'
 		);
 		console.log(
-			`Fast menu browser checks passed: light/dark, 360/720px, long names, user font, keyboard, outside focus, no-reasoning model. Screenshots: ${output}`
+			`Fast and Ultra Fast menu browser checks passed: light/dark, 360/720px, long names, user font, keyboard, outside focus, no-reasoning model. Screenshots: ${output}`
 		);
 	}
 } finally {

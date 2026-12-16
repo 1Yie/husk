@@ -11,6 +11,7 @@ export function sameComposerView(
 ): boolean {
 	if (previous === next) return true;
 	if (
+		previous.state !== next.state ||
 		previous.streaming !== next.streaming ||
 		previous.pendingQuestion !== next.pendingQuestion ||
 		previous.queuedPrompts !== next.queuedPrompts ||

@@ -3,9 +3,23 @@
 import { SkeletonKvList } from '@/components/ui/skeleton';
 import { toast } from 'sonner';
 import { useEffect, useState } from 'react';
-import { Cpu, Plus, SquarePen } from '@keyline-icons/react';
+import {
+	Bot,
+	Brain,
+	Cpu,
+	FileText,
+	GitFork,
+	Image,
+	Layers,
+	Plus,
+	SquarePen,
+	Zap,
+} from '@keyline-icons/react';
 import { Button } from '@/components/ui/button';
+import { ScrollBody } from '@/components/ui/scroll-edges';
 import { Input } from '@/components/ui/input';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { TruncatedText } from '@/components/ui/truncated-text';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { Textarea } from '@/components/ui/textarea';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
@@ -28,6 +42,11 @@ import {
 } from '@/features/settings/pages/agent/shared/index';
 import { ApiKeyInput } from './api-key-input';
 import { FallbackChain } from './fallback-chain';
+import {
+	OrchSettings,
+	renameOrch,
+	type Config as OrchConfig,
+} from './orch-settings';
 import { FastModeFields, fastModeDraft, validateFastMode } from './fast-mode';
 
 /* ============================ 模型 ============================ */
@@ -79,6 +98,17 @@ function setAliased(obj: Record<string, any>, keys: string[], value: any) {
  * editor always writes a rich entry. */
 function normModel(m: any): Record<string, any> {
 	return typeof m === 'string' ? { id: m } : (m ?? {});
+}
+
+/** Thinking tiers with a real wire mapping; null and blank entries are disabled. */
+function mappedThinkingLevels(m: Record<string, any>) {
+	const map = (m.thinking_level_map ?? m.thinkingLevelMap) as
+		Record<string, unknown> | undefined;
+	if (!map) return [];
+	return THINKING_LEVELS.filter((level) => {
+		const value = map[level.value];
+		return typeof value === 'string' && value.trim() !== '';
+	});
 }
 
 /** The 常规 default-model pair names a model by `provider/id`. A rename has to
@@ -144,17 +174,21 @@ function Group({
 }
 
 /** Scrolls inside the dialog instead of growing it past the window. */
-const FORM = 'flex max-h-[60vh] flex-col gap-5 overflow-y-auto p-1';
+const FORM = 'flex flex-col gap-5 p-1';
 
 export function ModelPane({
 	ov,
 	reload,
+	initialTab = 'model',
 }: {
+	initialTab?: 'model' | 'orch';
 	ov: AgentOverview | null;
 	reload: () => void;
 }) {
 	const [cfg, setCfg] = useState<Record<string, any> | null>(null);
 	const [cfgPath, setCfgPath] = useState('');
+	const [tab, setTab] = useState<string>(initialTab);
+	const [draft, setDraft] = useState<OrchConfig>();
 	// Set when the file exists but does not parse. Editing is disabled then:
 	// the in-memory copy is empty, and saving it would replace the file.
 	const [loadError, setLoadError] = useState<string | null>(null);
@@ -204,15 +238,13 @@ export function ModelPane({
 	} | null>(null);
 	const [mId, setMId] = useState('');
 	const [mName, setMName] = useState('');
+
 	const [mCtx, setMCtx] = useState('');
 	const [mReasoning, setMReasoning] = useState('default');
 	const [mInput, setMInput] = useState('');
-	const [mCostIn, setMCostIn] = useState('');
-	const [mCostOut, setMCostOut] = useState('');
-	const [mCostCr, setMCostCr] = useState('');
-	const [mCostCw, setMCostCw] = useState('');
 	const [mThink, setMThink] = useState<Record<string, string>>({});
 	const [mFast, setMFast] = useState(() => fastModeDraft());
+	const [mUltraFast, setMUltraFast] = useState(() => fastModeDraft());
 
 	const loadCfg = () => {
 		void getAppConfig()
@@ -440,6 +472,12 @@ export function ModelPane({
 		if (newKey !== oldKey) p.renamed_from = oldKey;
 		const renameRef = (k: string) => (k === oldKey ? newKey : k);
 		const next: Record<string, any> = { ...cfg, providers };
+		if (oldKey !== newKey && cfg.orch)
+			next.orch = renameOrch(
+				cfg.orch,
+				{ provider: oldKey },
+				{ provider: newKey }
+			);
 		if (typeof cfg.active_provider === 'string')
 			next.active_provider = renameRef(cfg.active_provider);
 		if (typeof cfg.activeProvider === 'string')
@@ -454,6 +492,9 @@ export function ModelPane({
 			toast.success('已保存');
 			setEditProv(null);
 			if (newKey !== oldKey) {
+				setDraft((value) =>
+					renameOrch(value, { provider: oldKey }, { provider: newKey })
+				);
 				await followDefaultModelRename(
 					{ provider: oldKey },
 					{ provider: newKey }
@@ -481,6 +522,7 @@ export function ModelPane({
 		setEditModel({ provider, index });
 		setMId(m.id ?? '');
 		setMName(m.name ?? '');
+
 		setMCtx(m.context_window != null ? String(m.context_window) : '');
 		setMReasoning(
 			m.reasoning === true
@@ -490,26 +532,28 @@ export function ModelPane({
 					: 'default'
 		);
 		setMInput(Array.isArray(m.input) ? m.input.join(', ') : '');
-		const c = m.cost ?? {};
-		setMCostIn(c.input != null ? String(c.input) : '');
-		setMCostOut(c.output != null ? String(c.output) : '');
-		setMCostCr(c.cache_read != null ? String(c.cache_read) : '');
-		setMCostCw(c.cache_write != null ? String(c.cache_write) : '');
 		const t = m.thinking_level_map ?? m.thinkingLevelMap ?? {};
+		const providerKind = cfg?.providers?.[provider]?.kind;
 		setMThink(
 			Object.fromEntries(
 				THINKING_LEVELS.map((l) => [l.value, t[l.value] ?? ''])
 			)
 		);
-		setMFast(
-			fastModeDraft(m.fastMode ?? m.fast_mode, cfg?.providers?.[provider]?.kind)
+		setMFast(fastModeDraft(m.fastMode ?? m.fast_mode, providerKind));
+		setMUltraFast(
+			fastModeDraft(
+				m.ultraFastMode ?? m.ultra_fast_mode,
+				providerKind,
+				'ultra_fast'
+			)
 		);
 	};
 
 	const submitEditModel = async () => {
 		if (!editModel || !cfg) return;
 		const fast = validateFastMode(mFast);
-		if (fast.error) return;
+		const ultra = validateFastMode(mUltraFast, 'Ultra Fast');
+		if (fast.error || ultra.error) return;
 		const p = { ...cfg.providers[editModel.provider] };
 		const models = [...(p.models ?? [])];
 		const m = { ...normModel(models[editModel.index]) };
@@ -517,13 +561,19 @@ export function ModelPane({
 		const id = mId.trim();
 		if (!id) return;
 		m.id = id;
-		if (fast.config) setAliased(m, ['fastMode', 'fast_mode'], fast.config);
-		else {
-			delete m.fastMode;
-			delete m.fast_mode;
+		for (const [primary, alias, profile] of [
+			['fastMode', 'fast_mode', fast.config],
+			['ultraFastMode', 'ultra_fast_mode', ultra.config],
+		] as const) {
+			if (profile) setAliased(m, [primary, alias], profile);
+			else {
+				delete m[primary];
+				delete m[alias];
+			}
 		}
 		if (mName.trim()) m.name = mName.trim();
 		else delete m.name;
+
 		const cw = numOr(mCtx);
 		if (cw !== undefined) m.context_window = cw;
 		else delete m.context_window;
@@ -536,17 +586,6 @@ export function ModelPane({
 			.filter(Boolean);
 		if (inputs.length) m.input = inputs;
 		else delete m.input;
-		const cost: Record<string, number> = {};
-		const ci = numOr(mCostIn),
-			co = numOr(mCostOut),
-			cr = numOr(mCostCr),
-			cw2 = numOr(mCostCw);
-		if (ci !== undefined) cost.input = ci;
-		if (co !== undefined) cost.output = co;
-		if (cr !== undefined) cost.cache_read = cr;
-		if (cw2 !== undefined) cost.cache_write = cw2;
-		if (Object.keys(cost).length) m.cost = cost;
-		else delete m.cost;
 		const tlm: Record<string, string> = {};
 		for (const l of THINKING_LEVELS) {
 			const v = (mThink[l.value] ?? '').trim();
@@ -557,10 +596,26 @@ export function ModelPane({
 		models[editModel.index] = m;
 		const next = {
 			...cfg,
+			...(oldId && cfg.orch
+				? {
+						orch: renameOrch(
+							cfg.orch,
+							{ provider: editModel.provider, model: oldId },
+							{ model: id }
+						),
+					}
+				: {}),
 			providers: { ...cfg.providers, [editModel.provider]: { ...p, models } },
 		};
 		if (await persist(next)) {
 			if (oldId && oldId !== id) {
+				setDraft((value) =>
+					renameOrch(
+						value,
+						{ provider: editModel.provider, model: oldId },
+						{ model: id }
+					)
+				);
 				await followDefaultModelRename(
 					{ provider: editModel.provider, model: oldId },
 					{ provider: editModel.provider, model: id }
@@ -613,11 +668,6 @@ export function ModelPane({
 	/* ---------- render ---------- */
 	const active = ov?.model;
 	const provEntries = Object.entries(cfg?.providers ?? {});
-	const fmt = cfgPath.endsWith('.toml')
-		? 'TOML'
-		: cfgPath.endsWith('.json')
-			? 'JSON'
-			: '';
 	const TRI_OPTS = [
 		{ value: 'default', label: '默认（省略）' },
 		{ value: 'true', label: '是' },
@@ -625,7 +675,17 @@ export function ModelPane({
 	];
 
 	return (
-		<div className="flex flex-col gap-4">
+		<Tabs value={tab} onValueChange={setTab} className="min-w-0">
+			<TabsList aria-label="模型设置" className="text-neutral-600">
+				<TabsTrigger value="model" className="gap-1.5 text-xs">
+					<Bot aria-hidden="true" className="size-3.5" />
+					模型
+				</TabsTrigger>
+				<TabsTrigger value="orch" className="gap-1.5 text-xs">
+					<GitFork aria-hidden="true" className="size-3.5" />
+					编排器
+				</TabsTrigger>
+			</TabsList>
 			{loadError && (
 				<div
 					className="rounded-xl border border-red-200 bg-red-50 px-4 py-3
@@ -639,234 +699,324 @@ export function ModelPane({
 					</div>
 				</div>
 			)}
-			<div className="mb-4">
-				<FallbackChain
-					chain={chain}
-					providers={cfg?.providers ?? {}}
-					loading={!cfg}
-					busy={busy}
-					disabled={!!loadError}
-					onChange={saveChain}
-					onAddProvider={() => setProvOpen(true)}
-				/>
-			</div>
-			<div className="flex items-center justify-between gap-3">
-				<div className="flex min-w-0 flex-col gap-0.5">
-					<span className="text-sm font-semibold text-neutral-900">
+			<TabsContent value="model" className="mt-5 min-w-0 space-y-3">
+				<div className="flex items-center justify-between gap-3">
+					<span
+						className="text-sm font-semibold text-neutral-900"
+						title={cfgPath || undefined}
+					>
 						模型提供商
 					</span>
-					{cfgPath && (
-						<span
-							className="truncate text-[11px] text-neutral-500"
-							title={cfgPath}
-						>
-							配置文件 · {cfgPath}
-							{fmt ? `（${fmt}）` : ''}
-						</span>
-					)}
+					<Button
+						size="sm"
+						variant="outline"
+						className="h-7 shrink-0 gap-1 text-xs"
+						disabled={!!loadError || busy}
+						onClick={() => setProvOpen(true)}
+					>
+						<Plus className="h-3.5 w-3.5" /> 添加 API
+					</Button>
 				</div>
-				<Button
-					size="sm"
-					variant="outline"
-					className="h-7 shrink-0 gap-1 text-xs"
-					disabled={!!loadError}
-					onClick={() => setProvOpen(true)}
-				>
-					<Plus className="h-3.5 w-3.5" /> 添加 API
-				</Button>
-			</div>
 
-			{!cfg ? (
-				// Only the provider list waits on the config; the header above is
-				// usable straight away.
-				<SkeletonKvList rows={2} />
-			) : provEntries.length ? (
-				provEntries.map(([pk, p]: [string, any]) => {
-					const models: any[] = p.models ?? [];
-					return (
-						<KvList key={pk}>
-							{/* provider header — the card owns its title, URL and actions */}
-							<div
-								className="dark:border-white/8 flex items-center gap-3 border-b
-									border-neutral-100 px-5 py-3.5"
-							>
-								<ItemIcon>
-									<Cpu className="h-4 w-4" />
-								</ItemIcon>
-								<div className="flex min-w-0 flex-1 flex-col gap-1">
-									<div className="flex min-w-0 items-center gap-1.5">
-										<span
-											className="truncate text-sm font-semibold
-												text-neutral-900"
-										>
-											{pk}
-										</span>
-										<Tag mono>
-											{p.kind ?? p.type ?? p.api ?? 'openai_completions'}
-										</Tag>
-										{pk === active?.active_provider && (
-											<Tag tone="success">使用中</Tag>
-										)}
-										<span
-											className="shrink-0 text-[11px] tabular-nums
-												text-neutral-400"
-										>
-											{models.length} 个模型
-										</span>
+				{!cfg ? (
+					// Only the provider list waits on the config; the header above is
+					// usable straight away.
+					<SkeletonKvList rows={2} />
+				) : provEntries.length ? (
+					provEntries.map(([pk, p]: [string, any]) => {
+						const models: any[] = p.models ?? [];
+						const kind = p.kind ?? p.type ?? p.api ?? 'openai_completions';
+						const protocol =
+							KIND_OPTIONS.find((option) => option.value === kind)?.label ??
+							kind;
+						return (
+							<KvList key={pk}>
+								<div
+									className="flex min-w-0 items-start gap-3 border-b
+										border-hairline px-4 py-3.5"
+								>
+									<ItemIcon>
+										<Cpu aria-hidden="true" className="size-4" />
+									</ItemIcon>
+									<div className="flex min-w-0 flex-1 flex-col gap-1">
+										<div className="flex min-w-0 flex-wrap items-center gap-1.5">
+											<TruncatedText
+												className="min-w-0 truncate text-sm font-semibold
+													text-neutral-900"
+												text={pk}
+											/>
+											{pk === active?.active_provider && (
+												<Tag tone="success">使用中</Tag>
+											)}
+										</div>
+										<div className="flex min-w-0 items-center gap-2">
+											<Tag>{protocol}</Tag>
+											<Tag className="tabular-nums">{models.length} 个模型</Tag>
+											{(p.base_url ?? p.baseUrl) && (
+												<span
+													className="min-w-0 flex-1 truncate font-mono
+														text-[11px] text-neutral-500"
+													title={p.base_url ?? p.baseUrl}
+												>
+													{p.base_url ?? p.baseUrl}
+												</span>
+											)}
+										</div>
 									</div>
-									<span
-										className="w-fit max-w-full truncate font-mono text-[11px]
-											text-neutral-400"
-										title={p.base_url ?? p.baseUrl ?? ''}
-									>
-										{p.base_url ?? p.baseUrl ?? '未设置 Base URL'}
-									</span>
-								</div>
-								<TooltipSimple content="编辑提供商" side="top">
-									<Button
-										size="sm"
-										variant="ghost"
-										aria-label="编辑提供商"
-										className="h-7 w-7 shrink-0 p-0 text-neutral-500"
-										onClick={() => openEditProv(pk)}
-									>
-										<SquarePen className="h-3.5 w-3.5" />
-									</Button>
-								</TooltipSimple>
-							</div>
-							<KvListContent className="dark:divide-[var(--husk-border)]">
-								{models.map((raw: any, i: number) => {
-									const m = normModel(raw);
-									const isActive =
-										pk === active?.active_provider &&
-										m.id === active?.active_model;
-									const thinkLvls = m.thinking_level_map
-										? THINKING_LEVELS.filter(
-												(l) =>
-													(m.thinking_level_map as Record<string, unknown>)[
-														l.value
-													] != null
-											)
-										: [];
-									const meta = [
-										m.name && m.name !== m.id ? m.id : null,
-										m.context_window
-											? `${(m.context_window / 1000).toFixed(0)}k 上下文`
-											: null,
-										Array.isArray(m.input) && m.input.length
-											? m.input.join('/')
-											: null,
-										m.reasoning === true
-											? thinkLvls.length
-												? `思考 ${thinkLvls.map((l) => l.label).join('/')}`
-												: '支持思考'
-											: m.reasoning === false
-												? '无思考'
-												: null,
-										m.cost
-											? `in ${m.cost.input ?? 0} · out ${m.cost.output ?? 0}`
-											: null,
-									].filter((x): x is string => !!x);
-									return (
-										<div
-											key={m.id ?? i}
-											role="button"
-											tabIndex={0}
-											onClick={() => openEditModel(pk, i)}
-											onKeyDown={(e) => {
-												if (e.key === 'Enter' || e.key === ' ') {
-													e.preventDefault();
-													openEditModel(pk, i);
-												}
-											}}
-											className="group flex cursor-pointer items-center
-												justify-between gap-3 py-2.5 pl-16 pr-5
-												transition-colors
-												hover:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]
-												focus-visible:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]
-												focus-visible:outline-none"
+									<TooltipSimple content="编辑提供商" side="top">
+										<Button
+											size="sm"
+											variant="ghost"
+											aria-label="编辑提供商"
+											className="h-7 w-7 shrink-0 p-0 text-neutral-500"
+											onClick={() => openEditProv(pk)}
 										>
-											<div className="flex min-w-0 flex-col gap-0.5">
-												<div className="flex min-w-0 items-center gap-1.5">
-													<span className="truncate text-sm text-neutral-800">
-														{m.name || m.id}
+											<SquarePen className="h-3.5 w-3.5" />
+										</Button>
+									</TooltipSimple>
+								</div>
+								<KvListContent className="dark:divide-[var(--husk-border)]">
+									{models.map((raw: any, i: number) => {
+										const entry = normModel(raw);
+										const m = {
+											...entry,
+											...(p.modelOverrides ?? p.model_overrides)?.[entry.id],
+										};
+										const isActive =
+											pk === active?.active_provider &&
+											m.id === active?.active_model;
+										const thinkLvls = mappedThinkingLevels(m);
+										const inputs: string[] = Array.isArray(m.input)
+											? m.input.filter(
+													(value: unknown): value is string =>
+														typeof value === 'string' && value.trim() !== ''
+												)
+											: [];
+										const supportsThinking =
+											m.reasoning === true || thinkLvls.length > 0;
+										const thinkingDescription = thinkLvls.length
+											? `思考 ${thinkLvls.map((l) => l.label).join('/')}`
+											: '支持思考';
+										const fast = !!(m.fast_mode || m.fastMode);
+										const ultraFast = !!(m.ultra_fast_mode || m.ultraFastMode);
+										const meta = [
+											m.name && m.name !== m.id ? m.id : null,
+											m.context_window
+												? `${(m.context_window / 1000).toFixed(0)}k 上下文`
+												: null,
+											inputs.length ? `输入 ${inputs.join('/')}` : null,
+											supportsThinking
+												? thinkingDescription
+												: m.reasoning === false
+													? '无思考'
+													: null,
+											fast && 'Fast',
+											ultraFast && 'Ultra Fast',
+										].filter((x): x is string => !!x);
+										const hasCapabilities =
+											!!m.context_window ||
+											inputs.length > 0 ||
+											supportsThinking ||
+											fast ||
+											ultraFast;
+										return (
+											<button
+												type="button"
+												key={m.id ?? i}
+												title={meta.join('\n') || undefined}
+												onClick={() => openEditModel(pk, i)}
+												className="group flex w-full min-w-0 cursor-pointer
+													items-center gap-3 py-2.5 pl-5 pr-4 text-left
+													transition-colors
+													hover:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]
+													focus-visible:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]"
+											>
+												<Bot
+													aria-hidden="true"
+													className="size-3.5 shrink-0 text-neutral-600"
+												/>
+												<span className="flex min-w-0 flex-1 flex-col gap-0.5">
+													<span className="flex min-w-0 items-center gap-1.5">
+														<span
+															className="truncate text-[13px] font-medium
+																text-neutral-800"
+														>
+															{m.name || m.id}
+														</span>
+														{isActive && <Tag tone="success">当前</Tag>}
 													</span>
-													{isActive && <Tag tone="success">当前</Tag>}
-												</div>
-												{meta.length > 0 && (
+													{m.name && m.name !== m.id && (
+														<span
+															className="truncate font-mono text-[11px]
+																text-neutral-500"
+														>
+															{m.id}
+														</span>
+													)}
+												</span>
+												{hasCapabilities && (
 													<span
-														className="truncate text-[11px] text-neutral-500"
+														className="flex max-w-[45%] shrink-0 items-center
+															gap-2 text-xs text-neutral-500"
 													>
-														{meta.map((t, j) => (
-															<span
-																key={j}
-																className={
-																	j === 0 && m.name && m.name !== m.id
-																		? 'font-mono'
-																		: undefined
-																}
-															>
-																{j > 0 && (
-																	<span className="px-1.5 text-neutral-300">
-																		·
-																	</span>
-																)}
-																{t}
+														{m.context_window ? (
+															<span className="shrink-0 tabular-nums">
+																{+(m.context_window / 1000).toFixed(1)}k
 															</span>
-														))}
+														) : null}
+														{inputs.map((value, index) => {
+															const key = value.trim().toLowerCase();
+															const Icon =
+																key === 'image'
+																	? Image
+																	: key === 'text'
+																		? FileText
+																		: Layers;
+															const label =
+																key === 'image'
+																	? '图片输入'
+																	: key === 'text'
+																		? '文本输入'
+																		: `输入 ${value}`;
+															return (
+																<span
+																	key={`${value}-${index}`}
+																	role="img"
+																	aria-label={label}
+																	className="inline-flex shrink-0 items-center"
+																>
+																	<Icon
+																		aria-hidden="true"
+																		className="size-3.5 shrink-0"
+																	/>
+																</span>
+															);
+														})}
+														{supportsThinking ? (
+															<span
+																role="img"
+																aria-label={thinkingDescription}
+																className="flex min-w-0 items-center gap-1"
+															>
+																<Brain
+																	aria-hidden="true"
+																	className="size-3.5 shrink-0"
+																/>
+															</span>
+														) : null}
+														{fast ? (
+															<span
+																role="img"
+																aria-label="Fast"
+																className="inline-flex shrink-0 items-center
+																	text-purple-700 dark:text-purple-300"
+															>
+																<Zap
+																	aria-hidden="true"
+																	className="size-3.5 shrink-0"
+																/>
+															</span>
+														) : null}
+														{ultraFast ? (
+															<span
+																role="img"
+																aria-label="Ultra Fast"
+																className="inline-flex shrink-0 items-center
+																	text-purple-700 dark:text-purple-300"
+															>
+																<Zap
+																	aria-hidden="true"
+																	className="size-3.5 shrink-0"
+																/>
+																<Zap
+																	aria-hidden="true"
+																	className="-ml-1 size-3.5 shrink-0"
+																/>
+															</span>
+														) : null}
 													</span>
 												)}
-											</div>
-											<SquarePen
-												className="h-3.5 w-3.5 shrink-0 text-neutral-400
-													opacity-0 transition-opacity group-hover:opacity-100
-													group-focus-visible:opacity-100"
-											/>
+												<SquarePen
+													aria-hidden="true"
+													className="size-3.5 shrink-0 text-neutral-600"
+												/>
+											</button>
+										);
+									})}
+									{models.length === 0 && (
+										<div className="px-5 py-3 text-xs text-neutral-500">
+											尚未添加模型
 										</div>
-									);
-								})}
-								{models.length === 0 && (
-									<div
-										className="py-3 pl-16 pr-5 text-xs italic text-neutral-400"
+									)}
+									<button
+										type="button"
+										onClick={() => openEditModel(pk, models.length)}
+										className="flex w-full cursor-pointer items-center gap-2
+											px-5 py-2.5 text-xs text-neutral-600 transition-colors
+											hover:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]
+											hover:text-neutral-800"
 									>
-										尚未添加模型
-									</div>
-								)}
-								<button
-									type="button"
-									onClick={() => openEditModel(pk, models.length)}
-									className="flex w-full cursor-pointer items-center gap-2
-										py-2.5 pl-16 pr-5 text-xs text-neutral-500 transition-colors
-										hover:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]
-										hover:text-neutral-800"
+										<Plus className="h-3.5 w-3.5" /> 添加模型
+									</button>
+								</KvListContent>
+							</KvList>
+						);
+					})
+				) : (
+					<KvList>
+						<EmptyState
+							icon={<Cpu className="h-4 w-4" />}
+							title="暂无模型提供商"
+							description="接入 OpenAI、Anthropic、Gemini 或兼容端点后即可选择模型"
+							action={
+								<Button
+									size="sm"
+									variant="outline"
+									className="h-7 gap-1 text-xs"
+									disabled={!!loadError}
+									onClick={() => setProvOpen(true)}
 								>
-									<Plus className="h-3.5 w-3.5" /> 添加模型
-								</button>
-							</KvListContent>
-						</KvList>
-					);
-				})
-			) : (
-				<KvList>
-					<EmptyState
-						icon={<Cpu className="h-4 w-4" />}
-						title="暂无模型提供商"
-						description="接入 OpenAI、Anthropic、Gemini 或兼容端点后即可选择模型"
-						action={
-							<Button
-								size="sm"
-								variant="outline"
-								className="h-7 gap-1 text-xs"
-								disabled={!!loadError}
-								onClick={() => setProvOpen(true)}
-							>
-								<Plus className="h-3.5 w-3.5" /> 添加 API
-							</Button>
-						}
-					/>
-				</KvList>
-			)}
+									<Plus className="h-3.5 w-3.5" /> 添加 API
+								</Button>
+							}
+						/>
+					</KvList>
+				)}
 
+				<div className="mt-3">
+					<FallbackChain
+						chain={chain}
+						providers={cfg?.providers ?? {}}
+						loading={!cfg}
+						busy={busy}
+						disabled={!!loadError}
+						onChange={saveChain}
+						onAddProvider={() => setProvOpen(true)}
+					/>
+				</div>
+			</TabsContent>
+			<TabsContent
+				value="orch"
+				forceMount
+				className="mt-5 min-w-0 data-[state=inactive]:hidden"
+				hidden={tab !== 'orch'}
+			>
+				{!cfg ? (
+					<SkeletonKvList rows={5} />
+				) : (
+					!loadError && (
+						<OrchSettings
+							providers={cfg.providers ?? {}}
+							config={cfg.orch}
+							draft={draft}
+							setDraft={setDraft}
+							busy={busy}
+							onShowModels={() => setTab('model')}
+							save={(orch, providers) => persist({ ...cfg, providers, orch })}
+						/>
+					)
+				)}
+			</TabsContent>
 			{/* ======== 添加 API ======== */}
 			<FormDialog
 				open={provOpen}
@@ -877,7 +1027,7 @@ export function ModelPane({
 				disabled={!provKey.trim() || !provBase.trim()}
 				onSubmit={() => void submitAddProvider()}
 			>
-				<div className={FORM}>
+				<ScrollBody className="max-h-[60vh]" contentClassName={FORM}>
 					<Group title="连接">
 						<div className="grid grid-cols-2 gap-3">
 							<Field label="名称（唯一标识）">
@@ -890,6 +1040,7 @@ export function ModelPane({
 							</Field>
 							<Field label="类型">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={provKind}
 									onChange={(v) => {
 										setProvKind(v);
@@ -938,6 +1089,7 @@ export function ModelPane({
 						<div className="grid grid-cols-2 gap-3">
 							<Field label="supports_store">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={nStore}
 									onChange={setNStore}
 									options={TRI_OPTS}
@@ -945,6 +1097,7 @@ export function ModelPane({
 							</Field>
 							<Field label="supports_developer_role">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={nDev}
 									onChange={setNDev}
 									options={TRI_OPTS}
@@ -952,6 +1105,7 @@ export function ModelPane({
 							</Field>
 							<Field label="supports_reasoning_effort">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={nEff}
 									onChange={setNEff}
 									options={TRI_OPTS}
@@ -959,6 +1113,7 @@ export function ModelPane({
 							</Field>
 							<Field label="requires_reasoning_content_on_assistant_messages">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={nReplay}
 									onChange={setNReplay}
 									options={TRI_OPTS}
@@ -974,6 +1129,7 @@ export function ModelPane({
 							</Field>
 							<Field label="send_session_affinity_headers">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={nAffinity}
 									onChange={setNAffinity}
 									options={AFFINITY_SEND_OPTIONS}
@@ -981,6 +1137,7 @@ export function ModelPane({
 							</Field>
 							<Field label="session_affinity_format">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={nAffinityFmt}
 									onChange={setNAffinityFmt}
 									options={AFFINITY_FORMAT_OPTIONS}
@@ -1015,7 +1172,7 @@ export function ModelPane({
 							/>
 						</Field>
 					</AdvancedFields>
-				</div>
+				</ScrollBody>
 			</FormDialog>
 
 			{/* ======== 编辑提供商 ======== */}
@@ -1036,7 +1193,7 @@ export function ModelPane({
 					/>
 				}
 			>
-				<div className={FORM}>
+				<ScrollBody className="max-h-[60vh]" contentClassName={FORM}>
 					<Group title="连接">
 						<div className="grid grid-cols-2 gap-3">
 							<Field label="名称（唯一标识）">
@@ -1049,6 +1206,7 @@ export function ModelPane({
 							</Field>
 							<Field label="类型">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={eKind}
 									onChange={setEKind}
 									options={KIND_OPTIONS}
@@ -1084,6 +1242,7 @@ export function ModelPane({
 						<div className="grid grid-cols-2 gap-3">
 							<Field label="supports_store">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={eStore}
 									onChange={setEStore}
 									options={TRI_OPTS}
@@ -1091,6 +1250,7 @@ export function ModelPane({
 							</Field>
 							<Field label="supports_developer_role">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={eDevRole}
 									onChange={setEDevRole}
 									options={TRI_OPTS}
@@ -1098,6 +1258,7 @@ export function ModelPane({
 							</Field>
 							<Field label="supports_reasoning_effort">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={eEffort}
 									onChange={setEEffort}
 									options={TRI_OPTS}
@@ -1105,6 +1266,7 @@ export function ModelPane({
 							</Field>
 							<Field label="requires_reasoning_content_on_assistant_messages">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={eReplay}
 									onChange={setEReplay}
 									options={TRI_OPTS}
@@ -1120,6 +1282,7 @@ export function ModelPane({
 							</Field>
 							<Field label="send_session_affinity_headers">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={eAffinity}
 									onChange={setEAffinity}
 									options={AFFINITY_SEND_OPTIONS}
@@ -1127,6 +1290,7 @@ export function ModelPane({
 							</Field>
 							<Field label="session_affinity_format">
 								<SettingSelect
+									triggerClassName="w-full min-w-0"
 									value={eAffinityFmt}
 									onChange={setEAffinityFmt}
 									options={AFFINITY_FORMAT_OPTIONS}
@@ -1161,7 +1325,7 @@ export function ModelPane({
 							/>
 						</Field>
 					</AdvancedFields>
-				</div>
+				</ScrollBody>
 			</FormDialog>
 
 			{/* ======== 编辑模型 ======== */}
@@ -1171,7 +1335,11 @@ export function ModelPane({
 				title={isNewModel ? '新建模型' : '编辑模型'}
 				submitLabel={isNewModel ? '添加' : '保存'}
 				busy={busy}
-				disabled={!mId.trim() || !!validateFastMode(mFast).error}
+				disabled={
+					!mId.trim() ||
+					!!validateFastMode(mFast).error ||
+					!!validateFastMode(mUltraFast).error
+				}
 				onSubmit={() => void submitEditModel()}
 				secondary={
 					isNewModel ? undefined : (
@@ -1185,7 +1353,7 @@ export function ModelPane({
 					)
 				}
 			>
-				<div className={FORM}>
+				<ScrollBody className="max-h-[60vh]" contentClassName={FORM}>
 					<Group title="标识">
 						<div className="grid grid-cols-2 gap-3">
 							<Field label="模型 ID">
@@ -1205,6 +1373,11 @@ export function ModelPane({
 						</div>
 					</Group>
 					<FastModeFields value={mFast} onChange={setMFast} />
+					<FastModeFields
+						label="Ultra Fast"
+						value={mUltraFast}
+						onChange={setMUltraFast}
+					/>
 					<Group title="能力">
 						<div className="grid grid-cols-2 gap-3">
 							<Field label="上下文窗口（tokens）">
@@ -1233,38 +1406,6 @@ export function ModelPane({
 							/>
 						</Field>
 					</Group>
-					<Group title="价格">
-						<div className="grid grid-cols-2 gap-3">
-							<Field label="输入">
-								<Input
-									value={mCostIn}
-									onChange={(e) => setMCostIn(e.target.value)}
-									className="h-8 font-mono text-xs"
-								/>
-							</Field>
-							<Field label="输出">
-								<Input
-									value={mCostOut}
-									onChange={(e) => setMCostOut(e.target.value)}
-									className="h-8 font-mono text-xs"
-								/>
-							</Field>
-							<Field label="缓存读取">
-								<Input
-									value={mCostCr}
-									onChange={(e) => setMCostCr(e.target.value)}
-									className="h-8 font-mono text-xs"
-								/>
-							</Field>
-							<Field label="缓存写入">
-								<Input
-									value={mCostCw}
-									onChange={(e) => setMCostCw(e.target.value)}
-									className="h-8 font-mono text-xs"
-								/>
-							</Field>
-						</div>
-					</Group>
 					<AdvancedFields label="思考等级映射">
 						<div className="grid grid-cols-2 gap-3">
 							{THINKING_LEVELS.map((l) => (
@@ -1284,8 +1425,8 @@ export function ModelPane({
 							思考等级映射：留空 = 不映射（按提供商默认传参）
 						</p>
 					</AdvancedFields>
-				</div>
+				</ScrollBody>
 			</FormDialog>
-		</div>
+		</Tabs>
 	);
 }
