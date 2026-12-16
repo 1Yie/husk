@@ -13,6 +13,7 @@ import {
 	ChevronDown,
 	ChevronRight,
 	Folder,
+	FolderOpen,
 	Link,
 	Maximize2,
 	RefreshCw,
@@ -26,6 +27,7 @@ import {
 	DialogTrigger,
 } from '@/components/ui/dialog';
 import { TooltipSimple } from '@/components/ui/tooltip';
+import { useScrollEdges } from '@/components/ui/scroll-edges';
 import {
 	codeHighlightPlugin,
 	normalizeLanguage,
@@ -191,6 +193,7 @@ function SourcePreview({
 	const lines: HighlightToken[][] =
 		ready?.result?.tokens ?? text.split('\n').map((content) => [{ content }]);
 	const scroller = useRef<HTMLDivElement>(null);
+	useScrollEdges(scroller, large && ready ? 'shadow' : false);
 	const sourceLines = source.split('\n');
 	const visibleLines = text.split('\n');
 	const line = location?.line;
@@ -253,72 +256,77 @@ function SourcePreview({
 				</p>
 			)}
 			{ready ? (
-				<div
-					ref={scroller}
-					className="workspace-files-code-scroll"
-					tabIndex={0}
-					aria-label="文件源码"
-					style={
-						{
-							'--workspace-gutter': `calc(${Math.max(3, String(lines.length).length)}ch + 20px)`,
-						} as CSSProperties
-					}
-				>
-					<pre>
-						<code>
-							{lines.map((tokens, index) => {
-								let offset = 0;
-								const selected = located && line === index + 1;
-								return (
-									<span
-										className="workspace-files-code-line"
-										key={index}
-										data-line={index + 1}
-										aria-current={selected ? 'location' : undefined}
-									>
+				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+					<div
+						ref={scroller}
+						className="workspace-files-code-scroll"
+						tabIndex={0}
+						aria-label="文件源码"
+						style={
+							{
+								'--workspace-gutter': `calc(${Math.max(3, String(lines.length).length)}ch + 20px)`,
+							} as CSSProperties
+						}
+					>
+						<pre>
+							<code>
+								{lines.map((tokens, index) => {
+									let offset = 0;
+									const selected = located && line === index + 1;
+									return (
 										<span
-											className="workspace-files-line-number"
-											aria-hidden="true"
+											className="workspace-files-code-line"
+											key={index}
+											data-line={index + 1}
+											aria-current={selected ? 'location' : undefined}
 										>
-											{index + 1}
+											<span
+												className="workspace-files-line-number"
+												aria-hidden="true"
+											>
+												{index + 1}
+											</span>
+											<span>
+												{tokens.map((token, i) => {
+													const at =
+														column === undefined ? -1 : column - 1 - offset;
+													offset += token.content.length;
+													return (
+														// The shared chat highlighter intentionally emits dark-only inline
+														// colors. Preview uses semantic token classes and its own light/dark
+														// editor palette; unclassified tokens inherit readable foreground.
+														<span
+															key={i}
+															className={token.htmlAttrs?.className}
+														>
+															{selected &&
+															at >= 0 &&
+															at < token.content.length ? (
+																<>
+																	{token.content.slice(0, at)}
+																	<mark data-source-column>
+																		{token.content[at]}
+																	</mark>
+																	{token.content.slice(at + 1)}
+																</>
+															) : (
+																token.content
+															)}
+														</span>
+													);
+												})}
+												{selected &&
+													column === visibleLines[index].length + 1 && (
+														<mark data-source-column> </mark>
+													)}
+												{'\n'}
+											</span>
 										</span>
-										<span>
-											{tokens.map((token, i) => {
-												const at =
-													column === undefined ? -1 : column - 1 - offset;
-												offset += token.content.length;
-												return (
-													// The shared chat highlighter intentionally emits dark-only inline
-													// colors. Preview uses semantic token classes and its own light/dark
-													// editor palette; unclassified tokens inherit readable foreground.
-													<span key={i} className={token.htmlAttrs?.className}>
-														{selected &&
-														at >= 0 &&
-														at < token.content.length ? (
-															<>
-																{token.content.slice(0, at)}
-																<mark data-source-column>
-																	{token.content[at]}
-																</mark>
-																{token.content.slice(at + 1)}
-															</>
-														) : (
-															token.content
-														)}
-													</span>
-												);
-											})}
-											{selected &&
-												column === visibleLines[index].length + 1 && (
-													<mark data-source-column> </mark>
-												)}
-											{'\n'}
-										</span>
-									</span>
-								);
-							})}
-						</code>
-					</pre>
+									);
+								})}
+							</code>
+						</pre>
+					</div>
 				</div>
 			) : (
 				<CodeLoadingSkeleton />
@@ -392,10 +400,13 @@ function TextPreview({
 	location?: FileLocation;
 } & PreviewContext) {
 	const [source, setSource] = useState(false);
+	const isMarkdown = /\.(md|markdown)$/i.test(file.name);
+	const markdown = useRef<HTMLDivElement>(null);
+	useScrollEdges(markdown, large && isMarkdown && !source ? 'shadow' : false);
 	useEffect(() => {
 		setSource(location?.line !== undefined);
 	}, [location?.activation, location?.line]);
-	if (!/\.(md|markdown)$/i.test(file.name))
+	if (!isMarkdown)
 		return <SourcePreview file={file} large={large} location={location} />;
 	const text = file.text ?? '';
 	const rendered = text.slice(0, 200_000);
@@ -431,18 +442,26 @@ function TextPreview({
 			{source ? (
 				<SourcePreview file={file} large={large} location={location} />
 			) : (
-				<div className="workspace-files-markdown" aria-label="Markdown 预览">
-					<WorkspaceMarkdown
-						text={rendered}
-						root={root}
-						documentPath={file.path}
-						onNavigate={onNavigate}
-					/>
-					{rendered.length < text.length && (
-						<p className="workspace-files-note">
-							Markdown 预览仅渲染前 200,000 字符；源码模式可查看有界原文。
-						</p>
-					)}
+				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+					<div
+						ref={markdown}
+						className="workspace-files-markdown"
+						aria-label="Markdown 预览"
+					>
+						<div className="workspace-files-markdown-body">
+							<WorkspaceMarkdown
+								text={rendered}
+								root={root}
+								documentPath={file.path}
+								onNavigate={onNavigate}
+							/>
+							{rendered.length < text.length && (
+								<p className="workspace-files-note">
+									Markdown 预览仅渲染前 200,000 字符；源码模式可查看有界原文。
+								</p>
+							)}
+						</div>
+					</div>
 				</div>
 			)}
 			{!source && (
@@ -468,7 +487,16 @@ export function WorkspaceFiles({
 				className="workspace-files workspace-files-empty"
 				aria-label="预览工作区文件"
 			>
+				<span
+					className="flex h-10 w-10 items-center justify-center rounded-full
+						bg-[var(--husk-n100)] text-text-muted"
+				>
+					<FolderOpen size={16} aria-hidden="true" />
+				</span>
 				<p>尚未打开工作区</p>
+				<span className="max-w-[210px] text-center text-[11px] leading-relaxed">
+					选择一个项目后，可在这里浏览代码、Markdown 与图片
+				</span>
 				{onOpenWorkspace && (
 					<button onClick={onOpenWorkspace}>打开工作区</button>
 				)}
@@ -718,6 +746,13 @@ function WorkspaceBrowser({
 					path={root}
 					onBack={onBack}
 					backLabel="返回侧栏"
+					icon={
+						<FolderOpen
+							size={14}
+							className="workspace-files-editor-icon"
+							aria-hidden="true"
+						/>
+					}
 				>
 					<TooltipSimple content="刷新文件">
 						<button

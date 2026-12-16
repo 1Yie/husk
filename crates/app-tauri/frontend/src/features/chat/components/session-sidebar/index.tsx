@@ -1,3 +1,5 @@
+import { useSshProjects } from '@/features/terminal/ssh-projects';
+import { Terminal } from '@keyline-icons/react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ShortcutHint, TerminalToggle } from '@/components/layout-controls';
 import iconUrl from '@/assets/husk-icon.png';
@@ -10,6 +12,7 @@ import {
 	Folder,
 	FolderOpen,
 	FolderPlus,
+	Folders,
 	Settings,
 	Bell,
 	MoreHorizontal,
@@ -87,6 +90,12 @@ import {
 } from '@/components/ui/popover';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { framedShell, isMac } from '@/lib/platform';
+import {
+	LinkedRootsDialog,
+	type PrimaryDraft,
+	type LinkTarget,
+} from '@/components/linked-roots';
+import { SidebarScroll } from '@/components/sidebar-scroll';
 import { cn } from '@/lib/utils';
 import {
 	BORDER_OVERLAY_DIVIDER,
@@ -205,6 +214,7 @@ interface Props {
 	 * workspaces when the row belongs to another project. */
 	onOpenSession: (root: string, id: number) => void;
 	onPickWorkspace?: () => void;
+	onPrimary?: (draft: PrimaryDraft) => void;
 	onSwitchWorkspace?: (path: string) => void;
 	/** The 编程 ↔ 工作 mode switch. Separate from `onSwitchWorkspace` because
 	 * only a mode switch gets the full-window veil; a plain project switch
@@ -271,6 +281,7 @@ export function SessionSidebar({
 	onNew,
 	onOpenSession,
 	onPickWorkspace,
+	onPrimary,
 	onSwitchWorkspace,
 	onSwitchMode,
 	onRemoveWorkspace,
@@ -279,6 +290,9 @@ export function SessionSidebar({
 	terminalOpen,
 	actions = {},
 }: Props) {
+	const sshProjects = useSshProjects((s) => s.projects);
+	const [linkTarget, setLinkTarget] = useState<LinkTarget | null>(null);
+
 	const initialBusyShown = useDelayedFlag(!projectsLoaded);
 	const notifications = useNotifications();
 	const unreadCount = useUnreadCount();
@@ -704,7 +718,7 @@ export function SessionSidebar({
 											data-nodrag
 											data-tauri-drag-region="false"
 											onClick={onPickWorkspace}
-											aria-label="打开其他工作区"
+											aria-label="创建项目"
 											className="flex h-5 w-5 items-center justify-center
 												rounded-full text-neutral-500 transition-colors
 												hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
@@ -714,7 +728,7 @@ export function SessionSidebar({
 										</button>
 									</TooltipTrigger>
 									<TooltipContent side="right" className="text-xs">
-										打开其他工作区
+										创建项目
 									</TooltipContent>
 								</Tooltip>
 							)}
@@ -726,7 +740,7 @@ export function SessionSidebar({
                tree owns the remaining scroller — the same "header then
                contents" split the 项目 tree gives build mode. */
 						<>
-							<div
+							<SidebarScroll
 								data-tauri-drag-region="false"
 								className="max-h-[45%] flex-none overflow-y-auto"
 								data-testid="sidebar-office-scroll"
@@ -773,7 +787,7 @@ export function SessionSidebar({
 										/>
 									)}
 								</div>
-							</div>
+							</SidebarScroll>
 							<div className="flex flex-none items-center px-4 pb-1 pt-2">
 								<span className="text-[13px] font-medium text-neutral-600">
 									产物
@@ -781,7 +795,7 @@ export function SessionSidebar({
 							</div>
 							{/* Same scroller rules as the project list — `false` outer,
                   `deep` inner so the empty tail still drags the window. */}
-							<div
+							<SidebarScroll
 								data-tauri-drag-region="false"
 								className="min-h-0 flex-1 transform-gpu overflow-y-auto"
 							>
@@ -808,7 +822,7 @@ export function SessionSidebar({
 										))
 									)}
 								</div>
-							</div>
+							</SidebarScroll>
 						</>
 					) : (
 						/* Project list: the content area's only scroller. It must stay
@@ -816,7 +830,7 @@ export function SessionSidebar({
                 drag region here makes scrollbar drags move the window. The
                 inner wrapper re-enables `deep` so row gaps and the empty tail
                 still drag the window (rows opt out themselves). */
-						<div
+						<SidebarScroll
 							data-tauri-drag-region="false"
 							className="min-h-0 flex-1 transform-gpu overflow-y-auto"
 							data-testid="sidebar-project-scroll"
@@ -838,11 +852,43 @@ export function SessionSidebar({
 										会话列表加载失败，重试
 									</button>
 								)}
+								{sshProjects.map((project) => (
+									<div
+										key={project.address}
+										className="group flex h-8 items-center gap-1 rounded-lg px-2
+											hover:bg-hover"
+										data-tauri-drag-region="false"
+									>
+										<button
+											className="flex min-w-0 flex-1 items-center gap-2
+												text-[13px]"
+											title={project.address}
+											onClick={() => useSshProjects.getState().open(project)}
+										>
+											<Terminal className="size-4 shrink-0 text-neutral-500" />
+											<span className="truncate">{project.name}</span>
+											<span className="ml-auto text-xs text-neutral-500">
+												SSH
+											</span>
+										</button>
+										<button
+											aria-label={'移除 SSH 项目 ' + project.name}
+											title="移除项目"
+											className="p-1 text-neutral-500 opacity-0
+												focus-visible:opacity-100 group-hover:opacity-100"
+											onClick={() =>
+												useSshProjects.getState().remove(project.address)
+											}
+										>
+											<X className="size-3.5" />
+										</button>
+									</div>
+								))}
 								{projectList.length === 0 && !projectsLoaded ? (
 									initialBusyShown ? (
 										<SidebarRowSkeleton rows={3} />
 									) : null
-								) : projectList.length === 0 ? (
+								) : projectList.length === 0 && !sshProjects.length ? (
 									// Same inset as 暂无会话 — the two empty states are the same kind
 									// of thing, so they read at the same level.
 									<div
@@ -856,6 +902,7 @@ export function SessionSidebar({
 										<ProjectItem
 											key={p.root}
 											project={p}
+											onManageLinks={setLinkTarget}
 											paging={paging}
 											open={expanded.has(p.root)}
 											activeId={activeId}
@@ -869,7 +916,7 @@ export function SessionSidebar({
 									))
 								)}
 							</div>
-						</div>
+						</SidebarScroll>
 					)}
 				</div>
 
@@ -1050,6 +1097,13 @@ export function SessionSidebar({
 					)}
 				</div>
 			</aside>
+			{linkTarget && (
+				<LinkedRootsDialog
+					target={linkTarget}
+					onPrimary={onPrimary}
+					onClose={() => setLinkTarget(null)}
+				/>
+			)}
 		</TooltipProvider>
 	);
 }
@@ -1444,7 +1498,7 @@ function OfficeFileGroup({
 				data-tauri-drag-region="false"
 				className={cn(
 					'session-navigation-surface',
-					open && 'sticky top-0 z-10 bg-panel pb-0.5'
+					open && 'sidebar-heading sticky top-0 z-10 bg-panel pb-0.5'
 				)}
 			>
 				<div
@@ -1648,6 +1702,7 @@ function OfficeFileRow({ file }: { file: RecentArtifact }) {
  * projects expose a hover "switch to this project" action. */
 function ProjectItem({
 	project,
+	onManageLinks,
 	paging,
 	open,
 	activeId,
@@ -1658,6 +1713,7 @@ function ProjectItem({
 	onRemoveWorkspace,
 	actions,
 }: {
+	onManageLinks: (target: LinkTarget) => void;
 	project: ProjectOverview & { total?: number; archived_total?: number };
 	paging?: SidebarPaging;
 	open: boolean;
@@ -1669,6 +1725,51 @@ function ProjectItem({
 	onRemoveWorkspace?: (project: ProjectOverview) => void;
 	actions: SessionActions;
 }) {
+	const trigger = useRef<HTMLDivElement>(null);
+	// Menu focus (including portalled items) bubbles back through the row.
+	// Ignore it and pending hover timers until the next visit.
+	const [overlay, setOverlay] = useState<
+		'idle' | 'path' | 'menu' | 'dismissed'
+	>('idle');
+	const menuChanged = (visible: boolean) =>
+		setOverlay(visible ? 'menu' : 'dismissed');
+	const resetPath = () =>
+		setOverlay((current) => (current === 'dismissed' ? 'idle' : current));
+	const count =
+		project.total ?? project.sessions.filter((s) => !s.archived).length;
+	const menuItems = (
+		Item: typeof DropdownMenuItem | typeof ContextMenuItem
+	) => (
+		<>
+			{!project.current && onSwitchWorkspace && (
+				<Item
+					className="gap-2 text-xs"
+					onSelect={() => onSwitchWorkspace(project.root)}
+				>
+					<FolderOpen className="size-3.5" />
+					切换到此项目
+				</Item>
+			)}
+			<Item
+				className="gap-2 text-xs"
+				onSelect={() =>
+					onManageLinks({ root: project.root, returnFocus: trigger.current })
+				}
+			>
+				<Folders className="size-3.5" />
+				关联工作区
+			</Item>
+			{onRemoveWorkspace && (
+				<Item
+					className={cn('gap-2 text-xs', INK_OVERLAY_DESTRUCTIVE)}
+					onSelect={() => onRemoveWorkspace(project)}
+				>
+					<X className="size-3.5" />
+					移除项目
+				</Item>
+			)}
+		</>
+	);
 	return (
 		<div className="flex flex-col">
 			<div
@@ -1676,108 +1777,151 @@ function ProjectItem({
 				data-tauri-drag-region="false"
 				className={cn(
 					'session-navigation-surface',
-					open && 'sticky top-0 z-10 bg-panel pb-0.5'
+					open && 'sidebar-heading sticky top-0 z-10 bg-panel pb-0.5'
 				)}
 			>
-				<TooltipSimple content={project.root} side="right" sideOffset={8}>
-					<div
-						role="button"
-						tabIndex={0}
-						data-nodrag
-						data-tauri-drag-region="false"
-						onClick={onToggle}
-						onKeyDown={(e) => {
-							if (e.key === 'Enter' || e.key === ' ') {
-								e.preventDefault();
-								onToggle();
-							}
-						}}
-						className="group relative flex w-full cursor-pointer items-center
-							gap-1.5 rounded-md px-2 py-1.5 text-left text-[13px]
-							text-neutral-800 transition-colors
-							hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]"
-					>
-						<span className="shrink-0 text-neutral-500">
-							{open ? (
-								<ChevronDown className="h-3.5 w-3.5" />
-							) : (
-								<ChevronRight className="h-3.5 w-3.5" />
-							)}
-						</span>
-						<span className="shrink-0 text-neutral-500">
-							{open ? (
-								<FolderOpen className="h-4 w-4" />
-							) : (
-								<Folder className="h-4 w-4" />
-							)}
-						</span>
-						<span className="min-w-0 flex-1 truncate font-medium">
-							{project.name}
-						</span>
-						{/* Hover actions float over the count badge / current dot —
+				<ContextMenu onOpenChange={menuChanged}>
+					<ContextMenuTrigger asChild>
+						<div>
+							<Tooltip
+								open={overlay === 'path'}
+								onOpenChange={(visible) =>
+									setOverlay((current) =>
+										current === 'menu' || current === 'dismissed'
+											? current
+											: visible
+												? 'path'
+												: 'idle'
+									)
+								}
+							>
+								<TooltipTrigger
+									asChild
+									onPointerEnter={resetPath}
+									onBlur={resetPath}
+								>
+									<div
+										ref={trigger}
+										role="button"
+										aria-label={
+											count ? project.name + ' ' + count : project.name
+										}
+										aria-expanded={open}
+										tabIndex={0}
+										data-nodrag
+										data-tauri-drag-region="false"
+										onClick={onToggle}
+										onKeyDown={(e) => {
+											if (e.key === 'Enter' || e.key === ' ') {
+												e.preventDefault();
+												onToggle();
+											}
+										}}
+										className="group relative flex w-full cursor-pointer
+											items-center gap-1.5 rounded-md px-2 py-1.5 text-left
+											text-[13px] text-neutral-800 transition-colors
+											hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]"
+									>
+										<span className="shrink-0 text-neutral-500">
+											{open ? (
+												<ChevronDown className="h-3.5 w-3.5" />
+											) : (
+												<ChevronRight className="h-3.5 w-3.5" />
+											)}
+										</span>
+										<span className="shrink-0 text-neutral-500">
+											{open ? (
+												<FolderOpen className="h-4 w-4" />
+											) : (
+												<Folder className="h-4 w-4" />
+											)}
+										</span>
+										<span className="min-w-0 flex-1 truncate font-medium">
+											{project.name}
+										</span>
+										{/* Hover actions float over the count badge / current dot —
                 `invisible`-in-flow used to reserve ~40px of dead space on
                 every row. */}
-						<span
-							className="absolute right-1 top-1/2 hidden -translate-y-1/2
-								items-center gap-0.5 rounded-full
-								bg-[color-mix(in_srgb,var(--husk-panel)_85%,transparent)] p-0.5
-								backdrop-blur-sm group-hover:flex group-focus-visible:flex"
-						>
-							{!project.current && onSwitchWorkspace && (
-								<button
-									type="button"
-									data-nodrag
-									data-tauri-drag-region="false"
-									aria-label="切换到此项目"
-									onClick={(e) => {
-										e.stopPropagation();
-										onSwitchWorkspace(project.root);
-									}}
-									onKeyDown={(e) => e.stopPropagation()}
-									className="flex h-5 w-5 flex-none items-center justify-center
-										rounded-full text-neutral-500
-										hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
-										hover:text-neutral-700"
-								>
-									<FolderOpen className="h-3.5 w-3.5" />
-								</button>
-							)}
-							{onRemoveWorkspace && (
-								<button
-									type="button"
-									data-nodrag
-									data-tauri-drag-region="false"
-									aria-label="移除项目"
-									onClick={(e) => {
-										e.stopPropagation();
-										onRemoveWorkspace(project);
-									}}
-									onKeyDown={(e) => e.stopPropagation()}
-									className="flex h-5 w-5 flex-none items-center justify-center
-										rounded-full text-neutral-500
-										hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
-										hover:text-neutral-700"
-								>
-									<X className="h-3.5 w-3.5" />
-								</button>
-							)}
-						</span>
-						{/* Archived sessions are out of sight, so out of the count too. */}
-						{(project.total ??
-							project.sessions.filter((s) => !s.archived).length) > 0 && (
-							<span
-								className="flex-none text-[11px] tabular-nums
-									text-text-secondary"
-							>
-								{project.total ??
-									project.sessions.filter((s) => !s.archived).length}
-							</span>
-						)}
-						{project.current && (
-							<span className="h-1.5 w-1.5 shrink-0 rounded-full bg-neutral-800" />
-						)}
-					</div>
-				</TooltipSimple>
+										<span
+											className="absolute right-1 top-1/2 hidden
+												-translate-y-1/2 items-center gap-0.5 rounded-full
+												bg-[color-mix(in_srgb,var(--husk-panel)_85%,transparent)]
+												p-0.5 backdrop-blur-sm group-focus-within:flex
+												group-hover:flex has-[[data-state=open]]:flex"
+										>
+											{!project.current && onSwitchWorkspace && (
+												<button
+													type="button"
+													data-nodrag
+													data-tauri-drag-region="false"
+													aria-label="切换到此项目"
+													onClick={(e) => {
+														e.stopPropagation();
+														onSwitchWorkspace(project.root);
+													}}
+													onKeyDown={(e) => e.stopPropagation()}
+													className="flex h-5 w-5 flex-none items-center
+														justify-center rounded-full text-neutral-500
+														hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
+														hover:text-neutral-700"
+												>
+													<FolderOpen className="h-3.5 w-3.5" />
+												</button>
+											)}
+											<DropdownMenu onOpenChange={menuChanged}>
+												<DropdownMenuTrigger asChild>
+													<button
+														type="button"
+														aria-label="项目操作"
+														onClick={(e) => e.stopPropagation()}
+														onKeyDown={(e) => e.stopPropagation()}
+														className="flex size-5 items-center justify-center
+															rounded-full text-neutral-500 hover:bg-neutral-200
+															hover:text-neutral-800"
+													>
+														<MoreHorizontal className="size-3.5" />
+													</button>
+												</DropdownMenuTrigger>
+												<DropdownMenuContent
+													side="right"
+													align="start"
+													className="min-w-[150px]"
+													onClick={(e) => e.stopPropagation()}
+													onKeyDown={(e) => e.stopPropagation()}
+												>
+													{menuItems(DropdownMenuItem)}
+												</DropdownMenuContent>
+											</DropdownMenu>
+										</span>
+										{/* Archived sessions are out of sight, so out of the count too. */}
+										{count > 0 && (
+											<span
+												className="flex-none text-[11px] tabular-nums
+													text-text-secondary"
+											>
+												{count}
+											</span>
+										)}
+										{project.current && (
+											<span
+												className="h-1.5 w-1.5 shrink-0 rounded-full
+													bg-neutral-800"
+											/>
+										)}
+									</div>
+								</TooltipTrigger>
+								{overlay === 'path' && (
+									<TooltipContent side="right" sideOffset={8}>
+										{project.root}
+									</TooltipContent>
+								)}
+							</Tooltip>
+						</div>
+					</ContextMenuTrigger>
+					<ContextMenuContent className="min-w-[150px]">
+						{menuItems(ContextMenuItem)}
+					</ContextMenuContent>
+				</ContextMenu>
 			</div>
 
 			{open && (

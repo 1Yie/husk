@@ -13,6 +13,7 @@ import {
 	Clock,
 	FileCode,
 	FolderOpen,
+	FolderPlus,
 	ShieldCheck,
 	Terminal,
 } from '@keyline-icons/react';
@@ -84,7 +85,7 @@ export function WorkspaceWelcome({
 	cta,
 }: Props) {
 	const { label, tail, Icon, tone } = timeGreeting();
-	const CtaIcon = cta?.Icon ?? FolderOpen;
+	const CtaIcon = cta?.Icon ?? FolderPlus;
 	// Activity is read here too (not only in settings): the empty workspace is the
 	// one screen with room for it. Best-effort — a failure just hides the block.
 	const [records, setRecords] = useState<UsageRecord[] | null>(null);
@@ -147,7 +148,7 @@ export function WorkspaceWelcome({
 							onClick={cta?.onClick ?? onOpenWorkspace}
 						>
 							<CtaIcon className="h-4 w-4" />
-							{cta?.label ?? '打开工作区…'}
+							{cta?.label ?? '创建项目…'}
 						</Button>
 						{(cta || recents.length === 0) && (
 							<span className="text-[12px] text-neutral-500">

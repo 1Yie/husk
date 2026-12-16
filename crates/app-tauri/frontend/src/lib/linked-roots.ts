@@ -1,38 +1,33 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import * as agent from '@/lib/agent-ipc/index';
-import type { LinkAccess, LinkedRootLayers } from '@/lib/agent-ipc/index';
+import type { LinkAccess, LinkedRoot } from '@/lib/agent-ipc/index';
 
-export function linkedName(path: string): string {
-	const parts = path.split('/').filter(Boolean);
-	return parts[parts.length - 1] || path;
-}
-
-export function useLinkedRoots(root?: string, id?: number | null) {
-	const [layers, setLayers] = useState<LinkedRootLayers | null>(null);
+export function useLinkedRoots(root: string) {
+	const [entries, setEntries] = useState<LinkedRoot[] | null>(null);
 	const [failed, setFailed] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const pending = useRef(false);
 	const revision = useRef(0);
-	const ready = !!root && typeof id === 'number' && id > 0;
+	const ready = !!root;
 
 	const reload = useCallback(async () => {
 		if (!ready || pending.current) return;
 		const request = ++revision.current;
 		try {
-			const rows = await agent.listLinkedRoots(root, id);
+			const rows = await agent.listLinkedRoots(root);
 			if (request !== revision.current) return;
-			setLayers(rows);
+			setEntries(rows);
 			setFailed(false);
 		} catch {
 			if (request === revision.current) setFailed(true);
 		}
-	}, [root, id, ready]);
+	}, [root, ready]);
 
 	useLayoutEffect(() => {
 		pending.current = false;
 		setBusy(false);
-		setLayers(null);
+		setEntries(null);
 		setFailed(false);
 		void reload();
 		return () => {
@@ -42,11 +37,7 @@ export function useLinkedRoots(root?: string, id?: number | null) {
 
 	// Keep the confirmed rows on screen until the host acknowledges a change.
 	const run = async (
-		call: (
-			root: string,
-			id: number,
-			request: number
-		) => Promise<LinkedRootLayers | null>
+		call: (root: string, request: number) => Promise<LinkedRoot[] | null>
 	) => {
 		if (!ready || pending.current) return;
 		const request = ++revision.current;
@@ -54,10 +45,10 @@ export function useLinkedRoots(root?: string, id?: number | null) {
 		setBusy(true);
 		let refresh = false;
 		try {
-			const rows = await call(root, id, request);
+			const rows = await call(root, request);
 			if (request !== revision.current) return;
 			if (rows) {
-				setLayers(rows);
+				setEntries(rows);
 				setFailed(false);
 			} else {
 				refresh = true;
@@ -76,21 +67,20 @@ export function useLinkedRoots(root?: string, id?: number | null) {
 	};
 
 	return {
-		all: layers ? [...layers.workspace, ...layers.session] : [],
-		loading: !layers && !failed,
+		all: entries ?? [],
+		loading: !entries && !failed,
 		failed,
 		ready,
 		busy,
 		reload,
-		pickAndAdd: (access: LinkAccess, persist: boolean) =>
-			run(async (root, id, request) => {
+		pickAndAdd: (access: LinkAccess) =>
+			run(async (root, request) => {
 				const picked = await agent.pickLinkDir();
 				if (!picked || request !== revision.current) return null;
-				return agent.linkRoot(root, id, picked, access, persist);
+				return agent.linkRoot(root, picked, access);
 			}),
-		remove: (path: string) =>
-			run((root, id) => agent.unlinkRoot(root, id, path)),
+		remove: (path: string) => run((root) => agent.unlinkRoot(root, path)),
 		setAccess: (path: string, access: LinkAccess) =>
-			run((root, id) => agent.setLinkAccess(root, id, path, access)),
+			run((root) => agent.setLinkAccess(root, path, access)),
 	};
 }
