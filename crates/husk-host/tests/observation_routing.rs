@@ -92,42 +92,47 @@ fn descriptions_split_observing_from_running() {
 #[test]
 fn the_prompt_separates_observation_from_execution_and_asks_for_reuse() {
     let p = SYSTEM_PROMPT_TEMPLATE;
-    assert!(p.contains("Looking at the workspace is not running a command"));
-    assert!(p.contains("Reuse what you already have"));
-    assert!(p.contains("past a `[truncated …]` marker"));
-    assert!(p.contains("`bash` is a fallback for what the file tools cannot do, not a retry"));
+    for rule in [
+        "Reuse current evidence",
+        "[truncated …]",
+        "Reserve `bash` for execution",
+        "Never retry a denied read through the shell",
+        "Await dependencies and serialize effects",
+        "independent observations",
+        "`batch_execute` for full results",
+        "`codemode` for filtering",
+    ] {
+        assert!(p.contains(rule), "missing {rule}");
+    }
 }
 
 #[test]
 fn the_prompt_prefers_semantic_navigation_without_changing_tool_boundaries() {
     let p = SYSTEM_PROMPT_TEMPLATE;
     for guidance in [
-        "call `blueprint` locate **before reading code**",
-        "when `serena` is among your available tools and the call is permitted",
-        "`get_symbols_overview` for a named source file",
-        "`find_symbol` for a named function/class/method",
-        "Before behavior changes or renames, inspect `find_referencing_symbols`",
-        "`tool: \"serena_list_tools\"`",
-        "`arguments: {\"name\": \"<tool>\"}`",
-        "a narrow `smart_read` range",
-        "Use smart tools for docs/configs, exact text checks and linked repositories",
-        "Serena currently indexes only the main workspace root, not linked roots",
-        "unavailable, permission-restricted, unsupported for the language, or a call fails",
-        "fall back reasonably to `smart_read` (`outline` for structure) / `smart_grep`",
-        "do not block progress, bypass restrictions, or repeat failing calls",
-        "`serena` remains mutation-class and cannot be batched, even for navigation or catalog discovery",
-        "A plan-mode registry does not carry them at all",
-        "2+, independent         → batch_execute — ALWAYS, one call",
-        "**Do not batch dependent operations.**",
-        "absolute paths only",
+        "main-root source navigation",
+        "when `serena` is available and permitted",
+        "`get_symbols_overview` for files",
+        "`find_symbol` for symbols",
+        "`find_referencing_symbols` before behavior changes or renames",
+        "`serena_list_tools`",
+        "Call Serena separately even for reads",
+        "For linked roots or unavailable, unsupported or failed navigation",
+        "outlines or narrow ranges",
+        "absolute paths",
     ] {
         assert!(p.contains(guidance), "missing {guidance}");
     }
-    // The routing table and the decision tree must agree with the prose.
-    assert!(p.contains("| `serena` | When available and permitted:"));
-    assert!(p.contains("Main-root semantic navigation, serena available + permitted"));
-    assert!(p.contains("linked roots or semantic fallback"));
-    assert!(!p.contains("| `smart_grep`, `list_dir` | Locating code:"));
+    assert!(!p.contains("`code_mode`"));
+    assert!(!p.contains("fs.writeText"));
+    assert!(
+        !p.contains("before reading code"),
+        "locate belongs to the active blueprint block"
+    );
+    assert!(
+        !p.contains("`fuzzy_patch`"),
+        "edit guidance belongs to writable coding modes"
+    );
 }
 
 /// `grep -C` without the shell: hits come back with their surroundings.

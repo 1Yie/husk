@@ -15,6 +15,7 @@ pub mod links;
 mod live_context;
 pub mod mode;
 pub mod office;
+pub mod orch;
 pub mod plugins;
 pub mod prefs;
 pub mod repeat_guard;
