@@ -367,21 +367,27 @@ pub fn load_recent_workspaces() -> Vec<RecentWorkspace> {
     list
 }
 
-pub fn record_recent_workspace(workspace_root: &Path) {
+/// Display name for a workspace — a saved label, its final path component, or the full
+/// path when there is none (filesystem root). The office pseudo-workspace
+/// gets a fixed「办公」label instead of the directory name.
+pub fn project_name(root: &Path, name: Option<String>) -> String {
+    if is_office_root(root) {
+        return "办公".into();
+    }
+    if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+        return name;
+    }
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
+pub fn record_recent_workspace(workspace_root: &Path, label: Option<String>) {
     let canon = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
-    let name = if is_office_root(&canon) {
-        // The office pseudo-workspace is a mode, not a folder — display
-        // name stays stable instead of reading "office" off the dir.
-        "办公".to_string()
-    } else {
-        canon
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| canon.to_string_lossy().to_string())
-    };
+    let name = project_name(&canon, label);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -426,18 +432,10 @@ pub fn known_workspaces() -> Vec<RecentWorkspace> {
         let Some(path) = store.recorded_root() else {
             continue;
         };
-        let root = path.to_string_lossy().to_string();
         if !path.is_dir() {
             continue;
         }
-        let name = if is_office_root(&path) {
-            "办公".to_string()
-        } else {
-            path.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| root.clone())
-        };
+        let name = project_name(&path, store.load_prefs().project_name);
         // No `last_opened` on the workspace row — the newest session's
         // `updated_at` is the closest stamp of real activity.
         let last_opened = store.list().iter().map(|m| m.updated_at).max().unwrap_or(0);

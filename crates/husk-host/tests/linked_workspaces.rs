@@ -15,6 +15,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    // The macOS user temp tree lives below a protected system root.
+    #[cfg(target_os = "macos")]
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    #[cfg(not(target_os = "macos"))]
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let [ws, linked, other] = ["app", "kernel", "outside"].map(|n| base.join(n));
@@ -186,50 +190,54 @@ fn picking_a_nested_folder_keeps_its_exact_path() {
     let docs = f.linked.join("docs");
     std::fs::create_dir(&docs).unwrap();
     let (hub, one, two) = handle_and_hub(&f);
-    hub.grant(
-        1,
-        docs.to_str().unwrap(),
-        "read",
-        husk_host::links::Layer::Session,
-    )
-    .unwrap();
+    hub.grant_directory(&docs, "read").unwrap();
     assert_eq!(one.snapshot()[0].path, docs.canonicalize().unwrap());
     assert!(hub
-        .grant_directory(
-            1,
-            &docs.join("missing"),
-            "readwrite",
-            husk_host::links::Layer::Session,
-        )
+        .grant_directory(&docs.join("missing"), "readwrite")
         .is_err());
     assert_eq!(one.snapshot().len(), 1);
     assert_eq!(one.snapshot()[0].access, RootAccess::Read);
-    assert!(two.snapshot().is_empty());
+    assert_eq!(one.snapshot(), two.snapshot());
 }
 
 #[test]
-fn effective_access_and_both_sources_match_the_live_session() {
-    use husk_host::links::Layer;
+fn legacy_session_files_cannot_enable_or_widen_workspace_access() {
     let f = fixture();
+    let store = agent_store::SessionStore::open(&f.ws).unwrap();
+    store
+        .update_session_links(1, |links| {
+            links.push(agent_store::LinkedRootPref {
+                path: f.linked.clone(),
+                access: "readwrite".into(),
+            })
+        })
+        .unwrap();
     let (hub, one, two) = handle_and_hub(&f);
-    for (workspace, session) in [("read", "readwrite"), ("readwrite", "read")] {
-        hub.grant_directory(1, &f.linked, workspace, Layer::Workspace)
-            .unwrap();
-        hub.grant_directory(1, &f.linked, session, Layer::Session)
-            .unwrap();
-        let rows = hub.listing(1).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].scope, "both");
-        assert_eq!(rows[0].access, Some("readwrite"));
-        assert_eq!(one.snapshot()[0].access, RootAccess::ReadWrite);
-        assert_eq!(two.snapshot()[0].access.as_str(), workspace);
-        hub.set_access(1, &f.linked, "read").unwrap();
-        assert_eq!(one.snapshot()[0].access, RootAccess::Read);
-        assert_eq!(two.snapshot()[0].access, RootAccess::Read);
-        hub.revoke(1, &f.linked).unwrap();
-        assert!(one.snapshot().is_empty());
-        assert!(two.snapshot().is_empty());
-    }
+    assert!(one.snapshot().is_empty());
+    assert!(hub.listing().unwrap().is_empty());
+    hub.grant_directory(&f.linked, "readwrite").unwrap();
+    hub.set_access(&f.linked, "read").unwrap();
+    assert_eq!(hub.listing().unwrap()[0].access.as_deref(), Some("read"));
+    assert_eq!(one.snapshot()[0].access, RootAccess::Read);
+    assert_eq!(one.snapshot(), two.snapshot());
+    hub.revoke(&f.linked).unwrap();
+    assert!(one.snapshot().is_empty());
+    assert!(two.snapshot().is_empty());
+    assert_eq!(store.load_session_links(1).len(), 1);
+}
+
+#[test]
+fn workspace_links_can_be_managed_before_any_session_exists() {
+    let f = fixture();
+    let hub = husk_host::links::hub_for(&f.ws, &app_paths(&f));
+    hub.grant_directory(&f.linked, "read").unwrap();
+    assert_eq!(hub.listing().unwrap().len(), 1);
+    drop(hub);
+    let (hub, one, two) = handle_and_hub(&f);
+    assert_eq!(one.snapshot()[0].access, RootAccess::Read);
+    assert_eq!(one.snapshot(), two.snapshot());
+    hub.revoke(&f.linked).unwrap();
+    assert!(two.snapshot().is_empty());
 }
 
 #[test]
@@ -238,15 +246,9 @@ fn registering_a_live_session_includes_changes_during_startup() {
     let (hub, _, _) = handle_and_hub(&f);
     let late = Arc::new(LinkedRoots::default());
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    hub.grant(
-        1,
-        f.linked.to_str().unwrap(),
-        "read",
-        husk_host::links::Layer::Workspace,
-    )
-    .unwrap();
+    hub.grant_directory(&f.linked, "read").unwrap();
     hub.register(3, &late, &tx);
-    assert_eq!(&*late.snapshot(), &hub.effective(3));
+    assert_eq!(&*late.snapshot(), &hub.effective());
 }
 
 /// A grant reaches every session of the workspace, not only the one that made
@@ -257,13 +259,8 @@ fn a_grant_and_a_revocation_reach_every_live_session() {
     let f = fixture();
     let (hub, one, two) = handle_and_hub(&f);
 
-    hub.grant(
-        1,
-        &f.linked.to_string_lossy(),
-        "readwrite",
-        husk_host::links::Layer::Workspace,
-    )
-    .expect("granted");
+    hub.grant_directory(&f.linked, "readwrite")
+        .expect("granted");
     // Session 2 asked for nothing, yet the workspace-level grant is live in it.
     assert_eq!(
         two.snapshot()
@@ -277,11 +274,11 @@ fn a_grant_and_a_revocation_reach_every_live_session() {
         .iter()
         .any(|r| r.access == RootAccess::ReadWrite));
 
-    hub.revoke(2, &f.linked).expect("revoked");
+    hub.revoke(&f.linked).expect("revoked");
     assert!(one.snapshot().is_empty(), "the other window lost it too");
     assert!(two.snapshot().is_empty());
     assert!(husk_host::links::hub_for(&f.ws, &app_paths(&f))
-        .effective(1)
+        .effective()
         .is_empty());
 }
 
@@ -319,7 +316,7 @@ fn a_stored_grant_that_no_longer_validates_is_not_honoured() {
         .unwrap();
 
     let hub = husk_host::links::hub_for(&f.ws, &app_paths(&f));
-    let effective = hub.effective(1);
+    let effective = hub.effective();
     assert_eq!(
         effective,
         vec![LinkedRoot {
@@ -328,9 +325,7 @@ fn a_stored_grant_that_no_longer_validates_is_not_honoured() {
         }],
         "only the entry that still validates is reach"
     );
-    let (workspace, session) = hub.layers(1);
-    assert_eq!(workspace.len(), 1);
-    assert!(session.is_empty());
+    assert_eq!(hub.listing().unwrap().len(), 3);
 }
 
 /// A row the user can see in the pane must be removable even when it no
@@ -350,17 +345,64 @@ fn a_stale_row_can_still_be_unlinked() {
         })
         .unwrap();
     let hub = husk_host::links::hub_for(&f.ws, &app_paths(&f));
-    assert!(hub.effective(1).is_empty(), "it grants nothing");
+    assert!(hub.effective().is_empty(), "it grants nothing");
 
-    let rows = hub.listing(1).unwrap();
+    let rows = hub.listing().unwrap();
     assert_eq!(rows[0].path, gone);
     assert_eq!(rows[0].access, None);
-    assert!(hub.set_access(1, &gone, "readwrite").is_err());
-    hub.revoke(1, &gone).expect("removing the row succeeds");
+    assert!(hub.set_access(&gone, "readwrite").is_err());
+    hub.revoke(&gone).expect("removing the row succeeds");
     std::fs::create_dir(&gone).unwrap();
-    assert!(hub.listing(1).unwrap().is_empty());
-    assert!(hub.effective(1).is_empty());
+    assert!(hub.listing().unwrap().is_empty());
+    assert!(hub.effective().is_empty());
     assert!(store.load_prefs().linked_roots.is_empty());
     // A path that was never granted is still an error, not a silent success.
-    assert!(hub.revoke(1, &f.other).is_err());
+    assert!(hub.revoke(&f.other).is_err());
+}
+
+#[test]
+fn workspace_setup_validates_all_directories_and_preserves_concurrent_grants() {
+    use husk_host::links::LinkEntry;
+    let f = fixture();
+    let (hub, one, two) = handle_and_hub(&f);
+    let entry = |path, access: &str| LinkEntry {
+        path,
+        access: Some(access.into()),
+    };
+    let mut draft = vec![
+        entry(f.linked.clone(), "read"),
+        entry(f.ws.clone(), "readwrite"),
+    ];
+    assert!(hub.configure(&[], &draft, Some("  编辑器  ")).is_err());
+    assert!(hub.listing().unwrap().is_empty());
+    assert!(one.snapshot().is_empty());
+    assert_eq!(hub.setup().unwrap().0, None);
+    hub.configure(&[], &[], Some("原名")).unwrap();
+    assert_eq!(hub.setup().unwrap().0.as_deref(), Some("原名"));
+    draft[1].path = f.other.clone();
+    hub.configure(&[], &draft, Some("  编辑器  ")).unwrap();
+    assert_eq!(one.snapshot().len(), 2);
+    assert_eq!(one.snapshot(), two.snapshot());
+    let before = hub.listing().unwrap();
+    hub.set_access(&f.other, "read").unwrap();
+    assert!(hub.configure(&before, &[], None).is_err());
+    assert_eq!(hub.listing().unwrap().len(), 2);
+    let current = hub.listing().unwrap();
+    hub.configure(&current, &draft[..1], None).unwrap();
+    assert_eq!(two.snapshot().len(), 1);
+    assert_eq!(one.snapshot()[0].access, RootAccess::Read);
+    let saved = agent_store::SessionStore::open(&f.ws).unwrap().load_prefs();
+    assert_eq!(
+        husk_host::prefs::project_name(&f.ws, saved.project_name),
+        "编辑器"
+    );
+}
+
+#[test]
+fn previewing_a_new_project_does_not_create_a_store() {
+    let f = fixture();
+    let hub = husk_host::links::hub_for(&f.ws, &app_paths(&f));
+    assert_eq!(hub.setup().unwrap(), (None, vec![]));
+    assert!(agent_store::SessionStore::open_existing(&f.ws).is_none());
+    assert_eq!(husk_host::prefs::project_name(&f.ws, None), "app");
 }

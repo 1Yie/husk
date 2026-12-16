@@ -20,6 +20,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    // The macOS user temp tree lives below a protected system root.
+    #[cfg(target_os = "macos")]
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    #[cfg(not(target_os = "macos"))]
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let [ws, other] = ["app", "kernel"].map(|n| base.join(n));
@@ -46,7 +50,7 @@ fn app_paths(f: &Fixture) -> agent_paths::AppPaths {
 fn session_ctx(f: &Fixture, _store: Arc<SessionStore>) -> (Arc<ToolCtx>, Arc<LinkedRoots>) {
     let roots = Arc::new(LinkedRoots::default());
     let hub = husk_host::links::hub_for(&f.ws, &app_paths(f));
-    roots.set(hub.effective(1));
+    roots.set(hub.effective());
     // The actor registers itself, so a grant refreshed by the hub lands in
     // this handle — without it the handle would only ever hold the list it
     // started with.
@@ -57,16 +61,7 @@ fn session_ctx(f: &Fixture, _store: Arc<SessionStore>) -> (Arc<ToolCtx>, Arc<Lin
     hub.register(1, &roots, &notice_tx);
     let mut ctx = ToolCtx::new().with_workspace(&f.ws);
     ctx.install_linked_roots(roots.clone());
-    ctx.install_scope_grant(Arc::new(move |action: &str, path: &str, access: &str| {
-        let hub = hub.clone();
-        let (action, path, access) = (action.to_owned(), path.to_owned(), access.to_owned());
-        Box::pin(async move {
-            let Some(layer) = husk_host::links::Layer::from_action(&action) else {
-                return Err(format!("`{action}` is not a grant"));
-            };
-            hub.grant(1, &path, &access, layer).map(|_| ())
-        })
-    }));
+    hub.install(&mut ctx);
     (Arc::new(ctx), roots)
 }
 
@@ -145,13 +140,9 @@ async fn run_once(f: &Fixture, approve: Option<&str>) -> (usize, Vec<String>, Ve
 #[tokio::test]
 async fn an_accepted_grant_retries_the_same_call() {
     let f = fixture();
-    let (cards, offered, history) = run_once(&f, Some("link:session")).await;
+    let (cards, offered, history) = run_once(&f, Some("link:workspace")).await;
     assert_eq!(cards, 1, "one grant question");
-    assert!(
-        offered.contains(&"link:session".to_string())
-            && offered.contains(&"link:workspace".to_string()),
-        "both scopes are offered: {offered:?}"
-    );
+    assert_eq!(offered, vec!["link:workspace".to_string()]);
     let results: String = history
         .iter()
         .filter(|m| m.role == agent_llm::Role::Tool)
@@ -161,9 +152,9 @@ async fn an_accepted_grant_retries_the_same_call() {
         results.contains("linked"),
         "the retried read returns the file: {results}"
     );
-    // The grant landed in the session layer, which is what the menu lists.
+    // The grant belongs to the workspace.
     let store = SessionStore::open(&f.ws).unwrap();
-    let links = store.load_session_links(1);
+    let links = store.load_prefs().linked_roots;
     assert_eq!(links.len(), 1);
     assert_eq!(
         links[0].path.canonicalize().unwrap(),
@@ -214,7 +205,7 @@ async fn a_granted_root_takes_a_patch_through_the_same_context() {
         .await
         .is_err());
     // …after it, the same call stages a commit.
-    ctx.grant_scope("link:session", &target.to_string_lossy(), "readwrite")
+    ctx.grant_scope("link:workspace", &target.to_string_lossy(), "readwrite")
         .await
         .expect("host installed")
         .expect("granted");
@@ -232,17 +223,17 @@ async fn a_granted_root_takes_a_patch_through_the_same_context() {
 #[tokio::test]
 async fn a_read_refusal_grants_read_only() {
     let f = fixture();
-    let (cards, _offered, _history) = run_once(&f, Some("link:session")).await;
+    let (cards, _offered, _history) = run_once(&f, Some("link:workspace")).await;
     assert_eq!(cards, 1);
     let store = SessionStore::open(&f.ws).unwrap();
-    let links = store.load_session_links(1);
+    let links = store.load_prefs().linked_roots;
     assert_eq!(links.len(), 1, "the grant landed: {links:?}");
     assert_eq!(links[0].access, "read", "a read grants read: {links:?}");
 
     // …and the file tools hold that line: reading works, writing does not.
     let (ctx, _roots) = session_ctx(&f, Arc::new(SessionStore::open(&f.ws).unwrap()));
     ctx.grant_scope(
-        "link:session",
+        "link:workspace",
         &f.other.join("lib.rs").to_string_lossy(),
         "read",
     )
@@ -273,4 +264,21 @@ async fn a_read_refusal_grants_read_only() {
         .expect_err("a read-only link is not writable")
         .to_string();
     assert!(err.contains("read-only"), "{err}");
+}
+
+#[tokio::test]
+async fn explicit_link_tool_grants_only_the_workspace_and_rejects_legacy_session_requests() {
+    let f = fixture();
+    let store = Arc::new(SessionStore::open(&f.ws).unwrap());
+    let (ctx, _) = session_ctx(&f, store.clone());
+    let registry = husk_host::session::base_registries().0;
+    let spec = registry.spec("link_workspace").unwrap();
+    let args = serde_json::json!({"path":f.other,"access":"read"});
+    let mut old = args.clone();
+    old["persist"] = false.into();
+    assert!((spec.exec)(old, ctx.clone()).await.is_err());
+    assert!(store.load_prefs().linked_roots.is_empty());
+    (spec.exec)(args, ctx).await.unwrap();
+    assert_eq!(store.load_prefs().linked_roots[0].access, "read");
+    assert!(store.load_session_links(1).is_empty());
 }
