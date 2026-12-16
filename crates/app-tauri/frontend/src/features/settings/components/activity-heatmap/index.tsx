@@ -161,7 +161,7 @@ export function ActivityHeatmap({ daily, metric = 'sessions' }: Props) {
 											key={cell.date}
 											onMouseEnter={() => setHover(cell)}
 											onMouseLeave={() => setHover(null)}
-											title={`${cell.date} · ${cell.sessions} 个会话 · ${cell.tokens} tokens`}
+											title={`${cell.date}，${cell.sessions} 个会话，${cell.tokens} tokens`}
 											className={cn(
 												'aspect-square w-full rounded-[2px] transition-colors',
 												LEVELS[levelOf(value(cell), max)]
@@ -181,7 +181,7 @@ export function ActivityHeatmap({ daily, metric = 'sessions' }: Props) {
 			>
 				<span className="tabular-nums">
 					{hover
-						? `${hover.date} · ${hover.sessions} 个会话 · ${hover.tokens} tokens`
+						? `${hover.date}，${hover.sessions} 个会话，${hover.tokens} tokens`
 						: `近一年 ${total} ${unit}`}
 				</span>
 				<span className="flex shrink-0 items-center gap-1">

@@ -85,8 +85,8 @@ export function SubagentPane({
 	/** 权限 — `true` writes `readonly: true` into the manifest. */
 	const [readonly, setReadonly] = useState(true);
 	const [busy, setBusy] = useState(false);
-	/** Editing an existing manifest (createSubagent overwrites it). */
-	const [editName, setEditName] = useState<string | null>(null);
+	const [editing, setEditing] = useState<SubagentItem | null>(null);
+	const editName = editing?.name;
 	/** The name being edited has no file of its own — saving writes an override
 	 *  manifest, which shadows the built-in. */
 	const [editBuiltin, setEditBuiltin] = useState(false);
@@ -127,7 +127,7 @@ export function SubagentPane({
 		[agents, filter, query]
 	);
 	const startCreate = () => {
-		setEditName(null);
+		setEditing(null);
 		setEditBuiltin(false);
 		setName('');
 		setDesc('');
@@ -139,12 +139,12 @@ export function SubagentPane({
 		setOpen(true);
 	};
 
-	const startEditSubagent = async (agentName: string) => {
+	const startEditSubagent = async (agent: SubagentItem) => {
 		try {
-			const detail = await readSubagent(agentName);
-			setEditName(agentName);
+			const detail = await readSubagent(agent);
+			setEditing(agent);
 			setEditBuiltin(detail.builtin === true);
-			setName(agentName);
+			setName(agent.name);
 			setDesc(detail.description);
 			setPrompt(detail.prompt);
 			setModel(detail.model ?? '');
@@ -157,9 +157,9 @@ export function SubagentPane({
 		}
 	};
 
-	const doDeleteSubagent = async (agentName: string) => {
+	const doDeleteSubagent = async (agent: SubagentItem) => {
 		try {
-			await deleteSubagent(agentName);
+			await deleteSubagent(agent);
 			toast.success('已删除子代理');
 			reload();
 		} catch (e) {
@@ -173,6 +173,7 @@ export function SubagentPane({
 		try {
 			await createSubagent({
 				name: name.trim(),
+				...(editing && !editing.builtin ? { source: editing.path } : {}),
 				description: desc.trim(),
 				scope,
 				prompt: prompt.trim(),
@@ -188,7 +189,7 @@ export function SubagentPane({
 						: '已创建子代理'
 			);
 			setOpen(false);
-			setEditName(null);
+			setEditing(null);
 			setEditBuiltin(false);
 			setName('');
 			setDesc('');
@@ -276,24 +277,28 @@ export function SubagentPane({
 								emptyDescription="未填写描述"
 								meta={a.path}
 								actions={
-									<>
-										<Button
-											variant="ghost"
-											size="icon"
-											className="h-6 w-6"
-											title={a.builtin ? '编辑（生成覆盖配置）' : '编辑'}
-											onClick={() => void startEditSubagent(a.name)}
-										>
-											<SquarePen className="h-3.5 w-3.5" />
-										</Button>
-										{!a.builtin && (
-											<DeleteButton
-												confirmTitle="删除子代理"
-												confirmDescription={`确定要删除子代理「${a.name}」吗？其定义文件将被删除，此操作无法撤销。`}
-												onConfirm={() => void doDeleteSubagent(a.name)}
-											/>
-										)}
-									</>
+									a.editable === false ? (
+										<Tag>只读来源</Tag>
+									) : (
+										<>
+											<Button
+												variant="ghost"
+												size="icon"
+												className="h-6 w-6"
+												title={a.builtin ? '编辑（生成覆盖配置）' : '编辑'}
+												onClick={() => void startEditSubagent(a)}
+											>
+												<SquarePen className="h-3.5 w-3.5" />
+											</Button>
+											{!a.builtin && (
+												<DeleteButton
+													confirmTitle="删除子代理"
+													confirmDescription={`确定要删除子代理「${a.name}」吗？其定义文件将被删除，此操作无法撤销。`}
+													onConfirm={() => void doDeleteSubagent(a)}
+												/>
+											)}
+										</>
+									)
 								}
 							/>
 						))

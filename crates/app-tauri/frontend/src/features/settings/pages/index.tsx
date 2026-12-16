@@ -22,6 +22,8 @@ import {
 	ChartColumn,
 	Keyboard,
 } from '@keyline-icons/react';
+import { SidebarScroll } from '@/components/sidebar-scroll';
+import { useScrollEdges } from '@/components/ui/scroll-edges';
 import { cn } from '@/lib/utils';
 import { WindowControls } from '@/components/window-controls';
 import { framedShell, isMac } from '@/lib/platform';
@@ -152,15 +154,18 @@ export function SettingsPage({
 	/** Where the overlay opens — a command can ask for 技能 / 记忆 directly. The
 	 *  shell mounts this fresh on every open, so this is a starting point, not a
 	 *  controlled value. */
-	initialTab?: SettingsTab;
+	initialTab?: SettingsTab | 'orch';
 }) {
-	const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+	const [activeTab, setActiveTab] = useState<SettingsTab>(
+		initialTab === 'orch' ? 'model' : initialTab
+	);
 	const [devUnlocked, setDevUnlocked] = useState(false);
 	const contentRef = useRef<HTMLDivElement>(null);
+	useScrollEdges(contentRef, 'shadow-top');
 	// Esc goes back to the workspace — same reflex as every full-screen pane.
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
-			if (e.key === 'Escape') onClose();
+			if (e.key === 'Escape' && !e.defaultPrevented) onClose();
 		};
 		window.addEventListener('keydown', onKey);
 		return () => window.removeEventListener('keydown', onKey);
@@ -247,7 +252,7 @@ export function SettingsPage({
 					{/* Same scroller rules as the session sidebar — `false` outer so a
               scrollbar drag can't move the window, `deep` inner so row gaps and
               the empty tail still drag it. */}
-					<div
+					<SidebarScroll
 						data-settings-nav
 						data-tauri-drag-region="false"
 						className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 pt-3"
@@ -292,43 +297,51 @@ export function SettingsPage({
 								</div>
 							))}
 						</div>
-					</div>
+					</SidebarScroll>
 				</div>
 			</aside>
 
 			{/* Content — big page title + grouped setting rows. */}
 			<div
-				ref={contentRef}
 				className={cn(
-					'no-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-white',
+					'relative min-h-0 min-w-0 flex-1 overflow-hidden bg-white',
 					framedShell && 'm-2 rounded-lg border border-hairline'
 				)}
 			>
-				<div className="mx-auto w-full max-w-3xl px-6 py-8 pb-16 sm:px-10">
-					<h1
-						className="mb-6 text-xl font-semibold tracking-tight
-							text-neutral-900"
-					>
-						{tabMeta?.label}
-					</h1>
+				<div
+					ref={contentRef}
+					data-settings-content
+					className="no-scrollbar h-full overflow-y-auto"
+				>
+					<div className="mx-auto w-full max-w-3xl px-6 py-8 pb-16 sm:px-10">
+						<h1
+							className="mb-6 text-xl font-semibold tracking-tight
+								text-neutral-900"
+						>
+							{tabMeta?.label}
+						</h1>
 
-					{activeTab === 'general' ? (
-						<GeneralPane />
-					) : activeTab === 'stats' ? (
-						<StatsPane />
-					) : activeTab === 'developer' ? (
-						<DeveloperPane />
-					) : activeTab === 'appearance' ? (
-						<AppearanceSettings />
-					) : activeTab === 'terminal' ? (
-						<TerminalSettings />
-					) : activeTab === 'shortcuts' ? (
-						<ShortcutsSettings />
-					) : activeTab === 'about' ? (
-						<AboutSettings />
-					) : (
-						<AgentSettings tab={activeTab as AgentTab} />
-					)}
+						{activeTab === 'general' ? (
+							<GeneralPane />
+						) : activeTab === 'stats' ? (
+							<StatsPane />
+						) : activeTab === 'developer' ? (
+							<DeveloperPane />
+						) : activeTab === 'appearance' ? (
+							<AppearanceSettings />
+						) : activeTab === 'terminal' ? (
+							<TerminalSettings />
+						) : activeTab === 'shortcuts' ? (
+							<ShortcutsSettings />
+						) : activeTab === 'about' ? (
+							<AboutSettings />
+						) : (
+							<AgentSettings
+								tab={activeTab as AgentTab}
+								initialModelTab={initialTab === 'orch' ? 'orch' : 'model'}
+							/>
+						)}
+					</div>
 				</div>
 			</div>
 		</div>

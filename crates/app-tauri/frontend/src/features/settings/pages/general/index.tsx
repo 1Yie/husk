@@ -314,7 +314,7 @@ export function GeneralPane() {
 
 	return (
 		<div className="flex w-full min-w-0 flex-col gap-8" aria-busy={!ready}>
-			<SettingsSection title="默认权限模式" description="用于新建会话">
+			<SettingsSection title="默认权限模式">
 				<SettingsCards
 					loading={!ready}
 					value={permission}
@@ -561,11 +561,7 @@ export function GeneralPane() {
 			<SettingsSection title="通知">
 				<KvList>
 					<KvListContent>
-						<SettingRow
-							title="系统通知"
-							description="在桌面显示任务进度与待处理提醒"
-							icon={<Bell className="h-4 w-4" />}
-						>
+						<SettingRow title="系统通知" icon={<Bell className="h-4 w-4" />}>
 							{ready ? (
 								<Switch
 									checked={desktopNotify}

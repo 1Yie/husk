@@ -34,7 +34,6 @@ import {
 	setPluginEnabled,
 	trustMcp,
 	type AgentOverview,
-	type McpProbe,
 	type PluginItem,
 } from '@/lib/agent-ipc/sessions';
 
@@ -73,9 +72,7 @@ export function McpPane({
 	const [filter, setFilter] = useState<Transport>('all');
 	const [query, setQuery] = useState('');
 	const [open, setOpen] = useState(false);
-	/** Set while the dialog edits an existing plugin — the id names the plugin's
-	 *  directory, so it stays locked and saving overwrites that manifest. */
-	const [editId, setEditId] = useState<string | null>(null);
+	const [editSource, setEditSource] = useState<string | null>(null);
 	/** Which card is expanded — clicking a row reveals the tools it serves. */
 	const [expanded, setExpanded] = useState<string | null>(null);
 	const [id, setId] = useState('');
@@ -87,12 +84,6 @@ export function McpPane({
 	const [headers, setHeaders] = useState('');
 	const [busy, setBusy] = useState(false);
 
-	/** Results of a MANUAL reconnect, keyed by plugin id. Nothing here is
-	 *  fetched on mount: the app loads every server once at boot and the overview
-	 *  carries that live state, so visiting this pane opens no new MCP session.
-	 *  (It used to probe every plugin on every mount — a fresh handshake per
-	 *  visit, which tripped the server's rate limit.) */
-	const [reconnected, setReconnected] = useState<Record<string, McpProbe>>({});
 	const [reconnecting, setReconnecting] = useState<string | null>(null);
 	/** Full reload in flight — re-reads every manifest and swaps the live router
 	 *  so the agent sees servers added/changed since boot. */
@@ -109,33 +100,32 @@ export function McpPane({
 		Record<string, boolean>
 	>({});
 	const pluginEnabled = (p: PluginItem) =>
-		optimisticEnabled[p.id] ?? p.enabled ?? true;
+		optimisticEnabled[p.dir] ?? p.enabled ?? true;
 
 	/** Enable/disable — persisted (plugin-state.json), reloads so the bridge's
 	 *  tools actually stop/start advertising on the next turn. */
-	const toggle = async (pluginId: string, enabled: boolean) => {
-		setOptimisticEnabled((m) => ({ ...m, [pluginId]: enabled }));
-		toast.success(enabled ? `已启用 ${pluginId}` : `已禁用 ${pluginId}`);
+	const toggle = async (plugin: PluginItem, enabled: boolean) => {
+		setOptimisticEnabled((m) => ({ ...m, [plugin.dir]: enabled }));
+		toast.success(enabled ? `已启用 ${plugin.id}` : `已禁用 ${plugin.id}`);
 		try {
-			await setPluginEnabled(pluginId, enabled);
-			setReconnected({});
+			await setPluginEnabled(plugin, enabled);
 			onReload();
 		} catch (e) {
 			setOptimisticEnabled((m) => {
 				const n = { ...m };
-				delete n[pluginId];
+				delete n[plugin.dir];
 				return n;
 			});
 			toast.error('切换失败', { description: String(e) });
 		}
 	};
 
-	const trust = async (pluginId: string) => {
-		setTrusting(pluginId);
+	const trust = async (plugin: PluginItem) => {
+		setTrusting(plugin.dir);
 		try {
-			await trustMcp(pluginId);
-			toast.success(`已信任 ${pluginId}`);
-			setReconnected({});
+			await trustMcp(plugin);
+			toast.success(`已信任 ${plugin.id}`);
+
 			onReload();
 		} catch (e) {
 			toast.error('信任失败', { description: String(e) });
@@ -149,7 +139,7 @@ export function McpPane({
 		try {
 			await reloadMcp();
 			toast.success('已重新加载');
-			setReconnected({});
+
 			onReload();
 		} catch (e) {
 			toast.error('重新加载失败', { description: String(e) });
@@ -158,12 +148,12 @@ export function McpPane({
 		}
 	};
 
-	const reconnect = async (pluginId: string) => {
-		setReconnecting(pluginId);
+	const reconnect = async (plugin: PluginItem) => {
+		setReconnecting(plugin.dir);
 		try {
-			const r = await probeMcp(pluginId);
-			setReconnected((m) => ({ ...m, [pluginId]: r }));
-			if (r.ok) toast.success(`已重连 ${pluginId}`);
+			const r = await probeMcp(plugin);
+			onReload();
+			if (r.ok) toast.success(`已重连 ${plugin.id}`);
 			else toast.error('连接失败', { description: r.error });
 		} catch (e) {
 			toast.error('连接失败', { description: String(e) });
@@ -176,13 +166,13 @@ export function McpPane({
 	 *  being edited (its id is the directory name, so it cannot change). */
 	const startEdit = (p: PluginItem) => {
 		const http = !!entryObj(p)?.url;
-		setEditId(p.id);
+		setEditSource(p.dir);
 		setId(p.id);
 		setName(p.name);
 		setTransport(http ? 'http' : 'stdio');
 		setUrl(entryObj(p)?.url ?? '');
 		setCommand(entryObj(p)?.command ?? '');
-		setArgs((entryObj(p)?.args ?? []).join(' '));
+		setArgs(JSON.stringify(entryObj(p)?.args ?? []));
 		setHeaders(
 			Object.entries(entryObj(p)?.headers ?? {})
 				.map(([k, v]) => `${k}: ${v}`)
@@ -191,9 +181,9 @@ export function McpPane({
 		setOpen(true);
 	};
 
-	const doDelete = async (pluginId: string) => {
+	const doDelete = async (plugin: PluginItem) => {
 		try {
-			await removeMcp(pluginId);
+			await removeMcp(plugin);
 			toast.success('已删除连接器');
 			reload();
 		} catch (e) {
@@ -207,25 +197,45 @@ export function McpPane({
 			return;
 		setBusy(true);
 		try {
-			const hdrs: Record<string, string> = {};
+			const hdrs: Record<string, string> = Object.create(null);
 			if (isHttp && headers.trim()) {
 				for (const line of headers.split('\n')) {
 					const i = line.indexOf(':');
-					if (i > 0) hdrs[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+					if (!line.trim()) continue;
+					if (i < 1 || !line.slice(0, i).trim()) {
+						toast.error('请求头请按每行「名称: 值」填写');
+						return;
+					}
+					hdrs[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+				}
+			}
+			let argv: string[] = [];
+			if (!isHttp && args.trim()) {
+				try {
+					argv = JSON.parse(args);
+					if (
+						!Array.isArray(argv) ||
+						!argv.every((arg) => typeof arg === 'string')
+					)
+						throw new Error();
+				} catch {
+					toast.error('参数请填写 JSON 字符串数组');
+					return;
 				}
 			}
 			await addMcp({
 				id: id.trim(),
+				...(editSource ? { source: editSource } : {}),
 				name: name.trim() || id.trim(),
 				transport,
 				command: isHttp ? undefined : command.trim(),
-				args: isHttp ? undefined : args.trim() ? args.trim().split(/\s+/) : [],
+				args: isHttp ? undefined : argv,
 				url: isHttp ? url.trim() : undefined,
 				headers: isHttp && Object.keys(hdrs).length ? hdrs : undefined,
 			});
-			toast.success(editId ? '已更新连接器' : '已添加连接器');
+			toast.success(editSource ? '已更新连接器' : '已添加连接器');
 			setOpen(false);
-			setEditId(null);
+			setEditSource(null);
 			setId('');
 			setName('');
 			setCommand('');
@@ -234,7 +244,9 @@ export function McpPane({
 			setHeaders('');
 			reload();
 		} catch (e) {
-			toast.error('添加失败', { description: String(e) });
+			toast.error(editSource ? '保存失败' : '添加失败', {
+				description: String(e),
+			});
 		} finally {
 			setBusy(false);
 		}
@@ -258,7 +270,7 @@ export function McpPane({
 	);
 
 	const startCreate = () => {
-		setEditId(null);
+		setEditSource(null);
 		setId('');
 		setName('');
 		setCommand('');
@@ -323,32 +335,23 @@ export function McpPane({
 						<SkeletonKvRows rows={2} />
 					) : filtered.length ? (
 						filtered.map((p) => {
-							// Boot state from the overview; a manual reconnect overrides it.
-							const re = reconnected[p.id];
-							const live = re
-								? {
-										ok: re.ok,
-										version: re.serverVersion ?? '',
-										tools: re.tools ?? [],
-										error: re.error ?? '',
-									}
-								: {
-										ok: p.connected,
-										version: p.serverVersion ?? '',
-										tools: p.tools ?? [],
-										error: p.error ?? '',
-									};
+							const live = {
+								ok: p.connected,
+								version: p.serverVersion ?? '',
+								tools: p.tools ?? [],
+								error: p.error ?? '',
+							};
 							const enabled = pluginEnabled(p);
 							const pending = p.repoLocal && !p.trusted;
 							return (
 								<Collapsible
-									key={p.id}
-									open={expanded === p.id}
-									onOpenChange={(v) => setExpanded(v ? p.id : null)}
+									key={p.dir}
+									open={expanded === p.dir}
+									onOpenChange={(v) => setExpanded(v ? p.dir : null)}
 								>
 									<CollapsibleTrigger asChild>
 										<ItemRow
-											expanded={expanded === p.id}
+											expanded={expanded === p.dir}
 											icon={
 												<ItemIcon
 													status={
@@ -399,8 +402,8 @@ export function McpPane({
 																variant="ghost"
 																size="sm"
 																className="h-6 px-2 text-[11px] text-amber-600"
-																disabled={trusting === p.id}
-																onClick={() => void trust(p.id)}
+																disabled={trusting === p.dir}
+																onClick={() => void trust(p)}
 															>
 																信任
 															</Button>
@@ -413,13 +416,13 @@ export function McpPane({
 																size="icon"
 																className="h-6 w-6"
 																aria-label="重连"
-																disabled={reconnecting === p.id}
-																onClick={() => void reconnect(p.id)}
+																disabled={reconnecting === p.dir}
+																onClick={() => void reconnect(p)}
 															>
 																<RefreshCw
 																	className={cn(
 																		'h-3.5 w-3.5',
-																		reconnecting === p.id && 'animate-spin'
+																		reconnecting === p.dir && 'animate-spin'
 																	)}
 																/>
 															</Button>
@@ -432,7 +435,7 @@ export function McpPane({
 														<span className="mx-1 inline-flex shrink-0">
 															<Switch
 																checked={enabled}
-																onCheckedChange={(v) => void toggle(p.id, v)}
+																onCheckedChange={(v) => void toggle(p, v)}
 															/>
 														</span>
 													</TooltipSimple>
@@ -450,7 +453,7 @@ export function McpPane({
 													<DeleteButton
 														confirmTitle="删除连接器"
 														confirmDescription={`确定要删除「${p.id}」吗？其配置将被移除，此操作无法撤销。`}
-														onConfirm={() => void doDelete(p.id)}
+														onConfirm={() => void doDelete(p)}
 													/>
 												</>
 											}
@@ -516,11 +519,11 @@ export function McpPane({
 				open={open}
 				onOpenChange={(v: boolean) => {
 					setOpen(v);
-					if (!v) setEditId(null);
+					if (!v) setEditSource(null);
 				}}
-				title={editId ? '编辑连接器' : '添加连接器'}
+				title={editSource ? '编辑连接器' : '添加连接器'}
 				width="sm"
-				submitLabel={editId ? '保存' : '添加'}
+				submitLabel={editSource ? '保存' : '添加'}
 				busy={busy}
 				disabled={
 					!id.trim() || (transport === 'stdio' ? !command.trim() : !url.trim())
@@ -534,7 +537,7 @@ export function McpPane({
 								value={id}
 								onChange={(e) => setId(e.target.value)}
 								placeholder="my-server"
-								disabled={!!editId}
+								disabled={!!editSource}
 								className="h-8 font-mono text-xs"
 							/>
 						</Field>
@@ -567,11 +570,11 @@ export function McpPane({
 									className="h-8 font-mono text-xs"
 								/>
 							</Field>
-							<Field label="参数（空格分隔）">
+							<Field label="参数（JSON 字符串数组）">
 								<Input
 									value={args}
 									onChange={(e) => setArgs(e.target.value)}
-									placeholder="-y @modelcontextprotocol/server-xxx"
+									placeholder='["-y", "@modelcontextprotocol/server-xxx"]'
 									className="h-8 font-mono text-xs"
 								/>
 							</Field>

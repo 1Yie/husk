@@ -100,19 +100,19 @@ export function StatsPane() {
 						icon={<Coins className="h-4 w-4" />}
 						label="总 Token"
 						value={fmtTokens(totals.prompt + totals.completion)}
-						hint={`输入 ${fmtTokens(totals.prompt)} · 输出 ${fmtTokens(totals.completion)}`}
+						hint={`输入 ${fmtTokens(totals.prompt)}，输出 ${fmtTokens(totals.completion)}`}
 					/>
 					<Kpi
 						icon={<Layers className="h-4 w-4" />}
 						label="会话数"
 						value={String(totals.sessions)}
-						hint={`活跃 ${totals.activeDays} 天 · 连续 ${streak} 天`}
+						hint={`活跃 ${totals.activeDays} 天，连续 ${streak} 天`}
 					/>
 					<Kpi
 						icon={<Activity className="h-4 w-4" />}
 						label="缓存命中"
 						value={formatCacheRate(totals.cached, totals.prompt) ?? '—'}
-						hint={`${fmtTokens(totals.cached)} 命中 · ${fmtTokens(totals.cacheWrite)} 写入`}
+						hint={`${fmtTokens(totals.cached)} 命中，${fmtTokens(totals.cacheWrite)} 写入`}
 					/>
 					<Kpi
 						icon={<Calendar className="h-4 w-4" />}
@@ -120,7 +120,7 @@ export function StatsPane() {
 						value={busiest ? busiest.date.slice(5) : '—'}
 						hint={
 							busiest
-								? `${busiest.sessions} 个会话 · ${fmtTokens(busiest.tokens)} Token`
+								? `${busiest.sessions} 个会话，${fmtTokens(busiest.tokens)} Token`
 								: '暂无活跃记录'
 						}
 					/>
@@ -187,7 +187,7 @@ export function StatsPane() {
 					{last30.map((d) => (
 						<span
 							key={d.date}
-							title={`${d.date} · ${fmtTokens(d.tokens)} Token`}
+							title={`${d.date}，${fmtTokens(d.tokens)} Token`}
 							className={cn(
 								`min-w-0 flex-1 rounded-t-sm transition-opacity
 								hover:opacity-70`,
@@ -223,7 +223,7 @@ export function StatsPane() {
 								prompt={w.prompt}
 								completion={w.completion}
 								max={wsMax}
-								hint={`${w.sessions} 个会话 · ${dayAgo(w.lastTs)}`}
+								hint={`${w.sessions} 个会话，${dayAgo(w.lastTs)}`}
 							/>
 						))}
 					</div>

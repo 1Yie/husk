@@ -23,6 +23,7 @@ import {
 	setPluginEnabled,
 	trustMcp,
 	type AgentOverview,
+	type PluginItem,
 } from '@/lib/agent-ipc/sessions';
 import { Switch } from '@/components/ui/switch';
 import { TooltipSimple } from '@/components/ui/tooltip';
@@ -65,20 +66,20 @@ export function PluginsPane({
 		Record<string, boolean>
 	>({});
 	const pluginEnabled = (p: AgentOverview['plugins'][number]) =>
-		optimisticEnabled[p.id] ?? p.enabled ?? true;
+		optimisticEnabled[p.dir] ?? p.enabled ?? true;
 
 	/** Enable/disable — persisted (plugin-state.json), reloads so hooks
 	 *  actually stop/start firing on the next turn. */
-	const toggle = async (pluginId: string, enabled: boolean) => {
-		setOptimisticEnabled((m) => ({ ...m, [pluginId]: enabled }));
-		toast.success(enabled ? `已启用 ${pluginId}` : `已禁用 ${pluginId}`);
+	const toggle = async (plugin: PluginItem, enabled: boolean) => {
+		setOptimisticEnabled((m) => ({ ...m, [plugin.dir]: enabled }));
+		toast.success(enabled ? `已启用 ${plugin.id}` : `已禁用 ${plugin.id}`);
 		try {
-			await setPluginEnabled(pluginId, enabled);
-			void reload();
+			await setPluginEnabled(plugin, enabled);
+			onReload();
 		} catch (e) {
 			setOptimisticEnabled((m) => {
 				const n = { ...m };
-				delete n[pluginId];
+				delete n[plugin.dir];
 				return n;
 			});
 			toast.error('切换失败', { description: String(e) });
@@ -88,11 +89,11 @@ export function PluginsPane({
 	 *  so plugins added on disk since boot show up without a restart. */
 	const [reloading, setReloading] = useState(false);
 
-	const trust = async (pluginId: string) => {
-		setTrusting(pluginId);
+	const trust = async (plugin: PluginItem) => {
+		setTrusting(plugin.dir);
 		try {
-			await trustMcp(pluginId);
-			toast.success(`已信任 ${pluginId}`);
+			await trustMcp(plugin);
+			toast.success(`已信任 ${plugin.id}`);
 			onReload();
 		} catch (e) {
 			toast.error('信任失败', { description: String(e) });
@@ -114,9 +115,9 @@ export function PluginsPane({
 		}
 	};
 
-	const doDelete = async (pluginId: string) => {
+	const doDelete = async (plugin: PluginItem) => {
 		try {
-			await removeMcp(pluginId);
+			await removeMcp(plugin);
 			toast.success('已删除插件');
 			void reload();
 		} catch (e) {
@@ -193,22 +194,15 @@ export function PluginsPane({
 							const pending = p.repoLocal && !p.trusted;
 							const hooks = p.hooks ?? [];
 							const commands = p.commandList ?? [];
-							const summary = [
-								hooks.length ? `${hooks.length} 钩子` : null,
-								p.tools.length ? `${p.tools.length} 工具` : null,
-								commands.length ? `${commands.length} 命令` : null,
-							]
-								.filter(Boolean)
-								.join(' · ');
 							return (
 								<Collapsible
-									key={p.id}
-									open={expanded === p.id}
-									onOpenChange={(v) => setExpanded(v ? p.id : null)}
+									key={p.dir}
+									open={expanded === p.dir}
+									onOpenChange={(v) => setExpanded(v ? p.dir : null)}
 								>
 									<CollapsibleTrigger asChild>
 										<ItemRow
-											expanded={expanded === p.id}
+											expanded={expanded === p.dir}
 											icon={
 												<ItemIcon
 													status={
@@ -243,8 +237,6 @@ export function PluginsPane({
 													) : null}
 												</>
 											}
-											description={summary}
-											emptyDescription="未声明能力"
 											meta={p.dir}
 											actions={
 												<>
@@ -254,8 +246,8 @@ export function PluginsPane({
 																variant="ghost"
 																size="sm"
 																className="h-6 px-2 text-[11px] text-amber-600"
-																disabled={trusting === p.id}
-																onClick={() => void trust(p.id)}
+																disabled={trusting === p.dir}
+																onClick={() => void trust(p)}
 															>
 																信任
 															</Button>
@@ -267,14 +259,14 @@ export function PluginsPane({
 														<span className="mx-1 inline-flex shrink-0">
 															<Switch
 																checked={enabled}
-																onCheckedChange={(v) => void toggle(p.id, v)}
+																onCheckedChange={(v) => void toggle(p, v)}
 															/>
 														</span>
 													</TooltipSimple>
 													<DeleteButton
 														confirmTitle="删除插件"
 														confirmDescription={`确定要删除插件「${p.id}」吗？其钩子与配置将被移除，此操作无法撤销。`}
-														onConfirm={() => void doDelete(p.id)}
+														onConfirm={() => void doDelete(p)}
 													/>
 												</>
 											}
@@ -326,7 +318,7 @@ export function PluginsPane({
 													))}
 												</ChipGroup>
 											)}
-											{!summary && (
+											{!hooks.length && !p.tools.length && !commands.length && (
 												<span className="text-[11px] text-neutral-500">
 													该插件未声明钩子、工具或命令
 												</span>

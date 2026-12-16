@@ -6,6 +6,7 @@ import {
 	DialogHeader,
 	DialogTitle,
 } from '@/components/ui/dialog';
+import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 
 /**
@@ -22,7 +23,9 @@ export function FormDialog({
 	title,
 	children,
 	width = 'md',
+	compact = false,
 	secondary,
+	returnFocus,
 	busy = false,
 	disabled = false,
 	submitLabel,
@@ -34,8 +37,11 @@ export function FormDialog({
 	title: ReactNode;
 	children: ReactNode;
 	width?: 'md' | 'sm' | 'lg';
+	/** Keep short actions inline with a viewport gutter on narrow windows. */
+	compact?: boolean;
 	/** Left-hand footer slot, e.g. a `DeleteButton` in `text` variant. */
 	secondary?: ReactNode;
+	returnFocus?: HTMLElement | null;
 	busy?: boolean;
 	disabled?: boolean;
 	submitLabel: string;
@@ -45,13 +51,23 @@ export function FormDialog({
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent
-				className={
+				aria-describedby={undefined}
+				onCloseAutoFocus={(event) => {
+					if (returnFocus?.isConnected) {
+						event.preventDefault();
+						returnFocus.focus({ preventScroll: true });
+					}
+				}}
+				className={cn(
+					// Let the main scroller reach the dialog edges without moving its fields.
+					'[&>[data-scroll-shadow]>div]:px-4 [&>[data-scroll-shadow]]:-mx-4',
 					width === 'sm'
 						? 'max-w-sm'
 						: width === 'lg'
 							? 'max-w-2xl'
-							: 'max-w-md'
-				}
+							: 'max-w-md',
+					compact && 'w-[calc(100vw-2rem)] grid-cols-1'
+				)}
 			>
 				<DialogHeader>
 					<DialogTitle>{title}</DialogTitle>
@@ -59,7 +75,11 @@ export function FormDialog({
 				{children}
 				<DialogFooter
 					className={
-						secondary ? 'flex justify-between sm:justify-between' : undefined
+						compact
+							? 'flex-row flex-wrap items-center justify-end gap-2 sm:space-x-0'
+							: secondary
+								? 'flex justify-between sm:justify-between'
+								: undefined
 					}
 				>
 					{secondary}

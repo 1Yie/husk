@@ -136,7 +136,13 @@ describe('subagent profile dialog', () => {
 		);
 		render(
 			<SubagentPane
-				ov={overview([row({ readonly: false, global: true })])}
+				ov={overview([
+					row({
+						readonly: false,
+						global: true,
+						path: '/config/husk/agents/hunter.md',
+					}),
+				])}
 				reload={() => {}}
 			/>
 		);
@@ -152,6 +158,7 @@ describe('subagent profile dialog', () => {
 				op: 'create_subagent',
 				payload: {
 					name: 'hunter',
+					source: '/config/husk/agents/hunter.md',
 					description: '手写的审查员',
 					scope: 'global',
 					prompt: 'HUNT',

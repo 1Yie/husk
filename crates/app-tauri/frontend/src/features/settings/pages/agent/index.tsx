@@ -22,7 +22,13 @@ export type AgentTab =
 
 /* ============================ 入口 ============================ */
 
-export function AgentSettings({ tab }: { tab: AgentTab }) {
+export function AgentSettings({
+	tab,
+	initialModelTab,
+}: {
+	tab: AgentTab;
+	initialModelTab?: 'model' | 'orch';
+}) {
 	const [ov, setOv] = useState<AgentOverview | null>(null);
 
 	const reload = () => {
@@ -38,7 +44,9 @@ export function AgentSettings({ tab }: { tab: AgentTab }) {
 		<div className="flex w-full flex-col gap-8">
 			{tab === 'instructions' && <InstructionsPane />}
 			{tab === 'rules' && <RulesPane ov={ov} reload={reload} />}
-			{tab === 'model' && <ModelPane ov={ov} reload={reload} />}
+			{tab === 'model' && (
+				<ModelPane ov={ov} reload={reload} initialTab={initialModelTab} />
+			)}
 			{tab === 'memory' && <MemoryPane />}
 			{tab === 'skills' && <SkillsPane ov={ov} reload={reload} />}
 			{tab === 'plugins' && <PluginsPane ov={ov} onReload={reload} />}

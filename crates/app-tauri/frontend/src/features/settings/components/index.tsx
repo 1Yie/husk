@@ -41,6 +41,7 @@ interface SettingSelectProps {
 	triggerClassName?: string;
 	contentClassName?: string;
 	ariaLabel?: string;
+	restoreKeyboardFocus?: boolean;
 	disabled?: boolean;
 }
 
@@ -56,8 +57,11 @@ export function SettingSelect({
 	triggerClassName,
 	contentClassName,
 	ariaLabel,
+	restoreKeyboardFocus,
 	disabled,
 }: SettingSelectProps) {
+	const trigger = React.useRef<HTMLButtonElement>(null);
+	const keyboardClose = React.useRef(false);
 	const current = options.find((o) => o.value === value);
 	const sections = React.useMemo(
 		() => groupOptions(options, (o) => o.group),
@@ -68,6 +72,7 @@ export function SettingSelect({
 			<DropdownMenuTrigger asChild>
 				<button
 					type="button"
+					ref={trigger}
 					aria-label={ariaLabel}
 					disabled={disabled}
 					className={cn(
@@ -91,6 +96,17 @@ export function SettingSelect({
 				</button>
 			</DropdownMenuTrigger>
 			<DropdownMenuContent
+				onKeyDownCapture={(event) => {
+					keyboardClose.current = ['Enter', ' ', 'Escape'].includes(event.key);
+				}}
+				onInteractOutside={() => {
+					keyboardClose.current = false;
+				}}
+				onCloseAutoFocus={() => {
+					if (restoreKeyboardFocus && keyboardClose.current)
+						trigger.current?.focus({ preventScroll: true });
+					keyboardClose.current = false;
+				}}
 				align="end"
 				className={cn(
 					`min-w-[var(--radix-dropdown-menu-trigger-width)]
