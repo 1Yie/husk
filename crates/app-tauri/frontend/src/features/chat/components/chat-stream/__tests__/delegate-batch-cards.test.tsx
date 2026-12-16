@@ -107,7 +107,7 @@ describe('a batch delegation restored from history', () => {
 			/>
 		);
 		// The tools phase and every child card start closed.
-		fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
+		fireEvent.click(screen.getByRole('button', { name: /委派子代理/ }));
 		const first = screen.getByRole('button', { name: /subagent #1/ });
 		const second = screen.getByRole('button', { name: /subagent #2/ });
 		expect(first).toHaveAttribute('aria-expanded', 'false');
@@ -208,8 +208,8 @@ describe('a batch_execute restored from history', () => {
 		);
 		// The tools phase starts closed; the capsule's items live in its body.
 		fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
-		const first = screen.getByRole('button', { name: /Smart Read/ });
-		const second = screen.getByRole('button', { name: /Smart Grep/ });
+		const first = screen.getByRole('button', { name: /读取文件/ });
+		const second = screen.getByRole('button', { name: /搜索代码/ });
 		expect(first).toHaveAttribute('aria-expanded', 'false');
 		expect(second).toHaveAttribute('aria-expanded', 'false');
 

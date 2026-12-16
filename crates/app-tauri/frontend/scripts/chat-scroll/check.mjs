@@ -13,11 +13,19 @@ import { chromium, webkit } from 'playwright';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
 const engine = process.argv.includes('--webkit') ? 'webkit' : 'chromium';
+const codeMode = process.argv.includes('--code-mode');
 const server = await createServer({
 	configFile: false,
 	root,
 	cacheDir: 'node_modules/.vite-chat-scroll',
 	logLevel: 'error',
+	...(codeMode
+		? {
+				optimizeDeps: {
+					entries: ['scripts/chat-scroll/code-mode-fixture.tsx'],
+				},
+			}
+		: {}),
 	plugins: [
 		react(),
 		{
@@ -29,7 +37,7 @@ const server = await createServer({
 					res.end(
 						await vite.transformIndexHtml(
 							req.url,
-							`<html><head></head><body><div id="root"></div><script type="module" src="/scripts/chat-scroll/fixture.tsx"></script></body></html>`
+							`<html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script type="module" src="/scripts/chat-scroll/${codeMode ? 'code-mode-fixture' : 'fixture'}.tsx"></script></body></html>`
 						)
 					);
 				});
@@ -40,7 +48,10 @@ const server = await createServer({
 		alias: [
 			{
 				find: /^@tauri-apps\/api\/(core|event|window)$/,
-				replacement: path.join(here, 'tauri.ts'),
+				replacement: path.join(
+					here,
+					codeMode ? 'code-mode-tauri.ts' : 'tauri.ts'
+				),
 			},
 			{ find: '@', replacement: path.join(root, 'src') },
 		],
@@ -61,8 +72,23 @@ try {
 		viewport: { width: 1100, height: 720 },
 	});
 	const pageErrors = [];
-	page.on('pageerror', (error) => pageErrors.push(error.message));
+	page.on('pageerror', (error) => {
+		pageErrors.push(error.message);
+		if (codeMode) console.error(error.stack);
+	});
 	const url = `${server.resolvedUrls.local[0]}chat-scroll.html`;
+	if (codeMode) {
+		const { checkCodeMode } = await import('./code-mode-check.mjs');
+		await checkCodeMode(page, url, pageErrors);
+	} else {
+		await checkScroll(page, url, pageErrors);
+	}
+} finally {
+	await browser?.close();
+	await server.close();
+}
+
+async function checkScroll(page, url, pageErrors) {
 	await page.goto(`${url}?turns`);
 	await page.waitForSelector('[data-step-mounted]');
 	await page.waitForTimeout(1500);
@@ -87,16 +113,17 @@ try {
 	});
 	await page.waitForTimeout(1500);
 	const expanded = [];
-	for (const label of ['思考过程', '次工具调用']) {
+	for (const label of ['思考过程', '已思考并调用']) {
 		const id = await page.evaluate((label) => {
 			return [...document.querySelectorAll('[data-step-mounted]')].find(
 				(el) => {
 					const rect = el.getBoundingClientRect();
-					const button = el.querySelector('button[aria-expanded="false"]');
+					const button = el.querySelector('button[aria-expanded]');
 					return (
 						rect.top > 0 &&
 						rect.bottom < innerHeight &&
-						button?.textContent.includes(label)
+						button?.getAttribute('aria-expanded') === 'false' &&
+						button.innerText.includes(label)
 					);
 				}
 			)?.id;
@@ -254,7 +281,4 @@ try {
 		'scrolling must retain real virtualization'
 	);
 	assert.equal(result.drift.length, 0, 'mixed-row scrolling must not twitch');
-} finally {
-	await browser?.close();
-	await server.close();
 }

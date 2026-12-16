@@ -1,0 +1,277 @@
+import { fireEvent, screen, within } from '@testing-library/react';
+import { expect, test } from 'vitest';
+import { ToolChips, toolActivityPreview, type ToolChipRow } from '../index';
+import { applyEvents } from '@/features/chat/hooks/apply-event';
+import { emptyView } from '@/features/chat/hooks/stream-view';
+import { viewFromHistory } from '@/features/chat/hooks/view-from-history';
+import { ChatStream } from '@/features/chat/components/chat-stream';
+import { renderWithProviders } from '@/test/render';
+import type { UiEvent } from '@/types';
+
+test('scripts in one round show their own calls and output inline', () => {
+	const events: UiEvent[] = [{ UserPrompt: '检查项目' }];
+	for (const id of ['a', 'b'])
+		events.push({
+			ToolCallQueued: {
+				name: 'codemode',
+				call_id: id,
+				parent: null,
+				child_id: null,
+				args_preview: 'return 1',
+			},
+		});
+	for (const id of ['a', 'b']) {
+		const outer = {
+			name: 'codemode',
+			call_id: id,
+			parent: null,
+			child_id: null,
+		};
+		const child = {
+			name: 'smart_read',
+			call_id: 'inner-' + id,
+			parent: id,
+			child_id: null,
+		};
+		events.push(
+			{ ToolCallStarted: { ...outer, args_preview: 'return 1' } },
+			{ ToolCallStarted: { ...child, args_preview: id + '.rs' } },
+			{
+				ToolCallFinished: {
+					...child,
+					ok: true,
+					ui_type: undefined,
+					content: 'file body',
+				},
+			},
+			{
+				ToolCallFinished: {
+					...outer,
+					ok: true,
+					ui_type: undefined,
+					content: 'Script completed\nWall time: 0.23s\nresult-' + id,
+				},
+			}
+		);
+	}
+	renderWithProviders(
+		<ChatStream
+			view={applyEvents(emptyView(), events)}
+			sessionKey="/project:7"
+		/>
+	);
+	const phase = screen.getByRole('button', { name: /2 次工具调用/ });
+	expect(phase).toHaveAttribute('aria-expanded', 'false');
+	expect(phase).not.toHaveTextContent('return 1');
+	expect(screen.queryByText('a.rs')).toBeNull();
+	fireEvent.click(phase);
+	const calls = screen.getAllByRole('button', { name: /^Code Mode/ });
+	expect(calls).toHaveLength(2);
+	for (const [index, id] of ['a', 'b'].entries()) {
+		const call = calls[index];
+		const row = within(call.parentElement!);
+		expect(call).toHaveAttribute('aria-expanded', 'false');
+		expect(call).toHaveTextContent('调用工具 1 次');
+		expect(call).not.toHaveTextContent(/JavaScript|1 项/);
+		expect(row.getByText(id + '.rs')).toBeVisible();
+		expect(row.queryByText('result-' + id)).toBeNull();
+		fireEvent.click(call);
+		expect(row.getByText('result-' + id)).toBeVisible();
+		expect(row.getByText('输出 0.23s')).toBeVisible();
+		expect(
+			call.parentElement!.querySelectorAll('[data-code-line]')
+		).toHaveLength(1);
+	}
+	expect(screen.queryByText('执行详情')).toBeNull();
+});
+
+test('failed scripts share the tool toggle and keep nested calls available like a batch', () => {
+	const row: ToolChipRow = {
+		id: 'outer',
+		label: 'codemode',
+		status: 'aborted',
+		chip: Array.from({ length: 12 }, (_, i) => 'text(' + i + ')').join('\n'),
+		detail: [
+			'Script failed\nWall time: 1.00s\nfirst\nsecond\nthird\nfourth\nfifth\nScript error: oops',
+		],
+		children: Array.from({ length: 10 }, (_, i) => ({
+			id: String(i),
+			label: 'smart_read',
+			chip: i + '.rs',
+			status: 'done',
+		})),
+	};
+	renderWithProviders(<ToolChips rows={[row]} />);
+	const call = screen.getByRole('button', { name: /^Code Mode/ });
+	expect(call).toHaveTextContent('失败');
+	expect(call).toHaveTextContent('调用工具 10 次');
+	expect(screen.getByText('0.rs')).toBeVisible();
+	expect(screen.queryByText(/oops/)).toBeNull();
+	expect(call.parentElement!.querySelector('[data-code-line]')).toBeNull();
+	fireEvent.click(call);
+	expect(call.parentElement!.querySelectorAll('[data-code-line]')).toHaveLength(
+		12
+	);
+	expect(screen.getByText(/oops/)).toBeVisible();
+	fireEvent.click(call);
+	expect(call).toHaveAttribute('aria-expanded', 'false');
+	expect(screen.getByText('0.rs')).toBeVisible();
+});
+
+test('reloaded results do not render an archived program placeholder', () => {
+	const view = viewFromHistory(
+		[
+			{ role: 'user', content: 'run' },
+			{
+				role: 'assistant',
+				content: '',
+				tool_calls: [
+					{
+						id: 'a',
+						type: 'function',
+						function: {
+							name: 'codemode',
+							arguments: '{"code":"/* archived program */"}',
+						},
+					},
+				],
+			},
+			{
+				role: 'tool',
+				tool_call_id: 'a',
+				content: 'Script completed\nWall time: 0.15s\nresult',
+			},
+		],
+		null,
+		0
+	);
+	renderWithProviders(<ChatStream view={view} sessionKey="/project:7" />);
+	fireEvent.click(screen.getByRole('button', { name: /1 次工具调用/ }));
+	const call = screen.getByRole('button', { name: /^Code Mode/ });
+	fireEvent.click(call);
+	expect(screen.getByText('result')).toBeVisible();
+	expect(call.parentElement).not.toHaveTextContent(
+		/archived program|JavaScript|调用工具 0 次/
+	);
+	expect(call.parentElement!.querySelector('[data-code-line]')).toBeNull();
+});
+
+test('mixed tools use one phase, and script output stays literal', () => {
+	const events: UiEvent[] = [{ UserPrompt: '检查' }];
+	for (const name of ['smart_read', 'codemode']) {
+		const ids = { name, call_id: name + '-id', parent: null, child_id: null };
+		events.push(
+			{
+				ToolCallStarted: {
+					...ids,
+					args_preview: name === 'codemode' ? 'return secret' : 'file.txt',
+				},
+			},
+			{
+				ToolCallFinished: {
+					...ids,
+					ok: true,
+					content:
+						name === 'codemode'
+							? 'Script completed\nWall time: 0.10s\n[x] #1\\nline'
+							: 'body',
+				},
+			}
+		);
+	}
+	renderWithProviders(
+		<ChatStream
+			view={applyEvents(emptyView(), events)}
+			sessionKey="/project:7"
+		/>
+	);
+	const phase = screen.getByRole('button', { name: /2 次工具调用/ });
+	expect(phase).not.toHaveTextContent(/secret|JavaScript|调用工具 0 次/);
+	fireEvent.click(phase);
+	expect(screen.getByText('file.txt')).toBeVisible();
+	fireEvent.click(screen.getByRole('button', { name: /^Code Mode/ }));
+	expect(screen.getByText('[x] #1\\nline')).toBeVisible();
+});
+
+test('Code Mode previews use the current tool and the number of observed calls', () => {
+	const script: ToolChipRow = {
+		id: 'script',
+		label: 'codemode',
+		status: 'running',
+		chip: 'if (false) await tools.bash({})',
+	};
+	expect(toolActivityPreview([script])).toBe('Code Mode');
+	const children: ToolChipRow[] = [
+		'blueprint',
+		'list_dir',
+		'list_dir',
+		'smart_read',
+		'list_dir',
+		'smart_read',
+	].map((label, i) => ({
+		label,
+		id: String(i),
+		chip: i === 5 ? 'README.md' : '',
+		status: i === 5 ? 'running' : 'done',
+	}));
+	expect(toolActivityPreview([{ ...script, children }])).toBe(
+		'Code Mode 调用 读取文件 README.md'
+	);
+	expect(toolActivityPreview([{ ...script, status: 'done', children }])).toBe(
+		'Code Mode 调用工具 6 次'
+	);
+});
+
+test('a reloaded script keeps its source and independent child results across a page boundary', () => {
+	const call = {
+		name: 'smart_read',
+		args: 'a.rs',
+		id: 'a',
+		started_at: 10,
+		ts: 40,
+		content: 'first result',
+		ok: true,
+		ui_type: null,
+	};
+	const view = viewFromHistory(
+		[
+			{
+				role: 'tool',
+				tool_call_id: 'program',
+				content: 'Script completed\nWall time: 0.15s\nfiltered',
+				script_replay: {
+					source: 'return 42',
+					calls: [
+						call,
+						{
+							...call,
+							id: 'b',
+							args: 'b.rs',
+							ts: 30,
+							content: 'second result',
+							ok: false,
+						},
+					],
+				},
+			},
+		],
+		null,
+		50
+	);
+	expect(view.items).toMatchObject([
+		{ name: 'codemode', args: 'return 42', hi: 50 },
+		{ callId: 'a', parent: 'program', childIndex: 0, hi: 50, ok: true },
+		{ callId: 'b', parent: 'program', childIndex: 1, hi: 50, ok: false },
+	]);
+	renderWithProviders(<ChatStream view={view} sessionKey="/project:7" />);
+	fireEvent.click(screen.getByRole('button', { name: /1 次工具调用/ }));
+	fireEvent.click(
+		screen.getByRole('button', { name: /^Code Mode.*调用工具 2 次/ })
+	);
+	expect(document.querySelector('[data-code-line]')).toHaveTextContent(
+		'return 42'
+	);
+	fireEvent.click(screen.getByRole('button', { name: /b.rs.*已中断/ }));
+	expect(document.body).toHaveTextContent('second result');
+	expect(document.body).not.toHaveTextContent('first result');
+});

@@ -34,7 +34,7 @@ function reportSection(name: RegExp): HTMLElement {
 
 /** The tools phase and the child card both start closed. */
 function openCard(name: RegExp) {
-	fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
+	fireEvent.click(screen.getByRole('button', { name: /委派子代理/ }));
 	fireEvent.click(screen.getByRole('button', { name }));
 }
 
@@ -151,8 +151,8 @@ describe('the 报告 section of a delegate card', () => {
 		renderWithProviders(
 			<ChatStream view={viewFromHistory(history)} sessionKey="/project:1" />
 		);
-		openCard(/subagent/);
-		expectCleanReport(/subagent/, '结论：无问题');
+		openCard(/Subagent/);
+		expectCleanReport(/Subagent/, '结论：无问题');
 	});
 
 	test("history batch: the section marker and header stay out, the sibling's text too", () => {

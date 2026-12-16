@@ -1,0 +1,411 @@
+import {
+	Blocks,
+	BookmarkPlus,
+	Camera,
+	CircleCheck,
+	CircleHelp,
+	ClipboardList,
+	Download,
+	Eye,
+	FilePenLine,
+	FilePlus2,
+	FileText,
+	FileX,
+	FlaskConical,
+	FolderOpen,
+	FolderSymlink,
+	Globe,
+	Hourglass,
+	Image,
+	Import,
+	ListChecks,
+	MessageCircleQuestion,
+	MessageSquareReply,
+	Minus,
+	Monitor,
+	Move,
+	Network,
+	OctagonAlert,
+	Play,
+	Save,
+	Search,
+	Server,
+	Sparkles,
+	SquareTerminal,
+	Target,
+	Users,
+	Wrench,
+	type LucideIcon,
+} from 'lucide-react';
+import { displayToolLabel } from './display-label';
+import { parseTodos } from '@/features/chat/components/todo-view/index';
+import type { ToolChipRow } from './index';
+
+type Action = [icon: LucideIcon, running: string, done: string];
+const read: Action = [FileText, '正在读取', '已读取'];
+const search: Action = [Search, '正在搜索', '已搜索'];
+const run: Action = [SquareTerminal, '正在运行', '已运行'];
+const edit: Action = [FilePenLine, '正在编辑', '已编辑'];
+const access: Action = [Globe, '正在访问', '已访问'];
+const ask: Action = [CircleHelp, '正在询问', '已询问'];
+/** Every installed tool has a row verb here, so no row falls back to the
+ *  Title-Cased id with a wrench beside it. */
+const actions: Record<string, Action> = {
+	// Workspace.
+	smart_read: read,
+	read_file: read,
+	fs_read: read,
+	read,
+	list_dir: [FolderOpen, '正在查看目录', '已查看目录'],
+	smart_grep: search,
+	grep: search,
+	glob: search,
+	search,
+	web_search: search,
+	image_search: [Image, '正在搜索图片', '已搜索图片'],
+	// Shell.
+	bash: run,
+	shell: run,
+	exec_command: run,
+	run_command: run,
+	pty: run,
+	smart_test_runner: [FlaskConical, '正在运行测试', '已运行测试'],
+	bg_run: [Play, '正在启动后台任务', '已启动后台任务'],
+	service: [Server, '正在管理服务', '已管理服务'],
+	// Writes.
+	apply_patch: edit,
+	edit_file: edit,
+	write_file: edit,
+	fs_write: edit,
+	fuzzy_patch: [FilePenLine, '正在局部修改', '已局部修改'],
+	// Web and desktop.
+	web_fetch: access,
+	web_download: [Download, '正在下载', '已下载'],
+	view_image: [Eye, '正在查看图片', '已查看图片'],
+	screenshot: [Camera, '正在截图', '已截图'],
+	computer: [Monitor, '正在操作桌面', '已操作桌面'],
+	// Kernel session tools.
+	ask_question: ask,
+	ask_parent: [MessageCircleQuestion, '正在向父代理提问', '已向父代理提问'],
+	answer_child: [MessageSquareReply, '正在回答子代理', '已回答子代理'],
+	link_workspace: [FolderSymlink, '正在关联工作区', '已关联工作区'],
+	batch_execute: [Blocks, '正在执行批量任务', '批量结果'],
+	delegate: [Users, '正在委派子代理', '已委派子代理'],
+	wait_child: [Hourglass, '正在等待子代理', '收到子代理结果'],
+	// Coding tools.
+	blueprint: [Network, '正在查看蓝图', '已查看蓝图'],
+	blueprint_edit: [Network, '正在更新蓝图', '已更新蓝图'],
+	skill: [Sparkles, '正在加载技能', '已加载技能'],
+	submit_plan: [ClipboardList, '正在提交计划', '已提交计划'],
+	remember: [BookmarkPlus, '正在记住', '已记住'],
+	memory_search: [Search, '正在检索记忆', '已检索记忆'],
+	goal_complete: [Target, '正在结束目标', '目标完成'],
+	goal_blocked: [OctagonAlert, '正在报告阻塞', '目标受阻'],
+	serena: [Network, '正在调用 Serena', '已调用 Serena'],
+	// Office documents.
+	office_create: [FilePlus2, '正在新建文档', '已新建文档'],
+	office_open: [FolderOpen, '正在打开文档', '已打开文档'],
+	office_close: [FileX, '正在关闭文档', '已关闭文档'],
+	office_save: [Save, '正在保存文档', '已保存文档'],
+	office_get: read,
+	office_query: search,
+	office_set: edit,
+	office_add: [FilePlus2, '正在添加内容', '已添加内容'],
+	office_remove: [Minus, '正在删除内容', '已删除内容'],
+	office_move: [Move, '正在移动内容', '已移动内容'],
+	office_batch: [Blocks, '正在批量修改文档', '已批量修改文档'],
+	office_merge: [Blocks, '正在合并文档', '已合并文档'],
+	office_import: [Import, '正在导入文档', '已导入文档'],
+	office_view: [Eye, '正在预览文档', '已预览文档'],
+	office_validate: [CircleCheck, '正在校验文档', '已校验文档'],
+	office_help: ask,
+	office_skill: [Sparkles, '正在加载办公技能', '已加载办公技能'],
+	office_raw: edit,
+	office_exec: run,
+};
+
+/** What a `todo` call did, in the reader's words — `add`/`start`/`done` are
+ *  the tool's own vocabulary, not the chat's. */
+const TODO_WORDS: Record<string, [running: string, done: string]> = {
+	add: ['正在添加任务', '已添加任务'],
+	start: ['正在开始任务', '已开始任务'],
+	done: ['正在结束任务', '已完成任务'],
+	undone: ['正在重开任务', '已重开任务'],
+	remove: ['正在移除任务', '已移除任务'],
+	list: ['正在查看任务', '已查看任务'],
+	clear: ['正在清空任务', '已清空任务'],
+};
+
+/** The call's own args, as far as the row can read them. */
+function todoArgs(row: ToolChipRow): {
+	action: string;
+	text: string;
+	id: string;
+} {
+	let action = '';
+	let text = '';
+	let id = '';
+	try {
+		const args = JSON.parse(row.chip || '{}') as Record<string, unknown>;
+		if (typeof args.action === 'string') action = args.action;
+		if (typeof args.text === 'string') text = args.text.trim();
+		if (typeof args.id === 'number') id = String(args.id);
+		else if (typeof args.id === 'string') id = args.id.trim();
+	} catch {
+		// Not the tool's JSON args — the row still shows the action word alone.
+	}
+	return { action, text, id };
+}
+
+/** The list this call printed. The text of the item a call names only exists
+ *  in that block, so every todo summary resolves through the same parser the
+ *  detail list uses. */
+function todoList(row: ToolChipRow) {
+	return parseTodos(row.detail?.join('\n') ?? '');
+}
+
+/** The task a `start`/`done`/`remove` call points at, or the text it adds. */
+function todoTarget(row: ToolChipRow): string {
+	const { text, id } = todoArgs(row);
+	if (text) return text;
+	if (!id) return '';
+	const item = todoList(row).items.find(
+		(t) => t.label === id || String(t.id) === id
+	);
+	return item?.text ?? `#${id}`;
+}
+
+/** `list`/`clear` have no single target — they report the board instead. */
+function todoCounts(row: ToolChipRow): string {
+	const { doneCount, totalCount } = todoList(row);
+	return totalCount > 0 ? `${doneCount}/${totalCount}` : '';
+}
+
+export function toolAction(row: ToolChipRow) {
+	// A todo row speaks the task, not the action: `已更新任务 start` told the
+	// reader nothing about what the agent is doing.
+	if (row.label === 'todo') {
+		const { action } = todoArgs(row);
+		const [running, done] = TODO_WORDS[action] ?? [
+			'正在更新任务',
+			'已更新任务',
+		];
+		const name = displayToolLabel('todo');
+		return {
+			Icon: ListChecks,
+			name,
+			label:
+				row.status === 'done'
+					? done
+					: row.status === 'running'
+						? running
+						: name,
+			detail:
+				action === 'list' || action === 'clear'
+					? todoCounts(row)
+					: todoTarget(row),
+			localized: row.status === 'done' || row.status === 'running',
+		};
+	}
+	const action = Object.hasOwn(actions, row.label)
+		? actions[row.label]
+		: undefined;
+	const name = displayToolLabel(row.label);
+	const [Icon, running, done] = action ?? [Wrench, name, name];
+	const complete = row.status === 'done';
+	const active = row.status === 'running';
+	const label = complete ? done : active ? running : name;
+	return {
+		Icon,
+		name,
+		label,
+		detail: formatChipArgs(row),
+		localized: !!action && (active || complete),
+	};
+}
+
+// A batch is a transport envelope. Keep exceptional reports and approvals
+// reachable, but don't repeat a successful report already shown per item.
+export function activityRows(rows: ToolChipRow[]): ToolChipRow[] {
+	return rows.flatMap((row) => {
+		if (row.label !== 'batch_execute' || !row.children?.length || row.approval)
+			return [row];
+		const report = row.detail?.[0];
+		if (
+			row.status === 'running' ||
+			(row.status === 'done' &&
+				(!report ||
+					(report.startsWith('[batch_execute') &&
+						!report.includes('batch output cap reached') &&
+						Number(report.match(/(\d+) calls/)?.[1]) === row.children.length)))
+		) {
+			return row.children;
+		}
+		return [row];
+	});
+}
+
+export function summarizeActivity(
+	rows: ToolChipRow[],
+	live: boolean,
+	thought: string | undefined,
+	hasThinking: boolean
+) {
+	const calls = activityRows(rows);
+	const pending = calls.find((row) => row.approval && !row.approval.resolved);
+	const running = calls.filter((row) => row.status === 'running');
+	const active = running.at(-1);
+	if (live && pending) {
+		const { name, detail } = toolAction(pending);
+		return {
+			mode: 'tools',
+			label: '等待确认',
+			detail: [name, detail].filter(Boolean).join(' '),
+		} as const;
+	}
+	if (live && active) {
+		const child = active.children
+			?.filter((row) => row.status === 'running')
+			.at(-1);
+		const current = child ?? active;
+		const { label, detail, localized } = toolAction(current);
+		const generic =
+			!localized &&
+			!['wait_child', 'delegate', 'codemode'].includes(current.label);
+		return {
+			mode: 'tools',
+			label: generic ? '正在调用' : label,
+			detail: [
+				active.label === 'codemode' && child ? 'Code Mode' : '',
+				generic ? label : '',
+				detail,
+				running.length > 1 ? `${running.length} 项并行` : '',
+			]
+				.filter(Boolean)
+				.join(' '),
+		} as const;
+	}
+	if (live && thought != null)
+		return { mode: 'thinking', label: '思考中', detail: thought } as const;
+	const queued = calls.filter((row) => row.status === 'queued');
+	if (live && queued.length)
+		return {
+			mode: 'tools',
+			label: '排队中',
+			detail: [
+				formatChipArgs(queued[0]),
+				queued.length > 1 ? `共 ${queued.length} 项` : '',
+			]
+				.filter(Boolean)
+				.join(' '),
+		} as const;
+	const batch =
+		live &&
+		rows.find(
+			(row) => row.label === 'batch_execute' && row.status === 'running'
+		);
+	if (batch)
+		return {
+			mode: 'tools',
+			label: '正在汇总批量结果',
+			detail: formatChipArgs(batch),
+		} as const;
+	const failed = calls.filter(
+		(row) => row.status === 'aborted' || row.status === 'rejected'
+	).length;
+	const single = calls.length === 1 ? toolAction(calls[0]) : null;
+	const label = hasThinking
+		? `已思考并调用 ${calls.length} 次工具`
+		: single?.localized
+			? single.label
+			: `${calls.length} 次工具调用`;
+	const script = !hasThinking && single && calls[0].label === 'codemode';
+	const detail = failed
+		? `${failed} 项未完成`
+		: script
+			? [single.name, single.detail].filter(Boolean).join(' ')
+			: single?.localized && !hasThinking
+				? single.detail
+				: '';
+	return { mode: 'tools_done', label, detail, failed: failed > 0 } as const;
+}
+
+export function formatChipArgs(row: ToolChipRow): string {
+	const { label, chip, children } = row;
+	// Never infer calls from source. Replayed scripts may have no child events.
+	if (label === 'codemode') {
+		return children?.length ? `调用工具 ${children.length} 次` : '';
+	}
+	if (label === 'batch_execute') {
+		const count = chip?.match(/^(\d+) calls?$/)?.[1];
+		return count
+			? `${count} 项`
+			: children?.length
+				? `${children.length} 项`
+				: '';
+	}
+	if (!chip) return '';
+	let text = chip;
+	if (label === 'apply_patch') {
+		const files: string[] = [];
+		const re =
+			/(?:\*\*\*\s*(?:Add|Update|Delete)\s*File:\s*|^(?:added|updated|deleted)\s+)([^\s\n\r]+)/gim;
+		let match: RegExpExecArray | null;
+		while ((match = re.exec(chip)) !== null) {
+			if (match[1] && !files.includes(match[1])) {
+				files.push(match[1]);
+			}
+		}
+		if (files.length > 0) {
+			return files.join(', ');
+		}
+	} else if (label === 'todo') {
+		// The task's own words, not the action word — same summary the row uses.
+		const { action } = todoArgs(row);
+		return action === 'list' || action === 'clear'
+			? todoCounts(row)
+			: todoTarget(row);
+	} else {
+		try {
+			const parsed = JSON.parse(chip);
+			if (typeof parsed === 'string') {
+				text = parsed;
+			} else if (typeof parsed === 'object' && parsed !== null) {
+				if (
+					label === 'wait_child' &&
+					typeof parsed.child_id === 'number' &&
+					Number.isSafeInteger(parsed.child_id) &&
+					parsed.child_id > 0
+				) {
+					return `#${parsed.child_id}`;
+				}
+				const candidate =
+					parsed.path ||
+					parsed.file ||
+					parsed.file_path ||
+					parsed.command ||
+					parsed.cmd ||
+					parsed.pattern ||
+					parsed.query ||
+					parsed.action ||
+					parsed.target ||
+					parsed.url;
+				if (typeof candidate === 'string') {
+					text = candidate;
+				} else if (typeof candidate === 'number') {
+					text = String(candidate);
+				} else {
+					for (const val of Object.values(parsed)) {
+						if (typeof val === 'string' && val.trim()) {
+							text = val;
+							break;
+						}
+					}
+				}
+			}
+		} catch {
+			// not JSON, keep as is
+		}
+	}
+	return text.replace(/\s+/g, ' ').trim();
+}

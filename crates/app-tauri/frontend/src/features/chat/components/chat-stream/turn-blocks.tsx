@@ -8,6 +8,7 @@ import { AssistantStatus } from '@/features/chat/components/assistant-status/ind
  *  once the phase after it landed. */
 export function ThinkingBlock({
 	text,
+	nested,
 	done,
 	startedAt,
 	elapsedMs,
@@ -15,6 +16,7 @@ export function ThinkingBlock({
 	onOpenChange,
 }: {
 	text: string;
+	nested?: boolean;
 	done: boolean;
 	/** Epoch ms the block opened — keeps the settled `· 20s` across a remount. */
 	startedAt?: number;
@@ -30,6 +32,7 @@ export function ThinkingBlock({
 			<AssistantStatus
 				mode={done ? 'thought' : 'thinking'}
 				thinkingText={thinkingText}
+				nested={nested}
 				startedAt={startedAt}
 				elapsedMs={elapsedMs}
 				open={open}

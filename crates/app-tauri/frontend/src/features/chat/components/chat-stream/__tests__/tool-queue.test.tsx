@@ -40,7 +40,7 @@ test.each([
 		if (parent)
 			fireEvent.click(screen.getByRole('button', { name: /^Bundle/ }));
 		expect(
-			screen.getByRole('button', { name: /Smart Read.*queued.txt.*排队中/ })
+			screen.getByRole('button', { name: /读取文件.*queued.txt.*排队中/ })
 		).toBeInTheDocument();
 
 		view = applyEvents(view, [started('smart_read', 'read')]);
@@ -48,7 +48,7 @@ test.each([
 			<ChatStream view={view} sessionKey={`queue-${parent ?? 'root'}`} />
 		);
 		expect(
-			screen.getByRole('button', { name: /Smart Read.*queued.txt.*进行中/ })
+			screen.getByRole('button', { name: /读取文件.*queued.txt.*进行中/ })
 		).toBeInTheDocument();
 
 		view = applyEvents(view, [
@@ -66,7 +66,7 @@ test.each([
 			<ChatStream view={view} sessionKey={`queue-${parent ?? 'root'}`} />
 		);
 		expect(
-			screen.getByRole('button', { name: /Smart Read.*queued.txt.*完成/ })
+			screen.getByRole('button', { name: /读取文件.*queued.txt.*完成/ })
 		).toBeInTheDocument();
 	}
 );
@@ -87,7 +87,7 @@ test('wait_child displays its target while waiting and after the handoff', () =>
 	const { rerender } = renderWithProviders(
 		<ChatStream view={view} sessionKey="wait-review" />
 	);
-	expect(screen.getByText('等待子代理 · #42')).toBeInTheDocument();
+	expect(screen.getByRole('button', { name: /等待子代理.*#42/ })).toBeInTheDocument();
 	fireEvent.click(screen.getByRole('button', { expanded: false }));
 	expect(
 		screen.getByRole('button', { name: /等待子代理.*#42.*进行中/ })

@@ -22,6 +22,17 @@ describe('thinking status interactions', () => {
 		expect(screen.getByRole('button')).toBeDisabled();
 	});
 
+	test('long live previews keep the start of the latest line and truncate on the right', () => {
+		const text = 'previous line\n**abcd** ' + 'word '.repeat(150) + 'tail';
+		renderWithProviders(
+			<AssistantStatus mode="thinking" thinkingText={text} />
+		);
+		const preview = screen.getByText(/^abcd word/);
+		expect(preview).toHaveClass('truncate', 'text-left');
+		expect(preview).not.toHaveTextContent(/previous line|tail/);
+		expect(preview).toHaveTextContent(/…$/);
+	});
+
 	test('reasoning expands on request and keeps its node across 16k characters', async () => {
 		const user = userEvent.setup();
 		const { rerender } = renderWithProviders(
@@ -61,13 +72,14 @@ describe('thinking status interactions', () => {
 			/>
 		);
 		act(() => vi.advanceTimersByTime(3000));
-		expect(screen.getByText('· 3s')).toBeInTheDocument();
+		expect(screen.queryByText('3s')).toBeNull();
 		rerender(<AssistantStatus mode="thought" thinkingText="分析" />);
 		act(() => vi.advanceTimersByTime(2000));
-		expect(screen.getByText('· 3s')).toBeInTheDocument();
+		expect(screen.getByText('3s')).toBeInTheDocument();
 		rerender(<AssistantStatus mode="thinking" thinkingText="迟到的思考" />);
 		act(() => vi.advanceTimersByTime(2000));
-		expect(screen.getByText('· 5s')).toBeInTheDocument();
+		rerender(<AssistantStatus mode="thought" thinkingText="迟到的思考" />);
+		expect(screen.getByText('5s')).toBeInTheDocument();
 		unmount();
 		expect(vi.getTimerCount()).toBe(0);
 	});
@@ -83,7 +95,7 @@ describe('thinking status interactions', () => {
 			<AssistantStatus mode="reply" thinkingText="" startedAt={turnStartedAt} />
 		);
 		act(() => vi.advanceTimersByTime(40_000));
-		expect(screen.getByText('· 40s')).toBeInTheDocument();
+		expect(screen.getByText('40s')).toBeInTheDocument();
 
 		// Compaction starts: the caller re-anchors on the pass, the clock must not.
 		rerender(
@@ -93,16 +105,16 @@ describe('thinking status interactions', () => {
 				startedAt={Date.now()}
 			/>
 		);
-		expect(screen.getByText('· 40s')).toBeInTheDocument();
+		expect(screen.getByText('40s')).toBeInTheDocument();
 		act(() => vi.advanceTimersByTime(5_000));
-		expect(screen.getByText('· 45s')).toBeInTheDocument();
+		expect(screen.getByText('45s')).toBeInTheDocument();
 
 		// …and the turn resumes on the same figure.
 		rerender(
 			<AssistantStatus mode="reply" thinkingText="" startedAt={turnStartedAt} />
 		);
 		act(() => vi.advanceTimersByTime(1_000));
-		expect(screen.getByText('· 46s')).toBeInTheDocument();
+		expect(screen.getByText('46s')).toBeInTheDocument();
 		unmount();
 		expect(vi.getTimerCount()).toBe(0);
 	});
@@ -118,9 +130,13 @@ describe('thinking status interactions', () => {
 				<div>工具结果</div>
 			</AssistantStatus>
 		);
-		expect(screen.getByText('· 1:02')).toBeInTheDocument();
+		expect(screen.getByText('1:02')).toBeInTheDocument();
 		expect(screen.queryByText('工具结果')).not.toBeInTheDocument();
-		fireEvent.click(screen.getByRole('button'));
+		const trigger = screen.getByRole('button');
+		expect(trigger).not.toHaveClass('rounded-full');
+		fireEvent.click(trigger);
+		expect(trigger).toHaveClass('rounded-full', 'ring-1');
+		expect(trigger.className).toContain('shadow-[');
 		expect(screen.getByText('工具结果')).toBeVisible();
 	});
 });

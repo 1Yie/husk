@@ -1,6 +1,11 @@
 import { memo, useEffect, useState, type ReactNode } from 'react';
-import { Orb } from '@/features/chat/components/agent-orb/index';
-import { ChevronDown } from '@keyline-icons/react';
+import {
+	Orb,
+	type OrbVariant,
+} from '@/features/chat/components/agent-orb/index';
+import { Brain, CircleAlert } from 'lucide-react';
+import { Check } from '@keyline-icons/react';
+import { ActivityChevron } from '../activity-chevron';
 import { Button } from '@/components/ui/button';
 import {
 	Collapsible,
@@ -20,6 +25,7 @@ function liveMode(
 		| 'tools'
 		| 'tools_done'
 		| 'compacting'
+		| 'compacted'
 		| null
 ): boolean {
 	return (
@@ -63,7 +69,7 @@ function traceMs(trace: Trace, now: number): number {
 /** Move a row's clock onto a new mode. Entering a live mode opens a pass;
  *  leaving one banks it. Returns null for a row that was never live — a
  *  thinking block replayed into an already-settled view measured nothing, so
- *  it must render no duration rather than a fake "· 0s".
+ *  it must render no duration rather than a fake "0s".
  *
  *  Every flip banks the pass it leaves FIRST, including a live → live one: a
  *  mid-turn compaction hands "正在回复" over to "正在压缩上下文", both live, and
@@ -80,7 +86,7 @@ function advanceClock(
 	return { banked, since: null };
 }
 
-/** The ticking `· 20s` suffix. Owns the 1s re-render so the header's orbs and
+/** The ticking `20s` suffix. Owns the 1s re-render so the header's orbs and
  *  label row don't re-render every second. The value is read straight off the
  *  wall clock — a throttled interval in a background webview then can't leave
  *  a drifted figure behind on wake. `live` false = settled row: the duration
@@ -103,10 +109,10 @@ const ElapsedLabel = memo(function ElapsedLabel({
 	if (ms < 1000) return null;
 	return (
 		<span
-			className="shrink-0 whitespace-nowrap font-normal tabular-nums
-				text-neutral-500"
+			className="shrink-0 text-xs font-normal whitespace-nowrap text-neutral-400
+				tabular-nums"
 		>
-			· {formatElapsed(ms)}
+			{formatElapsed(ms)}
 		</span>
 	);
 });
@@ -150,7 +156,11 @@ const HUGE_TRACE_CHARS = 16_000;
 function thinkingPreview(text: string): string {
 	const trimmed = text.trimEnd();
 	const line = trimmed.slice(trimmed.lastIndexOf('\n') + 1).trim();
-	return line.length > 240 ? `…${line.slice(-240)}` : line;
+	const prefix = line
+		.slice(0, 512)
+		.replace(/^\s*(?:[#>*+-]+|\d+[.)、])\s*/, '')
+		.replace(/[`*_]+/g, '');
+	return line.length > 512 ? prefix + '…' : prefix;
 }
 
 export function AssistantStatus({
@@ -159,6 +169,10 @@ export function AssistantStatus({
 	startedAt,
 	elapsedMs,
 	doneLabel,
+	activityLabel,
+	replyVariant,
+	failed,
+	nested,
 	preview,
 	children,
 	open: controlledOpen,
@@ -171,6 +185,7 @@ export function AssistantStatus({
 		| 'tools'
 		| 'tools_done'
 		| 'compacting'
+		| 'compacted'
 		| null;
 	thinkingText: string;
 	/** Epoch ms when this phase ACTUALLY began — the thinking/tool item's own
@@ -180,12 +195,16 @@ export function AssistantStatus({
 	 *  when the caller has no stamp (e.g. a replayed item). */
 	startedAt?: number;
 	/** Settled span for a replayed row — `trace` stays null for a row that was
-	 *  never live this session, so the persisted `· 20s` renders statically. */
+	 *  never live this session, so the persisted `20s` renders statically. */
 	elapsedMs?: number;
 	/** Settled-mode label override — the tools row becomes "N 次工具调用"
 	 *  (count from the caller), exactly like "思考过程" carries the thinking
 	 *  phase's name. */
 	doneLabel?: string;
+	activityLabel?: string;
+	replyVariant?: OrbVariant;
+	failed?: boolean;
+	nested?: boolean;
 	/** Current operation shown on the collapsed row; thinking defaults to its
 	 *  latest non-empty line. */
 	preview?: string;
@@ -221,9 +240,24 @@ export function AssistantStatus({
 	// computed here rather than next to the label below.
 	const live = liveMode(mode);
 	if (!mode) return null;
+	if (mode === 'compacted') {
+		return (
+			<div
+				role="status"
+				className="text-text-secondary my-1 flex h-7 items-center gap-1.5 px-1.5
+					text-xs font-medium"
+			>
+				<span className="flex h-5 w-5 shrink-0 items-center justify-center">
+					<Check aria-hidden="true" className="h-3.5 w-3.5" />
+				</span>
+				上下文已压缩
+			</div>
+		);
+	}
 
 	const label =
-		mode === 'reply'
+		activityLabel ??
+		(mode === 'reply'
 			? '正在回复'
 			: mode === 'tools'
 				? '正在调用工具'
@@ -233,39 +267,29 @@ export function AssistantStatus({
 						? '思考中'
 						: mode === 'tools_done'
 							? (doneLabel ?? '工具调用')
-							: '思考过程';
+							: '思考过程');
 	const canToggle = Boolean(thinkingText) || children != null;
-	const previewText = (preview ?? thinkingPreview(thinkingText))
+	const previewText = (
+		mode === 'thinking'
+			? thinkingPreview(preview ?? thinkingText)
+			: (preview ?? thinkingPreview(thinkingText))
+	)
 		.replace(/\s+/g, ' ')
 		.trim();
-	const showPreview = !open && Boolean(previewText);
+	const showPreview =
+		(!open || (live && !nested) || failed) && Boolean(previewText);
 	/** Pinned while expanded — see the capsule note below. */
-	const pinned = open && canToggle;
+	const pinned = open && canToggle && !nested;
 
 	return (
 		<Collapsible
 			open={open}
 			onOpenChange={canToggle ? (onOpenChange ?? setLocalOpen) : undefined}
-			className="my-1 w-full min-w-0 select-none"
+			className={cn('w-full min-w-0 select-none', !nested && 'my-1')}
 		>
-			{/* Pins the header to the top of the stream viewport while the block is
-          expanded, so a long reasoning body can be read and collapsed without
-          chasing the header back up. Gated on `open` rather than applied
-          unconditionally because a sticky element costs a per-frame layout
-          recalc on WebKitGTK (see `markdown-components.tsx`) and a collapsed
-          row — just a chevron — has no body to scroll past it.
-
-          Pinned, the row becomes a self-contained capsule instead of a
-          full-width opaque bar: a mask only ever covers the strip it was
-          sized for, so whatever it misses (row margins, a taller neighbour)
-          reads as a half-covered gap — and a full-width sticky band also
-          swallows clicks aimed at the content underneath. The capsule is
-          opaque and `w-fit`, so it floats over the body, stays readable over
-          text or a diff, and only its own area is interactive. */}
 			<div
 				className={cn(
-					'min-w-0 max-w-full',
-					showPreview && 'w-full',
+					'max-w-full min-w-0',
 					pinned && 'sticky top-0 z-10 w-fit'
 				)}
 			>
@@ -275,141 +299,72 @@ export function AssistantStatus({
 						size="sm"
 						aria-expanded={canToggle ? open : undefined}
 						className={cn(
-							`h-7 w-fit min-w-0 max-w-full gap-1.5 text-xs font-medium
-							text-neutral-500 hover:text-neutral-700`,
-							showPreview && 'w-full justify-start',
-							pinned
-								? `rounded-full border border-neutral-200 bg-white px-2.5
-									shadow-sm`
-								: 'px-1.5'
+							`h-7 w-fit max-w-full min-w-0 justify-start gap-2 px-1.5
+							text-[13px] font-normal text-neutral-500 hover:bg-transparent
+							hover:text-neutral-700 disabled:opacity-100`,
+							pinned &&
+								`rounded-full bg-white/95 ring-1 ring-neutral-200/70
+								shadow-[0_1px_3px_rgba(0,0,0,0.08),0_4px_12px_-2px_rgba(0,0,0,0.14)]
+								dark:shadow-[0_1px_3px_rgba(0,0,0,0.3),0_4px_12px_-2px_rgba(0,0,0,0.45)]
+								backdrop-blur-sm hover:bg-white`,
+							live && canToggle && 'text-neutral-700'
 						)}
 						disabled={!canToggle}
 					>
 						<span
-							className="relative flex h-5 w-5 shrink-0 items-center
-								justify-center"
+							aria-hidden={!live}
+							className="flex size-4 shrink-0 items-center justify-center"
 						>
-							{/* Only the ACTIVE mode's orb mounts, and only while the row is
-							 *  live. The old stack kept all four mounted and faded three to
-							 *  opacity:0 — but opacity:0 does NOT stop the animation engine,
-							 *  so every live row ran ~4× the infinite keyframes (and the
-							 *  blur filters among them repaint on the main thread). The
-							 *  orb fades in on mount instead of crossfading. */}
-							{live &&
-								(
-									[
-										['reply', 'B3'],
-										['thinking', 'S1'],
-										['tools', 'S3'],
-										['compacting', 'S2'],
-									] as const
-								)
-									.filter(([item]) => item === mode)
-									.map(([item, variant]) => (
-										<span
-											key={item}
-											className="absolute inset-0 flex items-center
-												justify-center duration-300 animate-in fade-in"
-										>
-											{/* `translate-y-[1px]` is optical, not layout: the row
-											 *  centres boxes, and a Chinese glyph's ink sits about
-											 *  a pixel below its line-box centre — measured against
-											 *  the chevron, which shares the slot, the orb read high. */}
-											<Orb
-												label={label}
-												variant={variant}
-												size={14}
-												className="translate-y-[1px] text-neutral-800"
-											/>
-										</span>
-									))}
-							<span
-								className={cn(
-									`absolute inset-0 flex items-center justify-center
-									transition-opacity duration-300 ease-out`,
-									live ? 'pointer-events-none opacity-0' : 'opacity-100'
-								)}
-							>
-								<ChevronDown
-									className={cn(
-										`h-3.5 w-3.5 text-neutral-500 transition-transform
-										duration-300`,
-										open ? 'rotate-0' : '-rotate-90'
-									)}
+							{live ? (
+								<Orb
+									label={label}
+									variant={
+										mode === 'reply'
+											? (replyVariant ?? 'B3')
+											: mode === 'thinking'
+												? 'S1'
+												: mode === 'tools'
+													? 'C1'
+													: 'S2'
+									}
+									size={14}
+									className="text-neutral-700"
 								/>
-							</span>
-						</span>
-						<span className="relative shrink-0">
-							{(
-								[
-									'正在回复',
-									'正在调用工具',
-									'正在压缩上下文',
-									'思考中',
-									'思考过程',
-									'工具调用',
-								] as const
-							).map((item) => {
-								const active = label === item;
-								return (
-									<span
-										key={item}
-										aria-hidden={!active}
-										className={cn(
-											`whitespace-nowrap transition-opacity duration-300
-											ease-out`,
-											active
-												? 'opacity-100'
-												: 'pointer-events-none absolute left-0 top-0 opacity-0'
-										)}
-									>
-										{item}
-									</span>
-								);
-							})}
-							{/* Dynamic settled label ("3 次工具调用") — the stack members
-							 *  cross-fade by opacity; width follows the in-flow active
-							 *  span, so a per-row count just renders as another member. */}
-							{doneLabel != null && (
-								<span
-									aria-hidden={label !== doneLabel}
-									className={cn(
-										'whitespace-nowrap transition-opacity duration-300 ease-out',
-										label === doneLabel
-											? 'opacity-100'
-											: 'pointer-events-none absolute left-0 top-0 opacity-0'
-									)}
-								>
-									{doneLabel}
-								</span>
+							) : failed ? (
+								<CircleAlert
+									className="size-3.5 text-amber-600 dark:text-amber-400"
+								/>
+							) : mode === 'thought' ? (
+								<Brain className="size-3.5" strokeWidth={1.6} />
+							) : (
+								<Check className="size-3.5" />
 							)}
 						</span>
-						{/* `正在回复 · 20s` — how long this state has been running. */}
-						{trace ? (
-							<ElapsedLabel trace={trace} live={live} />
-						) : elapsedMs != null && elapsedMs >= 1000 ? (
-							/* Replayed settled row — no clock ever ran this session, but
-							 * the persisted span still names how long it took. */
-							<span
-								className="shrink-0 whitespace-nowrap font-normal tabular-nums
-									text-neutral-500"
-							>
-								· {formatElapsed(elapsedMs)}
-							</span>
-						) : null}
+						<span aria-hidden={live} className="max-w-full shrink-0 truncate">
+							{label}
+						</span>
 						{showPreview && (
-							<>
-								<span aria-hidden="true" className="shrink-0 font-normal">
-									·
-								</span>
-								<span
-									className="min-w-0 flex-1 truncate text-left font-normal
-										dark:text-neutral-600"
-								>
-									{previewText}
-								</span>
-							</>
+							<span
+								className={cn(
+									'min-w-0 truncate text-left text-neutral-500',
+									failed && 'text-amber-700 dark:text-amber-400'
+								)}
+							>
+								{previewText}
+							</span>
 						)}
+						{(!live || !canToggle) &&
+							(trace ? (
+								<ElapsedLabel trace={trace} live={live} />
+							) : elapsedMs != null && elapsedMs >= 1000 ? (
+								<span
+									className="shrink-0 text-xs whitespace-nowrap text-neutral-400
+										tabular-nums"
+								>
+									{formatElapsed(elapsedMs)}
+								</span>
+							) : null)}
+						{canToggle && <ActivityChevron open={open} />}
 					</Button>
 				</CollapsibleTrigger>
 			</div>
@@ -422,7 +377,9 @@ export function AssistantStatus({
 			 *  once and plays `animate-collapsible-*`, and unmounts when closed. */
 			children != null ? (
 				<CollapsibleContent>
-					<div className="pt-0.5">{children}</div>
+					<div className="ml-1 flex min-w-0 flex-col gap-1 pt-1">
+						{children}
+					</div>
 				</CollapsibleContent>
 			) : null}
 		</Collapsible>

@@ -7,12 +7,15 @@ import { viewFromHistory } from '@/features/chat/hooks/view-from-history';
 import type { ChatMessage } from '@/types';
 
 // One long agentic turn deliberately exceeds the cross-turn mount budget.
-// Reasoning breaks the tools into the same alternating folded rows as a
-// real coding session; occasional prose changes the placeholder's estimate.
+// Five interleaved reasoning/tool phases share a disclosure between prose
+// blocks. Keep over 300 steps after grouping to exercise virtualization.
 const history: ChatMessage[] = [
 	{ role: 'user', content: '检查长会话的混排滚动' },
 ];
-for (let i = 0; i < 160; i++) {
+for (let i = 0; i < 500; i++) {
+	// Separate the next standalone thought from the preceding tool group.
+	if (i > 0 && i % 5 === 0)
+		history.push({ role: 'assistant', content: `第 ${i} 步检查完成。` });
 	history.push({
 		role: 'assistant',
 		reasoning:

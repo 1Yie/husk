@@ -3,9 +3,12 @@
 // share the body (`AgentTranscript`), so a child reads the same in both places.
 
 import { useState } from 'react';
-import { ChevronDown } from '@keyline-icons/react';
+import { ActivityChevron } from '../activity-chevron';
 import {
-	Bot,
+	Check,
+	CircleAlert,
+	CircleStop,
+	Hourglass,
 	Clock,
 	CornerDownRight,
 	FileText,
@@ -235,10 +238,32 @@ export function AgentTranscript({
 	);
 }
 
-/** A subagent reads as a small card, not a tool line: agent name, the task
- *  it was handed, then its transcript in arrival order (or its report). The
- *  body is closed until the reader opens it — a child's transcript is long,
- *  and opening it unasked buries the turn that spawned it. */
+/** Keep the transcript closed until requested, even while the child streams. */
+const agentStates = {
+	waiting: {
+		label: '等待回复',
+		Icon: Clock,
+		tone: 'text-amber-600 dark:text-amber-400',
+	},
+	failed: {
+		label: '失败',
+		Icon: CircleAlert,
+		tone: 'text-rose-600 dark:text-rose-400',
+	},
+	rejected: {
+		label: '已拒绝',
+		Icon: CircleStop,
+		tone: 'text-rose-600 dark:text-rose-400',
+	},
+	aborted: { label: '已中断', Icon: CircleStop, tone: 'text-neutral-500' },
+	queued: { label: '排队中', Icon: Hourglass, tone: 'text-neutral-500' },
+	running: {
+		label: '运行中',
+		Icon: null,
+		tone: 'text-violet-600 dark:text-violet-400',
+	},
+	done: { label: '完成', Icon: Check, tone: 'text-neutral-500' },
+};
 export function AgentCard({
 	row,
 	renderProse,
@@ -251,122 +276,81 @@ export function AgentCard({
 	defaultOpen?: boolean;
 }) {
 	const [open, setOpen] = useState(defaultOpen);
-	const body = bodyOf(row);
-	const running = row.status === 'running';
-	const waiting = row.waiting != null;
-	// A failed child leaves a body behind; an aborted one usually never
-	// produced any — the difference is what the header names.
-	const state = waiting
-		? 'waiting'
-		: row.status === 'aborted'
-			? body && body !== '已中断'
+	const body = row.status === 'aborted' ? bodyOf(row) : '';
+	const state =
+		row.waiting != null
+			? 'waiting'
+			: row.status === 'aborted' && body && body !== '已中断'
 				? 'failed'
-				: 'aborted'
-			: running
-				? 'running'
-				: 'done';
-	const statusText =
-		state === 'waiting'
-			? '等待回复'
-			: state === 'failed'
-				? '失败'
-				: state === 'aborted'
-					? '已中断'
-					: state === 'running'
-						? '运行中'
-						: '完成';
-	// Same state, second reading — a dot for the glance, the word for the read.
-	const tone =
-		state === 'waiting'
-			? { text: 'text-amber-600 dark:text-amber-400', dot: 'bg-amber-500' }
-			: state === 'failed'
-				? { text: 'text-rose-600 dark:text-rose-400', dot: 'bg-rose-500' }
-				: state === 'aborted'
-					? { text: 'text-neutral-400', dot: 'bg-neutral-300' }
-					: state === 'running'
-						? { text: 'text-neutral-500', dot: 'bg-violet-500' }
-						: { text: 'text-neutral-500', dot: 'bg-emerald-500' };
+				: row.status;
+	const { label, Icon, tone } = agentStates[state];
 	return (
-		<div className="w-full">
-			<div
-				className="w-full overflow-hidden rounded-xl border
-					border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
-					bg-[color-mix(in_srgb,var(--husk-n100)_45%,transparent)]"
+		<div className="w-full min-w-0">
+			<button
+				aria-expanded={open}
+				className="focus-visible:ring-ring flex min-h-7 w-full items-center
+					gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-neutral-500
+					transition-colors hover:bg-neutral-100 focus-visible:ring-2"
+				onClick={() => setOpen((o) => !o)}
+				type="button"
 			>
-				<button
-					aria-expanded={open}
-					className="flex w-full items-center gap-2 px-2.5 py-2 text-left
-						transition-colors
-						hover:bg-[color-mix(in_srgb,var(--husk-n200)_45%,transparent)]"
-					onClick={() => setOpen((o) => !o)}
-					type="button"
-				>
-					{running ? (
-						// The violet orb marks a child still out, as the 子代理 dock does;
-						// a settled card falls back to the plain agent mark.
-						<Orb
-							variant="G2"
-							size={14}
-							className="shrink-0 text-violet-600 dark:text-violet-400"
-						/>
-					) : (
-						<Bot className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
+				<span
+					aria-hidden="true"
+					className={cn(
+						'flex size-5 shrink-0 items-center justify-center',
+						tone
 					)}
-					<span className="shrink-0 text-[12.5px] font-medium text-neutral-700">
-						{displayToolLabel(row.label)}
-					</span>
-					{row.chip ? (
-						<TooltipSimple
-							content={
-								<div
-									className="max-h-60 max-w-xl select-text overflow-y-auto
-										whitespace-pre-wrap break-all text-xs leading-relaxed"
-								>
-									{row.chip}
-								</div>
-							}
-							side="top"
-							sideOffset={6}
-							className="max-w-xl select-text p-2.5 shadow-xl"
-						>
-							<span
-								className="min-w-0 flex-1 cursor-pointer truncate text-[11.5px]
-									text-neutral-500"
+				>
+					{Icon ? (
+						<Icon className="size-3.5" />
+					) : (
+						<Orb variant="G2" size={18} style={{ color: 'inherit' }} />
+					)}
+				</span>
+				<span className="max-w-[40%] truncate font-medium text-neutral-700">
+					{displayToolLabel(row.label)}
+				</span>
+				{row.chip ? (
+					<TooltipSimple
+						content={
+							<div
+								className="max-h-60 max-w-xl select-text overflow-y-auto
+									whitespace-pre-wrap break-all text-xs leading-relaxed"
 							>
 								{row.chip}
-							</span>
-						</TooltipSimple>
-					) : (
-						<span className="flex-1" />
-					)}
-					<span className="flex shrink-0 items-center gap-1.5 text-[11px]">
+							</div>
+						}
+						side="top"
+						sideOffset={6}
+						className="max-w-xl select-text p-2.5 shadow-xl"
+					>
 						<span
-							aria-hidden="true"
-							className={cn('h-1.5 w-1.5 shrink-0 rounded-full', tone.dot)}
-						/>
-						<span className={tone.text}>
-							{statusText}
-							{row.children && row.children.length > 0
-								? ` · ${row.children.length} 项`
-								: ''}
+							className="min-w-0 flex-1 cursor-pointer truncate text-[11.5px]
+								text-neutral-500"
+						>
+							{row.chip}
 						</span>
+					</TooltipSimple>
+				) : (
+					<span className="flex-1" />
+				)}
+				<span className={cn('shrink-0 text-[11px]', tone)}>{label}</span>
+				{row.children?.length ? (
+					<span className="shrink-0 text-[11px] tabular-nums">
+						{row.children.length} 项
 					</span>
-					<ChevronDown
-						className={cn(
-							`duration-250 h-3 w-3 shrink-0 text-neutral-500
-							transition-transform ease-out`,
-							open ? 'rotate-0' : '-rotate-90'
-						)}
-					/>
-				</button>
-				<RowDetail open={open}>
+				) : null}
+				<ActivityChevron open={open} />
+			</button>
+			<RowDetail open={open}>
+				<div className="ml-4 border-l border-neutral-200 pl-1.5">
 					<AgentTranscript
 						row={row}
 						renderProse={renderProse}
 						renderRow={renderRow}
 					/>
-				</RowDetail>
-			</div>
+				</div>
+			</RowDetail>
 		</div>
 	);
 }

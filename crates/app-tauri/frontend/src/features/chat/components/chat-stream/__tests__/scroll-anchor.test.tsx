@@ -197,6 +197,7 @@ test('a mixed batch reads layout first and corrects scrollTop only once', () => 
 		{ ReasoningDelta: { text: '先检查代码' } },
 		{ ToolCallStarted: { name: 'bash', args_preview: 'cargo test' } },
 		{ ToolCallFinished: { name: 'bash', ok: true, content: 'ok' } },
+		{ AssistantMessage: '开始检查边界。' },
 		{ ReasoningDelta: { text: '再检查边界情况' } },
 		{ TextDelta: { text: '检查完成' } },
 		{ StateChanged: 'Finished' },
@@ -303,6 +304,8 @@ test('expansion stays with its step through streaming and virtual unmount, and r
 		{ UserPrompt: '保留独立思考阶段' },
 		{ ReasoningDelta: { text: 'First phase' } },
 		{ ToolCallStarted: { name: 'bash', args_preview: 'cargo test' } },
+		{ ToolCallFinished: { name: 'bash', ok: true, content: 'ok' } },
+		{ AssistantMessage: '测试结束。' },
 		{ ReasoningDelta: { text: 'Second phase' } },
 	]);
 	const { container, rerender } = renderWithProviders(
@@ -344,7 +347,7 @@ test('expansion stays with its step through streaming and virtual unmount, and r
 	});
 	for (const row of container.querySelectorAll('button[aria-expanded]'))
 		expect(row.getAttribute('aria-expanded')).toBe('false');
-	expect(container.querySelectorAll('button[aria-expanded]')).toHaveLength(3);
+	expect(container.querySelectorAll('button[aria-expanded]')).toHaveLength(2);
 });
 
 test('a turn trimmed by later turns retains its expanded step when revealed', () => {

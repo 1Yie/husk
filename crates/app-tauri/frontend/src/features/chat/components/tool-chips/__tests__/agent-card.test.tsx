@@ -37,6 +37,48 @@ const openCard = (user: ReturnType<typeof userEvent.setup>) =>
 	user.click(screen.getByRole('button', { name: /review #1/ }));
 
 describe('subagent card', () => {
+	test('only active children animate and state changes keep the transcript open', async () => {
+		const user = userEvent.setup();
+		const renderPhase = (child: ToolChipRow, detail?: string[]) => (
+			<ToolChips
+				rows={[
+					{
+						id: 'parent',
+						label: 'delegate',
+						chip: '',
+						status: detail ? 'done' : 'running',
+						children: [child],
+						detail,
+					},
+				]}
+			/>
+		);
+		const { rerender } = renderWithProviders(renderPhase(agent()));
+		const header = screen.getByRole('button', { name: /review #1.*运行中/ });
+		expect(header.querySelector('[data-variant="G2"]')).toBeInTheDocument();
+		expect(screen.queryByText('委派结果')).not.toBeInTheDocument();
+		header.focus();
+		await user.keyboard('{Enter}');
+		rerender(renderPhase(agent({ waiting: '继续吗？' })));
+		expect(header.querySelector('[data-variant="G2"]')).toBeNull();
+		expect(header).toHaveTextContent('等待回复');
+		expect(screen.getByText('继续吗？')).toBeInTheDocument();
+		rerender(
+			renderPhase(
+				agent({
+					status: 'done',
+					segments: [{ kind: 'text', text: '检查结束' }],
+				}),
+				['父级汇总']
+			)
+		);
+		expect(header).toHaveAttribute('aria-expanded', 'true');
+		expect(header).toHaveTextContent('完成');
+		expect(screen.getByText('检查结束')).toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: /委派结果/ }));
+		expect(screen.getByText('父级汇总')).toBeInTheDocument();
+	});
+
 	test('starts closed: the body waits for the reader', async () => {
 		const user = userEvent.setup();
 		renderWithProviders(
@@ -98,8 +140,8 @@ describe('subagent card', () => {
 		await openCard(user);
 		const groups = screen.getAllByRole('group', { name: '工具调用' });
 		expect(groups).toHaveLength(1);
-		expect(within(groups[0]).getByText('read_file')).toBeInTheDocument();
-		expect(within(groups[0]).getByText('smart_grep')).toBeInTheDocument();
+		expect(within(groups[0]).getByText('读取文件')).toBeInTheDocument();
+		expect(within(groups[0]).getByText('搜索代码')).toBeInTheDocument();
 	});
 
 	test('a muted steer reads as a note with its own label', async () => {
@@ -148,7 +190,7 @@ describe('subagent card', () => {
 		const order = [
 			thinking[0],
 			screen.getByText('先看入口'),
-			screen.getByText('read_file'),
+			screen.getByText('读取文件'),
 			thinking[1],
 			screen.getByText('结论'),
 		];

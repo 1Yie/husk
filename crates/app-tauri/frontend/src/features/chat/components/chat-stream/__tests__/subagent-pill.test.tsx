@@ -194,10 +194,10 @@ describe('subagent capsule', () => {
 		];
 		renderWithProviders(<ChatStream view={view} sessionKey="/project:1" />);
 		// The tools phase is collapsed until asked — the chip list is its body.
-		fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
+		fireEvent.click(screen.getByRole('button', { name: /委派子代理/ }));
 		// The child's card is closed too: its body is a transcript, opened by hand.
 		fireEvent.click(screen.getByRole('button', { name: /review #1/ }));
 		expect(screen.getByText('找到三处')).toBeInTheDocument();
-		expect(screen.getByText('smart_grep')).toBeInTheDocument();
+		expect(screen.getByText('搜索代码')).toBeInTheDocument();
 	});
 });

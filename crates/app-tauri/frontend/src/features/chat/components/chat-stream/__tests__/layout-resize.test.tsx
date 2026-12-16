@@ -46,6 +46,32 @@ test('splitter movement defers chat bottom-follow until release', async () => {
 	});
 });
 
+test('streamed growth pins the bottom in the same observer delivery', async () => {
+	vi.useFakeTimers();
+	const view = applyEvents(emptyView(), [
+		{ UserPrompt: '流式回答' },
+		{ TextDelta: { text: '第一段' } },
+	]);
+	const { container } = renderWithProviders(
+		<ChatStream view={view} sessionKey="/resize:stream" />
+	);
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(500);
+	});
+	const scroller = container.querySelector('.stream-scroll') as HTMLElement;
+	const column = scroller.firstElementChild as HTMLElement;
+	const scroll = vi.mocked(scroller.scrollTo);
+	scroll.mockClear();
+	act(() => TestResizeObserver.resize(column));
+	// Same delivery, no frame advance: deferring the pin to requestAnimationFrame
+	// paints the grown column unpinned for one frame, then snaps — a line-height
+	// bounce on every streamed delta.
+	expect(scroll).toHaveBeenCalledExactlyOnceWith({
+		top: scroller.scrollHeight,
+		behavior: 'instant',
+	});
+});
+
 test('release does not repin a reader who had scrolled away', async () => {
 	vi.useFakeTimers();
 	const view = applyEvents(emptyView(), [

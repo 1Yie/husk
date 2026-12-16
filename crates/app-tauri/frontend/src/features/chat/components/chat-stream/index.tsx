@@ -40,9 +40,10 @@ import {
 } from '@/features/chat/components/chat-skeleton/index';
 import {
 	ToolChips,
-	toolActivityPreview,
 	type ToolChipRow,
 } from '@/features/chat/components/tool-chips/index';
+import { summarizeActivity } from '../tool-chips/tool-activity';
+import { codeModeTerminal } from '@/features/chat/components/tool-chips/code-mode-trace';
 import {
 	Check,
 	Copy,
@@ -55,8 +56,12 @@ import {
 	RotateCcw,
 	GitReturn,
 } from '@keyline-icons/react';
-import { chatMarkdownComponents } from '@/features/chat/components/chat-stream/markdown-components';
+import {
+	chatMarkdownComponents,
+	InlineCodePill,
+} from '@/features/chat/components/chat-stream/markdown-components';
 import { TooltipSimple } from '@/components/ui/tooltip';
+import { useScrollEdges } from '@/components/ui/scroll-edges';
 import {
 	ChatTurnRail,
 	type RailMark,
@@ -108,7 +113,6 @@ import { loadStamp } from '@/lib/load-probe';
 import { timeGreeting } from '@/lib/greeting';
 import { readAttachment } from '@/lib/agent-ipc/sessions';
 import { retryTurn, undoLastTurn } from '@/lib/agent-ipc/commands';
-import { CompactionCard } from '@/features/chat/components/chat-stream/compaction-card';
 import { PlanCard } from '@/features/chat/components/chat-stream/plan-card';
 import { ThinkingBlock } from '@/features/chat/components/chat-stream/turn-blocks';
 import { commandDesc } from '@/features/chat/components/composer-bar/commands';
@@ -315,18 +319,7 @@ const userMarkdownComponents = {
 		if (text.startsWith('@') || text.startsWith('/') || text.startsWith('$')) {
 			return <UserTokenChip token={text} />;
 		}
-		return (
-			<code
-				className="mx-0.5 inline-block rounded-[4px] border
-					border-[color-mix(in_srgb,var(--husk-black)_7%,transparent)]
-					bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)] px-1.5
-					py-[1px] align-baseline font-mono text-[12px] font-normal leading-snug
-					text-neutral-800"
-				{...props}
-			>
-				{children}
-			</code>
-		);
+		return <InlineCodePill {...props}>{children}</InlineCodePill>;
 	},
 };
 
@@ -443,8 +436,7 @@ function getAssistantPreview(steps: AssistantStep[]): string {
 		}
 	}
 	for (const step of steps) {
-		if (step.type === 'compaction')
-			return step.pending ? '正在压缩上下文' : '上下文已压缩';
+		if (step.type === 'compaction') return '上下文已压缩';
 	}
 	for (const step of steps) {
 		if (step.type === 'plan') {
@@ -510,7 +502,7 @@ interface Props extends WorkspaceLinkProps {
 	onLoadOlder?: () => Promise<boolean>;
 }
 
-type AssistantStep =
+type ActivityPhase =
 	| {
 			type: 'thinking';
 			text: string;
@@ -519,7 +511,6 @@ type AssistantStep =
 			/** Persisted block span (ms) — the settled row's `· 20s` on replay. */
 			elapsedMs?: number;
 	  }
-	| { type: 'text'; text: string; streaming: boolean }
 	| {
 			type: 'tools';
 			rows: ToolChipRow[];
@@ -532,20 +523,58 @@ type AssistantStep =
 			 *  `phaseEnd ?? endedAt` is the settled span; endedAt alone measures
 			 *  only up to the last dispatch's finish. */
 			phaseEnd?: number;
-	  }
+	  };
+
+type AssistantStep =
+	| Extract<ActivityPhase, { type: 'thinking' }>
+	| (Extract<ActivityPhase, { type: 'tools' }> & { phases?: ActivityPhase[] })
+	| { type: 'text'; text: string; streaming: boolean }
 	| {
 			type: 'compaction';
-			before: number;
-			after: number;
-			removed: number;
-			note: string;
-			/** Pass still running — the card renders as a progress placeholder. */
-			pending?: boolean;
-			/** `true` = the user ran `/compact`; renders as its own block. */
-			manual?: boolean;
+			manual: boolean;
 	  }
 	| { type: 'system'; text: string }
 	| { type: 'plan'; plan: PlanPayload };
+
+// Like the CRM client, infer the request phase from parent output. The
+// provider doesn't report GPU timing. A child delta isn't a parent token.
+function replyStage(view: SessionView, step?: AssistantStep) {
+	const { state } = view;
+	if (view.pendingQuestion)
+		return { label: '等待回答', variant: 'S3' } as const;
+	if (state === 'ScanningWorkspace')
+		return { label: '正在扫描工作区', variant: 'S2' } as const;
+	if (state === 'Compacting')
+		return { label: '正在压缩上下文', variant: 'S2' } as const;
+	if (state && typeof state === 'object') {
+		if ('Branching' in state)
+			return { label: '正在并行推理', variant: 'S1' } as const;
+		if (
+			'AwaitingToolConfirmation' in state ||
+			'AwaitingConsent' in state ||
+			'AwaitingPluginConsent' in state
+		)
+			return { label: '等待确认', variant: 'S3' } as const;
+		if ('ExecutingTool' in state && step?.type !== 'tools')
+			return { label: '正在执行工具', variant: 'C1' } as const;
+	}
+	if (step?.type === 'tools') {
+		if (step.rows.some((row) => row.approval && !row.approval.resolved))
+			return { label: '等待确认', variant: 'S3' } as const;
+		if (step.rows.some((row) => row.status === 'running'))
+			return { label: '正在执行工具', variant: 'C1' } as const;
+		if (step.rows.some((row) => row.status === 'queued'))
+			return { label: '工具排队中', variant: 'C1' } as const;
+	}
+	const tail = step?.type === 'tools' ? step.phases?.at(-1) : step;
+	if (
+		(tail?.type === 'thinking' && !tail.done) ||
+		(tail?.type === 'text' && tail.streaming) ||
+		(state === 'StreamingToken' && step?.type !== 'tools')
+	)
+		return { label: '正在回复', variant: 'B3' } as const;
+	return { label: '正在处理', variant: 'S2' } as const;
+}
 
 /** Mounted-step window: only steps intersecting (plus overscan) this scroll
  *  root get their real TurnStep. Placeholders carry the rail target ids. */
@@ -793,6 +822,49 @@ interface TurnSpan {
 	span: StreamItem[];
 }
 
+/** Group after linking nested calls. A single step keeps one disclosure,
+ * scroll anchor and rail mark as the model alternates thinking and tools. */
+function groupActivity(steps: AssistantStep[]): AssistantStep[] {
+	const grouped: AssistantStep[] = [];
+	let phases: ActivityPhase[] = [];
+	const flush = () => {
+		if (!phases.length) return;
+		const rows = phases.flatMap((phase) =>
+			phase.type === 'tools' ? phase.rows : []
+		);
+		if (!rows.length || phases.length === 1) {
+			grouped.push(...phases);
+		} else {
+			const last = phases[phases.length - 1];
+			const startedAt = phases.find(
+				(phase) => phase.startedAt != null
+			)?.startedAt;
+			const endedAt =
+				last.type === 'tools'
+					? (last.phaseEnd ?? last.endedAt)
+					: last.startedAt != null && last.elapsedMs != null
+						? last.startedAt + last.elapsedMs
+						: undefined;
+			grouped.push({ type: 'tools', rows, phases, startedAt, endedAt });
+		}
+		phases = [];
+	};
+	for (const step of steps) {
+		if (
+			step.type === 'thinking' ||
+			(step.type === 'tools' &&
+				!step.rows.every((row) => row.label === 'code_mode'))
+		) {
+			phases.push(step);
+		} else {
+			flush();
+			grouped.push(step);
+		}
+	}
+	flush();
+	return grouped;
+}
+
 /** Fold items[start..] into turn spans, appended to `out`. Identical
  * output to the old single-pass `parseTurns`, just callable on a tail
  * slice so untouched leading turns can be reused by reference. */
@@ -811,6 +883,7 @@ function foldTurnSpans(
 
 	const flush = (end: number) => {
 		if (currentTurn) {
+			currentTurn.steps = groupActivity(currentTurn.steps);
 			out.push({ turn: currentTurn, span: items.slice(turnStart, end) });
 			currentTurn = null;
 			childRows = new Map();
@@ -852,24 +925,7 @@ function foldTurnSpans(
 		}
 
 		if (item.kind === 'compaction') {
-			// Whether a compaction pass splits the stream is a POSITION
-			// question, not a trigger question. `manual` only says who asked
-			// for it (auto threshold vs `/compact`) — a `/compact` issued
-			// mid-turn still lands INSIDE the running turn (the engine's
-			// `ControlOp::Compact` doesn't wait for `Finished`), so splitting
-			// on `manual` cut one logical turn in two, which is the visible
-			// "split into two pieces" bug. `currentTurn` is the truth: null =
-			// between turns (own block), non-null = fold into the open turn's
-			// steps regardless of `manual`.
-			const step = {
-				type: 'compaction' as const,
-				before: item.before,
-				after: item.after,
-				removed: item.removed,
-				note: item.note,
-				manual: item.manual,
-				pending: item.pending,
-			};
+			const step = { type: 'compaction' as const, manual: item.manual };
 			if (!currentTurn) {
 				flush(idx);
 				out.push({
@@ -979,7 +1035,16 @@ function foldTurnSpans(
 							: undefined;
 					const findParent = (rows: ToolChipRow[]): ToolChipRow | null => {
 						for (let j = rows.length - 1; j >= 0; j--) {
-							if (rows[j].label === item.parent) return rows[j];
+							if (
+								rows[j].callId === item.parent ||
+								(rows[j].label === 'code_mode'
+									? rows[j].codeMode?.operations?.some(
+											(op) => op.tool_call_id === item.callId
+										)
+									: rows[j].label === item.parent)
+							) {
+								return rows[j];
+							}
 							const nested = rows[j].children
 								? findParent(rows[j].children!)
 								: null;
@@ -1003,6 +1068,7 @@ function foldTurnSpans(
 					if (parentRow) {
 						const child: ToolChipRow = {
 							id: toolRowId(item, idx),
+							callId: item.callId,
 							// A subagent is a second agent, not a tool call: give it its
 							// own card so it does not read as one more line in the list.
 							kind: item.parent === 'delegate' ? 'agent' : undefined,
@@ -1011,6 +1077,8 @@ function foldTurnSpans(
 							childId: item.parent === 'delegate' ? item.childId : undefined,
 							segments: item.parent === 'delegate' ? item.segments : undefined,
 							label: item.name,
+							codeMode: item.codeMode,
+							startedAt: item.startedAt,
 							chip:
 								item.parent === 'delegate'
 									? (item.args ?? '')
@@ -1018,15 +1086,19 @@ function foldTurnSpans(
 										? item.args
 										: '',
 							status:
-								item.uiType === 'rejected'
-									? 'rejected'
-									: item.content === undefined
-										? item.queued
-											? 'queued'
-											: 'running'
-										: item.ok === false
-											? 'aborted'
-											: 'done',
+								item.codeMode && !codeModeTerminal(item.codeMode.stage)
+									? item.queued
+										? 'queued'
+										: 'running'
+									: item.uiType === 'rejected'
+										? 'rejected'
+										: item.content === undefined
+											? item.queued
+												? 'queued'
+												: 'running'
+											: item.ok === false
+												? 'aborted'
+												: 'done',
 							// Finished → the report; still running → whatever answer text
 							// it streamed (its reasoning rides its own segments).
 							detail: item.content
@@ -1036,6 +1108,15 @@ function foldTurnSpans(
 									: undefined,
 							waiting: item.waiting,
 							uiType: item.uiType,
+							approval: item.approval
+								? {
+										requestId: item.approval.requestId,
+										diff: item.approval.diff ?? '',
+										resolved: item.approval.resolved,
+										approved: item.approval.approved,
+										timedOut: item.approval.timedOut,
+									}
+								: undefined,
 						};
 						if (child.childId != null) childRows.set(child.childId, child);
 						parentRow.children = [...(parentRow.children ?? []), child];
@@ -1049,28 +1130,38 @@ function foldTurnSpans(
 				item.kind === 'tool'
 					? {
 							id: toolRowId(item, idx),
+							callId: item.callId,
 							// A delegated subagent's own card: a second agent, so it gets the
 							// agent card and carries the id a `SteerChild` names.
 							kind: item.parent === 'delegate' ? 'agent' : undefined,
 							childId: item.childId,
 							segments: item.segments,
 							label: item.name,
+							codeMode: item.codeMode,
+							startedAt: item.startedAt,
 							chip: item.args && item.args !== item.name ? item.args : '',
 							status:
-								item.uiType === 'rejected'
-									? 'rejected'
-									: item.content === undefined
-										? item.queued
-											? 'queued'
-											: 'running'
-										: item.ok === false
-											? 'aborted'
-											: 'done',
-							detail: item.content
-								? [item.content]
-								: item.approval?.diff
-									? [item.approval.diff]
-									: undefined,
+								item.codeMode && !codeModeTerminal(item.codeMode.stage)
+									? item.queued
+										? 'queued'
+										: 'running'
+									: item.uiType === 'rejected'
+										? 'rejected'
+										: item.content === undefined
+											? item.queued
+												? 'queued'
+												: 'running'
+											: item.ok === false
+												? 'aborted'
+												: 'done',
+							detail:
+								item.codeMode && !codeModeTerminal(item.codeMode.stage)
+									? undefined
+									: item.content
+										? [item.content]
+										: item.approval?.diff
+											? [item.approval.diff]
+											: undefined,
 							waiting: item.waiting,
 							uiType: item.uiType,
 							approval: item.approval
@@ -1256,9 +1347,7 @@ function clipPreview(text: string, max = 160): string {
  *  (`detail` — streamed text, report, diff, log) is what makes a turn long to
  *  scroll, not its prose. */
 function stepWeight(step: AssistantStep): number {
-	// The compaction card is a fixed-height header; the expandable summary
-	// counts only once its own toggle opens (not part of the collapse weight).
-	if (step.type === 'compaction') return 160;
+	if (step.type === 'compaction') return 0;
 	// The plan card is a fixed-height block too — its content is reviewed
 	// on the card, not weighed for collapse.
 	if (step.type === 'plan') return 200;
@@ -1303,7 +1392,7 @@ function CappedAssistantText({
 	const shown = capped ? sliceAtBoundary(text, MAX_TEXT_CHARS) : text;
 	return (
 		<>
-			{/* The answer is the one surface that opts into the per-character fade:
+			{/* The answer is the one surface that opts into the per-word fade:
           it is what the reader is watching arrive. */}
 			<MemoStreamdown
 				text={shown}
@@ -1339,8 +1428,7 @@ const PLAIN_MARKUP = /[`*_#[\]|<>~$\\]|https?:\/\/|^\s*(?:[-+>]|\d+[.)])\s/m;
 const TurnStep = memo(
 	function TurnStep({
 		step,
-		turnId,
-		stepIdx,
+		scope,
 		isLastStep,
 		streaming,
 		allowPlain = true,
@@ -1350,8 +1438,7 @@ const TurnStep = memo(
 		onOpenWorkspaceFile,
 	}: WorkspaceLinkProps & {
 		step: AssistantStep;
-		turnId: string;
-		stepIdx: number;
+		scope: string;
 		isLastStep: boolean;
 		streaming: boolean;
 		/** The plain-text fast path may be used — false for a step that mounted
@@ -1389,12 +1476,15 @@ const TurnStep = memo(
 				!PLAIN_MARKUP.test(step.text);
 
 			return (
-				<div
-					className="w-full min-w-0 text-[14px] text-neutral-900
-						[&_p]:max-w-none"
-				>
+				// No colour here: every markdown block in `chatMarkdownComponents`
+				// paints its own tone (prose is `neutral-800`), so a surface-level
+				// declaration would never win. Only the plain fast path needs one.
+				<div className="w-full min-w-0 text-[14px] [&_p]:max-w-none">
 					{plain ? (
-						<div className="whitespace-pre-wrap break-words leading-relaxed">
+						<div
+							className="whitespace-pre-wrap break-words leading-relaxed
+								text-neutral-800"
+						>
 							{step.text}
 						</div>
 					) : (
@@ -1410,45 +1500,64 @@ const TurnStep = memo(
 		}
 
 		if (step.type === 'tools') {
-			// The tools phase is CONTINUOUS — call 1, call 2, call 3 with
-			// model-wait gaps between them. Gating the orb on an in-flight
-			// row flashed settled between calls; instead the step stays
-			// live while it's the turn's tail (same model as thinking:
-			// "live until the next phase's item lands").
-			const toolsLive = streaming && isLastStep;
-			// Settled span — replayed rows carry ts + rewound startedAt;
-			// live rows bank startedAt and stamp ts on finish.
+			// Older execution records still own their artifact viewer.
+			if (step.rows.every((row) => row.label === 'code_mode')) {
+				return (
+					<ToolChips
+						rows={step.rows}
+						sessionKey={scope}
+						workspaceRoot={workspaceRoot}
+						renderProse={(text) => (
+							<MemoStreamdown text={text} animating={streaming && isLastStep} />
+						)}
+					/>
+				);
+			}
+			const tail = step.phases?.at(-1);
+			const summary = summarizeActivity(
+				step.rows,
+				streaming && isLastStep,
+				tail?.type === 'thinking' && !tail.done ? tail.text : undefined,
+				step.phases?.some((phase) => phase.type === 'thinking') ?? false
+			);
+			const end = step.endedAt ?? step.phaseEnd;
 			const elapsedMs =
-				!toolsLive &&
-				step.startedAt != null &&
-				(step.phaseEnd ?? step.endedAt) != null
-					? (step.phaseEnd ?? step.endedAt)! - step.startedAt
+				summary.mode === 'tools_done' && step.startedAt != null && end != null
+					? end - step.startedAt
 					: undefined;
 			return (
-				<div className="flex w-full min-w-0 flex-col items-start gap-2">
-					{/* ONE row across the whole phase — mode flips tools →
-					 *  tools_done only when the next step lands (or the turn
-					 *  ends), so the orb rides through consecutive calls. The
-					 *  settled label carries the count and the row IS the
-					 *  collapse toggle — expanding reveals the chip list. */}
-					<AssistantStatus
-						mode={toolsLive ? 'tools' : 'tools_done'}
-						thinkingText=""
-						startedAt={step.startedAt}
-						elapsedMs={elapsedMs}
-						doneLabel={`${step.rows.length} 次工具调用`}
-						preview={toolActivityPreview(step.rows)}
-						open={open}
-						onOpenChange={onOpenChange}
-					>
-						<ToolChips
-							rows={step.rows}
-							renderProse={(text) => (
-								<MemoStreamdown text={text} animating={toolsLive} />
-							)}
-						/>
-					</AssistantStatus>
-				</div>
+				<AssistantStatus
+					mode={summary.mode}
+					thinkingText=""
+					startedAt={step.startedAt}
+					elapsedMs={elapsedMs}
+					activityLabel={summary.label}
+					failed={summary.mode === 'tools_done' && summary.failed}
+					preview={summary.detail}
+					open={open}
+					onOpenChange={onOpenChange}
+				>
+					{(step.phases ?? [step]).map((phase, index) =>
+						phase.type === 'thinking' ? (
+							<ThinkingBlock key={index} {...phase} nested />
+						) : (
+							<ToolChips
+								key={index}
+								sessionKey={scope}
+								workspaceRoot={workspaceRoot}
+								rows={phase.rows}
+								renderProse={(text) => (
+									<MemoStreamdown
+										text={text}
+										animating={
+											summary.mode === 'tools' && (!tail || phase === tail)
+										}
+									/>
+								)}
+							/>
+						)
+					)}
+				</AssistantStatus>
 			);
 		}
 
@@ -1470,18 +1579,7 @@ const TurnStep = memo(
 		}
 
 		if (step.type === 'compaction') {
-			return (
-				<div className="w-full min-w-0">
-					<CompactionCard
-						before={step.before}
-						after={step.after}
-						removed={step.removed}
-						note={step.note}
-						pending={step.pending}
-						manual={step.manual}
-					/>
-				</div>
-			);
+			return <AssistantStatus mode="compacted" thinkingText="" />;
 		}
 
 		if (step.type === 'plan') {
@@ -1496,8 +1594,7 @@ const TurnStep = memo(
 	},
 	(a, b) =>
 		a.step === b.step &&
-		a.turnId === b.turnId &&
-		a.stepIdx === b.stepIdx &&
+		a.scope === b.scope &&
 		a.isLastStep === b.isLastStep &&
 		a.allowPlain === b.allowPlain &&
 		a.open === b.open &&
@@ -1610,10 +1707,9 @@ function estimateStepHeight(step: AssistantStep): number {
 			);
 		case 'plan':
 			return 104;
-		case 'compaction':
-			return 76;
 		case 'system':
 			return 28;
+		case 'compaction':
 		case 'thinking':
 		case 'tools':
 			return 36;
@@ -1769,8 +1865,7 @@ const VirtualStep = memo(function VirtualStep({
 			{mounted && (
 				<TurnStep
 					step={step}
-					turnId={turnId}
-					stepIdx={stepIdx}
+					scope={scope}
 					isLastStep={isLastStep}
 					streaming={streaming}
 					allowPlain={allowPlainRef.current}
@@ -1817,7 +1912,6 @@ function scrollTravel(el: HTMLElement): number | null {
  * a non-last turn's props stay stable while a turn runs. */
 const ChatTurn = memo(function ChatTurn({
 	turn,
-	isLast,
 	retryable,
 	streaming,
 	scope,
@@ -1827,7 +1921,6 @@ const ChatTurn = memo(function ChatTurn({
 	onOpenWorkspaceFile,
 }: WorkspaceLinkProps & {
 	turn: Turn;
-	isLast: boolean;
 	/** Carries the retry control — the last ANSWER turn, which is not always
 	 *  the structurally last one (a manual-compaction block sits after it). */
 	retryable: boolean;
@@ -1840,6 +1933,10 @@ const ChatTurn = memo(function ChatTurn({
 	openSteps?: ReadonlySet<number>;
 	onStepOpenChange: (turnId: string, stepIdx: number, open: boolean) => void;
 }) {
+	const target = {
+		root: workspaceRoot || scope.slice(0, scope.lastIndexOf(':')),
+		id: Number(scope.split(':').pop()) || 0,
+	};
 	// Undo only reverts the turn's file writes (`undo_last_turn`), so offer it
 	// only when a tool row carried a diff — a turn that touched no files has
 	// nothing to roll back.
@@ -1878,15 +1975,16 @@ const ChatTurn = memo(function ChatTurn({
               line (a pasted log / URL) inflates `max-content` and pushes the
               bubble past the 80% cap. `max-w-full` clamps it to the wrapper's
               80%, and `min-w-0` on the text lets `overflow-wrap:anywhere`
-              actually break mid-word instead of overflowing. */}
+              actually break mid-word instead of overflowing. The bubble owns
+              the surface (`bg-neutral-100`) and the type size; the prose tone
+              comes from the markdown map, as in the answer. */}
 					<div
 						className="flex w-fit max-w-full flex-col gap-2 rounded-xl
-							bg-neutral-100 px-3.5 py-2.5 text-[14px] text-neutral-900"
+							bg-neutral-100 px-3.5 py-2.5 text-[14px]"
 					>
 						<div
-							className="min-w-0 max-w-full select-text break-words text-[14px]
-								leading-relaxed [overflow-wrap:anywhere] [&_p:first-child]:mt-0
-								[&_p:last-child]:mb-0 [&_p]:max-w-none"
+							className="min-w-0 max-w-full select-text break-words
+								leading-relaxed [overflow-wrap:anywhere] [&_p]:max-w-none"
 						>
 							<UserMemoStreamdown text={collapsedUser} />
 						</div>
@@ -1936,10 +2034,10 @@ const ChatTurn = memo(function ChatTurn({
 									? turn.assistantTs - turn.ts
 									: undefined
 							}
-							onRetry={retryable ? () => void retryTurn() : undefined}
+							onRetry={retryable ? () => void retryTurn(target) : undefined}
 							onUndo={
 								retryable && hasFileChanges
-									? () => void undoLastTurn()
+									? () => void undoLastTurn(target)
 									: undefined
 							}
 						/>
@@ -1974,6 +2072,7 @@ export function ChatStream({
 	onOpenWorkspaceFile,
 }: Props) {
 	const scrollRef = useRef<HTMLDivElement>(null);
+	useScrollEdges(scrollRef, 'shadow-top');
 	const endRef = useRef<HTMLDivElement>(null);
 	const [virtualApi, setVirtualApi] = useState<VirtualStepApi | null>(null);
 	// Turn ids use global history positions; step ordinals are within the
@@ -2525,32 +2624,9 @@ export function ChatStream({
 		return visibleTurns.length - 1;
 	})();
 
-	// Only items in the CURRENT turn count — a stale active item left by a
-	// dead earlier turn (streaming assistant that never got AssistantMessage,
-	// unresolved approval) would otherwise suppress "正在回复" forever while
-	// its own indicator sits scrolled-away in the old turn.
-	const lastUserIdx = view.items.reduce(
-		(acc, it, i) => (it.kind === 'user' ? i : acc),
-		-1
-	);
-	const hasActiveItem = view.items.slice(lastUserIdx + 1).some((i) => {
-		if (i.kind === 'thinking' && !i.done) return true;
-		if (i.kind === 'assistant' && i.streaming) return true;
-		if (i.kind === 'tool' && i.content === undefined) return true;
-		if (i.kind === 'approval' && !i.resolved) return true;
-		return false;
-	});
-
-	const showReplyWait = view.streaming && !hasActiveItem;
-
-	// A compaction pass has no user turn to anchor its clock (a manual
-	// `/compact` arrives between turns) — the running card's own stamp is the
-	// phase start.
-	const pendingCompactionAt = view.items.reduce<number | undefined>(
-		(acc, it) => (it.kind === 'compaction' && it.pending ? it.ts : acc),
-		undefined
-	);
-	const compacting = view.state === 'Compacting';
+	const stage = view.streaming
+		? replyStage(view, visibleTurns.at(-1)?.steps.at(-1))
+		: undefined;
 
 	const marks = useMemo<RailMark[]>(() => {
 		if (turns.length === 0) return [];
@@ -2678,9 +2754,7 @@ export function ChatStream({
 						targetId: `chat-turn-${turn.id}-step-${from}`,
 						previewTitle:
 							(step.type === 'compaction'
-								? `上下文压缩${step.manual ? '（手动）' : '（自动）'}${
-										step.pending ? ' · 进行中' : ''
-									}`
+								? `上下文已压缩${step.manual ? '（手动）' : '（自动）'}`
 								: step.type === 'system'
 									? '系统提醒'
 									: `助手回复 #${turnNum} · ${STEP_LABEL[step.type]}`) +
@@ -2691,10 +2765,7 @@ export function ChatStream({
 						isStreaming,
 					});
 				}
-			} else if (
-				idx === turns.length - 1 &&
-				(view.streaming || showReplyWait)
-			) {
+			} else if (idx === turns.length - 1 && view.streaming) {
 				list.push({
 					id: `mark-${turn.id}-assistant-waiting`,
 					type: 'assistant',
@@ -2720,7 +2791,6 @@ export function ChatStream({
 	}, [
 		turns,
 		view.streaming,
-		showReplyWait,
 		view.historyStart,
 		view.turnOffset,
 		view.turnTotal,
@@ -2888,7 +2958,6 @@ export function ChatStream({
 		const col = el?.firstElementChild;
 		if (!el || !col) return;
 		let debounce = 0;
-		let pinFrame = 0;
 		let fillFrame = 0;
 		const geometryChanged = () => {
 			if (isLayoutResizing()) {
@@ -2899,15 +2968,14 @@ export function ChatStream({
 			}
 			// Growth below the viewport → re-anchor the bottom while following.
 			// The pin's own scroll events can't clear follow-mode anymore (only
-			// a real gesture can), so the landing converges frame by frame. One
-			// re-pin per frame: a window drag reflows the column on every event.
-			if (pinnedRef.current && !pinFrame) {
-				pinFrame = requestAnimationFrame(() => {
-					pinFrame = 0;
-					if (pinnedRef.current && !isLayoutResizing())
-						el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });
-				});
-			}
+			// a real gesture can), so the landing converges frame by frame. The
+			// write stays in this callback: ResizeObserver delivers after layout
+			// and before paint, so the offset lands in the same frame as the
+			// growth. Deferring it to requestAnimationFrame painted the grown
+			// column unpinned for one frame, then snapped — a line-height bounce
+			// on every streamed delta.
+			if (pinnedRef.current)
+				el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });
 			// A column or viewport that changed height without the window resizing
 			// (first layout after a hidden window, the dock opening) may have
 			// dropped under the scroll range the reader needs.
@@ -2934,7 +3002,6 @@ export function ChatStream({
 		return () => {
 			unsubscribe();
 			window.clearTimeout(debounce);
-			cancelAnimationFrame(pinFrame);
 			cancelAnimationFrame(fillFrame);
 			ro.disconnect();
 		};
@@ -3494,7 +3561,6 @@ export function ChatStream({
 												<ChatTurn
 													key={turn.id}
 													turn={turn}
-													isLast={isLast}
 													retryable={turnIdx === lastAnswerIdx}
 													streaming={view.streaming && isLast}
 													scope={sessionKey ?? ''}
@@ -3507,25 +3573,18 @@ export function ChatStream({
 										})}
 									</VirtualStepContext.Provider>
 
-									{/* Turn-running clock — visible for the WHOLE streaming turn, not
-                just the pre-first-delta wait. Anchored on `view.turnStartedAt`
-                (stamped on UserPrompt) so it reads as "this turn has been
-                running Xs" and survives a session switch; the per-phase rows
-                above still show their own thinking/tools durations. */}
-									{view.streaming &&
-										(view.turnStartedAt != null || compacting) && (
-											<div id="chat-reply-wait">
-												<AssistantStatus
-													mode={compacting ? 'compacting' : 'reply'}
-													thinkingText=""
-													startedAt={
-														compacting
-															? pendingCompactionAt
-															: view.turnStartedAt
-													}
-												/>
-											</div>
-										)}
+									{/* The turn clock stays mounted across every activity change. */}
+									{view.streaming && (
+										<div id="chat-reply-wait">
+											<AssistantStatus
+												mode="reply"
+												activityLabel={stage?.label}
+												replyVariant={stage?.variant}
+												thinkingText=""
+												startedAt={view.turnStartedAt}
+											/>
+										</div>
+									)}
 
 									{/* Dedicated bottom block spacer: guarantees that when scrolled to the bottom,
                 the latest message and status indicator are never blocked by the floating composer card */}
