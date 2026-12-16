@@ -29,6 +29,7 @@ pub struct Hunk {
     pub old: Option<Vec<u8>>,
     /// Content after the write. Empty + `content_dropped` = evicted for size.
     pub new: Vec<u8>,
+    pub deleted: bool,
     /// Unified diff old→new, `""` for non-UTF-8 content (display-only).
     pub unified: String,
     /// True when `old`/`new` were dropped to keep the tracker under
@@ -67,7 +68,7 @@ pub enum TrackingMode {
 /// bigger than this is tracked by path+turn only (its content is too large
 /// to keep for undo; restoring would need a full re-read anyway). Prevents
 /// one huge write from bloating the tracker (P2).
-const MAX_HUNK_CONTENT: usize = 2 * 1024 * 1024; // 2 MiB
+pub const MAX_HUNK_CONTENT: usize = 2 * 1024 * 1024; // 2 MiB
 
 /// Max total hunk records kept across all files — oldest evicted first.
 /// A long session of many small writes stays bounded (P2).
@@ -140,7 +141,21 @@ impl HunkTracker {
         new: Vec<u8>,
         origin: impl Into<String>,
     ) {
-        let path = path.into();
+        self.record_change(path.into(), old, Some(new), origin, false)
+    }
+
+    /// None after publication denotes a deletion, distinct from an empty file.
+    /// An unavailable image is recorded by path only and never used for undo.
+    pub fn record_change(
+        &mut self,
+        path: PathBuf,
+        old: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+        origin: impl Into<String>,
+        unavailable: bool,
+    ) {
+        let deleted = after.is_none() && !unavailable;
+        let new = after.unwrap_or_default();
         let unified = match (&old, std::str::from_utf8(&new)) {
             (Some(o), Ok(n)) => std::str::from_utf8(o)
                 .map(|o| unified_diff(o, n, &path.to_string_lossy()))
@@ -152,7 +167,8 @@ impl HunkTracker {
         // Content over the cap is dropped — a huge file is tracked by path
         // only; it can't be byte-restored anyway.
         let (old, new, content_dropped) = {
-            let too_big = old.as_ref().map(|o| o.len()).unwrap_or(0) > MAX_HUNK_CONTENT
+            let too_big = unavailable
+                || old.as_ref().map(|o| o.len()).unwrap_or(0) > MAX_HUNK_CONTENT
                 || new.len() > MAX_HUNK_CONTENT;
             if too_big {
                 (old.map(|_| Vec::new()), Vec::new(), true)
@@ -171,6 +187,7 @@ impl HunkTracker {
             old,
             new,
             unified,
+            deleted,
             content_dropped,
         });
         self.total += 1;
@@ -227,9 +244,8 @@ impl HunkTracker {
     /// what the agent wrote, so any difference arrived after us) and route a
     /// mismatch through `handle_external_change`.
     ///
-    /// Conservative by construction: an unreadable file (`None` — deleted,
-    /// permissions) and a hunk whose content was evicted for size are not
-    /// judged — undo's own `content_dropped` rule already covers the latter.
+    /// Missing or unreadable files are unsafe to restore unless we recorded
+    /// a deletion and can verify that the directory entry is still absent.
     pub fn mark_external_if_drifted<F>(&mut self, turn: u32, read: F)
     where
         F: Fn(&Path) -> Option<Vec<u8>>,
@@ -253,10 +269,13 @@ impl HunkTracker {
             if last.content_dropped {
                 continue; // no bytes recorded to compare against
             }
-            let Some(disk) = read(&path) else {
-                continue; // can't read → can't judge
+            let matches = if last.deleted {
+                path.symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            } else {
+                read(&path).as_ref() == Some(&last.new)
             };
-            if disk != last.new {
+            if !matches {
                 drifted.push(path);
             }
         }
@@ -525,10 +544,8 @@ mod tests {
         assert_eq!(skipped, vec![PathBuf::from("b.rs")]);
     }
 
-    /// Matching bytes and unreadable files (deleted, permissions) are not
-    /// drift — undo proceeds.
     #[test]
-    fn matching_or_unreadable_files_are_not_flagged() {
+    fn only_matching_readable_files_are_restored() {
         let mut t = HunkTracker::new(TrackingMode::AgentOnly);
         t.begin_turn();
         t.record_write_str("a.rs", Some("v1".into()), "v2".into(), "agent");
@@ -538,11 +555,11 @@ mod tests {
             if p == Path::new("a.rs") {
                 Some(b"v2".to_vec()) // exactly the agent's write
             } else {
-                None // can't read → can't judge
+                None // cannot verify
             }
         });
 
-        assert!(t.undo_plan(1).is_ok());
+        assert_eq!(t.undo_plan_partial(1).1, vec![PathBuf::from("b.rs")]);
     }
 
     /// The comparison is against the file's LAST write (any turn) — a newer

@@ -38,22 +38,24 @@ pub enum GitError {
     Op(String),
 }
 
-impl From<gix::status::into_iter::Error> for GitError {
-    fn from(e: gix::status::into_iter::Error) -> Self {
+impl From<gix::Error> for GitError {
+    fn from(e: gix::Error) -> Self {
         GitError::Op(e.to_string())
     }
 }
 
 fn discover_repository(path: &Path) -> Result<gix::Repository, GitError> {
-    use gix::discover::{upwards, Error};
+    use gix::discover::upwards::Error;
     match gix::discover(path) {
         Ok(repository) => Ok(repository),
-        Err(Error::Discover(
-            upwards::Error::NoGitRepository { .. }
-            | upwards::Error::NoGitRepositoryWithinCeiling { .. }
-            | upwards::Error::NoGitRepositoryWithinFs { .. },
-        )) => Err(GitError::NotARepo(path.to_path_buf())),
-        Err(error) => Err(GitError::Op(error.to_string())),
+        Err(error) => match error.downcast_any_ref::<Error>() {
+            Some(
+                Error::NoGitRepository { .. }
+                | Error::NoGitRepositoryWithinCeiling { .. }
+                | Error::NoGitRepositoryWithinFs { .. },
+            ) => Err(GitError::NotARepo(path.to_path_buf())),
+            _ => Err(error.into()),
+        },
     }
 }
 
@@ -375,7 +377,7 @@ pub fn worktree_changes(path: impl AsRef<Path>) -> Result<Vec<FileDiff>, GitErro
     let mut files: Vec<FileDiff> = Vec::with_capacity(paths.len());
     for rel in &paths {
         let display = rel.to_string();
-        let (old, new) = match gix::path::try_from_byte_slice(rel.as_ref()) {
+        let (old, new) = match gix::path::from_byte_slice(rel.as_ref()) {
             Ok(path) if safe_relative(path) => (
                 head.as_ref()
                     .map_or(DiskContent::Missing, |tree| blob_at(&repo, tree, path)),
@@ -1650,6 +1652,17 @@ mod tests {
         }
     }
 
+    // APFS can reject invalid UTF-8 at creation. Keep all unrelated errors fatal.
+    #[cfg(unix)]
+    fn write_raw_filename(path: &Path, contents: &str) -> bool {
+        match fs::write(path, contents) {
+            Ok(()) => true,
+            #[cfg(target_os = "macos")]
+            Err(e) if e.raw_os_error() == Some(92) => false, // EILSEQ
+            Err(e) => panic!("cannot create raw filename fixture: {e}"),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn legacy_changes_preserve_non_utf8_paths_for_both_head_and_disk() {
@@ -1659,7 +1672,9 @@ mod tests {
         let dir = init_repo();
         let raw = OsString::from_vec(b"name-\xff".to_vec());
         let display = raw.to_string_lossy().into_owned();
-        fs::write(dir.path().join(&raw), "raw baseline\n").unwrap();
+        if !write_raw_filename(&dir.path().join(&raw), "raw baseline\n") {
+            return;
+        }
         fs::write(
             dir.path().join(&display),
             "different literal replacement name\n",
@@ -1986,12 +2001,12 @@ mod tests {
         symlink(base.join("outside"), base.join("workspace")).unwrap();
         fs::rename(base.join("moved/nested"), base.join("moved/pinned")).unwrap();
         symlink(base.join("outside"), base.join("moved/nested")).unwrap();
-        fs::write(
-            base.join("moved/pinned")
+        write_raw_filename(
+            &base
+                .join("moved/pinned")
                 .join(OsStr::from_bytes(b"bad-\xff")),
             "unrepresentable",
-        )
-        .unwrap();
+        );
         // Both the workspace and a nested directory were swapped for links.
         // Enumerating must use the original handles, omit dots/non-UTF-8 names,
         // and restart from the beginning even when a cloned fd was enumerated.
