@@ -8,13 +8,13 @@ export default defineConfig({
 		alias: [
 			{
 				find: /^@tauri-apps\/api\/window$/,
-				replacement: path.resolve(__dirname, 'harness-stubs/tauri-window.ts'),
+				replacement: path.resolve(import.meta.dirname, 'harness-stubs/tauri-window.ts'),
 			},
 			{
 				find: /^@tauri-apps\/api\/core$/,
-				replacement: path.resolve(__dirname, 'harness-stubs/tauri-core.ts'),
+				replacement: path.resolve(import.meta.dirname, 'harness-stubs/tauri-core.ts'),
 			},
-			{ find: '@', replacement: path.resolve(__dirname, './src') },
+			{ find: '@', replacement: path.resolve(import.meta.dirname, './src') },
 		],
 	},
 	server: { port: 1437, strictPort: true },

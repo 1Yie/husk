@@ -78,12 +78,12 @@ export function renderWithTwemoji(node: React.ReactNode): React.ReactNode {
 		return React.Children.map(node, renderWithTwemoji);
 	}
 
-	if (React.isValidElement(node)) {
+	if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
 		// Never parse emojis inside code blocks or pre tags
 		if (node.type === 'code' || node.type === 'pre') {
 			return node;
 		}
-		const props = node.props as { children?: React.ReactNode };
+		const props = node.props;
 		if (props && props.children) {
 			return React.cloneElement(node, {
 				...props,

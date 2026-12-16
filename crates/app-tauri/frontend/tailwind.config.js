@@ -1,3 +1,5 @@
+import animate from 'tailwindcss-animate';
+
 /** A theme colour that still takes a Tailwind alpha modifier: Tailwind cannot build `/80` from a bare `var()`, so the value folds through `color-mix` with `<alpha-value>`. */
 const alpha = (varName) =>
 	`color-mix(in srgb, ${varName} calc(<alpha-value> * 100%), transparent)`;
@@ -27,7 +29,6 @@ export default {
 				'text-secondary': 'var(--husk-fg-secondary)',
 				'text-muted': 'var(--husk-fg-muted)',
 				'text-dim': 'var(--husk-fg-dim)',
-				'bubble-user': 'var(--husk-bubble-user)',
 				accent: 'var(--husk-accent)',
 
 				// shadcn-style names streamdown's chrome is written against (`border-border`,
@@ -114,28 +115,6 @@ export default {
 				popup:
 					'0 8px 24px -6px rgba(0, 0, 0, 0.16), 0 2px 6px -2px rgba(0, 0, 0, 0.06)',
 			},
-			keyframes: {
-				'collapsible-down': {
-					from: { height: '0', opacity: '0' },
-					to: {
-						height: 'var(--radix-collapsible-content-height)',
-						opacity: '1',
-					},
-				},
-				'collapsible-up': {
-					from: {
-						height: 'var(--radix-collapsible-content-height)',
-						opacity: '1',
-					},
-					to: { height: '0', opacity: '0' },
-				},
-				// A highlight band sweeping across a full bar — work that is running
-				// but has no measurable progress.
-				'progress-scan': {
-					from: { transform: 'translateX(-100%)' },
-					to: { transform: 'translateX(300%)' },
-				},
-			},
 			animation: {
 				'collapsible-down':
 					'collapsible-down 0.25s cubic-bezier(0.16, 1, 0.3, 1)',
@@ -144,5 +123,5 @@ export default {
 			},
 		},
 	},
-	plugins: [require('tailwindcss-animate')],
+	plugins: [animate],
 };

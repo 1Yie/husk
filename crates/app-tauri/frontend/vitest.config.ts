@@ -1,5 +1,5 @@
 import { defineConfig, mergeConfig } from 'vitest/config';
-import viteConfig from './vite.config';
+import viteConfig from './vite.config.ts';
 
 export default mergeConfig(
 	viteConfig,
@@ -9,7 +9,7 @@ export default mergeConfig(
 			environmentOptions: {
 				jsdom: { url: 'http://localhost:1420', pretendToBeVisual: true },
 			},
-			setupFiles: ['./src/test/setup.ts'],
+			setupFiles: ['./src/test/animation-event.ts', './src/test/setup.ts'],
 			include: ['src/**/*.test.{ts,tsx}'],
 			clearMocks: true,
 			restoreMocks: true,

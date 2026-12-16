@@ -38,6 +38,7 @@ export class TestIntersectionObserver implements IntersectionObserver {
 	readonly targets = new Set<Element>();
 	readonly root = null;
 	readonly rootMargin = '0px';
+	readonly scrollMargin = '0px';
 	readonly thresholds = [0];
 	constructor(private callback: IntersectionObserverCallback) {
 		TestIntersectionObserver.instances.add(this);

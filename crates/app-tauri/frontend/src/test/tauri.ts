@@ -111,11 +111,7 @@ export function resetTauri() {
 	focusHandlers.clear();
 	mockCommand('agent_cmd', () => undefined);
 	mockCommand('agent_session', () => modelInfo(), 'model_info');
-	mockCommand(
-		'agent_session',
-		() => ({ workspace: [], session: [] }),
-		'linked_roots'
-	);
+	mockCommand('agent_session', () => [], 'linked_roots');
 	mockCommand(
 		'agent_session',
 		() => ({ repo: true, branch: 'main', dirty: 0 }),
