@@ -653,6 +653,10 @@ fn limits_are_validated_frozen_and_metadata_reads_are_capped() {
             ..defaults.clone()
         },
         ExecutionLimits {
+            execution_artifact_count: 131,
+            ..defaults.clone()
+        },
+        ExecutionLimits {
             execution_count: u64::MAX,
             ..defaults.clone()
         },
@@ -678,6 +682,55 @@ fn limits_are_validated_frozen_and_metadata_reads_are_capped() {
     assert!(matches!(
         store.execution_info(scope("good")),
         Err(ExecutionError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn legacy_default_artifact_limits_expand_without_losing_audit_data() {
+    let (_dir, store) = store();
+    let legacy = ExecutionLimits {
+        execution_count: 64,
+        execution_artifact_count: 32,
+        session_artifact_count: 128,
+        ..ExecutionLimits::default()
+    };
+    store.begin_execution(scope("legacy"), &legacy).unwrap();
+    let output = store
+        .retain_execution_output(scope("legacy"), "text/plain", b"retained")
+        .unwrap();
+    store
+        .finish_execution(scope("legacy"), ExecutionStatus::Completed, None)
+        .unwrap();
+
+    let expanded = ExecutionLimits::default();
+    store.begin_execution(scope("next"), &expanded).unwrap();
+    assert_eq!(
+        store
+            .execution_output(scope("legacy"), &output.output_id, 0, 64)
+            .unwrap()
+            .bytes,
+        b"retained"
+    );
+
+    let custom = ExecutionLimits {
+        execution_artifact_count: 16,
+        session_artifact_count: 64,
+        ..legacy
+    };
+    let other_session_scope = ExecutionScope {
+        session_id: 2,
+        ..scope("custom")
+    };
+    store.begin_execution(other_session_scope, &custom).unwrap();
+    assert!(matches!(
+        store.begin_execution(
+            ExecutionScope {
+                session_id: 2,
+                ..scope("custom-next")
+            },
+            &expanded
+        ),
+        Err(ExecutionError::LimitsMismatch)
     ));
 }
 
@@ -950,4 +1003,22 @@ fn windows_preflight_flushes_real_local_ntfs_and_preserves_os_errors() {
         ExecutionError::Io(error) => assert_eq!(error.raw_os_error(), expected.raw_os_error()),
         other => panic!("unexpected sync error: {other}"),
     }
+}
+
+#[test]
+fn default_session_crosses_previous_64_program_ceiling() {
+    let (_dir, store) = store();
+    let limits = ExecutionLimits::default();
+    for i in 0..65 {
+        let id = format!("run-{i}");
+        store.begin_execution(scope(&id), &limits).unwrap();
+        store
+            .finish_execution(scope(&id), ExecutionStatus::Completed, None)
+            .unwrap();
+    }
+    let capacity = store
+        .execution_capacity(scope("x").session_id, &limits)
+        .unwrap();
+    assert_eq!(capacity.executions, limits.execution_count - 65);
+    assert_eq!(capacity.events, limits.session_event_count - 130);
 }

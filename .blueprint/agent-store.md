@@ -10,8 +10,10 @@ invariants = ["旧 redb 数据只经校验过的快照导入，不加锁、不�
 
 ## 职责
 - `SessionStore` / `SessionDatabase`：每会话一份 JSONL 日志，锁只覆盖单次文件事务
+- [自动标题](../crates/agent-store/README.md#automatic-session-titles)用提交时的历史写入代次和标题校验归属。手动命名或新的恢复快照会阻止旧结果写入。
 - 会话索引与 meta、每工作区偏好行、最近工作区、全局行、旧数据迁移
 - 偏好与关联许可的写入口一律是**带锁读改写**：`update_prefs(f)` 与 `update_session_links(id, f)` 在各自的文件锁里完成「读 → 改 → 原子写」。`load_prefs` + `save_prefs` 只留给整份替换（迁移、测试夹具）；用它们做单字段修改会丢掉并发写者的改动——模型 pin、设置页、一次关联授权写的是同一行
+- 压缩后的日志保留原始消息和隐藏的 `CompactedMemory` 摘要。聊天分页与 `tool_rows` 共用跳过摘要的行号，连续压缩也能沿用已加载页的游标。`Compacted` 行记录完成位置与计量。检查点恢复与原始追踪页保留完整摘要。
 - 轮次判定 `counts_as_turn`：真提示开一轮；隐藏回忆行与内核标记的中途 steer（`ChatMessage::is_steer`）都属于当前轮，不另计。steer 的识别归内核（含无标记旧行的前缀回退），本层不持有任何文本约定。日志索引与宿主共用这一份定义
 - 索引里的调用关联：assistant 行记下自己发起的 `(call id, 工具名)`，tool 行记下工具名与发起它的行号。`tool_rows(id, tools)` 据此只读匹配的结果行和发起行，开销随结果数而非会话长度增长，每行带工具名、调用参数、结果正文、`is_error` 与它在可见历史里的行号；`tool_results(id, tools)` 是它去掉失败行后的旧形状。索引规则（`TURN_RULE`）变化时旧缓存从日志重建一次
 - 蒸馏花费侧通道 `SessionMeta.distill`（`DistillUsage`）：由 `add_distill_usage` 在会话写锁内累加。它是本层自有记账——`Writer::meta` 在调用方未给值时沿用旧值，所以轮末 upsert、设置写入、改标题都不会抹掉后台任务刚记的数

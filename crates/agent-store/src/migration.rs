@@ -31,13 +31,15 @@ pub(super) fn import(
                     Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
                     Err(e) => return Err(io_err(e)),
                 };
-                t.iter()
+                let entries = t
+                    .iter()
                     .map_err(io_err)?
                     .map(|e| {
                         e.map(|(k, v)| (k.value().to_string(), v.value().to_vec()))
                             .map_err(io_err)
                     })
-                    .collect()
+                    .collect();
+                entries
             }
             let rows = entries(&read, WORKSPACES)?;
             let metadata = entries(&read, METAS)?;

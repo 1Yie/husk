@@ -4,6 +4,19 @@ File-based session persistence, workspace preferences, migration, and bounded
 execution audit. The crate persists wire data; tool policy and execution belong
 to the host.
 
+## Automatic session titles
+
+`SessionStore::commit_turn_checked_with_title` returns the committed revision
+and, for an automatically named session, a `TitleSource` captured under the
+same write lock. It includes the session ID, current title and history
+generation. Even a retry with identical messages advances that generation.
+
+Pass the source to `set_generated_title` on the originating workspace store.
+The write lock protects the check for an existing session, an unchanged
+automatic title, the same history generation and the absence of a live
+recovery snapshot. A successful write changes only the title. A blank rename
+allows a subsequent turn to generate a title again.
+
 ## Execution audit
 
 `SessionStore` owns the execution APIs exported by
@@ -63,7 +76,11 @@ rejects a late writer.
 `ExecutionLimits::validate` defines the hard ceilings and consistency checks.
 Both are in [`src/files/executions.rs`](src/files/executions.rs).
 The first execution freezes the configuration for its session. A subsequent
-begin with different limits returns `LimitsMismatch`.
+begin with different limits returns `LimitsMismatch`, except that a session
+matching either previous default configuration is atomically upgraded to the
+current defaults of 256 executions and 2048 artifacts per session. The byte
+limits are unchanged. Customized limits remain frozen. The migration is implemented
+with `ExecutionLimits` in [`src/files/executions.rs`](src/files/executions.rs).
 
 Audit byte and event budgets apply per execution and session. Running executions
 charge a reserved terminal frame and one terminal event against both budgets.

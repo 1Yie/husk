@@ -13,7 +13,7 @@ use std::{
 };
 
 const CONTROL_LIMIT: u64 = 16 * 1024;
-const MANIFEST_LIMIT: usize = 1024 * 1024;
+const MANIFEST_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -311,4 +311,32 @@ fn validate_control(control: &ExecutionViewControl) -> Result<(), ExecutionError
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_manifest_round_trips_above_one_mebibyte() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            SessionStore::open_at(directory.path(), &directory.path().join("conversations"))
+                .unwrap();
+        store
+            .upsert_meta(crate::SessionMeta {
+                id: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let manifest = serde_json::json!({
+            "original": "x".repeat(1024 * 1024 + 64 * 1024),
+        });
+        assert!(serde_json::to_vec(&manifest).unwrap().len() > 1024 * 1024);
+
+        let name = store
+            .retain_execution_view_manifest(1, "view-1", &manifest)
+            .unwrap();
+        assert_eq!(store.execution_view_manifest(1, &name).unwrap(), manifest);
+    }
 }

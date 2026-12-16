@@ -35,7 +35,8 @@ pub enum ExecutionStatus {
     Interrupted,
 }
 
-/// Limits are frozen by the first execution in a session.
+/// Limits are frozen after the first execution, apart from a one-time upgrade
+/// of known default count budgets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionLimits {
@@ -60,15 +61,29 @@ impl Default for ExecutionLimits {
             session_event_count: 32768,
             execution_artifact_bytes: 32 * MIB,
             session_artifact_bytes: 128 * MIB,
-            execution_artifact_count: 32,
-            session_artifact_count: 128,
+            execution_artifact_count: 130,
+            session_artifact_count: 2048,
             page_bytes: 256 * 1024,
-            execution_count: 64,
+            execution_count: 256,
         }
     }
 }
 
 impl ExecutionLimits {
+    fn legacy_default(&self) -> bool {
+        [(32, 128), (130, 512)].into_iter().any(
+            |(execution_artifact_count, session_artifact_count)| {
+                *self
+                    == Self {
+                        execution_count: 64,
+                        execution_artifact_count,
+                        session_artifact_count,
+                        ..Self::default()
+                    }
+            },
+        )
+    }
+
     pub fn validate(&self) -> Result<(), ExecutionError> {
         for (name, value, ceiling) in [
             (
@@ -92,9 +107,9 @@ impl ExecutionLimits {
             (
                 "execution_artifact_count",
                 self.execution_artifact_count,
-                128,
+                130,
             ),
-            ("session_artifact_count", self.session_artifact_count, 512),
+            ("session_artifact_count", self.session_artifact_count, 2048),
             ("page_bytes", self.page_bytes, MIB),
             ("execution_count", self.execution_count, 256),
         ] {
@@ -275,7 +290,65 @@ struct SessionAudit {
     usage: Usage,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ExecutionCapacity {
+    pub executions: u64,
+    pub artifacts: u64,
+    pub events: u64,
+    pub audit_bytes: u64,
+    pub artifact_bytes: u64,
+    pub near_limit: bool,
+}
+
 impl SessionStore {
+    /// Remaining session budget including the terminal reserves of running programs.
+    pub fn execution_capacity(
+        &self,
+        session_id: i64,
+        defaults: &ExecutionLimits,
+    ) -> Result<ExecutionCapacity, ExecutionError> {
+        let scope = ExecutionScope {
+            session_id,
+            agent_id: "host",
+            execution_id: "capacity",
+        };
+        self.execution_transaction(scope, false, || {
+            let root = self.execution_root(session_id);
+            let audit = if exists(&root)? {
+                load_session(&root, session_id)?
+            } else {
+                SessionAudit {
+                    limits: defaults.clone(),
+                    executions: Vec::new(),
+                    usage: Usage::default(),
+                }
+            };
+            let limits = if audit.limits.legacy_default() && *defaults == ExecutionLimits::default()
+            {
+                defaults
+            } else {
+                &audit.limits
+            };
+            let mut near_limit = false;
+            let mut remaining = |limit: u64, used: u64| {
+                let left = limit.saturating_sub(used);
+                near_limit |= left <= limit / 10;
+                left
+            };
+            Ok(ExecutionCapacity {
+                executions: remaining(limits.execution_count, audit.executions.len() as u64),
+                artifacts: remaining(limits.session_artifact_count, audit.usage.artifacts),
+                events: remaining(limits.session_event_count, audit.usage.events),
+                audit_bytes: remaining(limits.session_audit_bytes, audit.usage.audit_bytes),
+                artifact_bytes: remaining(
+                    limits.session_artifact_bytes,
+                    audit.usage.artifact_bytes,
+                ),
+                near_limit,
+            })
+        })
+    }
+
     /// Durably creates an execution; a duplicate ID never replaces existing evidence.
     pub fn begin_execution(
         &self,
@@ -297,9 +370,20 @@ impl SessionStore {
                     },
                 )?;
             }
-            let audit = load_session(&root, scope.session_id)?;
+            let mut audit = load_session(&root, scope.session_id)?;
             if audit.limits != *limits {
-                return Err(ExecutionError::LimitsMismatch);
+                if audit.limits.legacy_default() && *limits == ExecutionLimits::default() {
+                    atomic_json(
+                        &root.join("config.json"),
+                        &SessionConfig {
+                            version: 1,
+                            limits: limits.clone(),
+                        },
+                    )?;
+                    audit.limits = limits.clone();
+                } else {
+                    return Err(ExecutionError::LimitsMismatch);
+                }
             }
             if let Some(existing) = audit.find(scope.execution_id) {
                 check_owner(existing, scope)?;

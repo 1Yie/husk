@@ -9,9 +9,11 @@ pub use files::execution_views::{
     ExecutionViewAuthority, ExecutionViewControl, ExecutionViewPhase, NativePath,
 };
 pub use files::executions::{
-    ExecutionError, ExecutionEvent, ExecutionEventKind, ExecutionEventPage, ExecutionInfo,
-    ExecutionLimits, ExecutionOutput, ExecutionOutputChunk, ExecutionScope, ExecutionStatus,
+    ExecutionCapacity, ExecutionError, ExecutionEvent, ExecutionEventKind, ExecutionEventPage,
+    ExecutionInfo, ExecutionLimits, ExecutionOutput, ExecutionOutputChunk, ExecutionScope,
+    ExecutionStatus,
 };
+pub use files::script_replay::{ScriptCall, ScriptReplay};
 pub use files::{SessionDatabase, ToolRow};
 
 use std::path::{Path, PathBuf};
@@ -90,6 +92,14 @@ pub fn is_stale_page(error: &std::io::Error) -> bool {
         .is_some_and(|inner| inner.is::<StaleHistoryPage>())
 }
 
+/// The committed automatic title and the exact history write it describes.
+#[derive(Debug)]
+pub struct TitleSource {
+    pub id: i64,
+    pub title: String,
+    generation: u64,
+}
+
 /// One session's sidebar metadata.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -110,8 +120,7 @@ pub struct SessionMeta {
     /// Archived — hidden from the regular lists (kept, restorable).
     #[serde(default)]
     pub archived: bool,
-    /// `title` was set by the user; the per-turn title derived from the first
-    /// prompt must not overwrite it.
+    /// Manual titles take precedence over automatic summaries.
     #[serde(default)]
     pub renamed: bool,
     /// Usage of the last completed turn — persisted so reopening a session
@@ -119,10 +128,7 @@ pub struct SessionMeta {
     /// event arrives (history alone can't reconstruct token counts).
     #[serde(default)]
     pub usage: Option<SessionUsage>,
-    /// Model that produced `usage` — the settings 统计 pane groups spend by
-    /// model, which the token counts alone cannot tell apart. Doubles as the
-    /// session's persisted model selection: `spawn_actor` restores it so a
-    /// reopened session keeps the model it was last run with.
+    /// Persisted user selection. Routed samples carry their own model in usage.
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -198,8 +204,11 @@ pub struct HistoryPageSnapshot {
 }
 
 /// A session's last-known token usage, persisted inside `SessionMeta`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionUsage {
+    /// Actual sample model when a session uses round routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub prompt: u32,
     pub completion: u32,
     pub context_window: u32,
@@ -256,6 +265,9 @@ pub struct SessionIndex {
 /// Per-workspace composer preferences.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspacePrefs {
+    /// Display label only. The canonical directory remains the workspace key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -885,6 +897,7 @@ mod tests {
         let store = test_store(&dir);
 
         let prefs = WorkspacePrefs {
+            project_name: Some("示例项目".into()),
             provider: Some("devin".into()),
             model: Some("devin/swe-2".into()),
             thinking_level: Some("high".into()),
@@ -899,6 +912,7 @@ mod tests {
         let loaded = store.load_prefs();
         assert_eq!(loaded.thinking_level.as_deref(), Some("high"));
         assert_eq!(loaded.model.as_deref(), Some("devin/swe-2"));
+        assert_eq!(loaded.project_name, prefs.project_name);
         assert_eq!(loaded.linked_roots, prefs.linked_roots);
 
         store

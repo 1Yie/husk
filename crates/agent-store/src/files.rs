@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 
 pub mod execution_views;
 pub mod executions;
+pub mod script_replay;
 
 pub struct SessionDatabase {
     pub(super) root: PathBuf,
@@ -111,6 +112,8 @@ struct Location {
     offset: u64,
     hash: u64,
     turn: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    summary: bool,
     /// `(call id, tool name)` for every call an assistant row issued.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     calls: Vec<(String, String)>,
@@ -119,6 +122,8 @@ struct Location {
     /// without reading the transcript around them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool: Option<(String, u32)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    subagent_notice: bool,
 }
 
 /// Index entry for `message` at `offset`, linked to the rows before it. The
@@ -142,6 +147,8 @@ fn locate(message: &ChatMessage, offset: u64, before: &[Location]) -> std::io::R
         offset,
         hash: message_hash(message)?,
         turn: is_turn(message),
+        summary: is_summary(message),
+        subagent_notice: is_subagent_notice(message),
         calls,
         tool,
     })
@@ -168,10 +175,8 @@ struct JournalIndex {
     history_generation: u64,
 }
 
-/// Current index rule — see [`crate::counts_as_turn`]. 3 added the call links
-/// ([`Location::calls`] / [`Location::tool`]): an older cache has none, so it
-/// is re-read from the journal once rather than trusted without them.
-const TURN_RULE: u32 = 3;
+/// Rebuild caches missing the child notice flag from the journal.
+const TURN_RULE: u32 = 5;
 
 /// A running turn's newest history, stored outside the journal so frequent
 /// checkpoints replace one small file instead of appending full drafts.
@@ -238,6 +243,10 @@ enum Record {
     },
 }
 
+fn is_summary(message: &ChatMessage) -> bool {
+    message.notice == Some(agent_llm_core::types::NoticeKind::CompactedMemory)
+}
+
 fn is_turn(message: &ChatMessage) -> bool {
     crate::counts_as_turn(message)
 }
@@ -253,6 +262,26 @@ pub struct ToolRow {
     pub content: String,
     pub is_error: bool,
     pub index: usize,
+}
+
+// Synthetic feed rows are opt-in. Ordinary tool feeds never expose notices.
+const SUBAGENT_NOTICE: &str = "subagent_notice";
+
+fn is_subagent_notice(m: &ChatMessage) -> bool {
+    m.notice == Some(agent_llm_core::types::NoticeKind::Host)
+        && m.content
+            .as_deref()
+            .is_some_and(|s| s.starts_with("[subagent ") && s.contains(" (child_id "))
+}
+
+fn notice_row(m: &ChatMessage, index: usize) -> ToolRow {
+    ToolRow {
+        tool: SUBAGENT_NOTICE.into(),
+        args: String::new(),
+        content: m.content.clone().unwrap_or_default(),
+        is_error: false,
+        index,
+    }
 }
 
 /// [`SessionStore::tool_rows`] over a history already in memory. `visible`
@@ -275,6 +304,9 @@ fn tool_rows_in<'a>(
     visible
         .enumerate()
         .filter_map(|(index, m)| {
+            if tools.contains(&SUBAGENT_NOTICE) && is_subagent_notice(m) {
+                return Some(notice_row(m, index));
+            }
             let &(name, args) = m.tool_call_id.as_deref().and_then(|id| calls.get(id))?;
             tools.contains(&name).then(|| ToolRow {
                 tool: name.to_string(),
@@ -935,8 +967,7 @@ impl SessionStore {
             }
         })
     }
-    /// User title. Blank clears the override: the next turn re-derives the
-    /// title from the first prompt.
+    /// A blank rename permits automatic titles on subsequent turns.
     pub fn rename(&self, id: i64, title: &str) -> std::io::Result<bool> {
         let title = title.trim().to_string();
         self.edit_meta(id, |m| {
@@ -1044,8 +1075,9 @@ impl SessionStore {
         before: Option<usize>,
         count: usize,
         expected_anchor: Option<(usize, &str)>,
+        include_summaries: bool,
     ) -> std::io::Result<HistoryPageSnapshot> {
-        let (snapshot, index) = self.recovery_and_index(id)?;
+        let (snapshot, mut index) = self.recovery_and_index(id)?;
         if index.deleted {
             check_anchor(expected_anchor, 0, |_| 0)?;
             return Ok(HistoryPageSnapshot {
@@ -1062,17 +1094,16 @@ impl SessionStore {
             // revision still describes the full draft, matching the checkpoint
             // revision the writer validates against.
             let revision = Self::history_revision_of(&snapshot.history);
-            let visible: Vec<&ChatMessage> = if snapshot.recovery_rows.is_empty() {
-                snapshot.history.iter().collect()
-            } else {
-                snapshot
-                    .history
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| snapshot.recovery_rows.binary_search(index).is_err())
-                    .map(|(_, message)| message)
-                    .collect()
-            };
+            let visible: Vec<_> = snapshot
+                .history
+                .iter()
+                .enumerate()
+                .filter(|(at, message)| {
+                    snapshot.recovery_rows.binary_search(at).is_err()
+                        && (include_summaries || !is_summary(message))
+                })
+                .map(|(_, message)| message)
+                .collect();
             let total = visible.len();
             let hashes = visible
                 .iter()
@@ -1097,6 +1128,12 @@ impl SessionStore {
                 anchor: format!("{:016x}", prefix(end.saturating_sub(1))),
             });
         }
+        // Inserting a summary before a mounted chat page must not shift its
+        // cursor. Raw trace anchors still address the complete transcript.
+        let revision = Self::index_revision(&index);
+        if !include_summaries {
+            index.messages.retain(|location| !location.summary);
+        }
         let total = index.messages.len();
         let prefix = |len: usize| revision_of_hashes(index.messages[..len].iter().map(|m| m.hash));
         check_anchor(expected_anchor, total, prefix)?;
@@ -1114,7 +1151,7 @@ impl SessionStore {
             total,
             turns,
             turn_offset,
-            revision: format!("{:016x}", Self::index_revision(&index)),
+            revision: format!("{revision:016x}"),
             anchor_len: end.saturating_sub(1),
             anchor: format!("{:016x}", prefix(end.saturating_sub(1))),
         })
@@ -1125,7 +1162,7 @@ impl SessionStore {
         before: Option<usize>,
         count: usize,
     ) -> std::io::Result<(Vec<ChatMessage>, usize, usize, usize)> {
-        let page = self.history_page(id, before, count, None)?;
+        let page = self.history_page(id, before, count, None, false)?;
         Ok((page.history, page.total, page.turns, page.turn_offset))
     }
 
@@ -1138,6 +1175,15 @@ impl SessionStore {
     /// the number of results, not the length of the session. A live turn's
     /// recovery draft is already in memory and is filtered directly.
     pub fn tool_rows(&self, id: i64, tools: &[&str]) -> std::io::Result<Vec<ToolRow>> {
+        self.collect_tool_rows(id, tools, false)
+    }
+
+    fn collect_tool_rows(
+        &self,
+        id: i64,
+        tools: &[&str],
+        include_scripts: bool,
+    ) -> std::io::Result<Vec<ToolRow>> {
         let (snapshot, index) = self.recovery_and_index(id)?;
         if index.deleted {
             return Ok(Vec::new());
@@ -1150,27 +1196,53 @@ impl SessionStore {
                 .history
                 .iter()
                 .enumerate()
-                .filter(|(at, _)| hidden.binary_search(at).is_err())
+                .filter(|(at, message)| hidden.binary_search(at).is_err() && !is_summary(message))
                 .map(|(_, message)| message);
-            return Ok(tool_rows_in(&snapshot.history, visible, tools));
+            let mut rows = tool_rows_in(&snapshot.history, visible.clone(), tools);
+            if include_scripts {
+                for (index, message) in visible.enumerate() {
+                    if let Ok(Some(replay)) = self.script_replay(id, message) {
+                        replay.append_rows(&mut rows, index, tools);
+                    }
+                }
+                rows.sort_by_key(|row| row.index);
+            }
+            return Ok(rows);
         }
-        // The canonical index position is the page coordinate: `history_page`
-        // slices `index.messages` itself.
-        let wanted: Vec<(usize, &str, usize)> = index
+        // Issuers and results use physical offsets. The feed exposes the
+        // same visible coordinate as the chat page.
+        let mut nested = Vec::new();
+        let wanted: Vec<_> = index
             .messages
             .iter()
             .enumerate()
-            .filter_map(|(at, l)| {
+            .filter(|(_, location)| !location.summary)
+            .enumerate()
+            .filter_map(|(visible, (at, l))| {
+                if l.subagent_notice && tools.contains(&SUBAGENT_NOTICE) {
+                    return Some((at, SUBAGENT_NOTICE, at, visible));
+                }
                 let (name, issuer) = l.tool.as_ref()?;
-                tools
-                    .contains(&name.as_str())
-                    .then_some((at, name.as_str(), *issuer as usize))
+                if include_scripts && name == "codemode" {
+                    if let Ok(Some(replay)) = self.script_replay_by_hash(id, l.hash) {
+                        replay.append_rows(&mut nested, visible, tools);
+                    }
+                }
+                tools.contains(&name.as_str()).then_some((
+                    at,
+                    name.as_str(),
+                    *issuer as usize,
+                    visible,
+                ))
             })
             .collect();
         if wanted.is_empty() {
-            return Ok(Vec::new());
+            return Ok(nested);
         }
-        let mut rows: Vec<usize> = wanted.iter().flat_map(|(at, _, by)| [*by, *at]).collect();
+        let mut rows: Vec<usize> = wanted
+            .iter()
+            .flat_map(|(at, _, by, _)| [*by, *at])
+            .collect();
         rows.sort_unstable();
         rows.dedup();
         // `issuer` comes from the on-disk journal index, a cache written before
@@ -1190,10 +1262,13 @@ impl SessionStore {
             .into_iter()
             .zip(self.messages(id, &locations)?)
             .collect();
-        Ok(wanted
+        let mut rows: Vec<_> = wanted
             .into_iter()
-            .filter_map(|(at, name, by)| {
+            .filter_map(|(at, name, by, visible)| {
                 let result = read.get(&at)?;
+                if name == SUBAGENT_NOTICE && is_subagent_notice(result) {
+                    return Some(notice_row(result, visible));
+                }
                 let call_id = result.tool_call_id.as_deref()?;
                 let args = read
                     .get(&by)?
@@ -1208,10 +1283,15 @@ impl SessionStore {
                     args,
                     content: result.content.clone().unwrap_or_default(),
                     is_error: result.is_error == Some(true),
-                    index: at,
+                    index: visible,
                 })
             })
-            .collect())
+            .collect();
+        if !nested.is_empty() {
+            rows.extend(nested);
+            rows.sort_by_key(|row| row.index);
+        }
+        Ok(rows)
     }
     /// Every successful result of a tool named in `tools`, oldest first:
     /// `(tool, args, content)` — the changes panel's view of [`Self::tool_rows`].
@@ -1221,7 +1301,7 @@ impl SessionStore {
         tools: &[&str],
     ) -> std::io::Result<Vec<(String, String, String)>> {
         Ok(self
-            .tool_rows(id, tools)?
+            .collect_tool_rows(id, tools, true)?
             .into_iter()
             .filter(|row| !row.is_error)
             .map(|row| (row.tool, row.args, row.content))
@@ -1237,7 +1317,7 @@ impl SessionStore {
         count: usize,
         expected_anchor: Option<(usize, &str)>,
     ) -> std::io::Result<HistoryPageSnapshot> {
-        self.history_page(id, before, count, expected_anchor)
+        self.history_page(id, before, count, expected_anchor, true)
     }
     pub fn snapshot(&self, id: i64, history: &[ChatMessage]) -> std::io::Result<()> {
         self.write_with(id, true, |w| w.history(history))
@@ -1393,9 +1473,20 @@ impl SessionStore {
     pub fn commit_turn_checked(
         &self,
         history: &[ChatMessage],
-        mut meta: SessionMeta,
+        meta: SessionMeta,
         expected: u64,
     ) -> std::io::Result<u64> {
+        self.commit_turn_checked_with_title(history, meta, expected)
+            .map(|(revision, _)| revision)
+    }
+
+    /// Capture the title and history generation in the same transaction as the turn.
+    pub fn commit_turn_checked_with_title(
+        &self,
+        history: &[ChatMessage],
+        mut meta: SessionMeta,
+        expected: u64,
+    ) -> std::io::Result<(u64, Option<TitleSource>)> {
         let id = meta.id;
         self.write_with(id, true, |w| {
             // Lock held: read the draft and validate it against the index we
@@ -1411,8 +1502,36 @@ impl SessionStore {
                 preserve_canonical(&mut meta, old);
             }
             w.history(history)?;
+            let source = (!meta.renamed).then(|| TitleSource {
+                id,
+                title: meta.title.clone(),
+                generation: w.index.history_generation,
+            });
             w.meta(meta)?;
-            Ok(Self::history_revision_of(history))
+            Ok((Self::history_revision_of(history), source))
+        })
+    }
+
+    /// Apply an automatic title only to the completed history it describes.
+    pub fn set_generated_title(&self, source: &TitleSource, title: &str) -> std::io::Result<bool> {
+        self.write(source.id, |w| {
+            let Some(mut meta) = w.index.meta.clone() else {
+                return Ok(false);
+            };
+            if meta.renamed
+                || meta.title != source.title
+                || meta.title == title
+                || title.trim().is_empty()
+                || w.index.history_generation != source.generation
+                || self
+                    .read_recovery(source.id)?
+                    .is_some_and(|draft| Self::recovery_matches(&draft, &w.index))
+            {
+                return Ok(false);
+            }
+            meta.title = title.into();
+            w.meta(meta)?;
+            Ok(true)
         })
     }
 
@@ -1567,11 +1686,11 @@ impl SessionStore {
         }
         Ok(())
     }
+    pub fn try_load_prefs(&self) -> std::io::Result<WorkspacePrefs> {
+        Ok(read_json(&self.directory().join("prefs.json"))?.unwrap_or_default())
+    }
     pub fn load_prefs(&self) -> WorkspacePrefs {
-        read_json(&self.directory().join("prefs.json"))
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.try_load_prefs().unwrap_or_default()
     }
     pub fn save_prefs(&self, prefs: &WorkspacePrefs) -> std::io::Result<()> {
         locked(&self.directory().join("prefs.lock"), || {
@@ -1616,7 +1735,7 @@ fn preserve_canonical(meta: &mut SessionMeta, old: &SessionMeta) {
     keep_user_fields(meta, old);
     meta.queued_prompts = old.queued_prompts.clone();
     if meta.usage.is_none() {
-        meta.usage = old.usage;
+        meta.usage = old.usage.clone();
     }
 }
 
@@ -2074,6 +2193,79 @@ mod tests {
     }
 
     #[test]
+    fn child_notices_are_indexed_in_drafts_and_journals() {
+        let (_dir, store) = store();
+        let notice = "[subagent worker (child_id 9) finished in the background]\ndone";
+        let history = vec![
+            ChatMessage::user("task"),
+            ChatMessage::compacted_memory("hidden"),
+            ChatMessage::host_notice("unrelated"),
+            ChatMessage::assistant(notice),
+            ChatMessage::host_notice(notice),
+        ];
+        let check = || {
+            assert!(store.tool_rows(1, &["delegate"]).unwrap().is_empty());
+            let rows = store.tool_rows(1, &[SUBAGENT_NOTICE]).unwrap();
+            assert_eq!(rows, [notice_row(&history[4], 3)]);
+        };
+        let draft = store
+            .checkpoint_turn_checked(&history, empty_meta(1), 0)
+            .unwrap();
+        check();
+        store
+            .commit_turn_checked(&history, empty_meta(1), draft)
+            .unwrap();
+        check();
+    }
+
+    #[test]
+    fn compaction_keeps_the_chat_page_cursor_and_tool_indices_stable() {
+        let (_dir, store) = store();
+        let mut ask = ChatMessage::assistant("reading");
+        ask.tool_calls = Some(vec![agent_llm_core::types::ToolCall {
+            id: "read".into(),
+            name: "smart_read".into(),
+            arguments: "{}".into(),
+        }]);
+        let history = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("first task"),
+            ChatMessage::assistant("first result"),
+            ChatMessage::user("second task"),
+            ask,
+            ChatMessage::tool_result("read", "evidence"),
+            ChatMessage::assistant("answer"),
+        ];
+        let revision = store
+            .commit_turn_checked(&history, empty_meta(1), 0)
+            .unwrap();
+        let (tail, total, _, _) = store.load_history_page(1, None, 2).unwrap();
+        let before = total - tail.len();
+        let mut compacted = history.clone();
+        compacted.insert(2, ChatMessage::compacted_memory("first"));
+        compacted.insert(4, ChatMessage::compacted_memory("second"));
+        compacted.push(ChatMessage::compaction(900, 100, 2, true));
+        let check = || {
+            let (older, count, turns, _) = store.load_history_page(1, Some(before), 10).unwrap();
+            assert_eq!(count, total + 1);
+            assert_eq!(turns, 2);
+            assert_eq!([older, tail.clone()].concat(), history);
+            let rows = store.tool_rows(1, &["smart_read"]).unwrap();
+            assert_eq!(rows[0].index, before);
+            let trace = store.load_history_page_checked(1, None, 20, None).unwrap();
+            assert_eq!(trace.history, compacted);
+        };
+        let draft = store
+            .checkpoint_turn_checked(&compacted, empty_meta(1), revision)
+            .unwrap();
+        check();
+        store
+            .commit_turn_checked(&compacted, empty_meta(1), draft)
+            .unwrap();
+        check();
+    }
+
+    #[test]
     fn recovery_only_rows_are_hidden_from_history_pages_but_kept_for_resume() {
         let (_dir, store) = store();
         let meta = empty_meta(1);
@@ -2139,6 +2331,65 @@ mod tests {
                 .as_deref(),
             Some("other window")
         );
+    }
+
+    #[test]
+    fn generated_title_only_updates_the_original_unrenamed_turn() {
+        let (_dir, store) = store();
+        let first = vec![ChatMessage::user("one"), ChatMessage::assistant("reply")];
+        let mut meta = empty_meta(1);
+        meta.title = "one".into();
+        meta.preview = "reply".into();
+        meta.updated_at = 123;
+        let (rev, source) = store
+            .commit_turn_checked_with_title(&first, meta, 0)
+            .unwrap();
+        let source = source.unwrap();
+        store.set_pinned(1, true).unwrap();
+        assert!(store.set_generated_title(&source, "Summary").unwrap());
+        let row = store.list().pop().unwrap();
+        assert_eq!(row.title, "Summary");
+        assert!(row.pinned && !row.renamed);
+        assert_eq!((row.updated_at, row.preview.as_str()), (123, "reply"));
+
+        let (_, source) = store
+            .commit_turn_checked_with_title(&first, row.clone(), rev)
+            .unwrap();
+        let source = source.unwrap();
+        let mut next = first;
+        next.push(ChatMessage::user("two"));
+        let draft = store
+            .checkpoint_turn_checked(&next, row.clone(), rev)
+            .unwrap();
+        assert!(!store.set_generated_title(&source, "late").unwrap());
+        next.push(ChatMessage::assistant("another reply"));
+        let (latest, previous) = store
+            .commit_turn_checked_with_title(&next, row.clone(), draft)
+            .unwrap();
+        assert!(!store.set_generated_title(&source, "late").unwrap());
+        let (_, current) = store
+            .commit_turn_checked_with_title(&next, row.clone(), latest)
+            .unwrap();
+        assert!(!store
+            .set_generated_title(&previous.unwrap(), "same history")
+            .unwrap());
+        assert!(store
+            .set_generated_title(&current.unwrap(), "Updated")
+            .unwrap());
+        let (_, pending) = store
+            .commit_turn_checked_with_title(&next, store.meta(1).unwrap(), latest)
+            .unwrap();
+        let pending = pending.unwrap();
+        store.rename(1, "Mine").unwrap();
+        assert!(!store.set_generated_title(&pending, "late").unwrap());
+        assert_eq!(store.meta(1).unwrap().title, "Mine");
+        let (_, manual) = store
+            .commit_turn_checked_with_title(&next, row, latest)
+            .unwrap();
+        assert!(manual.is_none());
+        store.remove(1).unwrap();
+        assert!(store.set_generated_title(&pending, "late").is_err());
+        assert!(store.meta(1).is_none());
     }
 
     #[test]
@@ -2234,6 +2485,7 @@ mod tests {
         store.update_queue(1, vec!["queued".into()]).unwrap();
         let mut with_usage = store.list()[0].clone();
         with_usage.usage = Some(crate::SessionUsage {
+            model: None,
             prompt: 5,
             completion: 6,
             context_window: 100,
@@ -2256,7 +2508,7 @@ mod tests {
         assert!(current.pinned && current.pinned_global);
         assert_eq!(current.title, "我的标题");
         assert_eq!(current.queued_prompts, ["queued"]);
-        assert_eq!(current.usage.map(|u| u.prompt), Some(5));
+        assert_eq!(current.usage.as_ref().map(|u| u.prompt), Some(5));
 
         // The authoritative commit keeps them too.
         let committed = vec![ChatMessage::user("q"), ChatMessage::assistant("final")];
@@ -2267,8 +2519,8 @@ mod tests {
         assert!(current.pinned && current.pinned_global);
         assert_eq!(current.title, "我的标题");
         assert_eq!(current.queued_prompts, ["queued"]);
-        assert_eq!(current.usage.map(|u| u.prompt), Some(5));
-        let breakdown = current.usage.and_then(|u| u.breakdown).unwrap();
+        assert_eq!(current.usage.as_ref().map(|u| u.prompt), Some(5));
+        let breakdown = current.usage.as_ref().and_then(|u| u.breakdown).unwrap();
         assert_eq!((breakdown.system, breakdown.tool_results), (7, 9));
     }
 
