@@ -306,7 +306,7 @@ fn hash_file(path: &Path) -> std::io::Result<(u64, String)> {
         hasher.update(&buf[..n]);
         size += n as u64;
     }
-    Ok((size, format!("{:x}", hasher.finalize())))
+    Ok((size, hex::encode(hasher.finalize())))
 }
 
 /// The old hub client kept verified blobs under `models--<repo>/snapshots/`
@@ -538,7 +538,7 @@ fn transfer(
             spec.name, spec.size
         )));
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     if let Some(want) = spec.sha256 {
         if digest != want {
             let _ = std::fs::remove_file(part);
@@ -641,7 +641,7 @@ mod tests {
     use super::*;
 
     fn sha(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        hex::encode(Sha256::digest(bytes))
     }
 
     /// Range starts seen by the test server, one per request.

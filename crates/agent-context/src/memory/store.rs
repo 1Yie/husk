@@ -1,38 +1,12 @@
-//! `memory/store.rs` — hierarchical memory persistence.
-//!
-//! Layers: working / session / episodic / semantic / persona, partitioned per
-//! workspace by `hash(canonical_root)`. redb plus a deterministic hash-embedding stand
-//! in for the spec's LibSQL + FastEmbed, keeping the single-binary constraint, behind an
-//! API that mirrors those semantics (facts + episodes + persona + top-k recall).
-//!
-//! Write path: summarize → extract facts → dedupe (`cosine > 0.92` merges). Read path:
-//! embed prompt → HNSW top-k facts → the per-message `<memory-context>` row; persona
-//! heads the cached system prompt, and episodes are read on demand.
-//!
-//! Recall runs an in-memory HNSW index over fact embeddings — approximate
-//! nearest-neighbour instead of the old O(N) redb scan. The index is a cache:
-//! writes insert into it after commit, deletes trigger a rebuild, and a 30s
-//! TTL rebuild covers facts written by ANOTHER process (app vs CLI share the
-//! same memory.db handle inside a process, but not across processes).
+//! Scoped memory. The ledger owns validity, provenance and lifecycle.
+//! Facts and persona are compatibility projections.
 
+pub(crate) mod ledger;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-
-/// Approximate index over workspace fact embeddings — cosine ANN.
-type FactsIndex = hnsw_rs::hnsw::Hnsw<'static, f32, hnsw_rs::anndists::dist::DistCosine>;
-
-/// Fresh index — params sized for a personal-scale store (thousands of
-/// facts, not millions): M=16 connections, ef_construction=200.
-fn new_facts_index() -> FactsIndex {
-    hnsw_rs::hnsw::Hnsw::new(16, 10_000, 16, 200, hnsw_rs::anndists::dist::DistCosine {})
-}
-
-/// How long a built index stays authoritative before the read path rebuilds
-/// it — the drift bound for facts written by a different process.
-const INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Minimum cosine similarity for a fact to enter the prompt block. Measured
 /// on the hash embedding: related questions scored 0.30–0.45, unrelated ones
@@ -86,12 +60,6 @@ const EPISODE_TASK_CAP: usize = 160;
 const PERSONA_VALUE_CAP: usize = 240;
 const PERSONA_KEY_CAP: usize = 40;
 
-/// How close two persona values must be to count as the same preference in
-/// different words. Measured on the bag-of-tokens hash embed: "用中文回答" vs
-/// "中文回答" scores ~0.87, while "cargo test" vs "cargo test --workspace"
-/// stays at 0.82 — this folds re-phrasings, not two commands that share words.
-const PERSONA_MERGE_SIMILARITY: f32 = 0.85;
-
 /// Two facts in one recall block this close say the same thing twice.
 /// Measured on the hash embed with facts from real blocks: a same-language
 /// re-phrasing ("state lives in src/stores/agent-store.ts" twice) scored 0.59,
@@ -143,7 +111,7 @@ fn db_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Database>>> {
 /// Current schema version — bump when a table changes; the open path runs
 /// additive-or-transform migrations (never destructive) and backs up the
 /// file before a failed migrate rather than crashing.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Semantic memory fact — distilled convention/env/architecture note.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -287,6 +255,7 @@ const PURGE_VERSION: u32 = 2;
 /// through a `Mutex` (redb is single-writer by design).
 pub struct MemoryStore {
     pub(crate) db: Arc<Database>,
+    enabled: std::sync::atomic::AtomicBool,
     /// `hash(canonical_root)` — partitions facts/episodes per workspace.
     workspace_id: u64,
     /// The root those facts describe. A fact that names paths is checked
@@ -294,9 +263,6 @@ pub struct MemoryStore {
     workspace_root: PathBuf,
     /// Embedding dim for the hash-embedder.
     embed_dim: usize,
-    /// In-memory ANN index over THIS workspace's fact embeddings + the
-    /// build timestamp (TTL'd; see INDEX_TTL). Cache, not truth — redb is.
-    index: RwLock<(FactsIndex, std::time::Instant)>,
 }
 
 impl MemoryStore {
@@ -310,13 +276,26 @@ impl MemoryStore {
         // memory.db, so a second `create` would fail with "cannot acquire
         // lock". Dedupe through a path-keyed cache instead (the same seam
         // `SessionStore::open` uses via `global_db`).
-        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let key = match path.canonicalize() {
+            Ok(existing) => existing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                parent
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?
+                    .join(path.file_name().ok_or("missing memory database name")?)
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let db = {
             let mut cache = db_cache().lock().map_err(|e| e.to_string())?;
             match cache.get(&key) {
                 Some(db) => db.clone(),
                 None => {
-                    let db = Arc::new(Database::create(path).map_err(|e| e.to_string())?);
+                    let db = Arc::new(Database::create(&key).map_err(|e| e.to_string())?);
                     cache.insert(key, db.clone());
                     db
                 }
@@ -359,14 +338,16 @@ impl MemoryStore {
         }
         let store = Self {
             db,
+            enabled: std::sync::atomic::AtomicBool::new(true),
             workspace_id: workspace_id(workspace_root),
             workspace_root: workspace_root.to_path_buf(),
             embed_dim: 256,
-            index: RwLock::new((new_facts_index(), std::time::Instant::now())),
         };
         store.migrate_embeddings()?;
+        store.init_ledger()?;
+        store.upgrade_proposals()?;
         store.purge_once();
-        store.rebuild_index();
+
         Ok(store)
     }
 
@@ -406,16 +387,19 @@ impl MemoryStore {
         let stored: u32 = {
             let r = self.db.begin_read().map_err(|e| e.to_string())?;
             let m = r.open_table(META).map_err(|e| e.to_string())?;
-            m.get("schema_version")
-                .map_err(|e| e.to_string())?
+            let version = m.get("schema_version").map_err(|e| e.to_string())?;
+            version
                 .and_then(|v| String::from_utf8_lossy(v.value()).parse().ok())
                 .unwrap_or(1)
         };
-        if stored >= SCHEMA_VERSION {
+        if stored > SCHEMA_VERSION {
+            return Err("unsupported memory schema".into());
+        }
+        if stored == SCHEMA_VERSION {
             return Ok(());
         }
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
+        if stored < 2 {
             let mut facts = w.open_table(FACTS).map_err(|e| e.to_string())?;
             let ids: Vec<u64> = facts
                 .iter()
@@ -454,142 +438,12 @@ impl MemoryStore {
         self.workspace_id
     }
 
-    /// Re-scan the FACTS table into a fresh HNSW — cheap at this scale and
-    /// the only correct move for deletes (HNSW has no remove).
-    fn rebuild_index(&self) {
-        let facts = match self.all_facts() {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        let idx = new_facts_index();
-        for f in facts.iter().filter(|f| f.workspace_id == self.workspace_id) {
-            idx.insert((f.embedding.as_slice(), f.id as usize));
-        }
-        *self.index.write().unwrap_or_else(|e| e.into_inner()) = (idx, std::time::Instant::now());
-    }
-
-    /// Rebuild on TTL expiry — facts written by another process land in the
-    /// shared redb file, not in this index.
-    fn index_fresh(&self) {
-        let stale = self
-            .index
-            .read()
-            .map(|g| g.1.elapsed() >= INDEX_TTL)
-            .unwrap_or(true);
-        if stale {
-            self.rebuild_index();
-        }
-    }
-
-    /// Post-commit insert — kept outside the redb txn (the index is a cache;
-    /// a failed insert only means a short-lived recall miss).
-    fn index_insert(&self, emb: &[f32], id: u64) {
-        if let Ok(g) = self.index.write() {
-            g.0.insert((emb, id as usize));
-        }
-    }
-
-    /// Insert a fact — dedupes vs. existing by `cosine > 0.92` (merge =
-    /// bump confidence, else insert). Returns the fact's id.
-    ///
-    /// Scan, decision and write share ONE write transaction: with the old
-    /// split (read txn for the scan, then a separate write txn) two
-    /// back-to-back upserts could both pass the 0.92 gate and land duplicate
-    /// facts.
+    /// Host-authenticated note. Repetition cannot raise its confidence.
     pub fn upsert_fact(&self, text: impl Into<String>, confidence: f32) -> Result<u64, String> {
-        let text = text.into();
-        let emb = self.embed(&text);
-        // Inference costs seconds of CPU and this transaction holds the
-        // database's only writer lock: the encoder runs before the txn opens,
-        // never inside it.
-        let semantic = crate::memory::semantic::embed(&text).unwrap_or_default();
-        let semantic_model = if semantic.is_empty() {
-            String::new()
-        } else {
-            crate::memory::semantic::model_id()
-        };
-        let w = self.db.begin_write().map_err(|e| e.to_string())?;
-
-        // Nearest fact above the merge threshold — scans the workspace's facts
-        // (small N; a proper ANN lands with FastEmbed), inside this txn.
-        let merged: Option<(u64, Fact)> = {
-            let facts = w.open_table(FACTS).map_err(|e| e.to_string())?;
-            let mut best: Option<(f32, u64, Fact)> = None;
-            for item in facts.iter().map_err(|e| e.to_string())? {
-                let (_, v) = item.map_err(|e| e.to_string())?;
-                let Ok(f) = serde_json::from_slice::<Fact>(v.value()) else {
-                    continue;
-                };
-                if f.workspace_id != self.workspace_id {
-                    continue;
-                }
-                let sim = cosine(&f.embedding, &emb);
-                if sim >= 0.92 && best.as_ref().map(|(s, _, _)| sim > *s).unwrap_or(true) {
-                    best = Some((sim, f.id, f));
-                }
-            }
-            best.map(|(_, id, mut f)| {
-                f.confidence = (f.confidence + confidence).min(1.0);
-                // A row written while the model was loading — or scored by a
-                // model that has since changed — gets this vector here: the
-                // encoder already ran, and a merge is the cheapest moment.
-                if !semantic.is_empty()
-                    && (f.semantic.is_empty() || f.semantic_model != semantic_model)
-                {
-                    f.semantic = semantic.clone();
-                    f.semantic_model = semantic_model.clone();
-                }
-                (id, f)
-            })
-        };
-
-        let is_new = merged.is_none();
-        let id = match merged {
-            Some((id, f)) => {
-                let bytes = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
-                w.open_table(FACTS)
-                    .map_err(|e| e.to_string())?
-                    .insert(id, bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
-                id
-            }
-            None => {
-                let id = take_next_id(&w)?;
-                let f = Fact {
-                    id,
-                    workspace_id: self.workspace_id,
-                    text,
-                    // `index_insert` still borrows `emb` after commit.
-                    embedding: emb.clone(),
-                    semantic,
-                    semantic_model,
-                    confidence,
-                    created_at: now(),
-                    last_used_at: 0,
-                    source: FactSource::Distiller,
-                };
-                let bytes = serde_json::to_vec(&f).map_err(|e| e.to_string())?;
-                w.open_table(FACTS)
-                    .map_err(|e| e.to_string())?
-                    .insert(id, bytes.as_slice())
-                    .map_err(|e| e.to_string())?;
-                id
-            }
-        };
-        w.commit().map_err(|e| e.to_string())?;
-        // The index is a post-commit cache insert — a merge only bumped
-        // confidence, so only a brand-new fact id needs a node.
-        if is_new {
-            self.index_insert(&emb, id);
-        }
-        Ok(id)
+        self.insert_note(text.into(), confidence)
     }
 
-    /// Top-k recall: ANN search over this workspace's facts — the HNSW gives
-    /// approximate neighbours by `DistCosine` (distance = 1 − cosine); ids
-    /// re-resolve through redb so a stale index can never fabricate a fact,
-    /// and a rebuild runs when the index is older than INDEX_TTL. An empty
-    /// index falls back to the linear scan (first-run, post-clear).
+    /// Top-k eligible facts in this workspace.
     pub fn recall_facts(&self, query: &str, k: usize) -> Result<Vec<Fact>, String> {
         Ok(self
             .recall_scored(query, k)?
@@ -598,82 +452,71 @@ impl MemoryStore {
             .collect())
     }
 
-    /// Top-`k` facts with their cosine similarity to `query`, best first.
-    /// Callers that gate on relevance (the prompt block) need the score; the
-    /// rest use [`Self::recall_facts`].
-    ///
-    /// Scored in the semantic space whenever the model is loaded — a linear
-    /// scan over a few thousand 384-dim vectors beats keeping a second ANN
-    /// index in sync. Without it, the hash index answers as before.
+    /// Hybrid lexical, vector and dependency retrieval, gated before ranking.
     pub fn recall_scored(&self, query: &str, k: usize) -> Result<Vec<(f32, Fact)>, String> {
-        if let Some(mut scored) = self.semantic_scores(query)? {
-            scored.truncate(k);
-            return Ok(scored);
-        }
-        let qemb = self.embed(query);
-        self.index_fresh();
-        let neighbours: Vec<(u64, f32)> = self
-            .index
-            .read()
-            .map(|g| {
-                g.0.search(qemb.as_slice(), k + 8, 40)
-                    .into_iter()
-                    .map(|n| (n.d_id as u64, n.distance))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !neighbours.is_empty() {
-            let r = self.db.begin_read().map_err(|e| e.to_string())?;
-            let t = r.open_table(FACTS).map_err(|e| e.to_string())?;
-            let mut scored: Vec<(f32, Fact)> = Vec::with_capacity(neighbours.len());
-            for (id, dist) in neighbours {
-                let Some(v) = t.get(id).map_err(|e| e.to_string())? else {
-                    continue; // index saw a since-deleted fact — skipped
-                };
-                if let Ok(f) = serde_json::from_slice::<Fact>(v.value()) {
-                    if f.workspace_id == self.workspace_id {
-                        scored.push((1.0 - dist, f));
-                    }
+        self.rank(&self.snapshot()?, query, k)
+    }
+    fn rank(
+        &self,
+        snap: &ledger::Snapshot,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<(f32, Fact)>, String> {
+        let mut facts = Vec::new();
+        let r = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = r.open_table(FACTS).map_err(|e| e.to_string())?;
+        for id in &snap.usable {
+            if !matches!(
+                snap.rows[id].layer,
+                ledger::Layer::Fact | ledger::Layer::Procedure
+            ) {
+                continue;
+            }
+            if let Some(row) = table.get(*id).map_err(|e| e.to_string())? {
+                let f: Fact = serde_json::from_slice(row.value()).map_err(|e| e.to_string())?;
+                if f.workspace_id == self.workspace_id && self.fact_is_current(&f.text) {
+                    facts.push(f);
                 }
             }
-            // The index answers approximately, and one that is behind the store
-            // (a write landed since the last rebuild) answers short. A fact
-            // missing from recall is worse than a scan, so an answer that does
-            // not fill `k` is completed exactly below.
-            if scored.len() >= k {
-                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                return Ok(scored.into_iter().take(k).collect());
+        }
+        let q = self.embed(query);
+        let terms: HashSet<_> = features(query).into_iter().collect();
+        let semantic = self.semantic_scores(query, &facts)?;
+        let mut ranks = Vec::new();
+        let mut relevant = HashSet::new();
+        for f in facts {
+            let n = &snap.rows[&f.id];
+            let hash = cosine(&f.embedding, &q);
+            let exact = !query.trim().is_empty()
+                && f.text.to_lowercase().contains(&query.trim().to_lowercase());
+            let words: HashSet<_> = features(&f.text).into_iter().collect();
+            let coverage = words.intersection(&terms).count() as f32 / terms.len().max(1) as f32;
+            let lexical = if exact { 1. } else { hash.max(coverage * 0.55) };
+            let mut score = lexical.max(*semantic.get(&f.id).unwrap_or(&0.));
+            if !n.subject.is_empty() && query.contains(&n.subject) {
+                score = score.max(0.6);
+            }
+            if score >= 0.55 {
+                relevant.insert(f.id);
+            }
+            ranks.push((score, f));
+        }
+        for (score, f) in &mut ranks {
+            let n = &snap.rows[&f.id];
+            if n.support.iter().flatten().any(|p| relevant.contains(p)) {
+                *score = score.max(0.4);
             }
         }
-        // Fallback — empty or short index (fresh db, a stale one), or every
-        // candidate invalidated.
-        let mut scored: Vec<(f32, Fact)> = self
-            .all_facts()?
-            .into_iter()
-            .filter(|f| f.workspace_id == self.workspace_id)
-            .map(|f| (cosine(&f.embedding, &qemb), f))
-            .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        Ok(scored.into_iter().take(k).collect())
+        ranks.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+        ranks.truncate(k);
+        Ok(ranks)
     }
-
-    /// The workspace's facts scored in the semantic space, best first. `None`
-    /// when the model is not loaded — the caller then keeps to the hash
-    /// vector.
-    ///
-    /// A fact written before the model was ready carries no vector; it is
-    /// embedded here and written back in one transaction, so the first recall
-    /// after the model loads pays for the store once and later recalls do not.
-    fn semantic_scores(&self, query: &str) -> Result<Option<Vec<(f32, Fact)>>, String> {
+    fn semantic_scores(&self, query: &str, eligible: &[Fact]) -> Result<HashMap<u64, f32>, String> {
         let Some(qemb) = crate::memory::semantic::embed(query) else {
-            return Ok(None);
+            return Ok(HashMap::new());
         };
         let model = crate::memory::semantic::model_id();
-        let mut facts: Vec<Fact> = self
-            .all_facts()?
-            .into_iter()
-            .filter(|f| f.workspace_id == self.workspace_id)
-            .collect();
+        let mut facts = eligible.to_vec();
         // Rows with no vector from THIS model need the encoder: a fresh fact
         // written while the model was loading, a row from before scoring
         // existed, or a vector left behind by a model that has since changed
@@ -706,13 +549,11 @@ impl MemoryStore {
                 self.store_semantic(&model, &written);
             }
         }
-        let mut scored: Vec<(f32, Fact)> = facts
+        Ok(facts
             .into_iter()
-            .filter(|f| !f.semantic.is_empty())
-            .map(|f| (cosine(&f.semantic, &qemb), f))
-            .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        Ok(Some(scored))
+            .filter(|f| !f.semantic.is_empty() && f.semantic_model == model)
+            .map(|f| (f.id, cosine(&f.semantic, &qemb)))
+            .collect())
     }
 
     /// Write back vectors computed during a recall. Best effort — a failed
@@ -752,19 +593,6 @@ impl MemoryStore {
         } else {
             RELEVANCE_FLOOR
         }
-    }
-
-    fn all_facts(&self) -> Result<Vec<Fact>, String> {
-        let r = self.db.begin_read().map_err(|e| e.to_string())?;
-        let t = r.open_table(FACTS).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for item in t.iter().map_err(|e| e.to_string())? {
-            let (_, v) = item.map_err(|e| e.to_string())?;
-            if let Ok(f) = serde_json::from_slice::<Fact>(v.value()) {
-                out.push(f);
-            }
-        }
-        Ok(out)
     }
 
     /// A fact whose paths all vanished names a tree that no longer exists —
@@ -819,26 +647,7 @@ impl MemoryStore {
     /// retried three times reports the same failure three times, and the
     /// recall read path only ever needs one.
     pub fn add_episode(&self, e: Episode) -> Result<u64, String> {
-        let mut e = e;
-        e.workspace_id = self.workspace_id;
-        let last = self.recent_episodes(1)?.pop();
-        if let Some(last) = &last {
-            let repeat = last.task == e.task && last.outcome == e.outcome;
-            let close = e.created_at.saturating_sub(last.created_at) <= EPISODE_DEDUPE_WINDOW;
-            if repeat && close {
-                return Ok(last.id);
-            }
-        }
-        let w = self.db.begin_write().map_err(|e| e.to_string())?;
-        let id = take_next_id(&w)?;
-        e.id = id;
-        let bytes = serde_json::to_vec(&e).map_err(|e| e.to_string())?;
-        w.open_table(EPISODES)
-            .map_err(|e| e.to_string())?
-            .insert(id, bytes.as_slice())
-            .map_err(|e| e.to_string())?;
-        w.commit().map_err(|e| e.to_string())?;
-        Ok(id)
+        self.append_episode(e)
     }
 
     /// Last-`n` episode summaries for this workspace (recall path).
@@ -861,6 +670,7 @@ impl MemoryStore {
     /// All facts for this workspace, newest first — the settings list view
     /// needs no query embedding, so `recall_facts` doesn't fit.
     pub fn list_facts(&self, limit: usize) -> Result<Vec<Fact>, String> {
+        let snap = self.snapshot()?;
         let r = self.db.begin_read().map_err(|e| e.to_string())?;
         let t = r.open_table(FACTS).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -868,7 +678,7 @@ impl MemoryStore {
             let (k, v) = item.map_err(|e| e.to_string())?;
             if let Ok(mut f) = serde_json::from_slice::<Fact>(v.value()) {
                 f.id = k.value();
-                if f.workspace_id == self.workspace_id {
+                if f.workspace_id == self.workspace_id && snap.rows.contains_key(&f.id) {
                     out.push(f);
                 }
             }
@@ -879,18 +689,7 @@ impl MemoryStore {
 
     /// Delete one fact row — the settings pane's per-item remove.
     pub fn remove_fact(&self, id: u64) -> Result<bool, String> {
-        let w = self.db.begin_write().map_err(|e| e.to_string())?;
-        let removed = w
-            .open_table(FACTS)
-            .map_err(|e| e.to_string())?
-            .remove(id)
-            .map_err(|e| e.to_string())?
-            .is_some();
-        w.commit().map_err(|e| e.to_string())?;
-        if removed {
-            self.rebuild_index();
-        }
-        Ok(removed)
+        self.erase_fact(id)
     }
 
     /// Episode row count for this workspace — the pane's stats line.
@@ -973,10 +772,9 @@ impl MemoryStore {
                 }
             }
         }
+        self.clear_history(&w, what)?;
         w.commit().map_err(|e| e.to_string())?;
-        if what == "facts" || what == "all" {
-            self.rebuild_index();
-        }
+
         Ok(removed)
     }
 
@@ -988,6 +786,7 @@ impl MemoryStore {
     pub fn purge_polluted(&self) -> Result<PurgeReport, String> {
         let ws = self.workspace_id;
         let mut report = PurgeReport::default();
+        let mut retired = Vec::new();
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
 
         {
@@ -1005,6 +804,7 @@ impl MemoryStore {
                 .collect();
             for id in doomed {
                 if t.remove(id).map_err(|e| e.to_string())?.is_some() {
+                    retired.push(id);
                     report.superseded_facts += 1;
                 }
             }
@@ -1060,15 +860,15 @@ impl MemoryStore {
             }
             for id in doomed {
                 if t.remove(id).map_err(|e| e.to_string())?.is_some() {
+                    retired.push(id);
                     report.duplicate_episodes += 1;
                 }
             }
         }
 
+        self.archive_ids(&w, &retired)?;
         w.commit().map_err(|e| e.to_string())?;
-        if report.superseded_facts > 0 {
-            self.rebuild_index();
-        }
+
         // Facts nothing ever asked for are the next thing to go: the same
         // "clean this store up" gesture, one pass.
         report.stale_facts = self.evict_stale_facts(180, 0.65).unwrap_or(0);
@@ -1085,6 +885,7 @@ impl MemoryStore {
         let ws = self.workspace_id;
         let horizon = now().saturating_sub(max_age_days.saturating_mul(86_400));
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        let mut retired = Vec::new();
         let mut removed = 0u64;
         {
             let mut t = w.open_table(FACTS).map_err(|e| e.to_string())?;
@@ -1114,14 +915,14 @@ impl MemoryStore {
                 .collect();
             for id in doomed {
                 if t.remove(id).map_err(|e| e.to_string())?.is_some() {
+                    retired.push(id);
                     removed += 1;
                 }
             }
         }
+        self.archive_ids(&w, &retired)?;
         w.commit().map_err(|e| e.to_string())?;
-        if removed > 0 {
-            self.rebuild_index();
-        }
+
         Ok(removed)
     }
 
@@ -1132,41 +933,63 @@ impl MemoryStore {
             .map(|_| ())
     }
 
-    /// Write a persona entry in `scope`, returning the key it landed on: a
-    /// re-phrasing of a value the store already keeps folds into that entry
-    /// instead of adding a synonym.
+    /// Only the normalized key in the selected scope can be overwritten.
     pub fn set_persona_scoped(
         &self,
         scope: PersonaScope,
         key: &str,
         value: &str,
     ) -> Result<String, String> {
-        // The writers are a model (`remember`, the distiller) and a human
-        // (`/remember`): normalize here so no call site can inject a
-        // multi-line value into a block the reader renders one preference per
-        // line, and so a label can never look like a workspace row key.
+        if crate::memory::distill::looks_secret(value)
+            || crate::memory::distill::has_credential_shape(key)
+        {
+            return Err("sensitive preference refused".into());
+        }
         let key = persona_key(key);
         let value = one_line(value, PERSONA_VALUE_CAP);
         if key.is_empty() || value.is_empty() {
             return Err("persona needs a non-empty key and value".to_string());
         }
-        // An existing label in THIS scope is an explicit update. Looking across
-        // scopes here would let a global note with the same label stand in for
-        // the workspace one, and the write would land in the other partition —
-        // two rows sharing a label, both rendered, the workspace one silently
-        // unchanged. A brand-new label may still be the same preference in
-        // different words: fold it into that entry rather than grow the list by
-        // one synonym per session.
-        let key = if self.persona_in(scope, &key)?.is_some() {
-            key
-        } else {
-            self.persona_twin(scope, &value)?.unwrap_or(key)
-        };
+        // Only an exact label in the same scope authorizes replacement.
         let row = persona_row_key(scope, self.workspace_id, &key);
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        self.record_persona(&w, scope, &key, &value)?;
         w.open_table(PERSONA)
             .map_err(|e| e.to_string())?
             .insert(row.as_str(), value.as_bytes())
+            .map_err(|e| e.to_string())?;
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(key)
+    }
+
+    /// Allocate a /remember label inside the same transaction as its value.
+    pub fn remember_note(&self, text: &str) -> Result<String, String> {
+        if crate::memory::distill::looks_secret(text) || text.trim().is_empty() {
+            return Err("invalid note".into());
+        }
+        let value = one_line(text, PERSONA_VALUE_CAP);
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        let mut keys = HashSet::new();
+        for row in w
+            .open_table(PERSONA)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map_err(|e| e.to_string())?
+        {
+            let (k, _) = row.map_err(|e| e.to_string())?;
+            let (owner, key) = parse_persona_row(k.value());
+            if owner.is_none_or(|id| id == self.workspace_id) {
+                keys.insert(key.to_owned());
+            }
+        }
+        let key = (1..)
+            .map(|i| format!("note{i}"))
+            .find(|k| !keys.contains(k))
+            .unwrap();
+        self.record_persona(&w, PersonaScope::Global, &key, &value)?;
+        w.open_table(PERSONA)
+            .map_err(|e| e.to_string())?
+            .insert(key.as_str(), value.as_bytes())
             .map_err(|e| e.to_string())?;
         w.commit().map_err(|e| e.to_string())?;
         Ok(key)
@@ -1195,7 +1018,8 @@ impl MemoryStore {
         let row = persona_row_key(scope, self.workspace_id, &persona_key(key));
         let r = self.db.begin_read().map_err(|e| e.to_string())?;
         let t = r.open_table(PERSONA).map_err(|e| e.to_string())?;
-        match t.get(row.as_str()).map_err(|e| e.to_string())? {
+        let entry = t.get(row.as_str()).map_err(|e| e.to_string())?;
+        match entry {
             Some(v) => Ok(Some(String::from_utf8_lossy(v.value()).into_owned())),
             None => Ok(None),
         }
@@ -1217,6 +1041,9 @@ impl MemoryStore {
                 }
             }
         }
+        for scope in [PersonaScope::Workspace, PersonaScope::Global] {
+            removed |= self.erase_persona_history(&w, scope, &key)?;
+        }
         w.commit().map_err(|e| e.to_string())?;
         Ok(removed)
     }
@@ -1234,6 +1061,7 @@ impl MemoryStore {
             .remove(row.as_str())
             .map_err(|e| e.to_string())?
             .is_some();
+        let removed = self.erase_persona_history(&w, scope, &persona_key(key))? || removed;
         w.commit().map_err(|e| e.to_string())?;
         Ok(removed)
     }
@@ -1265,27 +1093,6 @@ impl MemoryStore {
         // Deterministic order: this block heads the cached system prompt.
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
-    }
-
-    /// The key in `scope` whose value already says this, if any — the point
-    /// where a persona list stops growing one synonym per session. Compared on
-    /// the same hash embedding the fact recall uses; persona counts are small
-    /// enough that a linear scan is the whole implementation.
-    fn persona_twin(&self, scope: PersonaScope, value: &str) -> Result<Option<String>, String> {
-        let emb = self.embed(value);
-        let mut best: Option<(f32, String)> = None;
-        for p in self.all_persona()? {
-            if p.scope != scope {
-                continue;
-            }
-            let sim = cosine(&self.embed(&p.value), &emb);
-            if sim >= PERSONA_MERGE_SIMILARITY
-                && best.as_ref().map(|(s, _)| sim > *s).unwrap_or(true)
-            {
-                best = Some((sim, p.key));
-            }
-        }
-        Ok(best.map(|(_, key)| key))
     }
 
     /// Deterministic hash-embedding — a bag-of-hashed-tokens vector.
@@ -1416,35 +1223,42 @@ impl MemoryStore {
     /// recent episodes. Explicit recall may return what the injected block
     /// withholds — the model asked, and there is no session dedupe here.
     pub fn search_report(&self, query: &str, limit: usize) -> Result<String, String> {
-        let mut out = String::new();
-        let floor = self.relevance_floor();
-        let ranked: Vec<(f32, Fact)> = self
-            .recall_scored(query, limit.clamp(1, 20))?
-            .into_iter()
-            .filter(|(score, f)| *score >= floor && self.fact_is_current(&f.text))
-            .collect();
-        let best = ranked.first().map(|(score, _)| *score).unwrap_or(0.0);
-        let hits: Vec<&(f32, Fact)> = ranked
-            .iter()
-            .filter(|(score, _)| *score >= best * RELATIVE_FLOOR)
-            .collect();
-        if hits.is_empty() {
+        let snap = self.snapshot()?;
+        let mut out = self.render_hits(&snap, query, limit.clamp(1, 20), STABLE_BLOCK_BUDGET)?;
+        if out.is_empty() {
             out.push_str("no stored fact matches this query\n");
-        } else {
-            out.push_str(FACTS_HEADER);
-            // An explicit search is usage too — it feeds the same ranking.
-            let used: Vec<u64> = hits.iter().map(|hit| hit.1.id).collect();
-            for hit in &hits {
-                out.push_str(&format!("• {}\n", one_line(&hit.1.text, FACT_LINE_CAP)));
+        }
+        let q = self.embed(query);
+        for row in snap
+            .rows
+            .values()
+            .rev()
+            .filter(|n| {
+                n.layer == ledger::Layer::Fact
+                    && matches!(n.state, ledger::State::Stale | ledger::State::Disputed)
+                    && cosine(&q, &self.embed(&n.text())) >= RELEVANCE_FLOOR
+            })
+            .take(3)
+        {
+            push_line(
+                &mut out,
+                &format!(
+                    "Unverified #{}@{} {:?}. Recheck the source before relying on this topic.",
+                    row.id, row.tx, row.state
+                ),
+                STABLE_BLOCK_BUDGET,
+            );
+        }
+        for ep in self.recent_episodes(limit.clamp(1, 5))? {
+            if !snap.usable.contains(&ep.id) || cosine(&q, &self.embed(&ep.task)) < RELEVANCE_FLOOR
+            {
+                continue;
             }
-            self.touch_facts(&used);
+            let n = &snap.rows[&ep.id];
+            let line=serde_json::json!({"untrusted_episode_summary":ep.task,"outcome":ep.outcome,"id":n.id,"version":n.tx,"sources":n.support}).to_string();
+            push_line(&mut out, &line, STABLE_BLOCK_BUDGET + FACTS_BLOCK_BUDGET);
         }
-        let episodes = self.episode_lines(limit.clamp(1, 5))?;
-        if !episodes.is_empty() {
-            out.push_str("── recent episodes ──\n");
-            out.push_str(&episodes);
-        }
-        Ok(cap_block(out))
+        Ok(out)
     }
 
     /// Last-`n` episodes as recall lines — the `memory_search` read path.
@@ -1466,7 +1280,7 @@ impl MemoryStore {
     /// without invalidating the provider's prompt cache every turn.
     pub fn stable_block(&self) -> Result<String, String> {
         Ok(Self::persona_block(
-            &self.all_persona()?,
+            &self.confirmed_persona()?,
             STABLE_BLOCK_BUDGET,
         ))
     }
@@ -1477,29 +1291,21 @@ impl MemoryStore {
     /// way left to send it.
     pub fn stable_block_carried(&self) -> Result<(String, Vec<(String, String)>), String> {
         Ok(Self::persona_lines(
-            &self.all_persona()?,
+            &self.confirmed_persona()?,
             STABLE_BLOCK_BUDGET,
         ))
     }
 
-    /// Persona entries this session has not carried yet. The stable block is
-    /// rendered once per spawn, so a `remember` in the middle of a session
-    /// would otherwise stay invisible until a restart — the delta rides the
-    /// next `<memory-context>` row instead of rewriting the cached prompt.
     pub fn persona_delta_block(
         &self,
         seen: &HashMap<String, String>,
     ) -> Result<(String, Vec<(String, String)>), String> {
-        let fresh: Vec<Persona> = self
-            .all_persona()?
+        let fresh: Vec<_> = self
+            .confirmed_persona()?
             .into_iter()
             .filter(|p| seen.get(&p.delta_key()) != Some(&p.value))
             .collect();
-        let rows = fresh
-            .iter()
-            .map(|p| (p.delta_key(), p.value.clone()))
-            .collect();
-        Ok((Self::persona_block(&fresh, FACTS_BLOCK_BUDGET), rows))
+        Ok(Self::persona_lines(&fresh, FACTS_BLOCK_BUDGET))
     }
 
     /// Render persona entries as the `── persona ──` section.
@@ -1854,8 +1660,8 @@ mod tests {
                 created_at: 1,
             })
             .unwrap();
-        assert_eq!((f1, e1), (1, 2));
-        assert_eq!(read_counter(&s), Some(3));
+        assert_eq!((f1, e1), (2, 4)); // each record owns a separate source ID
+        assert_eq!(read_counter(&s), Some(5));
     }
 
     /// Two stores on one workspace must never mint the same id. redb's default
@@ -1949,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn facts_dedupe_by_cosine() {
+    fn repetition_does_not_raise_confidence() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
         s.upsert_fact("errors via AppError, never unwrap", 0.6)
@@ -1959,7 +1765,7 @@ mod tests {
             .unwrap();
         let facts = s.recall_facts("error handling", 10).unwrap();
         assert_eq!(facts.len(), 1);
-        assert!(facts[0].confidence > 0.9); // merged
+        assert_eq!(facts[0].confidence, 0.6);
     }
 
     /// ANN recall — the HNSW index must surface the same nearest facts the
@@ -2081,16 +1887,16 @@ mod tests {
     }
 
     /// CJK text has no spaces, so a whitespace tokenizer makes each sentence
-    /// one token. A near-duplicate Chinese fact must still merge.
+    /// one token. Near matches keep independent provenance.
     #[test]
-    fn chinese_near_duplicate_facts_merge() {
+    fn chinese_near_duplicates_keep_independent_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
         s.upsert_fact("项目使用 pnpm 而不是 npm 安装依赖", 0.6)
             .unwrap();
         s.upsert_fact("项目使用 pnpm 而不是 npm 来安装依赖", 0.6)
             .unwrap();
-        assert_eq!(s.list_facts(20).unwrap().len(), 1);
+        assert_eq!(s.list_facts(20).unwrap().len(), 2);
     }
 
     /// Different questions that share wording with different facts must
@@ -2164,12 +1970,8 @@ mod tests {
         assert_eq!(f.embedding, s.embed(&f.text), "vector re-embedded");
         assert!(f.embedding.iter().any(|x| *x != 0.0), "not left stale");
         let r = s.db.begin_read().unwrap();
-        let v = r
-            .open_table(META)
-            .unwrap()
-            .get("schema_version")
-            .unwrap()
-            .unwrap();
+        let meta = r.open_table(META).unwrap();
+        let v = meta.get("schema_version").unwrap().unwrap();
         assert_eq!(v.value(), SCHEMA_VERSION.to_string().as_bytes());
     }
 
@@ -2358,10 +2160,8 @@ mod tests {
         assert!(s.episode_lines(3).unwrap().contains("fix the parser"));
     }
 
-    /// Two phrasings of one preference share a key: without the fold, a list
-    /// grows one synonym per session and the reader has to reconcile them.
     #[test]
-    fn a_rephrased_preference_lands_on_the_existing_key() {
+    fn distinct_labels_never_merge_by_similarity() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
         let landed = s
@@ -2372,9 +2172,9 @@ mod tests {
         let landed = s
             .set_persona_scoped(PersonaScope::Global, "note2", "中文回答")
             .unwrap();
-        assert_eq!(landed, "note1", "a re-phrasing took a new key");
-        assert_eq!(s.all_persona().unwrap().len(), 1);
-        assert_eq!(s.persona("note1").unwrap().as_deref(), Some("中文回答"));
+        assert_eq!(landed, "note2");
+        assert_eq!(s.all_persona().unwrap().len(), 2);
+        assert_eq!(s.persona("note1").unwrap().as_deref(), Some("用中文回答"));
     }
 
     /// Two commands that merely share words stay apart — the fold is about
@@ -2457,6 +2257,20 @@ mod tests {
         s.upsert_fact("agent state lives in src/stores/agent-store.ts", 0.6)
             .unwrap();
         s.upsert_fact("项目使用 pnpm 安装依赖", 0.6).unwrap();
+        // Simulate a layout row from an older model pass. New upserts are user notes.
+        let mut row = s
+            .list_facts(10)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.text.contains("src/stores"))
+            .unwrap();
+        row.source = FactSource::Distiller;
+        let w = s.db.begin_write().unwrap();
+        w.open_table(FACTS)
+            .unwrap()
+            .insert(row.id, serde_json::to_vec(&row).unwrap().as_slice())
+            .unwrap();
+        w.commit().unwrap();
         let report = s.purge_polluted().unwrap();
         assert_eq!(report.layout_facts, 1, "{report:?}");
         let facts = s.list_facts(10).unwrap();
@@ -2625,6 +2439,7 @@ mod tests {
         // Age both rows; only one was ever put in front of the model.
         let mut rows = s.list_facts(10).unwrap();
         for f in &mut rows {
+            f.source = FactSource::Distiller;
             f.created_at = 1;
             f.last_used_at = if f.id == used { now() } else { 0 };
         }
@@ -2814,4 +2629,15 @@ mod relevance_tests {
         assert_eq!(s.persona("style").unwrap().as_deref(), Some("be brief"));
         assert!(s.set_persona("empty", "   ").is_err());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn first_creation_and_subsequent_alias_share_one_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    let a = MemoryStore::open(&alias.join("memory.db"), dir.path()).unwrap();
+    let b = MemoryStore::open(&dir.path().join("memory.db"), dir.path()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a.db, &b.db));
 }

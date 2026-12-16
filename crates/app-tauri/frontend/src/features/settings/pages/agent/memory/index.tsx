@@ -3,6 +3,7 @@
 // key/value with a global or a workspace scope; facts + episodes are always
 // this workspace's.
 
+import { ReviewMemory, MemoryStatus, layerLabel } from './review';
 import { SkeletonKvRows } from '@/components/ui/skeleton';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { toast } from 'sonner';
@@ -467,7 +468,7 @@ export function MemoryPane() {
 								</ItemIcon>
 							}
 							title="模型蒸馏"
-							description="每轮结束后由模型提取任务摘要、事实与偏好"
+							description="自动提取项目事实和偏好，关闭后仍保留经过筛选的回合记录"
 							actions={
 								<Switch
 									checked={ov?.distill ?? true}
@@ -519,7 +520,7 @@ export function MemoryPane() {
 										) : !ov.semantic ? (
 											'本地小型语义模型，给记忆召回打分。'
 										) : ov.semantic_ready ? (
-											`${ov.semantic_model ?? '本地语义模型'} · 本地运行`
+											(ov.semantic_model ?? '本地语义模型')
 										) : semanticFailed ? (
 											<span className="text-red-600 dark:text-red-400">
 												{progress?.error ?? '下载失败，召回暂时按关键词匹配'}
@@ -723,7 +724,12 @@ export function MemoryPane() {
 										title={p.key}
 										monoTitle
 										tags={
-											<Tag>{p.scope === 'workspace' ? '工作区' : '全局'}</Tag>
+											<>
+												<Tag>{p.scope === 'workspace' ? '工作区' : '全局'}</Tag>
+												{p.confirmed === false && (
+													<Tag>未生效，编辑并保存以确认</Tag>
+												)}
+											</>
 										}
 										description={p.value}
 										actions={
@@ -739,7 +745,7 @@ export function MemoryPane() {
 												</Button>
 												<DeleteButton
 													confirmTitle="删除偏好"
-													confirmDescription={`确定要删除偏好「${p.key}」吗？此操作无法撤销。`}
+													confirmDescription={`确定要删除偏好「${p.key}」吗？关联的来源回合也会删除。此操作无法撤销。`}
 													onConfirm={() =>
 														// Only the row on screen: the same label may be kept in
 														// the other scope, and that entry is not what was clicked.
@@ -802,28 +808,24 @@ export function MemoryPane() {
 			{/* ---------- 记忆事实（当前工作区） ---------- */}
 			<SettingsSection
 				title={
-					<span className="flex items-center gap-2">
+					<span className="flex h-7 items-center gap-2">
 						记忆事实
 						<Tag icon={<Folder className="h-2.5 w-2.5" />}>工作区</Tag>
+						{count(ov ? filteredFacts.length : undefined)}
 					</span>
 				}
-				description="只在本工作区生效，由蒸馏或 remember 工具写入"
+
 				actions={
-					<>
-						{count(ov ? facts.length : undefined)}
-						{/* Search shares the header row — a row of its own left a band of
-						 *  empty space between the description and the list. */}
-						{(facts.length > PREVIEW_COUNT || factQuery !== '') && (
-							<SearchBox
-								value={factQuery}
-								onChange={(value) => {
-									setFactQuery(value);
-									setFactLimit(PREVIEW_COUNT);
-								}}
-								placeholder="搜索事实"
-							/>
-						)}
-					</>
+					(facts.length > PREVIEW_COUNT || factQuery !== '') && (
+						<SearchBox
+							value={factQuery}
+							onChange={(value) => {
+								setFactQuery(value);
+								setFactLimit(PREVIEW_COUNT);
+							}}
+							placeholder="搜索事实"
+						/>
+					)
 				}
 			>
 				<KvList className={cn(inactive && 'opacity-60')}>
@@ -838,10 +840,14 @@ export function MemoryPane() {
 										className={revealClass(i)}
 										icon={
 											<ItemIcon
-												badge={{
-													label: `${Math.round(f.confidence * 100)}%`,
-													tone: confidenceTone(f.confidence),
-												}}
+												badge={
+													f.state
+														? undefined
+														: {
+																label: `${Math.round(f.confidence * 100)}%`,
+																tone: confidenceTone(f.confidence),
+															}
+												}
 											>
 												<Database className="h-4 w-4" />
 											</ItemIcon>
@@ -849,27 +855,40 @@ export function MemoryPane() {
 										title={f.text}
 										wrapTitle
 										description={
-											f.created_at
-												? `记录于 ${timeAgo(f.created_at)}`
-												: undefined
+											<span
+												className="flex flex-wrap items-center gap-x-2 gap-y-1"
+											>
+												{f.state && <MemoryStatus state={f.state} />}
+												{f.layer && f.layer !== 'fact' && (
+													<span>{layerLabel[f.layer]}</span>
+												)}
+												{f.created_at ? (
+													<span>记录于 {timeAgo(f.created_at)}</span>
+												) : null}
+											</span>
 										}
 										actions={
-											<DeleteButton
-												confirmTitle="删除记忆事实"
-												confirmDescription="确定要删除这条记忆事实吗？此操作无法撤销。"
-												onConfirm={() =>
-													void removeMemoryFact(f.id)
-														.then(() => {
-															toast.success('已删除事实');
-															reload();
-														})
-														.catch((e) =>
-															toast.error('删除失败', {
-																description: String(e),
+											<>
+												{f.version && (
+													<ReviewMemory row={f} onChange={reload} />
+												)}
+												<DeleteButton
+													confirmTitle="删除记忆事实"
+													confirmDescription="删除这条记忆也会删除关联的来源回合和失去依据的其他条目。此操作无法撤销。"
+													onConfirm={() =>
+														void removeMemoryFact(f.id)
+															.then(() => {
+																toast.success('已删除事实');
+																reload();
 															})
-														)
-												}
-											/>
+															.catch((e) =>
+																toast.error('删除失败', {
+																	description: String(e),
+																})
+															)
+													}
+												/>
+											</>
 										}
 									/>
 								))
@@ -914,7 +933,7 @@ export function MemoryPane() {
 									variant="text"
 									label="清空"
 									confirmTitle="清空记忆事实"
-									confirmDescription="确定要清空全部记忆事实吗？此操作无法撤销。"
+									confirmDescription="清空后，关联的来源回合和失去依据的其他条目也会删除。此操作无法撤销。"
 									confirmLabel="清空"
 									onConfirm={() => void clearOne('facts', '记忆事实')}
 								/>
@@ -933,7 +952,7 @@ export function MemoryPane() {
 									variant="text"
 									label="清空"
 									confirmTitle="清空轮次经历"
-									confirmDescription="确定要清空全部轮次经历吗？此操作无法撤销。"
+									confirmDescription="清空后，仅由这些经历支撑的记忆也会删除。此操作无法撤销。"
 									confirmLabel="清空"
 									onConfirm={() => void clearOne('episodes', '轮次经历')}
 								/>
@@ -952,7 +971,7 @@ export function MemoryPane() {
 									variant="text"
 									label="全部清空"
 									confirmTitle="清空全部记忆"
-									confirmDescription="确定要清空全部记忆吗？偏好、事实与经历将一并清除，此操作无法撤销。"
+									confirmDescription="这会删除全局偏好、本工作区的偏好、事实、证据和经历，无法撤销。"
 									confirmLabel="全部清空"
 									onConfirm={() => void clearOne('all', '全部记忆')}
 								/>

@@ -25,7 +25,7 @@ fn tool_call(name: &str, args: serde_json::Value) -> Vec<StreamChunk> {
 }
 
 /// Spawn a session, optionally switch memory off, then have the model call
-/// `remember`. Returns the persona keys that ended up in the store and the
+/// `remember`. Returns the proposal keys that ended up in the store and the
 /// tool result text the model received.
 async fn remember_with(toggle_off: bool, key: &str) -> (Vec<String>, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
@@ -76,10 +76,10 @@ async fn remember_with(toggle_off: bool, key: &str) -> (Vec<String>, Vec<String>
         .join("memory.db");
     let store = agent_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
     let keys = store
-        .all_persona()
+        .review_rows()
         .unwrap()
         .into_iter()
-        .map(|p| p.key)
+        .map(|p| p.predicate)
         .collect();
     let results = actor
         .history()
@@ -93,7 +93,7 @@ async fn remember_with(toggle_off: bool, key: &str) -> (Vec<String>, Vec<String>
 // Test binaries share one memory.db per process, so every test uses a key
 // that no other test writes and asserts on that key alone.
 
-/// Control: with memory on, `remember` persists the key.
+/// Control: with memory on, `remember` persists only a proposal.
 #[tokio::test]
 async fn remember_persists_while_memory_is_on() {
     let (keys, _) = remember_with(false, "toggle_on_key").await;
@@ -115,7 +115,7 @@ async fn remember_is_refused_after_memory_is_switched_off() {
     );
 }
 
-/// `remember` writes straight into the prompt block, so a credential handed to
+/// Even a pending preference must reject credentials. A credential handed to
 /// it must be refused, not stored. The same check the distiller applies.
 #[tokio::test]
 async fn remember_refuses_a_credential_value() {
@@ -159,10 +159,10 @@ async fn remember_refuses_a_credential_value() {
         .join("memory.db");
     let store = agent_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
     let keys: Vec<String> = store
-        .all_persona()
+        .review_rows()
         .unwrap()
         .into_iter()
-        .map(|p| p.key)
+        .map(|p| p.predicate)
         .collect();
     assert!(
         !keys.contains(&"leak_probe_key".to_string()),

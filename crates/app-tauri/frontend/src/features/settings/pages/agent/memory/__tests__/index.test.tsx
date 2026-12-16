@@ -756,3 +756,152 @@ test('取消 during the download stops the fetch and writes the preference off',
 		'false'
 	);
 });
+
+function reviewFixture() {
+	const data = overview(0, 1);
+	Object.assign(data.facts[0], {
+		version: '7',
+		state: 'candidate',
+		layer: 'fact',
+	});
+	mockCommand('agent_session', () => data, 'memory_overview');
+	const current = {
+		id: 1,
+		tx: 9,
+		state: 'candidate',
+		layer: 'fact',
+		basis: 'inferred',
+		value: 'make',
+		conditions: {},
+		contradicts: [],
+		reason: 'source checked',
+	};
+	mockCommand(
+		'agent_session',
+		() => ({
+			view: '11',
+			current,
+			history: [current],
+			inputs: [{ ...current, id: 2, layer: 'evidence', subject: 'manifest' }],
+		}),
+		'memory_explain'
+	);
+	renderWithProviders(<MemoryPane />);
+}
+test('review confirms the inspected revision and snapshot, even if overview is old', async () => {
+	const user = userEvent.setup();
+	mockCommand('agent_session', () => ({ version: '12' }), 'memory_review');
+	reviewFixture();
+	await user.click(await screen.findByRole('button', { name: '查看' }));
+	await screen.findByText(/manifest/);
+	await user.click(screen.getByText('版本记录'));
+	expect(await screen.findByText(/source checked/)).toBeInTheDocument();
+	await user.click(screen.getByText('确认记忆'));
+	await waitFor(() =>
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+			op: 'memory_review',
+			payload: { id: 1, version: '9', decision: 'confirm', view: '11' },
+		})
+	);
+});
+test('a rejected correction closes the stale review and requires a fresh read', async () => {
+	const user = userEvent.setup();
+	mockCommand(
+		'agent_session',
+		() => {
+			throw new Error('stale revision');
+		},
+		'memory_correct'
+	);
+	reviewFixture();
+	await user.click(await screen.findByRole('button', { name: '查看' }));
+	await user.click(await screen.findByText('更正'));
+	const input = screen.getByLabelText('更正后的值');
+	await user.clear(input);
+	await user.type(input, 'just');
+	await user.click(screen.getByText('保存更正'));
+	await waitFor(() =>
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+	);
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'memory_correct',
+		payload: { id: 1, version: '9', value: 'just', effective: undefined },
+	});
+});
+
+test('automatic recall status is visible without opening the review dialog', async () => {
+	const data = overview(0, 2);
+	Object.assign(data.facts[0], {
+		version: '12',
+		state: 'tentative',
+		layer: 'fact',
+	});
+	Object.assign(data.facts[1], {
+		version: '13',
+		state: 'active',
+		layer: 'procedure',
+	});
+	mockCommand('agent_session', () => data, 'memory_overview');
+	renderWithProviders(<MemoryPane />);
+	expect(await screen.findByText('待核实线索')).toBeInTheDocument();
+	expect(screen.getByText('已生效')).toBeInTheDocument();
+	expect(screen.getByText('流程')).toBeInTheDocument();
+	expect(screen.queryByText('记忆详情')).not.toBeInTheDocument();
+});
+
+test('legacy detail shows a single notice and expands localized evidence and history', async () => {
+	const user = userEvent.setup();
+	const data = overview(0, 1);
+	Object.assign(data.facts[0], {
+		version: '1',
+		state: 'candidate',
+		layer: 'fact',
+	});
+	mockCommand('agent_session', () => data, 'memory_overview');
+	const current = {
+		id: 1,
+		tx: 1,
+		state: 'candidate',
+		layer: 'fact',
+		basis: 'legacy',
+		value: '新的记录内容',
+		conditions: {},
+		contradicts: [],
+		reason: 'legacy import',
+		recorded_at: 1700000000,
+	};
+	mockCommand(
+		'agent_session',
+		() => ({
+			view: '1',
+			current,
+			history: [current],
+			assessment: { next: '请对照来源核实内容和适用条件。', missing: [] },
+			inputs: [
+				{
+					...current,
+					id: 167,
+					layer: 'evidence',
+					subject: 'facts',
+					value: '导入原文',
+				},
+			],
+		}),
+		'memory_explain'
+	);
+	renderWithProviders(<MemoryPane />);
+	const open = await screen.findByRole('button', { name: '查看' });
+	await user.click(open);
+	const dialog = within(await screen.findByRole('dialog'));
+	expect(dialog.getByText('新的记录内容')).toBeInTheDocument();
+	expect(dialog.getByText(/缺少原始依据/)).toBeInTheDocument();
+	expect(
+		dialog.queryByText(/未知|legacy import|请对照来源|导入原文/)
+	).not.toBeInTheDocument();
+	await user.click(dialog.getByText('记忆来源'));
+	expect(await dialog.findByText('导入原文')).toBeInTheDocument();
+	await user.click(dialog.getByText('版本记录'));
+	expect(await dialog.findByText('从旧版记忆库导入')).toBeInTheDocument();
+	await user.keyboard('{Escape}');
+	await waitFor(() => expect(open).toHaveFocus());
+});
