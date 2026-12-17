@@ -37,6 +37,8 @@
 
 - [dock 视觉语法](./proposals/implemented/2026-12-16-dock-visual-grammar/proposal.md)记录改动/文件/产物/后台/子代理统一工具条、行、药丸与内嵌面，以及固定工具条的验收。
 
+- [独立构建及跨仓联调](./proposals/implemented/2026-12-17-reproducible-build/proposal.md)记录内核与扩展版本、锁定构建和本地覆盖的验收。
+
 - [会话标题](./proposals/implemented/2026-12-15-session-titles/proposal.md)记录回合结束后的自动命名、手动命名保护和侧栏刷新验收。
 - [Ultra Fast](./proposals/implemented/2026-12-15-ultra-fast/proposal.md)记录模型加速配置、会话选择与闪电动效的验收。
 - [`codemode-tool-parity`](./proposals/implemented/2026-12-15-codemode-tool-parity/proposal.md) 让脚本和普通会话共享角色权限、工具参数与编排反馈，支持排队提问、长时间等待、大结果和多图。

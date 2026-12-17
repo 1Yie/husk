@@ -128,7 +128,13 @@ Tauri → SessionManager → SessionActor → Engine ↔ agent-llm
 
 模型可以直接调用工具，也可以在 [`codemode`](crates/husk-host/README.md#code-mode-runtime) 里用 JavaScript 并行读取和筛选结果。脚本和普通调用使用相同的权限、审批和工作区。已完成的编辑立即生效，脚本后续报错不会自动撤销。聊天记录中可以查看本次脚本的输出，旧会话中未发布的私有改动仍可单独处理。
 
-通用内核来自 [korei](https://github.com/1Yie/korei)，沙箱、Code Mode 和工具来自 [korei-ext](https://github.com/1Yie/korei-ext)。根清单和锁文件固定 Git 提交，独立构建无需同级检出。联调内核可使用 `scripts/check-local-korei.sh`。
+通用内核来自 [korei](https://github.com/1Yie/korei)，沙箱、Code Mode 和工具来自 [korei-ext](https://github.com/1Yie/korei-ext)。根清单和锁文件固定 Git 提交，独立构建无需同级检出。`./scripts/check-deps.sh` 检查实际解析的 Git 来源与工作区依赖方向。
+
+跨仓联调时，脚本在临时副本中应用本地源码并解析依赖，原清单和锁文件保持不变。省略 `--korei-ext` 时扩展仍取自锁定的 Git 版本。
+
+```sh
+./scripts/check-local-korei.sh ../korei --korei-ext ../korei-ext check --locked -p husk-host
+```
 
 ## 快速开始
 

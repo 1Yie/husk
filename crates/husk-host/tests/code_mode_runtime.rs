@@ -2290,3 +2290,74 @@ async fn script_tool_cancel_stops_worker_without_publication() {
     assert!(!h.host.has_unresolved_view());
     assert_eq!(snapshots(&h), 0);
 }
+
+#[tokio::test]
+async fn script_tool_checks_effects_without_requiring_text() {
+    let mut h = Harness::new();
+    for code in ["void 0", "text('  '); console.log(' ')", "exit()"] {
+        let result = h.run_script_tool(code).await;
+        assert!(result.starts_with("Script failed\n"), "{result}");
+        assert!(result.contains("No observable result"), "{result}");
+    }
+    for code in [
+        "store('count', 0)",
+        "return load('count')",
+        "await tools.read_private({})",
+        "return false",
+        "console.log('ok')",
+        "text('/* archived program */')",
+    ] {
+        let result = h.run_script_tool(code).await;
+        assert!(result.starts_with("Script completed\n"), "{result}");
+    }
+}
+
+#[tokio::test]
+async fn script_tool_combines_empty_vm_and_rejected_input_in_one_turn() {
+    let mut h = Harness::new();
+    h.engine.set_strategy(EngineStrategy::ReAct);
+    h.engine.enable_script_tool(true);
+    for (id, code) in [("vm", "void 0"), ("archive", "/* archived program */")] {
+        h.provider.push_script(vec![
+            StreamChunk::ToolCallDelta {
+                slot: 0,
+                id: Some(id.into()),
+                name: Some("codemode".into()),
+                args_delta: json!({"code": code}).to_string(),
+            },
+            StreamChunk::Done {
+                prompt_tokens: None,
+                completion_tokens: None,
+                cached_tokens: None,
+            },
+        ]);
+    }
+    h.provider.script_text("finished");
+    let turn = h
+        .engine
+        .run_turn(&mut h.io, &mut h.history, "run".into())
+        .await
+        .unwrap();
+    assert_eq!(turn.tool_calls_run, 0);
+    let results: Vec<_> = h
+        .history
+        .iter()
+        .filter(|m| m.tool_call_id.is_some())
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|m| m.is_error == Some(true)));
+    assert!(results[0]
+        .content
+        .as_deref()
+        .unwrap()
+        .contains("No observable result"));
+    assert!(results[1]
+        .content
+        .as_deref()
+        .unwrap()
+        .contains("fresh executable"));
+    let names = h.provider.tool_names.lock().unwrap();
+    assert!(names[1].iter().any(|name| name == "codemode"));
+    assert!(!names[2].iter().any(|name| name == "codemode"));
+    assert!(names[2].iter().any(|name| name == "read_private"));
+}

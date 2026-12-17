@@ -40,17 +40,21 @@ impl HostCodeModeHandler {
         let result = self
             .run_script(request, &mut ctx, &mut accounting, &mut output)
             .await;
-        let failed = result.is_err();
+        let empty_program = matches!(result, Ok(false));
+        let failed = result.is_err() || empty_program;
         let mut lines = vec![format!(
             "Script {}\nWall time: {:.2}s",
             if failed { "failed" } else { "completed" },
             started.elapsed().as_secs_f64()
         )];
         lines.extend(output);
-        if let Err(error) = result {
+        if empty_program {
+            lines.push("Script error: No observable result. Use text(value), return a value, emit an image, store data or call a tool.".into());
+        } else if let Err(error) = result {
             lines.push(format!("Script error: {error:#}"));
         }
         CodeModeOutcome {
+            empty_program,
             model_result: bound_output(lines.join("\n")),
             is_error: failed,
             attempted_calls: accounting.attempted,
@@ -58,13 +62,14 @@ impl HostCodeModeHandler {
         }
     }
 
+    /// Returns whether this successful script had any observable effect.
     async fn run_script(
         &self,
         request: CodeModeRequest,
         ctx: &mut CodeModeContext<'_>,
         accounting: &mut Accounting,
         output: &mut Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.config.validate(ctx.tool_ctx)?;
         let mut limits = self
             .config
@@ -233,7 +238,11 @@ impl HostCodeModeHandler {
                 .collect::<Result<Vec<_>>>()?;
             ctx.images.extend(selected);
         }
-        if !response.console.is_empty() {
+        if response
+            .console
+            .iter()
+            .any(|line| !line.text.trim().is_empty())
+        {
             output.push("<console_output>".into());
             output.extend(response.console.into_iter().map(|c| c.text));
             output.push("</console_output>".into());
@@ -255,6 +264,10 @@ impl HostCodeModeHandler {
         if let Some(error) = projection.error {
             bail!("{error}")
         }
+        let observed = accounting.attempted > 0
+            || !ctx.images.is_empty()
+            || projection.values.is_some()
+            || output.iter().any(|line| !line.trim().is_empty());
         if let Some(changes) = projection.values {
             let bytes = serde_json::to_vec(&changes)?;
             if bytes.len() > STORE_LIMIT {
@@ -262,6 +275,6 @@ impl HostCodeModeHandler {
             }
             self.store.write_state(self.session_id, STORE, &bytes)?;
         }
-        Ok(())
+        Ok(observed)
     }
 }

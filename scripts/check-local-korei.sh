@@ -3,25 +3,31 @@
 # lockfile. The temporary copy receives Cargo's path patches, not this checkout.
 set -eu
 
-if [ "$#" -lt 1 ]; then
-    printf 'Usage: %s /path/to/korei [cargo arguments...]\n' "$0" >&2
+usage() {
+    printf 'Usage: %s /path/to/korei [--korei-ext /path/to/korei-ext] [cargo arguments...]\n' "$0" >&2
     exit 2
-fi
+}
+[ "$#" -ge 1 ] || usage
 korei=$(CDPATH= cd "$1" && pwd)
 shift
+extensions=
+if [ "${1:-}" = --korei-ext ]; then
+    [ "$#" -ge 2 ] || usage
+    extensions=$(CDPATH= cd "$2" && pwd)
+    shift 2
+fi
 root=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/husk-local-korei.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
-python3 - "$root" "$korei" "$work" <<'PY'
+python3 - "$root" "$work" "$korei" "$extensions" <<'PY'
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tomllib
 
-root, korei, work = map(Path, sys.argv[1:])
+root, work = map(Path, sys.argv[1:3])
 files = subprocess.check_output([
     'git', '-C', str(root), 'ls-files', '--cached', '--others', '--exclude-standard', '-z',
 ]).split(b'\0')
@@ -43,20 +49,38 @@ for name in files:
 config = work / '.cargo' / 'config.toml'
 config.parent.mkdir(parents=True, exist_ok=True)
 original = config.read_text() if config.exists() else ''
-patches = ['[patch."https://github.com/1Yie/korei.git"]']
-for manifest in sorted(korei.glob('crates/*/Cargo.toml')):
-    package = tomllib.loads(manifest.read_text())['package']['name']
-    patches.append(f'{json.dumps(package)} = {{ path = {json.dumps(str(manifest.parent))} }}')
+patches = []
+for repo, directory, required in [
+    ('korei', sys.argv[3], 'agent-kernel'),
+    ('korei-ext', sys.argv[4], 'agent-sandbox'),
+]:
+    if not directory:
+        continue
+    metadata = json.loads(subprocess.check_output([
+        'cargo', 'metadata', '--format-version', '1', '--no-deps',
+        '--manifest-path', str(Path(directory) / 'Cargo.toml'),
+    ]))
+    if required not in {p['name'] for p in metadata['packages']}:
+        sys.exit(f'{directory} is not a {repo} workspace: missing {required}')
+    patches.append(f'[patch."https://github.com/1Yie/{repo}.git"]')
+    for package in metadata['packages']:
+        path = Path(package['manifest_path']).parent
+        patches.append(f'{json.dumps(package["name"])} = {{ path = {json.dumps(str(path))} }}')
 config.write_text(original + '\n' + '\n'.join(patches) + '\n')
 PY
 
 if [ "$#" -eq 0 ]; then
     set -- test --offline -p agent-llm -p husk-host
 fi
-printf 'Validating temporary Husk workspace against %s\n' "$korei"
-printf 'Original Cargo.toml and Cargo.lock are unchanged.\n'
+printf 'Validating temporary Husk workspace against %s%s\n' "$korei" "${extensions:+ and $extensions}" >&2
 cd "$work"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
-export CARGO_BUILD_JOBS=4
-export RUST_TEST_THREADS=4
+# Resolve path sources in the copy before callers run Cargo with --locked.
+case " $* " in
+    *" --offline "*|*" --frozen "*) export CARGO_NET_OFFLINE=true ;;
+esac
+case " $* " in
+    *" --locked "*|*" --frozen "*)
+        nice -n 10 cargo metadata --format-version 1 --filter-platform "$(rustc --print host-tuple)" >/dev/null ;;
+esac
 nice -n 10 cargo "$@"

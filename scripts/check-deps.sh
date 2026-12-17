@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Product dependency law. The kernel (korei) and the extensions (korei-ext) live
-# in sibling repositories and police themselves; this table covers only the
-# crates that stay here, and allows them to name those siblings.
+# Verify resolved Git sources separately from the dependency rules for Husk.
 #
 # Workspace dependency law — fails when a crate depends on an internal crate it
 # is not allowed to. Only normal/build edges count; dev-dependencies are free.
@@ -37,7 +35,19 @@ allowed_dependencies() {
 # Crates nobody may depend on (frontends).
 LEAF_PRODUCTS=" husk "
 
-meta=$(cargo metadata --no-deps --format-version 1)
+# A path patch leaves the dependency declaration intact. Check the packages
+# Cargo actually selected, including the kernel used through the extensions.
+meta=$(cargo metadata --locked --format-version 1 | jq -c '
+  .workspace_members as $ws
+  | [.packages[] | select(.id as $id | $ws | index($id))] as $local
+  | [.packages[] | select(.name | startswith("agent-"))
+      | select(.id as $id | $ws | index($id) == null)
+      | (.source // .manifest_path)] | unique as $sources
+  | if ($sources | map(split("?")[0]) | sort) !=
+       ["git+https://github.com/1Yie/korei-ext.git", "git+https://github.com/1Yie/korei.git"]
+       or any($sources[]; test("\\?rev=([0-9a-f]{40})#\\1$") | not)
+    then error("expected one pinned Git revision per korei repository; resolved: \($sources)")
+    else {packages: $local} end')
 fail=0
 
 edges=$(jq -r '

@@ -263,6 +263,7 @@ impl CachedRun {
 
     fn into_outcome(self) -> CodeModeOutcome {
         CodeModeOutcome {
+            empty_program: false,
             model_result: self.model_result,
             is_error: self.is_error,
             attempted_calls: self.attempted_calls,
@@ -1288,6 +1289,7 @@ impl HostCodeModeHandler {
                 "worker_reaped": reaped.load(Ordering::Acquire), "attempted_calls": attempted});
             attach_replay(&mut replay, &audit);
             return Ok(CodeModeOutcome {
+                empty_program: false,
                 model_result: replay.to_string(),
                 is_error: true,
                 attempted_calls: attempted,
@@ -1351,6 +1353,7 @@ impl HostCodeModeHandler {
                 Some(success),
             );
             return Ok(CodeModeOutcome {
+                empty_program: false,
                 model_result: result.to_string(),
                 is_error: !success,
                 attempted_calls: attempted,
@@ -1471,6 +1474,7 @@ impl HostCodeModeHandler {
             "code_mode execution_completed"
         );
         Ok(CodeModeOutcome {
+            empty_program: false,
             model_result: result.to_string(),
             is_error: !success,
             attempted_calls: attempted,
@@ -1506,6 +1510,7 @@ impl HostCodeModeHandler {
             "code_mode execution_cancelled"
         );
         Ok(CodeModeOutcome {
+            empty_program: false,
             model_result: json!({
                 "invocation": "failed",
                 "stage": stage,
@@ -2162,6 +2167,7 @@ impl CodeModeHandler for HostCodeModeHandler {
                         attach_replay(&mut result, audit);
                     }
                     CodeModeOutcome {
+                        empty_program: false,
                         model_result: result.to_string(),
                         is_error: true,
                         attempted_calls: accounting.attempted,
@@ -2173,6 +2179,7 @@ impl CodeModeHandler for HostCodeModeHandler {
                         reason = reason.chars().take(300).collect();
                     }
                     CodeModeOutcome {
+                        empty_program: false,
                         model_result: json!({
                             "execution_id":accounting.execution_id,
                             "invocation": "failed",
@@ -2785,6 +2792,7 @@ mod trace_tests {
         book.finish_run(
             key,
             &CodeModeOutcome {
+                empty_program: false,
                 model_result: "result".into(),
                 is_error: false,
                 attempted_calls: 1,
@@ -2887,6 +2895,7 @@ mod trace_tests {
 
 fn host_failure(stage: &str, code: &str, reason: &str) -> CodeModeOutcome {
     CodeModeOutcome {
+        empty_program: false,
         model_result: json!({
             "invocation": "failed",
             "stage": stage,
