@@ -4,6 +4,24 @@ File-based session persistence, workspace preferences, migration, and bounded
 execution audit. The crate persists wire data; tool policy and execution belong
 to the host.
 
+## Session identity and deletion
+
+Session IDs are positive and local to a workspace. `SessionStore::next_id`
+returns an I/O error if it cannot reserve a number. Callers that change the
+selection use `meta_checked` and `load_history_checked` to distinguish a
+missing record from a read failure.
+
+`remove` checks unresolved execution views before recording a tombstone.
+Cleanup can fail after the tombstone is durable. `is_deleted_checked` lets
+the caller distinguish that case from a rejected deletion without treating
+an unreadable index as proof of deletion.
+
+## Usage identity
+
+`SessionMeta.usage` stores the last measured parent request. Its optional
+`provider` and `model` identify the deployment independently of the current
+session selection. Legacy rows without either field retain their token counts.
+
 ## Automatic session titles
 
 `SessionStore::commit_turn_checked_with_title` returns the committed revision

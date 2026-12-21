@@ -1,14 +1,20 @@
-//! UI-only Code Mode artifacts. Never serialize these into model messages.
+//! UI-only tool trees. Never serialize these into model messages.
 use super::*;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct ScriptReplay {
+    #[serde(default)]
+    pub tool: String,
     pub source: String,
     pub calls: Vec<ScriptCall>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct ScriptCall {
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub child_id: Option<u64>,
     pub id: String,
     pub name: String,
     pub args: String,
@@ -74,6 +80,40 @@ impl SessionStore {
         {
             return Ok(None);
         }
+        self.display_replay(id, result)
+    }
+
+    // Only look up sidecars for tools that can own an invocation tree.
+    pub fn display_records<'a>(
+        &'a self,
+        id: i64,
+        history: &'a [ChatMessage],
+    ) -> impl Iterator<Item = (&'a ChatMessage, std::io::Result<Option<ScriptReplay>>)> + 'a {
+        let containers: std::collections::HashSet<_> = history
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().flatten())
+            .filter(|c| matches!(c.name.as_str(), "batch_execute" | "delegate"))
+            .map(|c| c.id.as_str())
+            .collect();
+        history.iter().map(move |row| {
+            let record = if row
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|key| containers.contains(key))
+            {
+                self.display_replay(id, row)
+            } else {
+                self.script_replay(id, row)
+            };
+            (row, record)
+        })
+    }
+
+    pub fn display_replay(
+        &self,
+        id: i64,
+        result: &ChatMessage,
+    ) -> std::io::Result<Option<ScriptReplay>> {
         self.script_replay_by_hash(id, message_hash(result)?)
     }
 }

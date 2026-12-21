@@ -100,6 +100,39 @@ pub struct TitleSource {
     generation: u64,
 }
 
+/// The dequeue and this receipt are committed in the same journal transaction.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueueClaim {
+    pub id: u64,
+    pub text: String,
+}
+
+/// An OS lease is released on process exit. The receipt survives until acknowledged.
+pub struct QueueLease {
+    _file: std::fs::File,
+    session: i64,
+    pub claim: QueueClaim,
+}
+
+pub enum QueueEdit {
+    Append(String),
+    Replace {
+        expected: Vec<String>,
+        revision: Option<u64>,
+        items: Vec<String>,
+    },
+    Claim {
+        history: u64,
+    },
+}
+
+pub struct QueueResult {
+    pub items: Vec<String>,
+    pub revision: u64,
+    pub conflict: bool,
+    pub lease: Option<QueueLease>,
+}
+
 /// One session's sidebar metadata.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -152,6 +185,10 @@ pub struct SessionMeta {
     /// by `spawn_actor`.
     #[serde(default)]
     pub queued_prompts: Vec<String>,
+    #[serde(default)]
+    pub queue_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_claim: Option<QueueClaim>,
     /// Model rounds (assistant messages) in the current history. The header
     /// calls this "运行" — one user prompt can contain many of them, unlike
     /// the user-turn count the rail uses.
@@ -206,7 +243,9 @@ pub struct HistoryPageSnapshot {
 /// A session's last-known token usage, persisted inside `SessionMeta`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionUsage {
-    /// Actual sample model when a session uses round routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Model that produced the sample, independent of the current selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub prompt: u32,
@@ -816,7 +855,7 @@ mod tests {
         store.upsert_meta(meta(1, 100)).unwrap();
         store.upsert_meta(meta(2, 50)).unwrap();
         store.upsert_meta(meta(3, 10)).unwrap();
-        assert_eq!(store.next_id(), 4);
+        assert_eq!(store.next_id().unwrap(), 4);
 
         store.set_pinned(3, true).unwrap();
         let ids: Vec<i64> = store.list().iter().map(|m| m.id).collect();

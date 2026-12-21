@@ -541,6 +541,10 @@ impl JournalWriter {
         // The caller holds the session lock, so this never races another
         // writer.
         if self.clear_recovery {
+            if self.index.deleted {
+                remove_file_if_exists(&self.recovery_path)?;
+                return remove_file_if_exists(&self.recovery_meta_path);
+            }
             // The authoritative commit already succeeded. Its new generation
             // invalidates any leftover snapshot, so cleanup is best effort;
             // reporting failure here would leave the caller's CAS revision
@@ -867,25 +871,26 @@ impl SessionStore {
     /// Every id with persistent state on disk — journal or recovery snapshot.
     /// A turn that has only checkpointed has no `.jsonl`, so id discovery and
     /// allocation must consult both (and dedup an id present in each).
-    fn session_ids(&self) -> Vec<i64> {
-        std::fs::read_dir(self.directory())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name();
-                name.to_str()?
-                    .strip_suffix(".jsonl")
-                    .or_else(|| name.to_str()?.strip_suffix(".recovery.json"))?
-                    .parse::<i64>()
-                    .ok()
-            })
-            .collect()
+    fn session_ids(&self) -> std::io::Result<Vec<i64>> {
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(self.directory())? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(id) = name
+                .strip_suffix(".jsonl")
+                .or_else(|| name.strip_suffix(".recovery.json"))
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
     pub fn list(&self) -> Vec<SessionMeta> {
         let mut seen = std::collections::HashSet::new();
         let mut metas: Vec<_> = self
             .session_ids()
+            .unwrap_or_default()
             .into_iter()
             .filter(|id| seen.insert(*id))
             .filter_map(|id| self.meta(id))
@@ -904,22 +909,25 @@ impl SessionStore {
     /// One session's meta, resolved exactly like its `list()` row — without
     /// scanning every session in the workspace.
     pub fn meta(&self, id: i64) -> Option<SessionMeta> {
-        let index = self.read_index(id).ok()?;
+        self.meta_checked(id).ok().flatten()
+    }
+    pub fn meta_checked(&self, id: i64) -> std::io::Result<Option<SessionMeta>> {
+        let index = self.read_index(id)?;
         if index.deleted {
-            return None;
+            return Ok(None);
         }
         // A live turn's draft carries the freshest meta. Read the sidecar
         // rather than the snapshot: the snapshot holds the turn's whole
         // history, and parsing it per session made every `list()` (the
         // sidebar, and each session open) cost hundreds of milliseconds.
         let Some(draft) = self.recovery_meta_for(id, &index) else {
-            return index.meta;
+            return Ok(index.meta);
         };
         let mut meta = draft.meta;
         if let Some(old) = &index.meta {
             preserve_canonical(&mut meta, old);
         }
-        Some(meta)
+        Ok(Some(meta))
     }
 
     /// The recovery snapshot's identity + meta, if it still describes this
@@ -951,10 +959,16 @@ impl SessionStore {
         })
     }
     pub fn set_pinned(&self, id: i64, pinned: bool) -> std::io::Result<bool> {
-        self.edit_meta(id, |m| m.pinned = pinned)
+        self.edit_meta(id, |m| {
+            // Archived sessions stay unpinned; pinning an archived row is a no-op
+            // so restoring it later cannot unexpectedly promote it.
+            m.pinned = pinned && !m.archived;
+        })
     }
     pub fn set_pinned_global(&self, id: i64, pinned: bool) -> std::io::Result<bool> {
-        self.edit_meta(id, |m| m.pinned_global = pinned)
+        self.edit_meta(id, |m| {
+            m.pinned_global = pinned && !m.archived;
+        })
     }
     /// Archiving also drops both pins — a pin on a hidden row means nothing,
     /// and restoring shouldn't resurrect it at the top of a list.
@@ -1018,19 +1032,28 @@ impl SessionStore {
             .is_some_and(|r| r.next_id > 0)
     }
     pub fn load_history(&self, id: i64) -> Option<Vec<ChatMessage>> {
-        let (snapshot, index) = self.recovery_and_index(id).ok()?;
+        self.load_history_checked(id).ok().flatten()
+    }
+
+    pub fn current_revision(&self, id: i64) -> std::io::Result<u64> {
+        let (snapshot, index) = self.recovery_and_index(id)?;
+        Ok(Self::effective_revision(snapshot.as_ref(), &index))
+    }
+
+    pub fn load_history_checked(&self, id: i64) -> std::io::Result<Option<Vec<ChatMessage>>> {
+        let (snapshot, index) = self.recovery_and_index(id)?;
         if index.deleted {
-            return None;
+            return Ok(None);
         }
         // A valid recovery draft is the live turn's newest history; the
         // journal is only authoritative once a commit clears the snapshot.
         if let Some(snapshot) = snapshot {
-            return Some(snapshot.history);
+            return Ok(Some(snapshot.history));
         }
         if !index.has_history {
-            return None;
+            return Ok(None);
         }
-        self.messages(id, &index.messages).ok()
+        self.messages(id, &index.messages).map(Some)
     }
 
     pub fn has_history(&self, id: i64) -> std::io::Result<bool> {
@@ -1076,6 +1099,7 @@ impl SessionStore {
         count: usize,
         expected_anchor: Option<(usize, &str)>,
         include_summaries: bool,
+        keep_calls: bool,
     ) -> std::io::Result<HistoryPageSnapshot> {
         let (snapshot, mut index) = self.recovery_and_index(id)?;
         if index.deleted {
@@ -1112,7 +1136,28 @@ impl SessionStore {
             let prefix = |len: usize| revision_of_hashes(hashes[..len].iter().copied());
             check_anchor(expected_anchor, total, prefix)?;
             let end = before.unwrap_or(total).min(total);
-            let start = end.saturating_sub(count);
+            let mut start = end.saturating_sub(count);
+            if keep_calls {
+                if let Some(id) = visible[start..end]
+                    .iter()
+                    .take_while(|m| !is_turn(m) && m.tool_calls.is_none())
+                    .find_map(|m| m.tool_call_id.as_ref())
+                {
+                    if let Some(issuer) = (0..start)
+                        .rev()
+                        .take_while(|&i| !is_turn(visible[i]))
+                        .find(|&i| {
+                            visible[i]
+                                .tool_calls
+                                .iter()
+                                .flatten()
+                                .any(|call| &call.id == id)
+                        })
+                    {
+                        start = issuer;
+                    }
+                }
+            }
             let turns = visible.iter().filter(|m| is_turn(m)).count();
             let turn_offset = visible[..start].iter().filter(|m| is_turn(m)).count();
             return Ok(HistoryPageSnapshot {
@@ -1131,6 +1176,20 @@ impl SessionStore {
         // Inserting a summary before a mounted chat page must not shift its
         // cursor. Raw trace anchors still address the complete transcript.
         let revision = Self::index_revision(&index);
+        // Tool links refer to the original index, including summaries.
+        // Resolve the issuer before hiding summaries so its offset stays valid.
+        let issuer_offset = if keep_calls {
+            let visible: Vec<_> = index.messages.iter().filter(|m| !m.summary).collect();
+            let end = before.unwrap_or(visible.len()).min(visible.len());
+            visible[end.saturating_sub(count)..end]
+                .iter()
+                .filter_map(|m| m.tool.as_ref())
+                .filter_map(|(_, at)| index.messages.get(*at as usize))
+                .map(|m| m.offset)
+                .min()
+        } else {
+            None
+        };
         if !include_summaries {
             index.messages.retain(|location| !location.summary);
         }
@@ -1138,7 +1197,17 @@ impl SessionStore {
         let prefix = |len: usize| revision_of_hashes(index.messages[..len].iter().map(|m| m.hash));
         check_anchor(expected_anchor, total, prefix)?;
         let end = before.unwrap_or(total).min(total);
-        let start = end.saturating_sub(count);
+        let mut start = end.saturating_sub(count);
+        if let Some(offset) = issuer_offset {
+            if let Some(at) = index.messages[..start]
+                .iter()
+                .rposition(|m| m.offset == offset)
+            {
+                if !index.messages[at..start].iter().any(|m| m.turn) {
+                    start = at;
+                }
+            }
+        }
         let turns = index.messages.iter().filter(|m| m.turn).count();
         let turn_offset = index.messages[..start].iter().filter(|m| m.turn).count();
         let page = if start == end {
@@ -1156,13 +1225,32 @@ impl SessionStore {
             anchor: format!("{:016x}", prefix(end.saturating_sub(1))),
         })
     }
+    /// Chat pages may extend backwards to include the issuer of a tool
+    /// result. Raw/history inspection keeps its exact row limit.
+    pub fn display_snapshot(
+        &self,
+        id: i64,
+        before: Option<usize>,
+        count: usize,
+    ) -> std::io::Result<HistoryPageSnapshot> {
+        self.history_page(id, before, count, None, false, true)
+    }
+    pub fn display_page(
+        &self,
+        id: i64,
+        before: Option<usize>,
+        count: usize,
+    ) -> std::io::Result<(Vec<ChatMessage>, usize, usize, usize)> {
+        let page = self.history_page(id, before, count, None, false, true)?;
+        Ok((page.history, page.total, page.turns, page.turn_offset))
+    }
     pub fn load_history_page(
         &self,
         id: i64,
         before: Option<usize>,
         count: usize,
     ) -> std::io::Result<(Vec<ChatMessage>, usize, usize, usize)> {
-        let page = self.history_page(id, before, count, None, false)?;
+        let page = self.history_page(id, before, count, None, false, false)?;
         Ok((page.history, page.total, page.turns, page.turn_offset))
     }
 
@@ -1317,7 +1405,7 @@ impl SessionStore {
         count: usize,
         expected_anchor: Option<(usize, &str)>,
     ) -> std::io::Result<HistoryPageSnapshot> {
-        self.history_page(id, before, count, expected_anchor, true)
+        self.history_page(id, before, count, expected_anchor, true, false)
     }
     pub fn snapshot(&self, id: i64, history: &[ChatMessage]) -> std::io::Result<()> {
         self.write_with(id, true, |w| w.history(history))
@@ -1615,6 +1703,120 @@ impl SessionStore {
             w.meta(current)
         })
     }
+    fn queue_lock(&self, id: i64) -> std::io::Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.directory().join(format!("{id}.queue.lock")))?;
+        file.try_lock_exclusive()?;
+        Ok(file)
+    }
+
+    /// Compare, append or claim against the canonical queue, never the actor's cache.
+    pub fn edit_queue(&self, id: i64, edit: QueueEdit) -> std::io::Result<QueueResult> {
+        self.write(id, |w| {
+            let mut meta = match w.index.meta.clone() {
+                Some(meta) => meta,
+                None => self
+                    .read_recovery(id)?
+                    .map(|s| s.meta)
+                    .unwrap_or_else(|| empty_meta(id)),
+            };
+            let mut lease = None;
+            let mut conflict = false;
+            let changed = match edit {
+                QueueEdit::Append(text) => {
+                    meta.queued_prompts.push(text);
+                    true
+                }
+                QueueEdit::Replace {
+                    expected,
+                    revision,
+                    items,
+                } => {
+                    conflict = expected != meta.queued_prompts
+                        || revision.is_some_and(|r| r != meta.queue_revision);
+                    if !conflict {
+                        meta.queued_prompts = items;
+                    }
+                    !conflict
+                }
+                QueueEdit::Claim { history } => {
+                    if meta.queue_claim.is_some() || meta.queued_prompts.is_empty() {
+                        false
+                    } else {
+                        if Self::effective_revision(self.read_recovery(id)?.as_ref(), &w.index)
+                            != history
+                        {
+                            return Err(std::io::Error::other(StaleRevision));
+                        }
+                        let claim = QueueClaim {
+                            id: meta.queue_revision + 1,
+                            text: meta.queued_prompts.remove(0),
+                        };
+                        lease = Some(QueueLease {
+                            _file: self.queue_lock(id)?,
+                            session: id,
+                            claim: claim.clone(),
+                        });
+                        meta.queue_claim = Some(claim);
+                        true
+                    }
+                }
+            };
+            if changed {
+                meta.queue_revision += 1;
+                w.meta(meta.clone())?;
+            }
+            Ok(QueueResult {
+                items: meta.queued_prompts,
+                revision: meta.queue_revision,
+                conflict,
+                lease,
+            })
+        })
+    }
+
+    pub fn interrupted_queue(&self, id: i64) -> std::io::Result<Option<QueueClaim>> {
+        let Some(claim) = self.meta_checked(id)?.and_then(|m| m.queue_claim) else {
+            return Ok(None);
+        };
+        match self.queue_lock(id) {
+            Ok(_guard) => Ok(self
+                .meta_checked(id)?
+                .and_then(|m| m.queue_claim)
+                .filter(|current| *current == claim)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn acknowledge_interrupted(&self, id: i64, claim: u64) -> std::io::Result<()> {
+        let _guard = self.queue_lock(id)?;
+        self.clear_claim(id, claim)
+    }
+
+    pub fn finish_queue(&self, lease: QueueLease) -> std::io::Result<()> {
+        self.clear_claim(lease.session, lease.claim.id)
+    }
+
+    fn clear_claim(&self, id: i64, claim: u64) -> std::io::Result<()> {
+        self.write(id, |w| {
+            let mut meta = w
+                .index
+                .meta
+                .clone()
+                .ok_or_else(|| io_err("missing session"))?;
+            if meta.queue_claim.as_ref().map(|c| c.id) != Some(claim) {
+                return Err(io_err("queue claim changed"));
+            }
+            meta.queue_claim = None;
+            w.meta(meta)
+        })
+    }
+
     pub fn update_queue(&self, id: i64, items: Vec<String>) -> std::io::Result<()> {
         self.write(id, |w| {
             let mut meta = match w.index.meta.clone() {
@@ -1624,21 +1826,26 @@ impl SessionStore {
                     None => empty_meta(id),
                 },
             };
+            meta.queue_revision += 1;
             meta.queued_prompts = items;
             w.meta(meta)
         })
     }
-    pub fn next_id(&self) -> i64 {
+    pub fn next_id(&self) -> std::io::Result<i64> {
         self.workspace_update(|row| {
-            let max = self.session_ids().into_iter().max().unwrap_or(0);
-            row.next_id = row.next_id.max(max) + 1;
-            row.next_id
-        })
-        .expect("allocate session id")
+            let max = self.session_ids()?.into_iter().max().unwrap_or(0);
+            row.next_id = row
+                .next_id
+                .max(max)
+                .max(0)
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("session id exhausted"))?;
+            Ok(row.next_id)
+        })?
     }
     pub fn remove(&self, id: i64) -> std::io::Result<()> {
         self.check_execution_view_deletion(id)?;
-        if !self.is_deleted(id) {
+        if !self.is_deleted_checked(id)? {
             self.write_with(id, true, |w| {
                 self.check_execution_view_deletion(id)?;
                 w.record(Record::Deleted)?;
@@ -1660,7 +1867,7 @@ impl SessionStore {
             }
         })?;
         let state = self.directory().join(format!("{id}.state"));
-        if state.exists() {
+        if state.try_exists()? {
             std::fs::remove_dir_all(state)?;
         }
         // The job record describes this session only, and ids are never
@@ -1734,6 +1941,8 @@ fn keep_user_fields(meta: &mut SessionMeta, old: &SessionMeta) {
 fn preserve_canonical(meta: &mut SessionMeta, old: &SessionMeta) {
     keep_user_fields(meta, old);
     meta.queued_prompts = old.queued_prompts.clone();
+    meta.queue_revision = old.queue_revision;
+    meta.queue_claim = old.queue_claim.clone();
     if meta.usage.is_none() {
         meta.usage = old.usage.clone();
     }
@@ -1998,6 +2207,17 @@ mod tests {
     }
 
     #[test]
+    fn allocating_session_ids_reports_storage_and_overflow_errors() {
+        let (_dir, store) = store();
+        store.workspace_update(|r| r.next_id = i64::MAX).unwrap();
+        assert!(store.next_id().is_err());
+        let row = store.directory().join("workspace.json");
+        std::fs::remove_file(&row).unwrap();
+        std::fs::create_dir(&row).unwrap();
+        assert!(store.next_id().is_err());
+    }
+
+    #[test]
     fn fields_updates_and_tombstones_survive_parallel_repository_handles() {
         let (dir, store) = store();
         let other = SessionStore::open_at(dir.path(), &dir.path().join("conversations")).unwrap();
@@ -2025,9 +2245,11 @@ mod tests {
         let root = dir.path().to_path_buf();
         let a = std::thread::spawn(move || {
             let store = SessionStore::open_at(&root, &path).unwrap();
-            (0..40).map(|_| store.next_id()).collect::<Vec<_>>()
+            (0..40)
+                .map(|_| store.next_id().unwrap())
+                .collect::<Vec<_>>()
         });
-        let ids: Vec<_> = (0..40).map(|_| store.next_id()).collect();
+        let ids: Vec<_> = (0..40).map(|_| store.next_id().unwrap()).collect();
         let mut ids = ids;
         ids.extend(a.join().unwrap());
         ids.sort();
@@ -2125,7 +2347,7 @@ mod tests {
         assert_eq!(loaded.last().unwrap().content.as_deref(), Some("draft 149"));
         assert!(other.has_history(1).unwrap());
         assert!(other.list().iter().any(|m| m.id == 1));
-        assert_eq!(other.next_id(), 2);
+        assert_eq!(other.next_id().unwrap(), 2);
     }
 
     #[test]
@@ -2241,6 +2463,9 @@ mod tests {
             .unwrap();
         let (tail, total, _, _) = store.load_history_page(1, None, 2).unwrap();
         let before = total - tail.len();
+        assert_eq!(tail.len(), 2);
+        let (display, _, _, _) = store.display_page(1, None, 2).unwrap();
+        assert_eq!(display, history[4..]);
         let mut compacted = history.clone();
         compacted.insert(2, ChatMessage::compacted_memory("first"));
         compacted.insert(4, ChatMessage::compacted_memory("second"));
@@ -2433,7 +2658,7 @@ mod tests {
         assert_eq!(ids, vec![7]);
         assert_eq!(store.list()[0].title, "新会话");
         assert_eq!(store.load_history(7).unwrap().len(), 1);
-        assert_eq!(store.next_id(), 8);
+        assert_eq!(store.next_id().unwrap(), 8);
     }
 
     /// A live turn's meta comes from the sidecar, and a missing one is rebuilt
@@ -2485,7 +2710,8 @@ mod tests {
         store.update_queue(1, vec!["queued".into()]).unwrap();
         let mut with_usage = store.list()[0].clone();
         with_usage.usage = Some(crate::SessionUsage {
-            model: None,
+            provider: Some("B".into()),
+            model: Some("shared".into()),
             prompt: 5,
             completion: 6,
             context_window: 100,
@@ -2509,6 +2735,10 @@ mod tests {
         assert_eq!(current.title, "我的标题");
         assert_eq!(current.queued_prompts, ["queued"]);
         assert_eq!(current.usage.as_ref().map(|u| u.prompt), Some(5));
+        assert_eq!(
+            current.usage.as_ref().unwrap().provider.as_deref(),
+            Some("B")
+        );
 
         // The authoritative commit keeps them too.
         let committed = vec![ChatMessage::user("q"), ChatMessage::assistant("final")];
@@ -2765,5 +2995,18 @@ mod tests {
         std::fs::write(store.recovery_path(1), b"{not json").unwrap();
         assert_eq!(store.load_history(1).unwrap(), history);
         assert!(store.has_history(1).unwrap());
+    }
+
+    #[test]
+    fn archived_session_cannot_be_pinned() {
+        let (_dir, store) = store();
+        store.upsert_meta(empty_meta(1)).unwrap();
+        assert!(store.set_archived(1, true).unwrap());
+        assert!(store.set_pinned(1, true).unwrap());
+        assert!(store.set_pinned_global(1, true).unwrap());
+        let meta = store.meta(1).unwrap();
+        assert!(meta.archived);
+        assert!(!meta.pinned);
+        assert!(!meta.pinned_global);
     }
 }
