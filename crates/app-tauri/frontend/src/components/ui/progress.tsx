@@ -5,10 +5,11 @@ import { cn } from '@/lib/utils';
 interface ProgressProps extends React.HTMLAttributes<HTMLDivElement> {
 	/** 0–100. Omit for a full bar with a sweeping highlight (running, but no measurable progress). */
 	value?: number;
+	tone?: 'accent' | 'emerald';
 }
 
 const Progress = React.forwardRef<HTMLDivElement, ProgressProps>(
-	({ className, value, ...props }, ref) => {
+	({ className, value, tone = 'accent', ...props }, ref) => {
 		const indeterminate = value === undefined;
 		return (
 			<div
@@ -18,15 +19,18 @@ const Progress = React.forwardRef<HTMLDivElement, ProgressProps>(
 				aria-valuemax={100}
 				aria-valuenow={indeterminate ? undefined : Math.round(value)}
 				className={cn(
-					`dark:bg-white/10 relative h-1.5 w-full overflow-hidden rounded-full
-					bg-neutral-200`,
+					`relative h-1.5 w-full overflow-hidden rounded-full bg-neutral-200
+					dark:bg-[var(--husk-subtle-track)]`,
 					className
 				)}
 				{...props}
 			>
 				<div
-					className="relative h-full overflow-hidden rounded-full bg-accent
-						transition-[width] duration-200"
+					className={cn(
+						`relative h-full overflow-hidden rounded-full transition-[width]
+						duration-200 motion-reduce:transition-none`,
+						tone === 'emerald' ? 'bg-emerald-500' : 'bg-accent'
+					)}
 					style={{
 						width: indeterminate
 							? '100%'
@@ -35,7 +39,7 @@ const Progress = React.forwardRef<HTMLDivElement, ProgressProps>(
 				>
 					{indeterminate && (
 						<span
-							className="absolute inset-y-0 left-0 w-1/3 animate-progress-scan
+							className="animate-progress-scan absolute inset-y-0 left-0 w-1/3
 								bg-gradient-to-r from-transparent via-[rgba(255,255,255,0.75)]
 								to-transparent"
 						/>

@@ -2,7 +2,7 @@
 // object URL → `<a download>`. Tauri wires no download handler, so those clicks
 // went nowhere; this reads the blob and hands the bytes to the save dialog.
 
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { saveDownload } from '@/lib/agent-ipc/sessions';
 
 /** streamdown revokes the URL in the same tick it clicks — these lives are extended. */

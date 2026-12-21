@@ -64,9 +64,11 @@ test.each([true, false])(
 		expect(within(header).queryByText('Husk', { exact: true })).toBeNull();
 		expect(header.querySelector('.w-\\[55px\\]')).not.toBeNull();
 		expect(header).toHaveAttribute('data-tauri-drag-region', 'deep');
-		expect(within(header).queryAllByRole('tab')).toHaveLength(
-			withModes ? 2 : 0
-		);
+		expect(
+			within(header).queryAllByRole('button', {
+				name: /切换到(编程|工作)模式/,
+			})
+		).toHaveLength(withModes ? 2 : 0);
 	}
 );
 
@@ -199,6 +201,11 @@ test('sidebar keyboard widths remain window-local and survive collapse without r
 	fireEvent.keyDown(handle, { key: 'ArrowLeft' });
 	expect(root.style.getPropertyValue('--session-sidebar-width')).toBe('200px');
 	expect(handle).toHaveAttribute('aria-valuemin', '200');
+	// `.main-layout` isolates its own stacking context so the resize handle
+	// stays underneath the z-40 settings overlay on non-glass platforms.
+	expect(root).toHaveClass('isolate', 'z-0');
+	expect(handle).toHaveClass('z-20');
+	expect(handle).not.toHaveClass('z-50');
 });
 
 test('the terminal entry sits apart at the far end of the sidebar footer', async () => {

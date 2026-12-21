@@ -2,13 +2,14 @@
 // before the model edits a matching file.
 
 import { SkeletonKvRows } from '@/components/ui/skeleton';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useMemo, useState } from 'react';
 import { ListCheck, Plus, SquarePen } from '@keyline-icons/react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
+import { TooltipSimple } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import {
 	SettingSelect,
@@ -209,10 +210,10 @@ export function RulesPane({
 				<Button
 					size="sm"
 					variant="outline"
-					className="h-7 shrink-0 gap-1 text-xs"
+					className="h-7 shrink-0 gap-1.5 text-xs"
 					onClick={startCreate}
 				>
-					<Plus className="h-3.5 w-3.5" /> 添加
+					<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加
 				</Button>
 			</PaneToolbar>
 
@@ -253,10 +254,10 @@ export function RulesPane({
 									<Button
 										size="sm"
 										variant="outline"
-										className="h-7 gap-1 text-xs"
+										className="h-7 gap-1.5 text-xs"
 										onClick={startCreate}
 									>
-										<Plus className="h-3.5 w-3.5" /> 添加规则
+										<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加规则
 									</Button>
 								)
 							}
@@ -402,15 +403,17 @@ function RuleRow({
 			meta={r.path}
 			actions={
 				<>
-					<Button
-						variant="ghost"
-						size="icon"
-						className="h-6 w-6"
-						title="编辑"
-						onClick={onEdit}
-					>
-						<SquarePen className="h-3.5 w-3.5" />
-					</Button>
+					<TooltipSimple content="编辑">
+						<Button
+							variant="ghost"
+							size="icon"
+							className="h-6 w-6"
+							aria-label="编辑"
+							onClick={onEdit}
+						>
+							<SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
+						</Button>
+					</TooltipSimple>
 					<DeleteButton
 						confirmTitle="删除规则"
 						confirmDescription={`确定要删除规则「${r.name}」吗？其定义文件将被删除，此操作无法撤销。`}

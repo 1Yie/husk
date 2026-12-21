@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import {
 	Brain,
 	ChevronRight,
 	Code,
 	GitFork,
 	Search,
+	X,
 } from '@keyline-icons/react';
 import {
 	Collapsible,
@@ -14,6 +15,7 @@ import {
 } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { TooltipSimple } from '@/components/ui/tooltip';
 import { KvList, KvListContent, KvRow } from '@/components/ui/kv-list';
 import {
 	Field,
@@ -206,7 +208,7 @@ export function OrchSettings({
 				title="角色分配"
 				actions={
 					<>
-						<span className="text-xs tabular-nums text-neutral-600">
+						<span className="text-xs text-neutral-600 tabular-nums">
 							{filled} / {ids.length} 已配置
 						</span>
 						<Button
@@ -321,7 +323,7 @@ export function OrchSettings({
 											inert={!open}
 										>
 											<div
-												className="flex min-w-0 flex-col gap-4 px-4 pb-4 pt-3"
+												className="flex min-w-0 flex-col gap-4 px-4 pt-3 pb-4"
 											>
 												{selected &&
 													ids.some((id) => !current.roles[id].target.model) && (
@@ -425,68 +427,92 @@ export function OrchSettings({
 														/>
 													</Field>
 												</div>
-												<Field label="备用模型">
-													<SettingSelect
-														triggerClassName="w-full min-w-0"
-														restoreKeyboardFocus
-														ariaLabel="添加备用模型"
-														value=""
-														placeholder="选择备用模型"
-														disabled={!available.length || !selected}
-														options={available.map((r) => ({
-															...r,
-															label: r.group + ' / ' + r.label,
-														}))}
-														onChange={(v) => {
-															const t = rows.find((r) => r.value === v)!.target;
-															patch({
-																fallbacks: [...fallbacks, t],
-																effort: levels(t).some(
-																	(l) => l.value === profile.effort
-																)
-																	? profile.effort
-																	: undefined,
-															});
-														}}
-													/>
-												</Field>
-												{fallbacks.map((t, i) => (
-													<div
-														key={key(t)}
-														className="flex items-center gap-2 text-xs"
-													>
-														<span className="min-w-0 flex-1 break-all">
-															{i + 1}. {t.provider} / {t.model}
-														</span>
-														<Button
-															variant="ghost"
-															size="sm"
-															aria-label={'移除备用模型 ' + t.model}
-															onClick={() =>
-																patch({
-																	fallbacks: fallbacks.filter((x) => x !== t),
-																})
-															}
-														>
-															移除
-														</Button>
-													</div>
-												))}
-												{id === 'dispatch' && (
+												<KvListContent
+													className="border-hairline -mx-4 -mb-4 border-t
+														dark:divide-[var(--husk-border)]"
+												>
 													<KvRow
-														label="允许独立委派"
-														description="需要跟随会话的工具权限，委派任务使用独立上下文"
+														label="备用模型"
+														className="min-h-12 flex-wrap gap-y-2 px-4 py-2.5
+															text-[13px]"
 													>
-														<Switch
-															aria-label="允许独立委派"
-															disabled={profile.tools !== 'session'}
-															checked={!!current.delegation}
-															onCheckedChange={(delegation) =>
-																update({ delegation })
-															}
+														<SettingSelect
+															triggerClassName="w-48 max-w-full min-w-0"
+															restoreKeyboardFocus
+															ariaLabel="添加备用模型"
+															value=""
+															placeholder="选择备用模型"
+															disabled={!available.length || !selected}
+															options={available.map((r) => ({
+																...r,
+																label: r.group + ' / ' + r.label,
+															}))}
+															onChange={(v) => {
+																const t = rows.find(
+																	(r) => r.value === v
+																)!.target;
+																patch({
+																	fallbacks: [...fallbacks, t],
+																	effort: levels(t).some(
+																		(l) => l.value === profile.effort
+																	)
+																		? profile.effort
+																		: undefined,
+																});
+															}}
 														/>
 													</KvRow>
-												)}
+													{fallbacks.map((t, i) => (
+														<KvRow
+															key={key(t)}
+															className="min-h-10 px-4 py-2 text-xs"
+															label={
+																<span
+																	className="text-xs break-all text-neutral-700"
+																>
+																	{i + 1}. {t.provider} / {t.model}
+																</span>
+															}
+														>
+															<TooltipSimple content="移除">
+																<Button
+																	variant="ghost"
+																	size="icon"
+																	className="h-6 w-6"
+																	aria-label={'移除备用模型 ' + t.model}
+																	onClick={() =>
+																		patch({
+																			fallbacks: fallbacks.filter(
+																				(x) => x !== t
+																			),
+																		})
+																	}
+																>
+																	<X
+																		className="h-3.5 w-3.5"
+																		aria-hidden="true"
+																	/>
+																</Button>
+															</TooltipSimple>
+														</KvRow>
+													))}
+													{id === 'dispatch' && (
+														<KvRow
+															label="允许独立委派"
+															description="需要跟随会话的工具权限，委派任务使用独立上下文"
+															className="min-h-12 px-4 py-3 text-[13px]"
+														>
+															<Switch
+																aria-label="允许独立委派"
+																disabled={profile.tools !== 'session'}
+																checked={!!current.delegation}
+																onCheckedChange={(delegation) =>
+																	update({ delegation })
+																}
+															/>
+														</KvRow>
+													)}
+												</KvListContent>
 											</div>
 										</CollapsibleContent>
 									</Collapsible>

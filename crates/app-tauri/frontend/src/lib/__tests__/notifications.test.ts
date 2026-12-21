@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import {
 	clearAll,
 	markAllRead,
@@ -21,7 +21,7 @@ vi.mock('@/lib/notification-sound', () => ({
 	playCue: vi.fn(),
 	initNotificationSound: vi.fn(),
 }));
-vi.mock('sonner', () => ({ toast: { info: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({ toast: { info: vi.fn() } }));
 
 const env = (
 	event: UiEvent,

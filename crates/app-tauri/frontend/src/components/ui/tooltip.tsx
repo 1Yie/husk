@@ -8,7 +8,16 @@ import {
 	usePopperPlacedRef,
 } from '@/components/ui/use-popper-placed';
 
-const TooltipProvider = TooltipPrimitive.Provider;
+const HasTooltipProviderContext = React.createContext(false);
+
+const TooltipProvider = ({
+	children,
+	...props
+}: React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Provider>) => (
+	<HasTooltipProviderContext.Provider value={true}>
+		<TooltipPrimitive.Provider {...props}>{children}</TooltipPrimitive.Provider>
+	</HasTooltipProviderContext.Provider>
+);
 const Tooltip = TooltipPrimitive.Root;
 const TooltipTrigger = React.forwardRef<
 	React.ElementRef<typeof TooltipPrimitive.Trigger>,
@@ -44,7 +53,7 @@ const TooltipContent = React.forwardRef<
 					`data-[side=left]:slide-in-from-right-1
 					data-[side=right]:slide-in-from-left-1`,
 					BORDER_ON_BUBBLE,
-					'select-none border',
+					'border select-none',
 					className
 				)}
 				{...props}
@@ -63,6 +72,7 @@ export function TooltipSimple({
 	side = 'top',
 	sideOffset = 6,
 	className,
+	disabled = false,
 	onEscapeKeyDown,
 }: {
 	content: React.ReactNode;
@@ -70,13 +80,22 @@ export function TooltipSimple({
 	side?: 'top' | 'bottom' | 'left' | 'right';
 	sideOffset?: number;
 	className?: string;
+	disabled?: boolean;
 	onEscapeKeyDown?: React.ComponentPropsWithoutRef<
 		typeof TooltipPrimitive.Content
 	>['onEscapeKeyDown'];
 }) {
+	const hasProvider = React.useContext(HasTooltipProviderContext);
+	const [open, setOpen] = React.useState(false);
+	React.useEffect(() => {
+		if (disabled) setOpen(false);
+	}, [disabled]);
 	if (!content) return <>{children}</>;
-	return (
-		<Tooltip>
+	const tooltip = (
+		<Tooltip
+			open={disabled ? false : open}
+			onOpenChange={(next) => setOpen(!disabled && next)}
+		>
 			<TooltipTrigger asChild>{children}</TooltipTrigger>
 			<TooltipContent
 				side={side}
@@ -88,6 +107,7 @@ export function TooltipSimple({
 			</TooltipContent>
 		</Tooltip>
 	);
+	return hasProvider ? tooltip : <TooltipProvider>{tooltip}</TooltipProvider>;
 }
 
 /** The bubble floats a few pixels off its trigger, so a pointer heading for it
@@ -157,14 +177,11 @@ export function GlobalTooltip() {
 			hideTimeoutRef.current = window.setTimeout(hide, HOVER_GRACE_MS);
 		};
 
-		const handleMouseOver = (e: MouseEvent) => {
-			// Coming back onto the trigger, or into the bubble, cancels a pending close.
+		const scheduleFor = (targetNode: EventTarget | null) => {
 			cancelClose();
-			// The bubble is not a descendant of its trigger, so its own hover would
-			// otherwise read as "hovered an element without a title".
-			if (isInsideBubble(e.target as Node | null)) return;
+			if (isInsideBubble(targetNode)) return;
 
-			const el = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+			const el = (targetNode as HTMLElement | null)?.closest<HTMLElement>(
 				'[title], [data-tooltip]'
 			);
 			if (!el) {
@@ -202,6 +219,26 @@ export function GlobalTooltip() {
 				setScrollable(false);
 				setTarget({ text, rect: el.getBoundingClientRect() });
 			}, 250);
+		};
+
+		const handleMouseOver = (e: MouseEvent) => scheduleFor(e.target);
+
+		const handleFocusIn = (e: FocusEvent) => {
+			const el = e.target instanceof HTMLElement ? e.target : null;
+			if (!el) return;
+			// Only surface keyboard-focus tooltips on `:focus-visible` targets so a
+			// mouse click doesn't re-pop the bubble right after pointerDown hid it.
+			try {
+				if (!el.matches(':focus-visible')) return;
+			} catch {
+				return;
+			}
+			scheduleFor(el);
+		};
+
+		const handleFocusOut = (e: FocusEvent) => {
+			if (isInsideBubble(e.relatedTarget)) return;
+			hide();
 		};
 
 		const handleMouseOut = (e: MouseEvent) => {
@@ -250,6 +287,14 @@ export function GlobalTooltip() {
 			capture: true,
 			passive: true,
 		});
+		window.addEventListener('focusin', handleFocusIn, {
+			capture: true,
+			passive: true,
+		});
+		window.addEventListener('focusout', handleFocusOut, {
+			capture: true,
+			passive: true,
+		});
 		window.addEventListener('pointerdown', handlePointerDown, {
 			capture: true,
 			passive: true,
@@ -264,6 +309,8 @@ export function GlobalTooltip() {
 				capture: true,
 			});
 			window.removeEventListener('mouseout', handleMouseOut, { capture: true });
+			window.removeEventListener('focusin', handleFocusIn, { capture: true });
+			window.removeEventListener('focusout', handleFocusOut, { capture: true });
 			window.removeEventListener('pointerdown', handlePointerDown, {
 				capture: true,
 			});
@@ -309,6 +356,7 @@ export function GlobalTooltip() {
 	return (
 		<div
 			ref={tooltipElRef}
+			role="tooltip"
 			style={{
 				position: 'fixed',
 				left: pos ? `${pos.left}px` : '-9999px',
@@ -316,11 +364,11 @@ export function GlobalTooltip() {
 				opacity: pos ? 1 : 0,
 			}}
 			className={cn(
-				`z-[9999] max-w-xs select-none break-words rounded-md border
-				border-solid px-2.5 py-1 text-xs shadow-md transition-opacity
-				duration-150 ease-out`,
+				`z-[9999] max-w-xs rounded-md border border-solid px-2.5 py-1 text-xs
+				break-words shadow-md transition-opacity duration-150 ease-out
+				select-none`,
 				// Bounded bubble: long titles scroll inside it instead of covering the window.
-				`max-h-[min(20rem,calc(100vh-16px))] overflow-y-auto overflow-x-hidden
+				`max-h-[min(20rem,calc(100vh-16px))] overflow-x-hidden overflow-y-auto
 				overscroll-contain`,
 				// Pointer access only when there is text to scroll, so an ordinary short
 				// tooltip never sits between the pointer and the app.

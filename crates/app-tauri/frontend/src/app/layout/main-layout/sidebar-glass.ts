@@ -16,7 +16,7 @@ interface Surface {
 interface Update {
 	revision: number;
 	surface: Surface | null;
-	settle: (active: boolean) => void;
+	settle: (active: boolean, failed?: boolean) => void;
 }
 interface Queue {
 	busy: boolean;
@@ -46,10 +46,10 @@ async function drain() {
 			revision: next.revision,
 			surface: next.surface,
 		});
-		next.settle(active);
+		next.settle(active, false);
 	} catch (error) {
 		console.error('Sidebar glass native command failed', error);
-		next.settle(false);
+		next.settle(false, true);
 	} finally {
 		queue.busy = false;
 		void drain();
@@ -89,17 +89,22 @@ export function useSidebarGlass(ref: RefObject<HTMLDivElement | null>) {
 			if (!document.hidden) {
 				const rect = shell.getBoundingClientRect();
 				if (!context) return;
+				const dark = root.classList.contains('dark');
 				const background = getComputedStyle(root)
 					.getPropertyValue('--husk-panel')
 					.trim();
-				if (background !== colour && context) {
+				if (background && background !== colour && context) {
 					context.clearRect(0, 0, 1, 1);
 					context.fillStyle = background;
 					context.fillRect(0, 0, 1, 1);
-					rgb = Array.from(context.getImageData(0, 0, 1, 1).data)
-						.slice(0, 3)
-						.map((v) => v / 255);
-					colour = background;
+					const data = Array.from(context.getImageData(0, 0, 1, 1).data);
+					if (data[3] > 0) {
+						rgb = data.slice(0, 3).map((v) => v / 255);
+						colour = background;
+					}
+				} else if (!background) {
+					rgb = dark ? [0.12, 0.12, 0.14] : [0.95, 0.95, 0.97];
+					colour = '';
 				}
 				surface = {
 					x: rect.x,
@@ -109,16 +114,23 @@ export function useSidebarGlass(ref: RefObject<HTMLDivElement | null>) {
 					viewportWidth: innerWidth,
 					viewportHeight: innerHeight,
 					background: rgb,
-					dark: root.classList.contains('dark'),
+					dark,
 				};
 			}
 			const key = JSON.stringify(surface);
 			if (key === lastKey) return;
 			lastKey = key;
-			const sent = enqueue(surface, (active) => {
+			const sent = enqueue(surface, (active, failed) => {
 				if (dead || wanted !== sent) return;
 				root.toggleAttribute('data-sidebar-glass', active);
-				suspended = !active && surface !== null;
+				if (failed) {
+					// Transient IPC/attach errors should recover on the next resize or
+					// theme tick instead of permanently suspending glass.
+					lastKey = '';
+					suspended = false;
+				} else {
+					suspended = !active && surface !== null;
+				}
 			});
 			wanted = sent;
 		};

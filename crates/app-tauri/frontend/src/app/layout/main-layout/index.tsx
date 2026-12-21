@@ -18,10 +18,16 @@ function installSidebarResize(shell: HTMLElement) {
 	const handle = shell.querySelector<HTMLElement>(
 		'.session-navigation-resize'
 	)!;
-	const readWidth = () =>
+	// Window-local preferred width survives temporary narrow windows without
+	// writing to localStorage (widths are deliberately window-local).
+	let preferred =
 		Number.parseFloat(
 			shell.style.getPropertyValue('--session-sidebar-width')
 		) || SIDEBAR_DEFAULT_WIDTH;
+	const readWidth = () =>
+		Number.parseFloat(
+			shell.style.getPropertyValue('--session-sidebar-width')
+		) || preferred;
 	const maximum = () =>
 		Math.min(
 			SIDEBAR_MAX_WIDTH,
@@ -52,7 +58,9 @@ function installSidebarResize(shell: HTMLElement) {
 		drag = undefined;
 		cancelAnimationFrame(frame);
 		frame = 0;
-		paint(clamp(commit ? current.next : current.initial));
+		const committed = clamp(commit ? current.next : current.initial);
+		if (commit) preferred = committed;
+		paint(committed);
 		navigation.getBoundingClientRect();
 		navigation.removeAttribute('data-resizing');
 		handle.removeAttribute('data-resizing');
@@ -116,9 +124,11 @@ function installSidebarResize(shell: HTMLElement) {
 							: undefined;
 		if (next === undefined) return;
 		event.preventDefault();
+		const committed = clamp(next);
+		preferred = committed;
 		const release = beginLayoutResize();
 		navigation.setAttribute('data-resizing', '');
-		paint(clamp(next));
+		paint(committed);
 		navigation.getBoundingClientRect();
 		navigation.removeAttribute('data-resizing');
 		release();
@@ -127,16 +137,21 @@ function installSidebarResize(shell: HTMLElement) {
 		if (drag) {
 			drag.next = clamp(drag.next);
 			paint(drag.next);
-		} else if (readWidth() > maximum()) {
-			const release = beginLayoutResize();
-			navigation.setAttribute('data-resizing', '');
-			paint(clamp(readWidth()));
-			navigation.getBoundingClientRect();
-			navigation.removeAttribute('data-resizing');
-			release();
-		} else handle.setAttribute('aria-valuemax', String(maximum()));
+		} else {
+			const target = clamp(preferred);
+			if (readWidth() !== target) {
+				const release = beginLayoutResize();
+				navigation.setAttribute('data-resizing', '');
+				paint(target);
+				navigation.getBoundingClientRect();
+				navigation.removeAttribute('data-resizing');
+				release();
+			} else {
+				handle.setAttribute('aria-valuemax', String(maximum()));
+			}
+		}
 	};
-	paint(clamp(readWidth()));
+	paint(clamp(preferred));
 	const observer = new ResizeObserver(measure);
 	observer.observe(shell);
 	const unsubscribe = useLayoutStore.subscribe((state) => {
@@ -201,7 +216,8 @@ export function MainLayout({
 		<div
 			ref={shell}
 			className={cn(
-				'main-layout flex h-full w-full select-none overflow-hidden bg-white',
+				`main-layout isolate z-0 flex h-full w-full select-none overflow-hidden
+				bg-white`,
 				className
 			)}
 		>
@@ -240,7 +256,7 @@ export function MainLayout({
 				<div
 					className={cn(
 						`session-navigation-resize layout-resize-grip absolute bottom-0
-						top-9 z-50 w-1.5 cursor-col-resize`,
+						top-9 z-20 w-1.5 cursor-col-resize`,
 						framedShell ? 'left-px' : '-left-[3px]'
 					)}
 					role="separator"

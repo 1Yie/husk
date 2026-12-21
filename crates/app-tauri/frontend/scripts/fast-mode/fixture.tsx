@@ -31,7 +31,11 @@ function Fixture() {
 	return (
 		<main className="flex h-full flex-col justify-between gap-6 p-4">
 			<input aria-label="其他输入" placeholder="点击此处检查菜单关闭与焦点" />
-			<div className="flex justify-end">
+			<div
+				className={
+					query.has('room') ? 'flex justify-end pr-64' : 'flex justify-end'
+				}
+			>
 				<ModelPicker
 					activeModel="model-a"
 					activeProvider="test"

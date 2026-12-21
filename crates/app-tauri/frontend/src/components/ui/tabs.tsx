@@ -2,6 +2,7 @@ import * as React from 'react';
 import * as TabsPrimitive from '@radix-ui/react-tabs';
 
 import { cn } from '@/lib/utils';
+import { FOCUS_RING } from '@/lib/theme';
 
 const Tabs = TabsPrimitive.Root;
 
@@ -28,13 +29,12 @@ const TabsTrigger = React.forwardRef<
 	<TabsPrimitive.Trigger
 		ref={ref}
 		className={cn(
-			`inline-flex items-center justify-center whitespace-nowrap rounded-lg px-3
-			py-1 text-sm font-medium ring-offset-white transition-all
-			focus-visible:outline-none focus-visible:ring-2
-			focus-visible:ring-neutral-950 focus-visible:ring-offset-2
+			`inline-flex cursor-pointer items-center justify-center rounded-lg px-3
+			py-1 text-sm font-medium whitespace-nowrap transition-colors select-none
 			disabled:pointer-events-none disabled:opacity-50
 			data-[state=active]:bg-white data-[state=active]:text-neutral-950
-			data-[state=active]:shadow`,
+			data-[state=active]:shadow motion-reduce:transition-none`,
+			FOCUS_RING,
 			className
 		)}
 		{...props}
@@ -48,11 +48,7 @@ const TabsContent = React.forwardRef<
 >(({ className, ...props }, ref) => (
 	<TabsPrimitive.Content
 		ref={ref}
-		className={cn(
-			`mt-2 ring-offset-white focus-visible:outline-none focus-visible:ring-2
-			focus-visible:ring-neutral-950 focus-visible:ring-offset-2`,
-			className
-		)}
+		className={cn('mt-2', FOCUS_RING, className)}
 		{...props}
 	/>
 ));

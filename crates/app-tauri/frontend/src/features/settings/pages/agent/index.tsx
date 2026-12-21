@@ -7,6 +7,7 @@ import { ModelPane } from '@/features/settings/pages/agent/model/index';
 import { MemoryPane } from '@/features/settings/pages/agent/memory/index';
 import { SkillsPane } from '@/features/settings/pages/agent/skills/index';
 import { PluginsPane } from '@/features/settings/pages/agent/plugins/index';
+import { BrowserPane } from './browser';
 import { McpPane } from '@/features/settings/pages/agent/mcp/index';
 import { SubagentPane } from '@/features/settings/pages/agent/subagent/index';
 
@@ -17,6 +18,7 @@ export type AgentTab =
 	| 'memory'
 	| 'skills'
 	| 'plugins'
+	| 'browser'
 	| 'mcp'
 	| 'subagent';
 
@@ -50,6 +52,7 @@ export function AgentSettings({
 			{tab === 'memory' && <MemoryPane />}
 			{tab === 'skills' && <SkillsPane ov={ov} reload={reload} />}
 			{tab === 'plugins' && <PluginsPane ov={ov} onReload={reload} />}
+			{tab === 'browser' && <BrowserPane />}
 			{tab === 'mcp' && <McpPane ov={ov} onReload={reload} />}
 			{tab === 'subagent' && <SubagentPane ov={ov} reload={reload} />}
 		</div>

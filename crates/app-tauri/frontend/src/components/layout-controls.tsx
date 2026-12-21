@@ -1,20 +1,20 @@
-import { PanelLeft, PanelRight, SquareTerminal } from 'lucide-react';
+import { PanelLeft, PanelRight, SquareTerminal } from '@keyline-icons/react';
 import type { ReactNode } from 'react';
 import { useLayoutStore } from '@/app/layout/layout-store';
 import { useDockStore } from '@/features/chat/components/dock/state';
 import { isMac } from '@/lib/platform';
 import { bindingLabel, type ShortcutAction } from '@/lib/shortcuts';
 import { useShortcutStore } from '@/lib/shortcuts-store';
+import { FOCUS_RING } from '@/lib/theme';
 import { cn } from '@/lib/utils';
-import {
-	Tooltip,
-	TooltipContent,
-	TooltipSimple,
-	TooltipTrigger,
-} from '@/components/ui/tooltip';
+import { TooltipSimple } from '@/components/ui/tooltip';
 
-const BUTTON =
-	'flex h-7 w-7 flex-none items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-[var(--husk-hover)] hover:text-neutral-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-400';
+const BUTTON = cn(
+	`flex h-7 w-7 flex-none cursor-pointer items-center justify-center rounded-md
+	text-neutral-500 transition-colors hover:bg-[var(--husk-hover)]
+	hover:text-neutral-800`,
+	FOCUS_RING
+);
 
 /** One action's hint: the wording on the left, its live binding on the right. */
 export function ShortcutHint({
@@ -33,7 +33,8 @@ export function ShortcutHint({
 			{shortcut ? (
 				<kbd
 					data-shortcut-hint
-					className="text-[11px] opacity-60 [font-family:inherit]"
+					data-terminal-shortcut={action === 'terminal' ? '' : undefined}
+					className="[font-family:inherit] text-[11px] opacity-60"
 				>
 					{shortcut}
 				</kbd>
@@ -111,22 +112,17 @@ export function TerminalVisibilityTooltip({
 	open: boolean;
 	children: ReactNode;
 }) {
-	const shortcut = bindingLabel(
-		useShortcutStore((state) => state.bindings.terminal)
-	);
 	return (
-		<Tooltip>
-			<TooltipTrigger asChild>{children}</TooltipTrigger>
-			<TooltipContent side="top" className="flex items-center gap-2 text-xs">
-				<span>{open ? '隐藏终端（保持运行）' : '打开终端'}</span>
-				<kbd
-					data-terminal-shortcut
-					className="text-[11px] opacity-60 [font-family:inherit]"
-				>
-					{shortcut}
-				</kbd>
-			</TooltipContent>
-		</Tooltip>
+		<TooltipSimple
+			side="top"
+			content={
+				<ShortcutHint action="terminal">
+					{open ? '隐藏终端（保持运行）' : '打开终端'}
+				</ShortcutHint>
+			}
+		>
+			{children}
+		</TooltipSimple>
 	);
 }
 
@@ -148,11 +144,11 @@ export function TerminalToggle({
 				aria-label={open ? '隐藏终端' : '打开终端'}
 				aria-pressed={open}
 				className={cn(
-					`rounded p-1 transition-colors
-					hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]`,
+					`flex h-7 w-7 cursor-pointer items-center justify-center rounded-md
+					transition-colors hover:bg-[var(--husk-hover)]`,
+					FOCUS_RING,
 					open
-						? `bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)]
-							text-neutral-800`
+						? 'bg-[var(--husk-hover)] text-neutral-800'
 						: 'text-neutral-500 hover:text-neutral-800'
 				)}
 			>

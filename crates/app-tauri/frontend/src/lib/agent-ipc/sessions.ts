@@ -1,6 +1,7 @@
 // Agent session ops — `agent_session` invokes (sidebar list/new/open).
 
 import { invoke } from '@tauri-apps/api/core';
+import type { SessionTarget } from './commands';
 import type {
 	ChatMessage,
 	UiEvent,
@@ -73,14 +74,18 @@ export function sessionTitle(root: string, id: number) {
 	});
 }
 
-export async function newSession() {
-	const r = await invoke<{ active: number }>('agent_session', { op: 'new' });
+export async function newSession(root: string) {
+	const r = await invoke<{ active: number }>('agent_session', {
+		op: 'new',
+		path: root,
+	});
 	return r.active;
 }
 
 /** Persisted last-turn usage — rides along on ops that return history so
  * a rebuilt view seeds the header meter instead of showing zeros. */
 export interface SessionUsage {
+	provider?: string;
 	model?: string;
 	prompt: number;
 	completion: number;
@@ -97,19 +102,58 @@ export interface SessionUsage {
 /** Switch to an existing session — returns the active id plus the
  * persisted history so the caller can rebuild the stream view when it
  * has no in-memory events for that session yet. */
-export async function openSession(root: string, id: number) {
-	const r = await invoke<{
-		execution_strategy?: string | null;
-		active: number;
-		history: ChatMessage[];
-		history_total?: number;
-		turn_total?: number;
-		turn_offset?: number;
-		run_total?: number;
-		task_total?: number;
-		usage?: SessionUsage | null;
-		queued_prompts?: string[];
-	}>('agent_session', { op: 'open', path: root, id });
+export interface StreamStatus {
+	instance: number;
+	sequence: number;
+	running: boolean;
+	conflict: boolean;
+}
+export interface StreamSnapshot {
+	stream?: StreamStatus;
+	queue_revision?: number;
+	interrupted?: { id: number; text: string } | null;
+	revision?: string;
+}
+
+export function streamStatus(root: string, id: number) {
+	return invoke<StreamSnapshot>('agent_session', {
+		op: 'stream_status',
+		path: root,
+		id,
+	});
+}
+export function acknowledgeQueue(root: string, id: number, claim: number) {
+	return invoke('agent_session', {
+		op: 'ack_queue',
+		path: root,
+		id,
+		payload: { claim },
+	});
+}
+export async function openSession(
+	root: string,
+	id: number,
+	op: 'open' | 'recover_view' | 'reload_conflict' = 'open'
+) {
+	const r = await invoke<
+		StreamSnapshot & {
+			execution_strategy?: string | null;
+			active: number;
+			history: ChatMessage[];
+			history_total?: number;
+			turn_total?: number;
+			turn_offset?: number;
+			run_total?: number;
+			task_total?: number;
+			usage?: SessionUsage | null;
+			queued_prompts?: string[];
+		}
+	>(
+		'agent_session',
+		op === 'reload_conflict'
+			? { op: 'open', path: root, id, payload: { discard_conflict: true } }
+			: { op, path: root, id }
+	);
 	return r;
 }
 
@@ -181,13 +225,18 @@ export function historyRawPage(
 }
 
 /** Older chat-history page — `before` is an exclusive end index. */
-export async function historyPage(id: number, before: number) {
+export async function historyPage({ root, id }: SessionTarget, before: number) {
 	return invoke<{
 		history: ChatMessage[];
 		history_total: number;
 		turn_total?: number;
 		turn_offset?: number;
-	}>('agent_session', { op: 'history_page', id, payload: { before } });
+	}>('agent_session', {
+		op: 'history_page',
+		path: root,
+		id,
+		payload: { before },
+	});
 }
 
 /** One write-tool result from the WHOLE persisted log. `content` is the tool's
@@ -203,9 +252,13 @@ export interface ChangeFeedRow {
  *  `open` returns the newest slice only, so the changes panel and the
  *  artifacts dock rebuild from here — otherwise a long session reopens with
  *  fewer files than it wrote. */
-export async function changesFeed(id: number, tools: readonly string[]) {
+export async function changesFeed(
+	{ root, id }: SessionTarget,
+	tools: readonly string[]
+) {
 	return invoke<{ rows: ChangeFeedRow[] }>('agent_session', {
 		op: 'changes_feed',
+		path: root,
 		id,
 		payload: { tools },
 	});
@@ -311,35 +364,22 @@ export function workspaceChanges(root?: string) {
 
 /** Duplicate a session's history into a fresh session (which becomes the
  * active one) — returns the new id + the copied history. */
-export async function forkSession(id: number) {
-	return invoke<{
-		active: number;
-		id: number;
-		history: ChatMessage[];
-		history_total?: number;
-		turn_total?: number;
-		turn_offset?: number;
-		run_total?: number;
-		task_total?: number;
-		usage?: SessionUsage | null;
-		queued_prompts?: string[];
-	}>('agent_session', { op: 'fork', id });
+export async function forkSession({ root, id }: SessionTarget) {
+	return invoke<Awaited<ReturnType<typeof openSession>> & { id: number }>(
+		'agent_session',
+		{ op: 'fork', path: root, id }
+	);
 }
 
 /** Delete a session entirely. Returns the new active id + its history —
  * the backend auto-switches when the deleted session was on screen. */
-export async function deleteSession(id: number) {
-	return invoke<{
-		active: number;
-		history: ChatMessage[];
-		history_total?: number;
-		turn_total?: number;
-		turn_offset?: number;
-		run_total?: number;
-		task_total?: number;
-		usage?: SessionUsage | null;
-		queued_prompts?: string[];
-	}>('agent_session', { op: 'delete', id });
+export async function deleteSession({ root, id }: SessionTarget) {
+	return invoke<
+		{ deleted: number; warnings: string[] } & (
+			| (Awaited<ReturnType<typeof openSession>> & { view_failed?: false })
+			| { active: number; view_failed: true }
+		)
+	>('agent_session', { op: 'delete', path: root, id });
 }
 
 // Session meta edits address `root`'s workspace — every listed project's rows
@@ -407,8 +447,10 @@ export interface WorkspaceInfo {
 	root: string;
 	active?: number;
 	name: string;
-	/** `~/.local/share/husk/office` — the office pseudo-workspace root; the
-	 *  composer/sidebar compare `root` against it to detect office mode. */
+	/** Authoritative office-mode flag from the host (canonicalized). */
+	is_office?: boolean;
+	/** `~/.local/share/husk/office` — the office pseudo-workspace root; fallback
+	 *  for callers without `is_office`. */
 	office_root?: string;
 	/** Present when sessions/settings use process-local, non-durable storage. */
 	storage_warning?: string | null;
@@ -594,6 +636,7 @@ export interface ModelInfo {
 	active_orch?: OrchMode;
 	orch_configured?: boolean;
 	active_permission_mode?: string;
+	permission_modes?: string[];
 	/** `build` | `plan` | `goal` — the composer's agent-mode picker. */
 	active_agent_mode?: string;
 	/** Whether a real model is configured. Absent on older hosts. */
@@ -604,7 +647,7 @@ export interface ModelInfo {
 
 export type OrchMode = 'off' | 'on';
 
-export function setOrch(mode: OrchMode, id?: number, root?: string) {
+export function setOrch(mode: OrchMode, id: number, root: string) {
 	return invoke<{ mode: OrchMode }>('agent_session', {
 		op: 'set_orch',
 		id,
@@ -618,7 +661,7 @@ export function getModelInfo() {
 }
 
 /** Acknowledged by the host after applying the session preference. */
-export function setFastMode(tier: FastTier, id?: number, root?: string) {
+export function setFastMode(tier: FastTier, id: number, root: string) {
 	return invoke<{ fast_mode: FastTier }>('agent_session', {
 		op: 'set_fast_mode',
 		id,
@@ -927,6 +970,7 @@ export function deleteRule(name: string, scope?: 'workspace' | 'global') {
 }
 
 export interface DefaultPrefs {
+	permission_modes?: string[];
 	execution_strategy?: import('./code-mode').ExecutionStrategy;
 	permission_mode?: string;
 	thinking_level?: string;
@@ -957,14 +1001,13 @@ export interface DefaultPrefs {
 	/** How long an `ask_question` card may sit unanswered before the agent
 	 *  decides on its own — seconds; 0 = wait forever. */
 	question_timeout_secs?: number;
-	/** Sandbox master switch — absent/true = sandboxed; false = every process
-	 *  tool runs through the loud unsandboxed `none` backend. */
+	/** Ordinary shell isolation is opt-in. Private views always require isolation. */
 	sandbox_enabled?: boolean;
 	/** Sandbox network override — "auto" (per-command audit) | "allow" | "deny". */
 	sandbox_network?: 'auto' | 'allow' | 'deny';
-	/** Per-command memory cap (MB) — null/absent → the audit plan's 2048. */
+	/** Per-command memory cap (MB) — null/absent → no override. */
 	sandbox_max_memory_mb?: number | null;
-	/** Fork-bomb process cap — null/absent → the audit plan's 256. */
+	/** Fork-bomb process cap — null/absent → no override. */
 	sandbox_max_processes?: number | null;
 	/** Memory subsystem master switch — off = no <memory> block, no writes. */
 	memory_enabled?: boolean;
@@ -974,8 +1017,6 @@ export interface DefaultPrefs {
 	 *  the bag-of-hashed-tokens stand-in. Only a build carrying the model
 	 *  honours it; the pane's switch reads `getMemoryOverview` for that. */
 	semantic_recall?: boolean;
-	/** `.blueprint/` architecture layer — off = the directory is ignored. */
-	blueprint_enabled?: boolean;
 	/** Desktop (OS) notifications — off = the notification center stays in-app
 	 *  (bell + badge), nothing is pushed to the system shell. Absent/true = on. */
 	desktop_notifications?: boolean;
@@ -1165,6 +1206,9 @@ export interface SandboxInfo {
 	backend: string;
 	tier: string;
 	is_fallback: boolean;
+	filesystem: boolean;
+	network: boolean;
+	command_limits: boolean;
 }
 
 export function getAppConfig() {
@@ -1192,6 +1236,49 @@ export function saveAppConfig(payload: any) {
 
 export function getSandboxInfo() {
 	return invoke<SandboxInfo>('agent_session', { op: 'get_sandbox_info' });
+}
+
+export type OnboardingStatus = 'pending' | 'completed' | 'skipped';
+
+export interface OnboardingStateResponse {
+	status: OnboardingStatus;
+	version: number;
+	should_show: boolean;
+	model_configured: boolean;
+	config_load_error?: string | null;
+}
+
+export interface ProviderProbeResult {
+	ok: boolean;
+	latency_ms: number;
+	error?: string;
+}
+
+export function getOnboardingState() {
+	return invoke<OnboardingStateResponse>('agent_session', {
+		op: 'get_onboarding_state',
+	});
+}
+
+export function setOnboardingState(status: OnboardingStatus) {
+	return invoke<{ status: OnboardingStatus; version: number }>(
+		'agent_session',
+		{
+			op: 'set_onboarding_state',
+			payload: { status },
+		}
+	);
+}
+
+export function testProviderConfig(payload: {
+	provider_id?: string;
+	provider: Record<string, unknown>;
+	model: string;
+}) {
+	return invoke<ProviderProbeResult>('agent_session', {
+		op: 'test_provider_config',
+		payload,
+	});
 }
 
 /* ------------------------- memory pane ------------------------- */
@@ -1282,7 +1369,85 @@ export interface FactRow {
 	created_at: number;
 }
 
+export interface PageDraft {
+	id: number;
+	version: number;
+	kind: 'note' | 'wiki';
+	title: string;
+	markdown: string;
+	sources: string[];
+	review_days: number;
+}
+export function setAutoPages(workspace: string, enabled: boolean) {
+	return invoke<void>('agent_session', {
+		op: 'memory_page_auto',
+		payload: { workspace, enabled },
+	});
+}
+export function lockMemoryPage(
+	workspace: string,
+	id: number,
+	version: number,
+	locked: boolean
+) {
+	return invoke<void>('agent_session', {
+		op: 'memory_page_lock',
+		payload: { workspace, id, version, locked },
+	});
+}
+export function backupPages(workspace: string) {
+	return invoke<string>('agent_session', {
+		op: 'memory_page_backup',
+		payload: { workspace },
+	});
+}
+export function restorePages(workspace: string, archive: string) {
+	return invoke<number>('agent_session', {
+		op: 'memory_page_restore',
+		payload: { workspace, archive },
+	});
+}
+export interface MemoryPage extends PageDraft {
+	generated?: string;
+	managed?: {
+		verified: number;
+		locked: boolean;
+		references: { id: number; version: number; note: string | null }[];
+	};
+	updated: number;
+	previous: number;
+	review_reason: string | null;
+}
+export function saveMemoryPage(workspace: string, draft: PageDraft) {
+	return invoke<MemoryPage>('agent_session', {
+		op: 'memory_page_save',
+		payload: { workspace, draft },
+	});
+}
+export function deleteMemoryPage(
+	workspace: string,
+	id: number,
+	version: number
+) {
+	return invoke<void>('agent_session', {
+		op: 'memory_page_delete',
+		payload: { workspace, id, version },
+	});
+}
+export function memoryPageRevision(
+	workspace: string,
+	id: number,
+	version: number
+) {
+	return invoke<MemoryPage>('agent_session', {
+		op: 'memory_page_revision',
+		payload: { workspace, id, version },
+	});
+}
 export interface MemoryOverview {
+	page_workspace?: string;
+	auto_pages?: boolean;
+	pages?: MemoryPage[];
 	/** master switch — off: no MemoryStore opens at spawn. */
 	enabled: boolean;
 	/** model distillation switch — off: deterministic writes only. */
@@ -1377,10 +1542,10 @@ export function removeMemoryFact(id: number) {
 }
 
 /** `table`: "facts" | "episodes" | "persona" | "all". */
-export function clearMemory(table: string) {
+export function clearMemory(table: string, workspace?: string) {
 	return invoke<{ success: boolean; removed: number }>('agent_session', {
 		op: 'memory_clear',
-		payload: { table },
+		payload: { table, workspace },
 	});
 }
 
@@ -1584,6 +1749,7 @@ export interface Attachment {
 	content?: string;
 	truncated?: boolean;
 	data_url?: string;
+	size?: number;
 }
 
 /** Native multi-select file picker for the `+` attach button —
@@ -1595,10 +1761,10 @@ export function pickAttachments(kind: 'image' | 'text' | 'any') {
 	});
 }
 
-export function readAttachment(path: string) {
+export function readAttachment(path: string, options?: { readOnly?: boolean }) {
 	return invoke<Attachment>('agent_session', {
 		op: 'read_attachment',
-		payload: { path },
+		payload: options?.readOnly ? { path, read_only: true } : { path },
 	});
 }
 

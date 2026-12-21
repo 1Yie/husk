@@ -7,6 +7,10 @@ import {
 	useState,
 	type CSSProperties,
 } from 'react';
+import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
+import { Select } from '@/components/ui/select';
+import { openPath } from '@/lib/agent-ipc/index';
+import { toast } from '@/lib/toast';
 import { invoke } from '@tauri-apps/api/core';
 import {
 	ArrowLeft,
@@ -17,7 +21,7 @@ import {
 	Link,
 	Maximize2,
 	RefreshCw,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import { WorkspaceFileIcon } from './file-icon';
 import { CodeLoadingSkeleton, DirectoryLoadingSkeleton } from './loading';
 import {
@@ -26,6 +30,18 @@ import {
 	DialogTitle,
 	DialogTrigger,
 } from '@/components/ui/dialog';
+import {
+	DOCK_ROW,
+	DOCK_CHEVRON_LANE,
+	DOCK_GLYPH_LANE,
+	DOCK_ICON_BUTTON,
+	DOCK_TEXT_ACTION,
+	DockChip,
+	DockToolbar,
+} from '@/features/chat/components/dock/panel-ui';
+import { cn } from '@/lib/utils';
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Button } from '@/components/ui/button';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { useScrollEdges } from '@/components/ui/scroll-edges';
 import {
@@ -74,6 +90,8 @@ function WorkspaceFilesHeader({
 	onBack,
 	backLabel,
 	icon,
+	parent,
+	modes,
 	children,
 }: {
 	name: string;
@@ -81,27 +99,41 @@ function WorkspaceFilesHeader({
 	onBack?: () => void;
 	backLabel: string;
 	icon?: React.ReactNode;
-	children: React.ReactNode;
+	parent?: string;
+	modes?: React.ReactNode;
+	children?: React.ReactNode;
 }) {
 	return (
-		<header className="workspace-files-header">
-			{onBack && (
-				<TooltipSimple content={backLabel}>
-					<button
-						type="button"
-						className="workspace-files-header-action"
-						onClick={onBack}
-						aria-label={backLabel}
-					>
-						<ArrowLeft size={14} aria-hidden="true" />
-					</button>
+		<header className="shrink-0">
+			<DockToolbar className="workspace-files-header gap-1.5 px-2">
+				{onBack && (
+					<TooltipSimple content={backLabel}>
+						<button
+							type="button"
+							className={DOCK_ICON_BUTTON}
+							onClick={onBack}
+							aria-label={backLabel}
+						>
+							<ArrowLeft size={14} aria-hidden="true" />
+						</button>
+					</TooltipSimple>
+				)}
+				<TooltipSimple content={path}>
+					<span className="flex min-w-0 flex-1 items-center gap-2">
+						<span className={DOCK_GLYPH_LANE}>{icon}</span>
+						<span className="text-text-primary truncate text-xs font-medium">
+							{name}
+						</span>
+						{parent && (
+							<span className="text-text-muted min-w-0 flex-1 truncate">
+								{parent}
+							</span>
+						)}
+					</span>
 				</TooltipSimple>
-			)}
-			{icon}
-			<TooltipSimple content={path}>
-				<span className="workspace-files-name">{name}</span>
-			</TooltipSimple>
-			{children}
+				{modes}
+				{children}
+			</DockToolbar>
 		</header>
 	);
 }
@@ -131,7 +163,7 @@ function PreviewStatus({
 			<span>{language || file.mime || '文件'}</span>
 			{lines !== undefined && <span>{lines.toLocaleString()} 行</span>}
 			<span>{sizeLabel(file.size)}</span>
-			<span className="workspace-files-readonly">只读</span>
+			<span className="ml-auto">只读</span>
 		</footer>
 	);
 }
@@ -340,20 +372,26 @@ function SourcePreview({
 	);
 }
 
+type PreviewProps = PreviewContext & {
+	header: (modes?: React.ReactNode) => React.ReactNode;
+	file: FilePreview;
+	large?: boolean;
+	location?: FileLocation;
+};
+
 function PreviewBody({
+	header,
 	file,
 	large = false,
 	location,
 	root,
 	onNavigate,
-}: {
-	file: FilePreview;
-	large?: boolean;
-	location?: FileLocation;
-} & PreviewContext) {
-	if (file.kind === 'text')
+}: PreviewProps) {
+	const navigation = useWorkspaceNavigation();
+	if (file.kind === 'text' && /\.(md|markdown)$/i.test(file.name))
 		return (
-			<TextPreview
+			<MarkdownPreview
+				header={header}
 				key={file.path}
 				file={file}
 				large={large}
@@ -361,6 +399,13 @@ function PreviewBody({
 				root={root}
 				onNavigate={onNavigate}
 			/>
+		);
+	if (file.kind === 'text')
+		return (
+			<>
+				{header()}
+				<SourcePreview file={file} large={large} location={location} />
+			</>
 		);
 	// Only signature-verified raster MIME types from the read-only command are allowed.
 	if (
@@ -370,6 +415,7 @@ function PreviewBody({
 	) {
 		return (
 			<>
+				{header()}
 				<div className="workspace-files-image">
 					<img alt={file.name} src={`data:${file.mime};base64,${file.data}`} />
 				</div>
@@ -378,70 +424,84 @@ function PreviewBody({
 		);
 	}
 	return (
-		<p className="workspace-files-note">
-			{file.kind === 'too_large'
-				? '文件过大，无法预览。文本上限 2 MiB，图片上限 8 MiB。'
-				: '二进制或不支持的文件，无法预览。'}
-			<br />
-			{file.name} · {sizeLabel(file.size)}
-		</p>
+		<>
+			{header()}
+			<p className="workspace-files-note">
+				{file.kind === 'too_large'
+					? '文件过大，无法预览。文本上限 2 MiB，图片上限 8 MiB。'
+					: '二进制或不支持的文件，无法预览。'}
+				<br />
+				{sizeLabel(file.size)}
+				{navigation?.root === root && (
+					<>
+						<br />
+						<button
+							type="button"
+							className="mt-2 underline"
+							onClick={() =>
+								void openPath(file.path).catch((err) =>
+									toast.error(`打开失败：${err}`)
+								)
+							}
+						>
+							用系统应用打开
+						</button>
+					</>
+				)}
+			</p>
+		</>
 	);
 }
 
-function TextPreview({
+function MarkdownPreview({
+	header,
 	file,
 	large = false,
 	location,
 	root,
 	onNavigate,
-}: {
-	file: FilePreview;
-	large?: boolean;
-	location?: FileLocation;
-} & PreviewContext) {
-	const [source, setSource] = useState(false);
-	const isMarkdown = /\.(md|markdown)$/i.test(file.name);
+}: PreviewProps) {
+	const [source, setSource] = useState(location?.line !== undefined);
 	const markdown = useRef<HTMLDivElement>(null);
-	useScrollEdges(markdown, large && isMarkdown && !source ? 'shadow' : false);
+	useScrollEdges(markdown, large && !source ? 'shadow' : false);
 	useEffect(() => {
 		setSource(location?.line !== undefined);
 	}, [location?.activation, location?.line]);
-	if (!isMarkdown)
-		return <SourcePreview file={file} large={large} location={location} />;
 	const text = file.text ?? '';
 	const rendered = text.slice(0, 200_000);
 	return (
-		<div className="workspace-files-text-preview">
-			<div
-				role="tablist"
-				aria-label="Markdown 显示模式"
-				className="workspace-files-preview-modes"
-			>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={!source}
-					onClick={() => setSource(false)}
+		<Tabs
+			className="flex min-h-0 flex-1 flex-col"
+			value={source ? 'source' : 'preview'}
+			onValueChange={(mode) => setSource(mode === 'source')}
+		>
+			{header(
+				<TabsList
+					aria-label="Markdown 显示模式"
+					className="workspace-files-preview-modes h-7 shrink-0 p-0.5"
 				>
-					预览
-				</button>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={source}
-					onClick={() => setSource(true)}
-				>
-					源码
-				</button>
-			</div>
-			{!source && location?.fragment !== undefined && (
-				<p className="workspace-files-note" role="status" aria-label="文件定位">
-					已打开文档；暂不支持标题锚点定位：#{location.fragment}
-				</p>
+					<TabsTrigger value="preview" className="px-2 text-xs">
+						预览
+					</TabsTrigger>
+					<TabsTrigger value="source" className="px-2 text-xs">
+						源码
+					</TabsTrigger>
+				</TabsList>
 			)}
-			{source ? (
-				<SourcePreview file={file} large={large} location={location} />
-			) : (
+			<TabsContent
+				value="preview"
+				className="mt-0 flex min-h-0 flex-1 flex-col
+					data-[state=inactive]:hidden"
+			>
+				{!source && location?.fragment !== undefined && (
+					<p
+						className="workspace-files-note"
+						role="status"
+						aria-label="文件定位"
+					>
+						已打开文档；暂不支持标题锚点定位：#{location.fragment}
+					</p>
+				)}
 				<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
 					<div
 						ref={markdown}
@@ -463,15 +523,20 @@ function TextPreview({
 						</div>
 					</div>
 				</div>
-			)}
-			{!source && (
 				<PreviewStatus
 					file={file}
 					language="Markdown"
 					lines={text.split('\n').length}
 				/>
-			)}
-		</div>
+			</TabsContent>
+			<TabsContent
+				value="source"
+				className="mt-0 flex min-h-0 flex-1 flex-col
+					data-[state=inactive]:hidden"
+			>
+				<SourcePreview file={file} large={large} location={location} />
+			</TabsContent>
+		</Tabs>
 	);
 }
 
@@ -481,6 +546,23 @@ export function WorkspaceFiles({
 	onBack,
 	openRequest,
 }: WorkspaceFilesProps) {
+	const navigation = useWorkspaceNavigation();
+	const linked = navigation?.root === root ? navigation.linked : [];
+	const [choice, choose] = useState<{ root: string; activation?: number }>();
+	const requested =
+		choice && choice.activation === openRequest?.activation
+			? choice.root
+			: openRequest?.linkedRoot;
+	const selected = requested && linked.includes(requested) ? requested : root;
+	const scopedRequest = useMemo(() => {
+		if (
+			!openRequest ||
+			openRequest.workspaceRoot !== root ||
+			(openRequest.linkedRoot ?? root) !== selected
+		)
+			return;
+		return { ...openRequest, workspaceRoot: selected };
+	}, [root, selected, openRequest]);
 	if (!root.trim())
 		return (
 			<section
@@ -488,8 +570,8 @@ export function WorkspaceFiles({
 				aria-label="预览工作区文件"
 			>
 				<span
-					className="flex h-10 w-10 items-center justify-center rounded-full
-						bg-[var(--husk-n100)] text-text-muted"
+					className="text-text-muted flex h-10 w-10 items-center justify-center
+						rounded-full bg-[var(--husk-n100)]"
 				>
 					<FolderOpen size={16} aria-hidden="true" />
 				</span>
@@ -498,19 +580,52 @@ export function WorkspaceFiles({
 					选择一个项目后，可在这里浏览代码、Markdown 与图片
 				</span>
 				{onOpenWorkspace && (
-					<button onClick={onOpenWorkspace}>打开工作区</button>
+					<Button size="sm" variant="outline" onClick={onOpenWorkspace}>
+						打开工作区
+					</Button>
 				)}
-				{onBack && <button onClick={onBack}>返回侧栏</button>}
+				{onBack && (
+					<Button size="sm" variant="ghost" onClick={onBack}>
+						返回侧栏
+					</Button>
+				)}
 			</section>
 		);
 	// A workspace switch must not retain paths, cached listings, dialogs or pending requests.
 	return (
-		<WorkspaceBrowser
-			key={root}
-			root={root}
-			onBack={onBack}
-			openRequest={openRequest}
-		/>
+		<div className="flex h-full min-h-0 flex-col">
+			{linked.length > 0 && (
+				<div className="shrink-0 px-2 pt-2">
+					<Select
+						ariaLabel="文件所在工作区"
+						triggerClassName="w-full min-w-0"
+						restoreKeyboardFocus
+						value={selected}
+						onChange={(path) =>
+							choose({ root: path, activation: openRequest?.activation })
+						}
+						options={[root, ...linked].map((path) => ({
+							value: path,
+							label: (
+								<span
+									className="block truncate text-left"
+									dir="rtl"
+									title={path}
+								>
+									<bdi dir="ltr">{path}</bdi>
+								</span>
+							),
+						}))}
+					/>
+				</div>
+			)}
+			<WorkspaceBrowser
+				key={selected}
+				root={selected}
+				onBack={onBack}
+				openRequest={scopedRequest}
+			/>
+		</div>
 	);
 }
 
@@ -655,6 +770,70 @@ function WorkspaceBrowser({
 		if (!expanded.has(path)) loadDirectory(path);
 	}
 
+	function previewHeader(modes?: React.ReactNode) {
+		const path = preview.path!;
+		return (
+			<WorkspaceFilesHeader
+				modes={modes}
+				parent={path.split('/').slice(0, -1).join(' / ')}
+				name={path.split('/').pop() ?? path}
+				path={path}
+				onBack={backToFiles}
+				backLabel="返回文件列表"
+				icon={
+					<WorkspaceFileIcon
+						name={path}
+						className="workspace-files-editor-icon"
+					/>
+				}
+			>
+				{preview.file &&
+					(preview.file.kind === 'text' || preview.file.kind === 'image') && (
+					<Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+						<TooltipSimple content="展开预览">
+							<DialogTrigger asChild>
+								<button
+									type="button"
+									className={DOCK_ICON_BUTTON}
+									aria-label="展开预览"
+								>
+									<Maximize2 size={14} aria-hidden="true" />
+								</button>
+							</DialogTrigger>
+						</TooltipSimple>
+						<DialogContent
+							className="workspace-files-dialog"
+							aria-describedby={undefined}
+						>
+							{dialogOpen && (
+								<PreviewBody
+									header={(tabs) => (
+										<div
+											className="flex min-w-0 shrink-0 items-center gap-3 pr-8"
+										>
+											<DialogTitle
+												className="min-w-0 flex-1 truncate text-sm"
+												title={path}
+											>
+												{path}
+											</DialogTitle>
+											{tabs}
+										</div>
+									)}
+									file={preview.file}
+									large
+									location={preview.location}
+									root={root}
+									onNavigate={navigate}
+								/>
+							)}
+						</DialogContent>
+					</Dialog>
+				)}
+			</WorkspaceFilesHeader>
+		);
+	}
+
 	function renderDirectory(path: string, depth: number): React.ReactNode {
 		const state = directories[path];
 		if (!state || state.loading)
@@ -663,7 +842,12 @@ function WorkspaceBrowser({
 			return (
 				<div className="workspace-files-note" role="alert">
 					{state.error}
-					<button onClick={() => loadDirectory(path)}>重试</button>
+					<button
+						className={DOCK_TEXT_ACTION}
+						onClick={() => loadDirectory(path)}
+					>
+						重试
+					</button>
 				</div>
 			);
 		const listing = state.listing!;
@@ -679,7 +863,7 @@ function WorkspaceBrowser({
 						return (
 							<li key={entry.path}>
 								<button
-									className="workspace-files-entry"
+									className={cn(DOCK_ROW, directory && 'h-7')}
 									style={{ paddingLeft: 8 + depth * 14 }}
 									data-workspace-path={entry.path}
 									aria-label={
@@ -689,36 +873,29 @@ function WorkspaceBrowser({
 									}
 									title={entry.path}
 									aria-expanded={directory ? isOpen : undefined}
-									aria-current={
-										!directory &&
-										(preview.path ?? lastOpened.current) === entry.path
-											? 'true'
-											: undefined
-									}
 									onClick={() =>
 										directory ? toggleDirectory(entry.path) : openFile(entry)
 									}
 								>
-									{directory ? (
-										isOpen ? (
-											<ChevronDown />
+									<span className={DOCK_CHEVRON_LANE}>
+										{directory &&
+											(isOpen ? (
+												<ChevronDown size={14} />
+											) : (
+												<ChevronRight size={14} />
+											))}
+									</span>
+									<span className={DOCK_GLYPH_LANE}>
+										{directory ? (
+											<Folder size={15} className="text-text-muted" />
+										) : entry.kind === 'symlink' ? (
+											<Link size={14} className="text-text-muted" />
 										) : (
-											<ChevronRight />
-										)
-									) : (
-										<span className="workspace-files-chevron-space" />
-									)}
-									{directory ? (
-										<Folder />
-									) : entry.kind === 'symlink' ? (
-										<Link />
-									) : (
-										<WorkspaceFileIcon name={entry.name} />
-									)}
-									<span className="workspace-files-name">{entry.name}</span>
-									{entry.kind === 'symlink' && (
-										<span className="workspace-files-link-label">链接</span>
-									)}
+											<WorkspaceFileIcon name={entry.name} />
+										)}
+									</span>
+									<span className="min-w-0 flex-1 truncate">{entry.name}</span>
+									{entry.kind === 'symlink' && <DockChip>链接</DockChip>}
 								</button>
 								{directory && isOpen && renderDirectory(entry.path, depth + 1)}
 							</li>
@@ -757,7 +934,7 @@ function WorkspaceBrowser({
 					<TooltipSimple content="刷新文件">
 						<button
 							type="button"
-							className="workspace-files-header-action"
+							className={DOCK_ICON_BUTTON}
 							onClick={refresh}
 							aria-label="刷新文件"
 						>
@@ -776,61 +953,7 @@ function WorkspaceBrowser({
 				</div>
 			) : (
 				<section className="workspace-files-preview" aria-label="文件预览">
-					<WorkspaceFilesHeader
-						name={preview.path.split('/').pop() ?? preview.path}
-						path={preview.path}
-						onBack={backToFiles}
-						backLabel="返回文件列表"
-						icon={
-							<WorkspaceFileIcon
-								name={preview.path}
-								className="workspace-files-editor-icon"
-							/>
-						}
-					>
-						{preview.file && (
-							<Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-								<TooltipSimple content="展开预览">
-									<DialogTrigger asChild>
-										<button
-											type="button"
-											className="workspace-files-header-action"
-											aria-label="展开预览"
-										>
-											<Maximize2 size={14} aria-hidden="true" />
-										</button>
-									</DialogTrigger>
-								</TooltipSimple>
-								<DialogContent
-									className="workspace-files-dialog"
-									aria-describedby={undefined}
-								>
-									<DialogTitle
-										className="workspace-files-dialog-title"
-										title={preview.path}
-									>
-										{preview.path}
-									</DialogTitle>
-									{dialogOpen && (
-										<PreviewBody
-											file={preview.file}
-											large
-											location={preview.location}
-											root={root}
-											onNavigate={navigate}
-										/>
-									)}
-								</DialogContent>
-							</Dialog>
-						)}
-					</WorkspaceFilesHeader>
-					<div
-						className="workspace-files-breadcrumbs"
-						aria-label="文件路径"
-						title={preview.path}
-					>
-						{preview.path.split('/').join(' › ')}
-					</div>
+					{!preview.file && previewHeader()}
 					{preview.loading && <CodeLoadingSkeleton label="正在读取文件" />}
 					{preview.error && (
 						<p className="workspace-files-note" role="alert">
@@ -839,6 +962,7 @@ function WorkspaceBrowser({
 					)}
 					{preview.file && (
 						<PreviewBody
+							header={previewHeader}
 							file={preview.file}
 							location={preview.location}
 							root={root}

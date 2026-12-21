@@ -11,9 +11,10 @@ import { beforeEach, expect, test, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useSshProjects } from '@/features/terminal/ssh-projects';
 import { App } from '../App';
+import { streams } from '@/stores/session-stream';
 import { useAgentStore } from '@/stores/agent-store';
 import { emptyView } from '@/features/chat/hooks/stream-view';
-import { deferred, mockCommand, tauri } from '@/test/tauri';
+import { deferred, emitTauriEvent, mockCommand, tauri } from '@/test/tauri';
 import type { ProjectSessionRow, SidebarSummary } from '@/types';
 
 // Keep the real App, session hook, view store and Tauri boundary. Only replace
@@ -63,8 +64,16 @@ vi.mock('@/components/title-bar', () => ({
 	),
 }));
 vi.mock('@/features/chat/components/chat-stream', () => ({
-	ChatStream: ({ loading }: { loading: boolean }) => (
-		<div data-testid="chat-stream" data-loading={String(loading)} />
+	ChatStream: ({
+		loading,
+		onLoadOlder,
+	}: {
+		loading: boolean;
+		onLoadOlder?: () => Promise<boolean>;
+	}) => (
+		<div data-testid="chat-stream" data-loading={String(loading)}>
+			<button onClick={onLoadOlder}>load older</button>
+		</div>
 	),
 }));
 vi.mock('@/features/chat/components/composer-bar', () => ({
@@ -99,6 +108,7 @@ const row = (id: number): ProjectSessionRow => ({
 	archived: false,
 });
 beforeEach(() => {
+	streams.clear();
 	useAgentStore.setState(useAgentStore.getInitialState(), true);
 });
 function install() {
@@ -164,6 +174,207 @@ const flush = async () => {
 		await Promise.resolve();
 	});
 };
+
+async function confirmSessionAction(op: 'delete' | 'fork') {
+	install();
+	const target = { root: '/b', session: 2 };
+	let pending = false;
+	mockCommand(
+		'agent_session',
+		() => (pending ? { id: 9, target } : null),
+		'peek_notification_click'
+	);
+	const ack = vi.fn(() => {
+		pending = false;
+		return null;
+	});
+	mockCommand('agent_session', ack, 'ack_notification_click');
+	mockCommand(
+		'agent_session',
+		() => ({ root: '/b', name: 'b', active: 2, history: [] }),
+		'switch_workspace'
+	);
+	for (const root of ['/a', '/b'])
+		useAgentStore.getState().loadView(root, 2, emptyView());
+	render(<App />);
+	await flush();
+	const title = screen
+		.getAllByText('session 2')
+		.find((node) => node.closest('[role="button"]'))!;
+	fireEvent.contextMenu(title);
+	await flush();
+	fireEvent.click(
+		screen.getByRole('menuitem', {
+			name: op === 'delete' ? '删除会话' : 'Fork 会话',
+		})
+	);
+	await flush();
+	const confirm = screen.getByRole('button', {
+		name: op === 'delete' ? '删除' : 'Fork',
+	});
+	return {
+		confirm,
+		ack,
+		notify: async () => {
+			pending = true;
+			await act(async () =>
+				emitTauriEvent('husk://notification-click', target)
+			);
+			await flush();
+		},
+	};
+}
+
+test.each(['delete', 'fork'] as const)(
+	'a notification invalidates an old %s confirmation',
+	async (op) => {
+		const { confirm, notify, ack } = await confirmSessionAction(op);
+		const mutate = vi.fn();
+		mockCommand('agent_session', mutate, op);
+		await notify();
+		expect(ack).toHaveBeenCalledWith(
+			expect.objectContaining({ payload: { id: 9 } })
+		);
+		expect(useAgentStore.getState()).toMatchObject({
+			workspaceRoot: '/b',
+			activeId: 2,
+		});
+		expect(screen.queryByRole('dialog')).toBeNull();
+		fireEvent.click(confirm);
+		await flush();
+		expect(mutate).not.toHaveBeenCalled();
+		expect(useAgentStore.getState().views.has('/b:2')).toBe(true);
+	}
+);
+
+test.each(['delete', 'fork'] as const)(
+	'a late %s response cannot select a session in the notified workspace',
+	async (op) => {
+		const { confirm, notify, ack } = await confirmSessionAction(op);
+		const pending = deferred<unknown>();
+		const mutate = vi.fn(() => pending.promise);
+		mockCommand('agent_session', mutate, op);
+		fireEvent.click(confirm);
+		await flush();
+		await notify();
+		await act(async () =>
+			pending.resolve(
+				op === 'delete'
+					? { active: 3, deleted: 2, history: [], warnings: [] }
+					: { active: 3, id: 3, history: [] }
+			)
+		);
+		await flush();
+		expect(mutate).toHaveBeenCalledWith(
+			expect.objectContaining({ path: '/a', id: 2 })
+		);
+		expect(ack).toHaveBeenCalledOnce();
+		expect(useAgentStore.getState()).toMatchObject({
+			workspaceRoot: '/b',
+			activeId: 2,
+		});
+		expect(useAgentStore.getState().views.has('/b:2')).toBe(true);
+		expect(useAgentStore.getState().views.has('/a:2')).toBe(op === 'fork');
+	}
+);
+
+test('a rejected deletion keeps the original view and surfaces the error', async () => {
+	const { confirm } = await confirmSessionAction('delete');
+	mockCommand(
+		'agent_session',
+		() => Promise.reject('pending Code Mode'),
+		'delete'
+	);
+	fireEvent.click(confirm);
+	await flush();
+	expect(useAgentStore.getState().views.has('/a:2')).toBe(true);
+	expect(
+		(await screen.findAllByText(/pending Code Mode/)).length
+	).toBeGreaterThan(0);
+});
+
+test('a committed deletion evicts only its target when the next view fails', async () => {
+	const { confirm } = await confirmSessionAction('delete');
+	mockCommand(
+		'agent_session',
+		() => ({
+			active: 3,
+			deleted: 2,
+			view_failed: true,
+			warnings: ['failed to read next view'],
+		}),
+		'delete'
+	);
+	fireEvent.click(confirm);
+	await flush();
+	expect(useAgentStore.getState().views.has('/a:2')).toBe(false);
+	expect(useAgentStore.getState().views.has('/b:2')).toBe(true);
+	expect(useAgentStore.getState().views.has('/a:3')).toBe(false);
+	expect(
+		(await screen.findAllByText(/failed to read next view/)).length
+	).toBeGreaterThan(0);
+});
+
+test.each(['delete', 'fork'] as const)(
+	'a confirmed %s mounts the returned session',
+	async (op) => {
+		const { confirm } = await confirmSessionAction(op);
+		mockCommand(
+			'agent_session',
+			() =>
+				op === 'delete'
+					? { active: 3, deleted: 2, history: [], warnings: [] }
+					: { active: 3, id: 3, history: [] },
+			op
+		);
+		fireEvent.click(confirm);
+		await flush();
+		expect(useAgentStore.getState()).toMatchObject({
+			workspaceRoot: '/a',
+			activeId: 3,
+		});
+		expect(useAgentStore.getState().views.has('/a:3')).toBe(true);
+		expect(useAgentStore.getState().views.has('/a:2')).toBe(op === 'fork');
+	}
+);
+
+test('a late older page cannot prepend to either view after switching projects', async () => {
+	install();
+	const pending = deferred<unknown>();
+	const page = vi.fn(() => pending.promise);
+	mockCommand('agent_session', page, 'history_page');
+	mockCommand(
+		'agent_session',
+		() => ({ root: '/b', name: 'b', active: 2, history: [] }),
+		'switch_workspace'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({ active: 2, history: [], history_total: 4 }),
+		'open'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({ known_project: true, row: row(2) }),
+		'sidebar_row'
+	);
+	render(<App />);
+	await flush();
+	fireEvent.click(screen.getByText('load older'));
+	await flush();
+	expect(page).toHaveBeenCalledWith(
+		expect.objectContaining({ path: '/a', id: 2, payload: { before: 4 } })
+	);
+	fireEvent.click(screen.getByText('open b 2'));
+	await flush();
+	await act(async () =>
+		pending.resolve({ history: [{ role: 'user', content: 'only A' }] })
+	);
+	await flush();
+	for (const key of ['/a:2', '/b:2']) {
+		expect(useAgentStore.getState().views.get(key)?.historyStart).toBe(4);
+	}
+});
 
 test('a rejected cross-project switch keeps both parts of the confirmed selection', async () => {
 	const { state, open } = install();
@@ -310,6 +521,10 @@ test('new-session eviction uses an explicit tombstone and never the same id in a
 	await flush();
 	fireEvent.click(screen.getByText('new session'));
 	await flush();
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'new',
+		path: '/a',
+	});
 	expect(exists).toHaveBeenCalledWith(
 		expect.objectContaining({ path: '/a', id: 2 })
 	);
@@ -837,4 +1052,84 @@ test('Remote waits for a folder selection after handing SMB sign-in to the syste
 	await screen.findByText('demo');
 	expect(screen.getByRole('button', { name: '创建' })).toBeEnabled();
 	expect(activate).not.toHaveBeenCalled();
+});
+
+test('focus repairs a lost terminal event without selecting or restarting the actor', async () => {
+	vi.useFakeTimers();
+	const { open } = install();
+	const stream = { instance: 4, sequence: 7, running: false, conflict: false };
+	mockCommand('agent_session', () => ({ stream }), 'stream_status');
+	const recover = vi.fn(() => ({
+		active: 2,
+		history: [
+			{ role: 'user', content: 'saved question' },
+			{ role: 'assistant', content: 'saved answer' },
+		],
+		stream,
+		revision: 'rev7',
+	}));
+	mockCommand('agent_session', recover, 'recover_view');
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'false'
+	);
+	const current = () => useAgentStore.getState().views.get('/a:2');
+	streams.snapshot('/a:2', { ...stream, running: true, sequence: 6 });
+	act(() =>
+		useAgentStore.setState((s) => ({
+			views: new Map(s.views).set('/a:2', {
+				...emptyView(),
+				state: 'ScanningWorkspace',
+				streaming: true,
+			}),
+		}))
+	);
+	fireEvent.focus(window);
+	await flush();
+	expect(current()?.historyRevision).toBe('rev7');
+	expect(current()?.items.at(-1)).toMatchObject({ text: 'saved answer' });
+	expect(current()?.streaming).toBeFalsy();
+	expect(open).toHaveBeenCalledTimes(1);
+	fireEvent.focus(window);
+	await flush();
+	expect(recover).toHaveBeenCalledTimes(1);
+});
+
+test('a conflict needs an explicit discard and replaces the stale buffer', async () => {
+	install();
+	let conflict = true;
+	const open = vi.fn((args?: Record<string, unknown>) => {
+		if ((args?.payload as { discard_conflict?: boolean })?.discard_conflict)
+			conflict = false;
+		return {
+			active: 2,
+			history: [{ role: 'user', content: conflict ? 'stale' : 'new history' }],
+			stream: {
+				instance: conflict ? 4 : 5,
+				sequence: 0,
+				running: false,
+				conflict,
+			},
+		};
+	});
+	mockCommand('agent_session', open, 'open');
+	render(<App />);
+	expect(
+		await screen.findByRole('button', { name: '保留本地副本' })
+	).toBeVisible();
+	fireEvent.click(
+		screen.getByRole('button', { name: '放弃本地更改并重新加载' })
+	);
+	await waitFor(() =>
+		expect(useAgentStore.getState().views.get('/a:2')?.instance).toBe(5)
+	);
+	expect(useAgentStore.getState().views.get('/a:2')?.items[0]).toMatchObject({
+		text: 'new history',
+	});
+	expect(screen.queryByText('保留本地副本')).toBeNull();
 });

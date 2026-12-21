@@ -54,6 +54,27 @@ function start() {
 }
 
 describe('kernel event to active view', () => {
+	test('only a successful switch in the foreground refreshes the model picker', async () => {
+		start();
+		const refresh = vi.fn();
+		window.addEventListener(CONFIG_CHANGED_EVENT, refresh);
+		try {
+			const event = {
+				Custom: {
+					kind: 'husk:model_changed',
+					payload: { provider: 'test', model: 'b' },
+				},
+			};
+			emit(event, 2);
+			emit(event, 1, '/other');
+			expect(refresh).not.toHaveBeenCalled();
+			emit(event);
+			expect(refresh).toHaveBeenCalledTimes(1);
+			await flush();
+		} finally {
+			window.removeEventListener(CONFIG_CHANGED_EVENT, refresh);
+		}
+	});
 	test('installs once and commits an ordered burst once per frame', async () => {
 		start();
 		expect(initAgentStore()).toBe(dispose);
@@ -615,6 +636,47 @@ describe('a subagent still running when the webview reloaded', () => {
 	const load = (items: StreamItem[] = [{ kind: 'user', text: '委派子代理' }]) =>
 		useAgentStore.getState().loadView('/project', 1, { ...emptyView(), items });
 
+	test('hydrating prose reuses the recorded batch tree exactly once', () => {
+		const base = {
+			kind: 'tool' as const,
+			childId: 7,
+			hi: 8,
+			content: 'done',
+			args: '',
+		};
+		const batch = {
+			...base,
+			parent: 'worker',
+			name: 'batch_execute',
+			callId: 'batch',
+		};
+		const nested = {
+			...base,
+			parent: 'batch',
+			name: 'smart_read',
+			callId: 'read',
+		};
+		load([{ ...base, parent: 'delegate', name: 'worker' }, batch, nested]);
+		act(() =>
+			useAgentStore
+				.getState()
+				.applyChildTranscript(
+					'/project',
+					1,
+					7,
+					[{ kind: 'tool', index: 0 }],
+					[batch, { ...nested, content: 'legacy' }]
+				)
+		);
+		const items = viewNow('/project', 1)!.items;
+		expect(items).toHaveLength(3);
+		expect(items[2]).toMatchObject({
+			parent: 'batch',
+			callId: 'read',
+			content: 'done',
+		});
+	});
+
 	test('the real finish call closes a restored background card', () => {
 		load([
 			{
@@ -852,7 +914,10 @@ test('malformed deltas cannot discard another session or later events', async ()
 	// A structurally valid envelope can still have invalid plugin data.
 	// Exercise the reducer fallback within the same session.
 	emit({ UserPrompt: 'second' }, 2);
-	emit({ Custom: { kind: 'blueprint_report', payload: null } }, 2);
+	emit(
+		{ Custom: { kind: 'husk:usage_cache_write', payload: { toString: null } } },
+		2
+	);
 	emit({ AssistantMessage: 'recovered' }, 2);
 	emit({ StateChanged: 'Finished' }, 2);
 	await flush();

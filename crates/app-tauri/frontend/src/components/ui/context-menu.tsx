@@ -1,15 +1,17 @@
 import * as React from 'react';
 import * as ContextMenuPrimitive from '@radix-ui/react-context-menu';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight } from '@keyline-icons/react';
 
 import { cn } from '@/lib/utils';
 import {
-	INK_OVERLAY_SECONDARY,
-	OVERLAY_DIVIDER,
-	SURFACE_OVERLAY,
-	SURFACE_OVERLAY_FOCUS,
-	SURFACE_OVERLAY_OPEN,
-} from '@/lib/theme';
+	MENU_CONTENT_CLASS,
+	MENU_ITEM_BASE_CLASS,
+	MENU_LABEL_CLASS,
+	MENU_SEPARATOR_CLASS,
+	MENU_SHORTCUT_CLASS,
+	MENU_SUB_TRIGGER_CLASS,
+	stopDialogScrollLock,
+} from '@/components/ui/menu-styles';
 import {
 	POPPER_PENDING,
 	usePopperPlacedRef,
@@ -50,18 +52,11 @@ const ContextMenuSubTrigger = React.forwardRef<
 >(({ className, inset, children, ...props }, ref) => (
 	<ContextMenuPrimitive.SubTrigger
 		ref={ref}
-		className={cn(
-			`flex cursor-pointer select-none items-center rounded-lg px-2 py-1.5
-			text-sm outline-none data-[disabled]:cursor-default`,
-			SURFACE_OVERLAY_FOCUS,
-			SURFACE_OVERLAY_OPEN,
-			inset && 'pl-8',
-			className
-		)}
+		className={cn(MENU_SUB_TRIGGER_CLASS, inset && 'pl-8', className)}
 		{...props}
 	>
 		{children}
-		<ChevronRight className="ml-auto h-4 w-4" />
+		<ChevronRight className="ml-auto h-4 w-4" aria-hidden="true" />
 	</ContextMenuPrimitive.SubTrigger>
 ));
 ContextMenuSubTrigger.displayName = ContextMenuPrimitive.SubTrigger.displayName;
@@ -69,22 +64,15 @@ ContextMenuSubTrigger.displayName = ContextMenuPrimitive.SubTrigger.displayName;
 const ContextMenuSubContent = React.forwardRef<
 	React.ElementRef<typeof ContextMenuPrimitive.SubContent>,
 	React.ComponentPropsWithoutRef<typeof ContextMenuPrimitive.SubContent>
->(({ className, ...props }, ref) => {
+>(({ className, onWheel, onTouchMove, ...props }, ref) => {
 	const { placed, setRef } = usePopperPlacedRef(ref);
 	return (
 		<ContextMenuPrimitive.Portal>
 			<ContextMenuPrimitive.SubContent
 				ref={setRef}
-				className={cn(
-					`z-50 min-w-[8rem] overflow-hidden p-1 text-neutral-900 shadow-popup
-					duration-100 ease-out data-[state=open]:animate-in
-					data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95`,
-					// Radix parks unpositioned content above the viewport; an engine that
-					// paints it first puts the menu in the corner. Never paint it.
-					SURFACE_OVERLAY,
-					!placed && POPPER_PENDING,
-					className
-				)}
+				onWheel={stopDialogScrollLock(onWheel)}
+				onTouchMove={stopDialogScrollLock(onTouchMove)}
+				className={cn(MENU_CONTENT_CLASS, !placed && POPPER_PENDING, className)}
 				{...props}
 			/>
 		</ContextMenuPrimitive.Portal>
@@ -95,30 +83,20 @@ ContextMenuSubContent.displayName = ContextMenuPrimitive.SubContent.displayName;
 const ContextMenuContent = React.forwardRef<
 	React.ElementRef<typeof ContextMenuPrimitive.Content>,
 	React.ComponentPropsWithoutRef<typeof ContextMenuPrimitive.Content>
->(({ className, onCloseAutoFocus, ...props }, ref) => {
+>(({ className, onCloseAutoFocus, onWheel, onTouchMove, ...props }, ref) => {
 	const { placed, setRef } = usePopperPlacedRef(ref);
 	return (
 		<ContextMenuPrimitive.Portal>
 			<ContextMenuPrimitive.Content
 				ref={setRef}
-				// Radix hard-codes the submenu placement (`side="right"`, `align="start"`,
-				// `sideOffset=2`) after the caller's props and omits them from the type, so the
-				// placement is not ours to choose. `collisionPadding` is: this keeps context
-				// menus off the window edges. The composer menu uses an anchored DropdownMenu
-				// to flip up instead.
 				collisionPadding={8}
+				onWheel={stopDialogScrollLock(onWheel)}
+				onTouchMove={stopDialogScrollLock(onTouchMove)}
 				onCloseAutoFocus={(e) => {
 					e.preventDefault();
 					onCloseAutoFocus?.(e);
 				}}
-				className={cn(
-					`z-50 min-w-[8rem] overflow-hidden p-1 text-neutral-900 shadow-popup
-					duration-100 ease-out data-[state=open]:animate-in
-					data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95`,
-					SURFACE_OVERLAY,
-					!placed && POPPER_PENDING,
-					className
-				)}
+				className={cn(MENU_CONTENT_CLASS, !placed && POPPER_PENDING, className)}
 				{...props}
 			/>
 		</ContextMenuPrimitive.Portal>
@@ -130,16 +108,14 @@ const ContextMenuItem = React.forwardRef<
 	React.ElementRef<typeof ContextMenuPrimitive.Item>,
 	React.ComponentPropsWithoutRef<typeof ContextMenuPrimitive.Item> & {
 		inset?: boolean;
+		density?: 'default' | 'compact';
 	}
->(({ className, inset, ...props }, ref) => (
+>(({ className, inset, density = 'default', ...props }, ref) => (
 	<ContextMenuPrimitive.Item
 		ref={ref}
 		className={cn(
-			`relative flex cursor-pointer select-none items-center rounded-lg px-2
-			py-1.5 text-sm outline-none transition-colors focus:text-neutral-900
-			data-[disabled]:pointer-events-none data-[disabled]:cursor-default
-			data-[disabled]:opacity-50`,
-			SURFACE_OVERLAY_FOCUS /* hmm */,
+			MENU_ITEM_BASE_CLASS,
+			density === 'compact' ? 'p-0' : 'px-2 py-1.5',
 			inset && 'pl-8',
 			className
 		)}
@@ -154,7 +130,7 @@ const ContextMenuSeparator = React.forwardRef<
 >(({ className, ...props }, ref) => (
 	<ContextMenuPrimitive.Separator
 		ref={ref}
-		className={cn('mx-0 my-1 h-px', OVERLAY_DIVIDER, className)}
+		className={cn(MENU_SEPARATOR_CLASS, className)}
 		{...props}
 	/>
 ));
@@ -168,12 +144,7 @@ const ContextMenuLabel = React.forwardRef<
 >(({ className, inset, ...props }, ref) => (
 	<ContextMenuPrimitive.Label
 		ref={ref}
-		className={cn(
-			'px-2 py-1.5 text-xs font-normal',
-			INK_OVERLAY_SECONDARY,
-			inset && 'pl-8',
-			className
-		)}
+		className={cn(MENU_LABEL_CLASS, inset && 'pl-8', className)}
 		{...props}
 	/>
 ));
@@ -183,16 +154,7 @@ const ContextMenuShortcut = ({
 	className,
 	...props
 }: React.HTMLAttributes<HTMLSpanElement>) => {
-	return (
-		<span
-			className={cn(
-				'ml-auto text-xs tracking-widest',
-				INK_OVERLAY_SECONDARY,
-				className
-			)}
-			{...props}
-		/>
-	);
+	return <span className={cn(MENU_SHORTCUT_CLASS, className)} {...props} />;
 };
 ContextMenuShortcut.displayName = 'ContextMenuShortcut';
 

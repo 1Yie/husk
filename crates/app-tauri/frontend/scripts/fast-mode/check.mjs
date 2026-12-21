@@ -211,9 +211,56 @@ try {
 			await page.getByRole('slider').getAttribute('aria-valuenow'),
 			tier
 		);
+		const slider = page.getByRole('slider');
+		const thumb = page.locator('[data-effort-thumb]');
+		const sliderBox = await slider.boundingBox();
+		const thumbX = () =>
+			thumb.evaluate((node) => Number.parseFloat(getComputedStyle(node).left));
+		const beforeClickX = await thumbX();
+		const samples = await page.evaluate(
+			async ({ x, y }) => {
+				const el = document.querySelector('[role="slider"]');
+				const thumbEl = document.querySelector('[data-effort-thumb]');
+				const read = () => Number.parseFloat(getComputedStyle(thumbEl).left);
+				const trace = [read()];
+				el.dispatchEvent(
+					new PointerEvent('pointerdown', {
+						bubbles: true,
+						button: 0,
+						clientX: x,
+						clientY: y,
+						pointerId: 1,
+					})
+				);
+				el.dispatchEvent(
+					new PointerEvent('pointerup', {
+						bubbles: true,
+						button: 0,
+						clientX: x,
+						clientY: y,
+						pointerId: 1,
+					})
+				);
+				for (let i = 0; i < 25; i++) {
+					await new Promise(requestAnimationFrame);
+					trace.push(read());
+				}
+				return trace;
+			},
+			{ x: sliderBox.x + 16, y: sliderBox.y + sliderBox.height / 2 }
+		);
+		const afterClickX = samples.at(-1);
+		assert.ok(
+			afterClickX < beforeClickX - 100,
+			`clicking Low moves thumb across the rail: ${beforeClickX} -> ${afterClickX}`
+		);
+		assert.ok(
+			samples.some((x) => x < beforeClickX - 5 && x > afterClickX + 5),
+			`direct click glides across intermediate frames instead of teleporting: ${JSON.stringify(samples.slice(0, 10))}`
+		);
 		const point = page.locator('[data-fast-points] > span').first();
 		const pointBefore = await point.boundingBox();
-		await page.getByRole('slider').press('Home');
+		await slider.press('End');
 		await page.waitForTimeout(250);
 		const pointAfter = await point.boundingBox();
 		assert.equal(
@@ -267,6 +314,119 @@ try {
 		console.log(
 			`Fast motion passed: right-to-left purple overlay, unchanged blue gradient, temporary sparkles, unchanged tier, reduced-motion fallback. Screenshots: ${output}`
 		);
+		await page.close();
+
+		const ultraPage = await browser.newPage({
+			viewport: { width: 960, height: 500 },
+			reducedMotion: 'no-preference',
+		});
+		await navigate(
+			ultraPage,
+			`${server.resolvedUrls.local[0]}fast-mode?ultra&room`
+		);
+		await ultraPage.getByRole('button', { name: /^当前模型:/ }).click();
+		await ultraPage
+			.getByRole('menuitem', { name: '模型', exact: true })
+			.click();
+		await ultraPage.getByRole('menuitem', { name: /^思考/ }).click();
+		const parentMenu = ultraPage.getByRole('menu', { name: /^当前模型:/ });
+		await parentMenu.evaluate(async (node) => {
+			await new Promise(requestAnimationFrame);
+			await Promise.all(node.getAnimations().map((a) => a.finished));
+		});
+		await ultraPage
+			.getByRole('menuitem', { name: '加速模式，当前默认' })
+			.click();
+		const speedMenu = ultraPage.getByRole('menu', { name: /^加速模式/ });
+		await speedMenu.waitFor({ state: 'visible' });
+		await speedMenu.evaluate(async (node) => {
+			await new Promise(requestAnimationFrame);
+			await Promise.all(node.getAnimations().map((a) => a.finished));
+		});
+		const parentBox = await parentMenu.boundingBox();
+		const speedBox = await speedMenu.boundingBox();
+		assert.ok(
+			speedBox.x >= parentBox.x + parentBox.width - 1,
+			`wide window places secondary popup beside thinking card: parent=${JSON.stringify(parentBox)} speed=${JSON.stringify(speedBox)}`
+		);
+		assert.ok(
+			Math.abs(speedBox.y - parentBox.y) <= 1,
+			`side-by-side secondary popup aligns top edge with thinking card: parent=${parentBox.y} speed=${speedBox.y}`
+		);
+		const fastLayer = ultraPage.locator('[data-fast-fill]');
+		const ultraLayer = ultraPage.locator('[data-ultra-fill]');
+		const offsetOf = (locator) =>
+			locator.evaluate(
+				(node) => new DOMMatrix(getComputedStyle(node).transform).m41
+			);
+		const fastBg = await fastLayer.evaluate(
+			(node) => getComputedStyle(node).backgroundImage
+		);
+		const ultraBg = await ultraLayer.evaluate(
+			(node) => getComputedStyle(node).backgroundImage
+		);
+		assert.notEqual(
+			ultraBg,
+			fastBg,
+			'Ultra Fast uses a deeper purple gradient distinct from Fast'
+		);
+
+		await speedMenu
+			.getByRole('menuitemradio', { name: 'Fast', exact: true })
+			.click();
+		await ultraPage.waitForFunction(() => {
+			const node = document.querySelector('[data-fast-fill]');
+			return (
+				node &&
+				new DOMMatrix(getComputedStyle(node).transform).m41 < 0.5 &&
+				!document.querySelector('[data-fast-front]') &&
+				document.querySelector('[data-fast-points]')
+			);
+		});
+		await ultraPage.screenshot({
+			path: path.join(output, 'fast-right-complete.png'),
+		});
+
+		await speedMenu.getByRole('menuitemradio', { name: 'Ultra Fast' }).click();
+		const ultraStart = await offsetOf(ultraLayer);
+		await ultraPage.waitForTimeout(180);
+		const ultraMid = await offsetOf(ultraLayer);
+		assert.ok(
+			ultraStart > ultraMid && ultraMid > 0,
+			`Fast -> Ultra Fast sweeps deeper purple across the visible slider: ${ultraStart} -> ${ultraMid}`
+		);
+		assert.ok(
+			await ultraPage
+				.locator('[data-ultra-fill] [data-fast-front]')
+				.isVisible(),
+			'front sparkles ride the deeper Ultra Fast sweep'
+		);
+		await ultraPage.screenshot({
+			path: path.join(output, 'fast-to-ultra-mid.png'),
+		});
+		await ultraPage.waitForFunction(() => {
+			const node = document.querySelector('[data-ultra-fill]');
+			return (
+				node &&
+				new DOMMatrix(getComputedStyle(node).transform).m41 < 0.5 &&
+				!document.querySelector('[data-fast-front]') &&
+				document.querySelector('[data-fast-points]')
+			);
+		});
+		await ultraPage.screenshot({
+			path: path.join(output, 'ultra-right-complete.png'),
+		});
+
+		await speedMenu
+			.getByRole('menuitemradio', { name: 'Fast', exact: true })
+			.click();
+		await ultraPage.waitForTimeout(180);
+		const retreatMid = await offsetOf(ultraLayer);
+		assert.ok(
+			retreatMid > 0,
+			`Ultra Fast -> Fast sweeps the deeper layer smoothly back out: ${retreatMid}`
+		);
+		await ultraPage.close();
 	} else if (process.argv.includes('--settings')) {
 		for (const theme of ['light', 'dark']) {
 			for (const width of [720, 360]) {
@@ -722,8 +882,9 @@ try {
 		}
 		for (const theme of ['light', 'dark']) {
 			const onlyUltra = theme === 'dark';
+			const viewportWidth = onlyUltra ? 360 : 720;
 			const page = await browser.newPage({
-				viewport: { width: onlyUltra ? 360 : 720, height: 500 },
+				viewport: { width: viewportWidth, height: 500 },
 				reducedMotion: onlyUltra ? 'reduce' : 'no-preference',
 			});
 			const query = onlyUltra ? 'ultra-only&long&font&noReasoning' : 'ultra';
@@ -732,15 +893,42 @@ try {
 				`${server.resolvedUrls.local[0]}fast-mode?theme=${theme}&pending&${query}`
 			);
 			const trigger = page.getByRole('button', { name: /^当前模型:/ });
-			const menu = page.getByRole('menu');
+			const parentMenu = page.getByRole('menu', { name: /^当前模型:/ });
+			const speedMenu = page.getByRole('menu', { name: /^加速模式/ });
 			await trigger.click();
 			await page.getByRole('menuitem', { name: '模型', exact: true }).click();
 			await page.getByRole('menuitem', { name: /^思考/ }).click();
+			await parentMenu.evaluate(async (node) => {
+				await new Promise(requestAnimationFrame);
+				await Promise.all(node.getAnimations().map((a) => a.finished));
+			});
 			await page
 				.getByRole('menuitem', { name: '加速模式，当前默认' })
 				.press('Enter');
+			await speedMenu.waitFor({ state: 'visible' });
+			assert.ok(
+				await parentMenu.isVisible(),
+				'opening speed keeps the thinking popup open'
+			);
+			if (!onlyUltra) {
+				assert.ok(
+					await page.getByRole('slider', { name: '思考等级' }).isVisible(),
+					'thinking slider stays visible while selecting speed'
+				);
+			}
+			const parentBox = await parentMenu.boundingBox();
+			const speedBox = await speedMenu.boundingBox();
+			assert.ok(
+				speedBox.x >= 0 && speedBox.x + speedBox.width <= viewportWidth + 1,
+				'secondary speed popup fits inside viewport'
+			);
+			assert.ok(
+				speedBox.y + speedBox.height <= parentBox.y + 1 ||
+					speedBox.x >= parentBox.x + parentBox.width - 1,
+				`secondary speed popup never overlaps thinking popup: parent=${JSON.stringify(parentBox)} speed=${JSON.stringify(speedBox)}`
+			);
 			const radio = (name) =>
-				page.getByRole('menuitemradio', { name, exact: true });
+				speedMenu.getByRole('menuitemradio', { name, exact: true });
 			await radio('默认').waitFor();
 			assert.equal(await radio('Fast').count(), onlyUltra ? 0 : 1);
 			const focused = (label) =>
@@ -755,9 +943,9 @@ try {
 			await page.keyboard.press('ArrowDown');
 			await focused('Ultra Fast');
 			await page.keyboard.press('Enter');
-			await menu.locator('[aria-busy="true"]').waitFor();
+			await speedMenu.locator('[aria-busy="true"]').waitFor();
 			assert.ok(
-				await menu
+				await speedMenu
 					.getByRole('menuitemradio')
 					.evaluateAll((items) =>
 						items.every(
@@ -770,7 +958,7 @@ try {
 			);
 			assert.equal(await radio('默认').getAttribute('aria-checked'), 'true');
 			const acknowledge = async (start, end) => {
-				await menu.locator('[aria-busy="true"]').waitFor();
+				await speedMenu.locator('[aria-busy="true"]').waitFor();
 				const widths = await trigger.evaluate(async (node, target) => {
 					const indicator = node.querySelector('[role="img"]');
 					const samples = [indicator.getBoundingClientRect().width];
@@ -796,30 +984,35 @@ try {
 				'true'
 			);
 			await page.mouse.move(0, 0);
-			await menu.screenshot({
+			await page.screenshot({
 				path: path.join(output, `ultra-${theme}.png`),
 				animations: 'disabled',
 			});
 			assert.ok(
-				await menu.evaluate(
+				await speedMenu.evaluate(
 					(el) => el.scrollWidth <= el.clientWidth + 1 && el.clientWidth <= 180
 				)
 			);
-			assert.doesNotMatch(await menu.innerText(), /额外费用/);
+			assert.doesNotMatch(await speedMenu.innerText(), /额外费用/);
 			await radio('默认').click();
 			await acknowledge(20, 0);
 			await radio('Ultra Fast').click();
 			await acknowledge(0, 20);
-			await menu.getByRole('button', { name: '返回', exact: true }).click();
-			await menu
+			await page.keyboard.press('Escape');
+			await speedMenu.waitFor({ state: 'hidden' });
+			assert.ok(
+				await parentMenu.isVisible(),
+				'Escape closes only the secondary speed popup first'
+			);
+			await parentMenu
 				.getByRole('menuitem', { name: '加速模式，当前Ultra Fast' })
 				.waitFor();
-			await menu.screenshot({
+			await parentMenu.screenshot({
 				path: path.join(output, `ultra-active-${theme}.png`),
 				animations: 'disabled',
 			});
 			await page.keyboard.press('Escape');
-			await menu.waitFor({ state: 'hidden' });
+			await parentMenu.waitFor({ state: 'hidden' });
 			assert.match(
 				await trigger.getAttribute('aria-label'),
 				/Ultra Fast 已开启/

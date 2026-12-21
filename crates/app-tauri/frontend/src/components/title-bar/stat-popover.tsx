@@ -6,12 +6,9 @@ import * as React from 'react';
 import * as PopoverPrimitive from '@radix-ui/react-popover';
 import { cn } from '@/lib/utils';
 import {
-	INK_OVERLAY_SECONDARY,
+	FOCUS_RING,
 	OVERLAY_DIVIDER,
-	OVERLAY_HEADING,
 	SURFACE_OVERLAY,
-	SURFACE_OVERLAY_HOVER,
-	SURFACE_OVERLAY_OPEN,
 } from '@/lib/theme';
 import {
 	POPPER_PENDING,
@@ -114,14 +111,16 @@ export function StatPopover({
 						}
 					}}
 					className={cn(
-						`flex h-6 flex-none cursor-pointer items-center gap-1.5 rounded-md
-						px-1.5 text-[11px] tabular-nums leading-none transition-colors`,
-						INK_OVERLAY_SECONDARY,
-						`outline-none focus-visible:ring-2
-						focus-visible:ring-[color-mix(in_srgb,var(--husk-accent)_45%,transparent)]`,
-						SURFACE_OVERLAY_HOVER,
-						SURFACE_OVERLAY_OPEN,
-						'hover:text-neutral-800 data-[state=open]:text-neutral-800'
+						`flex h-7 flex-none cursor-pointer items-center gap-1.5 rounded-sm
+						border border-transparent px-2 text-[11.5px] leading-none
+						text-text-secondary tabular-nums transition-colors
+						hover:bg-[var(--husk-hover)] hover:text-text-primary
+						data-[state=open]:bg-[var(--husk-hover)]
+						data-[state=open]:text-text-primary
+						data-[pinned]:border-hairline data-[pinned]:bg-card
+						data-[pinned]:text-text-primary data-[pinned]:shadow-sidebar-active
+						motion-reduce:transition-none`,
+						FOCUS_RING
 					)}
 				>
 					{trigger}
@@ -149,12 +148,15 @@ export function StatPopover({
 					onPointerEnter={keepOpen}
 					onPointerLeave={hoverClose}
 					className={cn(
-						`z-50 w-72 select-none p-0 text-[12px] text-neutral-700 shadow-popup
-						outline-none`,
-						`data-[state=open]:animate-in data-[state=open]:fade-in-0
-						data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1`,
 						SURFACE_OVERLAY,
-						!placed && POPPER_PENDING,
+						`z-50 w-60 select-none overflow-hidden rounded-lg p-0 text-[12px]
+						text-text-primary shadow-popup outline-none transform-gpu
+						duration-150 ease-out`,
+						placed
+							? `data-[state=open]:animate-in data-[state=open]:fade-in-0
+								data-[state=open]:zoom-in-95
+								data-[side=bottom]:slide-in-from-top-1 fill-mode-both`
+							: POPPER_PENDING,
 						className
 					)}
 				>
@@ -176,20 +178,24 @@ export function CardHeader({
 	value?: React.ReactNode;
 }) {
 	return (
-		<div className="flex items-center gap-2 px-3.5 pb-2.5 pt-3">
-			{icon && (
-				<span className={cn('flex-none', INK_OVERLAY_SECONDARY)}>{icon}</span>
-			)}
-			<span className={OVERLAY_HEADING}>{title}</span>
+		<div className="flex items-center gap-2 px-3 py-2.5">
+			{icon && <span className="text-text-muted flex-none">{icon}</span>}
+			<span className="text-text-primary text-[12px] font-medium">{title}</span>
 			{value != null && (
-				<span className="ml-auto tabular-nums text-neutral-800">{value}</span>
+				<span
+					className="text-text-secondary ml-auto rounded-sm
+						bg-[var(--husk-n100)] px-1.5 py-0.5 font-mono text-[11px]
+						leading-none font-medium tabular-nums dark:bg-[var(--husk-hover)]"
+				>
+					{value}
+				</span>
 			)}
 		</div>
 	);
 }
 
 export function CardDivider() {
-	return <div className={cn('mx-3.5 h-px', OVERLAY_DIVIDER)} />;
+	return <div className={cn('h-px w-full', OVERLAY_DIVIDER)} />;
 }
 
 /** A label/value row; `swatch` prefixes a legend colour square. */
@@ -205,15 +211,17 @@ export function CardRow({
 	muted?: boolean;
 }) {
 	return (
-		<div className="flex items-center gap-2 px-3.5 py-1">
+		<div className="flex items-center gap-2 px-3 py-1">
 			{swatch && (
-				<span className={cn('h-2 w-2 flex-none rounded-[3px]', swatch)} />
+				<span className={cn('h-2 w-2 flex-none rounded-[2px]', swatch)} />
 			)}
-			<span className={INK_OVERLAY_SECONDARY}>{label}</span>
+			<span className="text-text-muted min-w-0 truncate">{label}</span>
 			<span
 				className={cn(
-					'ml-auto tabular-nums',
-					muted ? INK_OVERLAY_SECONDARY : 'text-neutral-800'
+					'ml-auto shrink-0 font-mono text-[11.5px] tabular-nums',
+					muted
+						? 'text-text-muted font-normal'
+						: 'text-text-primary font-medium'
 				)}
 			>
 				{value}
@@ -223,5 +231,5 @@ export function CardRow({
 }
 
 export function CardBody({ children }: { children: React.ReactNode }) {
-	return <div className="py-2">{children}</div>;
+	return <div className="py-1.5">{children}</div>;
 }

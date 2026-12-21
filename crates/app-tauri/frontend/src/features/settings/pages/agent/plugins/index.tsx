@@ -5,7 +5,7 @@
 // (transport, reconnect, tools), its hooks live here.
 
 import { SkeletonKvRows } from '@/components/ui/skeleton';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useState } from 'react';
 import { Plug, RefreshCw, Slash, Wrench, Zap } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
@@ -174,12 +174,13 @@ export function PluginsPane({
 				<Button
 					size="sm"
 					variant="outline"
-					className="h-7 shrink-0 gap-1 text-xs"
+					className="h-7 shrink-0 gap-1.5 text-xs"
 					disabled={reloading}
 					onClick={() => void reload()}
 				>
 					<RefreshCw
 						className={cn('h-3.5 w-3.5', reloading && 'animate-spin')}
+						aria-hidden="true"
 					/>
 					重新加载
 				</Button>

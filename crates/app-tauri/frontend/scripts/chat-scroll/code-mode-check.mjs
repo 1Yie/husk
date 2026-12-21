@@ -16,6 +16,14 @@ export async function checkCodeMode(page, url, pageErrors) {
 		await target.getByRole('button', { name: /Code Mode/ }).click();
 	};
 	const text = async (target = card()) => await target.innerText();
+	// WebKit can omit text from innerText while the row is expanding.
+	const expectExpandedText = async (target, pattern) => {
+		await page.waitForFunction(
+			([el, source]) => new RegExp(source).test(el.innerText),
+			[await target.elementHandle(), pattern.source],
+			{ timeout: 5000 }
+		);
+	};
 	const checkGuide = async (parent) => {
 		const offset = await parent.evaluate((button) => {
 			const icon = button.querySelector('svg').getBoundingClientRect();
@@ -33,13 +41,13 @@ export async function checkCodeMode(page, url, pageErrors) {
 	await live.click();
 	const script = page.getByRole('button', { name: /^Code Mode/ });
 	await script.waitFor();
-	assert.match(await text(script), /进行中/);
+	await expectExpandedText(script, /进行中/);
 	assert.equal(await page.locator('[data-code-line]').count(), 0);
 
 	await page.goto(`${url}?scenario=script-tools`);
 	await page.getByRole('button', { name: /1 次工具调用/ }).click();
 	await script.waitFor();
-	assert.match(await text(script), /调用工具 6 次/);
+	await expectExpandedText(script, /调用工具 6 次/);
 	assert.doesNotMatch(await text(script), /JavaScript|6 项/);
 	await script.evaluate((el) =>
 		el.parentElement.scrollIntoView({ block: 'center' })
@@ -54,7 +62,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 	await breakdown.waitFor({ timeout: 5000 });
 	assert.match(
 		await breakdown.textContent(),
-		/Blueprint、List Dir × 3、Smart Read × 2/
+		/搜索代码、查看目录 × 3、读取文件 × 2/
 	);
 
 	await page.goto(`${url}?scenario=script`);
@@ -130,7 +138,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 	await open();
 	await card().locator('[data-code-line]').first().waitFor();
 	await page.getByText('stdout: 你好🌱 a', { exact: true }).waitFor();
-	assert.match(await text(), /"中文🌱"/);
+	await expectExpandedText(card(), /"中文🌱"/);
 	assert.equal(
 		await card()
 			.getByRole('button', { name: '执行详情' })
@@ -294,8 +302,8 @@ export async function checkCodeMode(page, url, pageErrors) {
 		await go(scenario);
 		await open();
 		await card().getByRole('alert').first().waitFor();
-		assert.match(
-			await text(),
+		await expectExpandedText(
+			card(),
 			scenario === 'missing'
 				? /artifact not found/
 				: scenario === 'corrupt'
@@ -316,8 +324,8 @@ export async function checkCodeMode(page, url, pageErrors) {
 		await target
 			.getByText(`folder-${index === 0 ? 'a' : 'b'}`, { exact: true })
 			.waitFor();
-		assert.match(
-			await text(target),
+		await expectExpandedText(
+			target,
 			new RegExp(`folder-${index === 0 ? 'a' : 'b'}`)
 		);
 		assert.doesNotMatch(

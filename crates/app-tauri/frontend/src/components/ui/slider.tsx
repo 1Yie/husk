@@ -2,6 +2,7 @@ import * as React from 'react';
 import * as SliderPrimitive from '@radix-ui/react-slider';
 
 import { cn } from '@/lib/utils';
+import { FOCUS_RING } from '@/lib/theme';
 
 const Slider = React.forwardRef<
 	React.ElementRef<typeof SliderPrimitive.Root>,
@@ -10,7 +11,7 @@ const Slider = React.forwardRef<
 	<SliderPrimitive.Root
 		ref={ref}
 		className={cn(
-			'relative flex w-full cursor-pointer touch-none select-none items-center',
+			'relative flex w-full cursor-pointer touch-none items-center select-none',
 			className
 		)}
 		{...props}
@@ -19,14 +20,16 @@ const Slider = React.forwardRef<
 			className="relative h-1.5 w-full grow overflow-hidden rounded-full
 				bg-neutral-200"
 		>
-			<SliderPrimitive.Range className="absolute h-full bg-accent" />
+			<SliderPrimitive.Range className="bg-accent absolute h-full" />
 		</SliderPrimitive.Track>
 		<SliderPrimitive.Thumb
-			className="block h-4 w-4 cursor-pointer rounded-full border
+			className={cn(
+				`relative block h-4 w-4 cursor-pointer rounded-full border
 				border-neutral-200 bg-neutral-900 shadow transition-colors
-				focus-visible:outline-none focus-visible:ring-1
-				focus-visible:ring-neutral-950 disabled:pointer-events-none
-				disabled:opacity-50"
+				after:absolute after:-inset-1 disabled:pointer-events-none
+				disabled:opacity-50`,
+				FOCUS_RING
+			)}
 		/>
 	</SliderPrimitive.Root>
 ));

@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
 	ArrowLeft,
+	Globe,
 	Bot,
 	Brain,
 	Cpu,
@@ -23,8 +24,8 @@ import {
 	Keyboard,
 } from '@keyline-icons/react';
 import { SidebarScroll } from '@/components/sidebar-scroll';
-import { useScrollEdges } from '@/components/ui/scroll-edges';
 import { cn } from '@/lib/utils';
+import { FOCUS_RING } from '@/lib/theme';
 import { WindowControls } from '@/components/window-controls';
 import { framedShell, isMac } from '@/lib/platform';
 import { GeneralPane } from '@/features/settings/pages/general/index';
@@ -113,6 +114,11 @@ const NAV_GROUPS: {
 				icon: <Plug className="h-4 w-4 shrink-0" />,
 			},
 			{
+				key: 'browser',
+				label: '浏览器',
+				icon: <Globe className="h-4 w-4 shrink-0" />,
+			},
+			{
 				key: 'mcp',
 				label: '连接器',
 				icon: <Wrench className="h-4 w-4 shrink-0" />,
@@ -161,7 +167,6 @@ export function SettingsPage({
 	);
 	const [devUnlocked, setDevUnlocked] = useState(false);
 	const contentRef = useRef<HTMLDivElement>(null);
-	useScrollEdges(contentRef, 'shadow-top');
 	// Esc goes back to the workspace — same reflex as every full-screen pane.
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
@@ -193,16 +198,16 @@ export function SettingsPage({
 	return (
 		<div
 			className={cn(
-				`settings-layout relative flex h-full w-full select-none
-				overflow-hidden`,
+				`settings-layout relative flex h-full w-full overflow-hidden
+				select-none`,
 				framedShell ? 'main-workspace-frame bg-panel' : 'bg-white'
 			)}
 		>
 			{/* Top draggable strip across the right area + window controls anchored at top-right */}
 			<div
 				data-tauri-drag-region="deep"
-				className="absolute left-[240px] right-0 top-0 z-30 flex h-9 select-none
-					items-center justify-end px-3"
+				className="absolute top-0 right-0 left-[240px] z-30 flex h-9
+					items-center justify-end px-3 select-none"
 			>
 				<WindowControls />
 			</div>
@@ -211,8 +216,8 @@ export function SettingsPage({
 			<aside
 				data-tauri-drag-region="deep"
 				className={cn(
-					'flex h-full w-[240px] flex-none select-none flex-col justify-between',
-					framedShell ? 'bg-transparent' : 'border-r border-hairline bg-panel'
+					'flex h-full w-[240px] flex-none flex-col justify-between select-none',
+					framedShell ? 'bg-transparent' : 'border-hairline bg-panel border-r'
 				)}
 			>
 				<div className="flex min-h-0 flex-1 flex-col">
@@ -220,8 +225,8 @@ export function SettingsPage({
 					<div
 						data-tauri-drag-region="deep"
 						className={cn(
-							`flex h-9 flex-none cursor-default select-none items-center gap-2
-							px-3`,
+							`flex h-9 flex-none cursor-default items-center gap-2 px-3
+							select-none`,
 							framedShell ? 'bg-transparent' : 'bg-panel'
 						)}
 					>
@@ -239,10 +244,13 @@ export function SettingsPage({
 						<button
 							type="button"
 							onClick={onClose}
-							className="flex h-8 cursor-pointer items-center gap-2 rounded-lg
-								px-2 text-[13px] font-medium text-neutral-500 transition-colors
+							className={cn(
+								`flex h-8 cursor-pointer items-center gap-2 rounded-lg px-2
+								text-[13px] font-medium text-neutral-500 transition-colors
 								hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]
-								hover:text-neutral-800"
+								hover:text-neutral-800`,
+								FOCUS_RING
+							)}
 						>
 							<ArrowLeft className="h-4 w-4 shrink-0" />
 							返回工作区
@@ -255,7 +263,7 @@ export function SettingsPage({
 					<SidebarScroll
 						data-settings-nav
 						data-tauri-drag-region="false"
-						className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 pt-3"
+						className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-3"
 					>
 						<div
 							data-tauri-drag-region="deep"
@@ -275,10 +283,14 @@ export function SettingsPage({
 											<button
 												key={item.key}
 												type="button"
+												aria-current={
+													activeTab === item.key ? 'page' : undefined
+												}
 												onClick={() => setActiveTab(item.key)}
 												className={cn(
 													`flex h-9 w-full cursor-pointer items-center gap-2.5
-													rounded-lg px-3 text-[13px] transition-all`,
+													rounded-lg px-3 text-[13px] transition-colors`,
+													FOCUS_RING,
 													activeTab === item.key
 														? // Same recipe as the session sidebar's active row:
 															// 6% black wash + bright text — the vars lift it in
@@ -305,7 +317,7 @@ export function SettingsPage({
 			<div
 				className={cn(
 					'relative min-h-0 min-w-0 flex-1 overflow-hidden bg-white',
-					framedShell && 'm-2 rounded-lg border border-hairline'
+					framedShell && 'border-hairline m-2 rounded-lg border'
 				)}
 			>
 				<div

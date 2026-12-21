@@ -12,9 +12,13 @@ import {
 	TriangleAlert,
 	Zap,
 } from '@keyline-icons/react';
-import { KvList, KvListContent, KvRow } from '@/components/ui/kv-list';
+import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { Switch } from '@/components/ui/switch';
-import { SettingSelect, SettingsSection } from '@/features/settings/components';
+import {
+	SettingRow,
+	SettingSelect,
+	SettingsSection,
+} from '@/features/settings/components';
 import {
 	getDevConfig,
 	saveDevConfig,
@@ -73,8 +77,8 @@ export function DeveloperPane() {
 									<SkeletonKvRows rows={3} />
 								) : (
 									<>
-										<KvRow
-											label="渲染后端"
+										<SettingRow
+											title="渲染后端"
 											icon={<Monitor className="h-4 w-4" />}
 										>
 											<SettingSelect
@@ -91,9 +95,9 @@ export function DeveloperPane() {
 													{ value: 'wayland', label: 'Wayland' },
 												]}
 											/>
-										</KvRow>
-										<KvRow
-											label="GPU 硬件加速"
+										</SettingRow>
+										<SettingRow
+											title="GPU 硬件加速"
 											icon={<Zap className="h-4 w-4" />}
 										>
 											<SettingSelect
@@ -116,9 +120,9 @@ export function DeveloperPane() {
 													{ value: 'off', label: '关闭' },
 												]}
 											/>
-										</KvRow>
-										<KvRow
-											label="CPU 光栅化"
+										</SettingRow>
+										<SettingRow
+											title="CPU 光栅化"
 											description="GPU 仍负责合成;NVIDIA 默认开启以规避驱动崩溃"
 											icon={<Cpu className="h-4 w-4" />}
 										>
@@ -142,7 +146,7 @@ export function DeveloperPane() {
 													{ value: 'off', label: '关闭' },
 												]}
 											/>
-										</KvRow>
+										</SettingRow>
 									</>
 								)}
 							</KvListContent>
@@ -156,8 +160,8 @@ export function DeveloperPane() {
 								<SkeletonKvRows rows={2} />
 							) : (
 								<>
-									<KvRow
-										label="监控面板"
+									<SettingRow
+										title="监控面板"
 										description="按 Shift+Ctrl+P 切换 FPS/事件速率 HUD"
 										icon={<Activity className="h-4 w-4" />}
 									>
@@ -167,9 +171,9 @@ export function DeveloperPane() {
 												update({ monitor_panel: v ? true : null })
 											}
 										/>
-									</KvRow>
-									<KvRow
-										label="DevTools 面板"
+									</SettingRow>
+									<SettingRow
+										title="DevTools 面板"
 										description="按 Ctrl+Shift+I 打开"
 										icon={<Bug className="h-4 w-4" />}
 									>
@@ -179,7 +183,7 @@ export function DeveloperPane() {
 												update({ devtools: v ? true : null })
 											}
 										/>
-									</KvRow>
+									</SettingRow>
 								</>
 							)}
 						</KvListContent>

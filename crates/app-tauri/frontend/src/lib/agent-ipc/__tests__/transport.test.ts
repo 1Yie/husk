@@ -36,7 +36,10 @@ describe('Tauri command contract', () => {
 			() => steerChild(3, '继续', target),
 			{ SteerChild: { child_id: 3, text: '继续' } },
 		],
-		[() => setQueued(['a', 'b'], target), { SetQueued: { items: ['a', 'b'] } }],
+		[
+			() => setQueued(['b', 'a'], ['a', 'b'], target),
+			{ SetQueued: { expected: ['b', 'a'], items: ['a', 'b'] } },
+		],
 		[() => enqueue('下一步', target), { Enqueue: { text: '下一步' } }],
 	])('routes %j to its originating session', async (send, cmd) => {
 		await (send as () => Promise<unknown>)();
@@ -257,6 +260,7 @@ test('a retransmitted envelope is consumed only once', async () => {
 	emitAgentEvent(envelope);
 	emitAgentEvent(envelope);
 	emitAgentEvent({ ...envelope, seq: 43 });
+	emitAgentEvent(envelope);
 	expect(handler).toHaveBeenCalledTimes(2);
 	stop();
 });

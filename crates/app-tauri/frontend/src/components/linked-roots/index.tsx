@@ -9,9 +9,10 @@ import {
 	Globe,
 	GitBranch,
 	ChevronDown,
+	RotateCcw,
 } from '@keyline-icons/react';
 import { useSshProjects } from '@/features/terminal/ssh-projects';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useLinkedRoots } from '@/lib/linked-roots';
 import { Button } from '@/components/ui/button';
 import { ScrollBody } from '@/components/ui/scroll-edges';
@@ -306,8 +307,10 @@ export function LinkedRootsDialog({
 					<Button
 						variant="outline"
 						size="sm"
+						className="h-7 gap-1.5 text-xs"
 						onClick={() => void links.reload()}
 					>
+						<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
 						重试
 					</Button>
 				</div>
@@ -408,9 +411,12 @@ function SourceMenu({
 							<DropdownMenuRadioItem
 								key={value}
 								value={value}
-								className="gap-2"
+								className="gap-2 pl-7 text-xs font-medium"
 							>
-								<SourceIcon className="size-4 text-neutral-500" />
+								<SourceIcon
+									className="size-3.5 text-neutral-500"
+									aria-hidden="true"
+								/>
 								{label}
 							</DropdownMenuRadioItem>
 						)

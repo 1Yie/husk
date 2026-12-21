@@ -27,11 +27,19 @@ export const steerChild = (
 	target: SessionTarget
 ) => send({ SteerChild: { child_id: childId, text } }, target);
 
-/** Replace the session's parked queue — every list op (enqueue, edit,
- * remove, reorder) resolves to this one write; the kernel echoes the new
- * list back via `QueuedPrompts`. */
-export const setQueued = (items: string[], target: SessionTarget) =>
-	send({ SetQueued: { items } }, target);
+/** Replace only the ordered snapshot on which the action was based. */
+export const setQueued = (
+	expected: string[],
+	items: string[],
+	target: SessionTarget,
+	revision?: number
+) =>
+	send(
+		revision == null
+			? { SetQueued: { expected, items } }
+			: { SetQueuedAt: { expected, items, revision } },
+		target
+	);
 
 /** Park one follow-up prompt — the kernel appends and, if the session is
  * already idle, drains it immediately (closes the "turn ended between the

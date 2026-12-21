@@ -52,7 +52,7 @@
 	@apply rounded-lg;
 }
 .terminal-panel--inset .terminal-panel__inner {
-	@apply rounded-lg border border-hairline;
+	@apply border-hairline rounded-lg border;
 }
 .terminal-panel--inset .terminal-panel__separator {
 	top: 0;
@@ -90,7 +90,7 @@
 	flex: none;
 }
 .terminal-panel__tab-navigation .terminal-panel__icon {
-	width: 20px;
+	width: 24px;
 }
 .terminal-panel__tabs::-webkit-scrollbar {
 	display: none;
@@ -186,6 +186,7 @@
 	opacity: 0.65;
 }
 .terminal-panel__tab-close {
+	position: relative;
 	display: inline-flex;
 	flex: none;
 	align-items: center;
@@ -199,6 +200,11 @@
 	transition:
 		opacity 120ms,
 		background-color 120ms;
+}
+.terminal-panel__tab-close::before {
+	content: '';
+	position: absolute;
+	inset: -3px;
 }
 .terminal-panel__tab:hover .terminal-panel__tab-close,
 .terminal-panel__tab[data-active='true'] .terminal-panel__tab-close,
@@ -293,6 +299,7 @@
 	font-size: 11px;
 }
 .terminal-panel__pane-close {
+	position: relative;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -301,6 +308,11 @@
 	height: 20px;
 	margin-left: auto;
 	border-radius: 4px;
+}
+.terminal-panel__pane-close::before {
+	content: '';
+	position: absolute;
+	inset: -2px;
 }
 .terminal-panel__pane-close:hover {
 	background: var(--husk-hover);

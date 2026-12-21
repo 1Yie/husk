@@ -1,6 +1,6 @@
 // AGENTS.md editors for global and project instructions.
 import { useEffect, useId, useState } from 'react';
-import { FileText, Folder, Globe } from '@keyline-icons/react';
+import { FileText, Folder, Globe, RotateCcw } from '@keyline-icons/react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { KvList } from '@/components/ui/kv-list';
@@ -11,7 +11,7 @@ import {
 	setInstructions,
 	type InstructionsSet,
 } from '@/lib/agent-ipc/sessions';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 
 type Scope = 'global' | 'workspace';
 
@@ -172,8 +172,10 @@ export function InstructionsPane() {
 						<Button
 							size="sm"
 							variant="outline"
+							className="h-7 gap-1.5 text-xs"
 							onClick={() => setLoadAttempt((n) => n + 1)}
 						>
+							<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
 							重试
 						</Button>
 					}

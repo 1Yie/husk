@@ -8,6 +8,7 @@ import {
 	Layers,
 	PaintRoller,
 	PanelBottomCloseDashed,
+	RotateCcw,
 	ScanLine,
 	TextQuote,
 } from '@keyline-icons/react';
@@ -56,7 +57,7 @@ function SchemePreview({
 	return (
 		<div
 			aria-hidden="true"
-			className="w-full overflow-hidden rounded-lg border border-hairline px-2.5
+			className="border-hairline w-full overflow-hidden rounded-lg border px-2.5
 				py-2 font-mono text-[10.5px] leading-[1.55]"
 			style={{
 				background: palette.background,
@@ -124,7 +125,14 @@ export function TerminalSettings() {
 			<SettingsSection
 				title="配色"
 				actions={
-					<Button size="sm" variant="outline" onClick={reset}>
+					<Button
+						type="button"
+						size="sm"
+						variant="outline"
+						className="h-7 gap-1.5 text-xs"
+						onClick={reset}
+					>
+						<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
 						恢复默认
 					</Button>
 				}

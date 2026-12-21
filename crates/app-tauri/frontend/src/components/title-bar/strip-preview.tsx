@@ -10,6 +10,7 @@ import {
 	type ReactNode,
 } from 'react';
 import { RotateCcw, X } from '@keyline-icons/react';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { STATUS_MODULES, moveStatusItem } from './strip';
 
@@ -45,7 +46,7 @@ export function StripPreview({
 	/** The finished order after a drag. One write per gesture. */
 	onCommit: (order: string[], shownId?: string) => void;
 	onToggle: (id: string, visible: boolean) => void;
-	onReset: () => void;
+	onReset?: () => void;
 	renderBar: (row: ReactNode) => ReactNode;
 }) {
 	// Drop targets stay stationary until the pointer is released.
@@ -360,19 +361,20 @@ export function StripPreview({
 				<span className="text-[11px] text-neutral-500">
 					直接拖动预览中的项目排序，移出状态栏即可隐藏
 				</span>
-				<div className="flex flex-none items-center gap-1">
-					<button
-						type="button"
-						onClick={onReset}
-						className="flex items-center gap-1 rounded-md px-1.5 py-1
-							text-[11px] text-neutral-500
-							hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
-							hover:text-neutral-800"
-					>
-						<RotateCcw className="h-3 w-3" />
-						恢复默认
-					</button>
-				</div>
+				{onReset && (
+					<div className="flex flex-none items-center gap-1">
+						<Button
+							type="button"
+							size="sm"
+							variant="outline"
+							className="h-7 gap-1.5 text-xs"
+							onClick={onReset}
+						>
+							<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+							恢复默认
+						</Button>
+					</div>
+				)}
 			</div>
 			<div
 				ref={desktop}

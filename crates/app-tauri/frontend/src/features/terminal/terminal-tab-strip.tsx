@@ -5,7 +5,7 @@ import {
 	useState,
 	type ReactNode,
 } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronLeft, ChevronRight } from '@keyline-icons/react';
 
 type Drag = {
 	pointer: number;

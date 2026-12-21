@@ -1,5 +1,5 @@
 import { useState, useRef, type ReactNode } from 'react';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import {
 	FileText,
 	Clock,
@@ -241,8 +241,8 @@ function Records({ details }: { details: MemoryExplanation }) {
 									)}
 								</div>
 								<div
-									className="select-text space-y-2 whitespace-pre-wrap
-										leading-relaxed [overflow-wrap:anywhere]"
+									className="space-y-2 leading-relaxed [overflow-wrap:anywhere]
+										whitespace-pre-wrap select-text"
 								>
 									<SourceText item={n} />
 								</div>
@@ -307,14 +307,14 @@ function Overview({ details }: { details: MemoryExplanation }) {
 			<div className="space-y-2">
 				{n.subject && (
 					<div
-						className="break-all text-xs text-neutral-500 dark:text-neutral-600"
+						className="text-xs break-all text-neutral-500 dark:text-neutral-600"
 					>
 						{n.subject} · {n.predicate}
 					</div>
 				)}
 				<p
-					className="select-text whitespace-pre-wrap text-sm leading-relaxed
-						text-neutral-900 [overflow-wrap:anywhere]"
+					className="text-sm leading-relaxed [overflow-wrap:anywhere]
+						whitespace-pre-wrap text-neutral-900 select-text"
 				>
 					{n.value}
 				</p>
@@ -342,7 +342,7 @@ function Overview({ details }: { details: MemoryExplanation }) {
 				)}
 				{Object.entries(n.conditions).map(([k, v]) => (
 					<p
-						className="break-all text-xs text-neutral-500 dark:text-neutral-600"
+						className="text-xs break-all text-neutral-500 dark:text-neutral-600"
 						key={k}
 					>
 						{k} · {v}
@@ -369,9 +369,11 @@ function Overview({ details }: { details: MemoryExplanation }) {
 
 export function ReviewMemory({
 	row,
+	label,
 	onChange,
 }: {
-	row: FactRow;
+	row: Pick<FactRow, 'id'>;
+	label?: string;
 	onChange: () => void;
 }) {
 	const [details, setDetails] = useState<MemoryExplanation | null>(null);
@@ -438,15 +440,15 @@ export function ReviewMemory({
 			<Button
 				ref={trigger}
 				variant="ghost"
-				size="icon"
-				className="h-6 w-6"
+				size={label ? 'sm' : 'icon'}
+				className={label ? 'h-5 px-1 text-xs' : 'h-6 w-6'}
 				disabled={busy}
-				aria-label="查看"
+				aria-label={label ? '查看依据 ' + label : '查看'}
 				title="查看记忆详情"
 				aria-haspopup="dialog"
 				onClick={() => void load()}
 			>
-				<Eye className="size-3.5" />
+				{label ?? <Eye className="size-3.5" />}
 			</Button>
 			{details && current && (
 				<FormDialog
@@ -547,7 +549,7 @@ export function ReviewMemory({
 								</Field>
 								<Field label="生效时间（留空表示现在）">
 									<Input
-										className="h-8 text-xs dark:[color-scheme:dark]"
+										className="h-8 text-xs"
 										type="datetime-local"
 										aria-label="生效时间"
 										value={effective}

@@ -6,7 +6,7 @@
 
 /** The pages a local command can land on. */
 export type SettingsTarget =
-	'general' | 'model' | 'orch' | 'skills' | 'memory' | 'terminal';
+	'general' | 'model' | 'orch' | 'skills' | 'memory' | 'terminal' | 'browser';
 
 const EVENT = 'husk:open-settings';
 
@@ -27,4 +27,29 @@ export function onOpenSettings(
 	};
 	window.addEventListener(EVENT, listener);
 	return () => window.removeEventListener(EVENT, listener);
+}
+
+export type OnboardingStep = 0 | 1 | 2 | 3;
+
+const ONBOARDING_EVENT = 'husk:open-onboarding';
+
+/** Ask the shell to open the initial onboarding overlay on `step` (0 = welcome). */
+export function openOnboarding(step: OnboardingStep = 0) {
+	window.dispatchEvent(
+		new CustomEvent<{ step: OnboardingStep }>(ONBOARDING_EVENT, {
+			detail: { step },
+		})
+	);
+}
+
+/** Shell side: subscribe to manual onboarding re-entry requests. */
+export function onOpenOnboarding(
+	handler: (step: OnboardingStep) => void
+): () => void {
+	const listener = (event: Event) => {
+		const step = (event as CustomEvent<{ step?: OnboardingStep }>).detail?.step;
+		handler(step ?? 0);
+	};
+	window.addEventListener(ONBOARDING_EVENT, listener);
+	return () => window.removeEventListener(ONBOARDING_EVENT, listener);
 }

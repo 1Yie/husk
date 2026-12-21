@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { useState } from 'react';
 import '../../src/index.css';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
 import { ChatStream } from '@/features/chat/components/chat-stream';
 import { viewFromHistory } from '@/features/chat/hooks/view-from-history';
 import type { ChatMessage } from '@/types';
@@ -56,12 +57,40 @@ const ordinaryHistory: ChatMessage[] = Array.from({ length: 72 }, (_, i) => [
 		content: `Answer ${i}. ${'A settled response with enough scroll travel. '.repeat(35)}`,
 	},
 ]).flat();
+const params = new URLSearchParams(location.search);
 const view = viewFromHistory(
-	new URLSearchParams(location.search).has('turns') ? ordinaryHistory : history,
+	params.has('turns') ? ordinaryHistory : history,
 	null,
 	0
 );
+const paging = params.has('paging');
+// The first message of a page may be an answer or part of a long tool run.
+// Prepend the older items separately, preserving references like the store.
+const page = params.get('paging');
+const messages = page === 'mixed' ? history : ordinaryHistory;
+const start = page === 'mixed' ? 44 : page ? 43 : 4;
+const slice = messages.slice(start, page ? start + 80 : 24);
+// Lots of short lines: a length estimate can end above the viewport even
+// though the reader is in the middle of the actual answer.
+if (page === 'long')
+	slice[0] = {
+		role: 'assistant',
+		content: 'Answer 21.\n\n' + '短段落。\n\n'.repeat(32),
+	};
+const recent = {
+	...viewFromHistory(slice, null, start),
+	historyStart: start,
+};
+const complete = {
+	...recent,
+	items: [
+		...viewFromHistory(messages.slice(0, start), null, 0).items,
+		...recent.items,
+	],
+	historyStart: 0,
+};
 function Fixture() {
+	const [loaded, setLoaded] = useState(false);
 	const [session, setSession] = useState(0);
 	return (
 		<TooltipProvider>
@@ -83,7 +112,17 @@ function Fixture() {
 				</button>
 				<ChatStream
 					key={session}
-					view={view}
+					view={paging ? (loaded ? complete : recent) : view}
+					hasMore={paging && !loaded}
+					onLoadOlder={async () => {
+						await new Promise<void>((resolve) =>
+							window.addEventListener('release-page', () => resolve(), {
+								once: true,
+							})
+						);
+						setLoaded(true);
+						return true;
+					}}
 					sessionKey={`/scroll:regression-${session}`}
 					bottomPad={32}
 					suppressPills
@@ -92,4 +131,29 @@ function Fixture() {
 		</TooltipProvider>
 	);
 }
-createRoot(document.getElementById('root')!).render(<Fixture />);
+function TableFixture() {
+	const rows = Array.from(
+		{ length: 30 },
+		(_, i) => `| Runtime ${i} | 1.2.3 | ${'WideColumn'.repeat(7)} | Available |`
+	);
+	return (
+		<div style={{ width: 420, margin: 24 }}>
+			<MemoStreamdown
+				surface="answer"
+				text={[
+					'| Tool | Version | Location | Status |',
+					'|---|---|---|---|',
+					...rows,
+					'',
+					'| A | B |',
+					'|---|---|',
+					'| 1 | 2 |',
+				].join('\n')}
+			/>
+		</div>
+	);
+}
+
+createRoot(document.getElementById('root')!).render(
+	params.has('table') ? <TableFixture /> : <Fixture />
+);

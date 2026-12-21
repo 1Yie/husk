@@ -139,18 +139,20 @@ export function WindowResizeEdges() {
 	}, [maximized]);
 
 	useEffect(() => {
-		if (isMac) return;
 		let alive = true;
 		let idle = 0;
 		const root = document.documentElement;
-		const sync = () =>
+		const sync = () => {
+			if (isMac) return;
 			void win
 				.isMaximized()
 				.then((m) => alive && setMaximized(m))
 				.catch(() => {});
+		};
 		sync();
 		// `data-window-resizing` lets CSS drop transitions and backdrop blurs for
 		// the duration of a drag — every frame re-lays out the whole shell.
+		// Runs on macOS too even though native decorations own the resize edges.
 		const onResize = () => {
 			root.dataset.windowResizing = '';
 			window.clearTimeout(idle);

@@ -14,7 +14,7 @@ export function onAgentEvent(
 	let lastSequence = 0;
 	return listen<AgentEventEnvelope>('agent://event', ({ payload }) => {
 		if (payload?.seq != null && Number.isSafeInteger(payload.seq)) {
-			if (payload.seq === lastSequence) return;
+			if (payload.seq <= lastSequence && payload.session_seq == null) return;
 			lastSequence = payload.seq;
 		}
 		handler(payload);

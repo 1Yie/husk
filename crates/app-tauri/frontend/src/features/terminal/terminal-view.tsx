@@ -13,7 +13,7 @@ import {
 	RotateCcw,
 	TextSelect,
 	X,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import {
 	ContextMenu,
 	ContextMenuContent,

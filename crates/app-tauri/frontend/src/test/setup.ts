@@ -3,6 +3,7 @@ import { cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, vi } from 'vitest';
 import { installDomMocks, resetDomMocks } from './dom';
 import { resetTauri } from './tauri';
+import { clearAttachmentImageCache } from '@/lib/attachment-cache';
 
 vi.mock('@tauri-apps/api/core', async () => {
 	const { tauri } = await import('./tauri');
@@ -13,7 +14,15 @@ vi.mock('@tauri-apps/api/core', async () => {
 });
 vi.mock('@tauri-apps/api/event', async () => {
 	const { tauri } = await import('./tauri');
-	return { listen: tauri.listen };
+	return {
+		listen: tauri.listen,
+		TauriEvent: {
+			DRAG_ENTER: 'tauri://drag-enter',
+			DRAG_OVER: 'tauri://drag-over',
+			DRAG_DROP: 'tauri://drag-drop',
+			DRAG_LEAVE: 'tauri://drag-leave',
+		},
+	};
 });
 vi.mock('@tauri-apps/api/window', async () => {
 	const { tauri } = await import('./tauri');
@@ -22,6 +31,7 @@ vi.mock('@tauri-apps/api/window', async () => {
 
 beforeEach(() => {
 	resetTauri();
+	clearAttachmentImageCache();
 	installDomMocks();
 	localStorage.clear();
 	sessionStorage.clear();
@@ -30,6 +40,7 @@ afterEach(() => {
 	cleanup();
 	resetDomMocks();
 	resetTauri();
+	clearAttachmentImageCache();
 	vi.clearAllTimers();
 	vi.useRealTimers();
 	vi.unstubAllGlobals();

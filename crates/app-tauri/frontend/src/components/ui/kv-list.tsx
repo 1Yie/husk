@@ -22,9 +22,9 @@ export const KvList = React.forwardRef<HTMLDivElement, KvListProps>(
 			<div
 				ref={ref}
 				className={cn(
-					`dark:border-white/10 shadow-2xs overflow-hidden rounded-2xl border
+					`dark:bg-active overflow-hidden rounded-2xl border
 					border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] bg-white
-					dark:bg-active`,
+					shadow-2xs dark:border-[var(--husk-subtle-border)]`,
 					className
 				)}
 				{...props}
@@ -50,14 +50,15 @@ export const KvListHeader = React.forwardRef<HTMLDivElement, KvListHeaderProps>(
 			<div
 				ref={ref}
 				className={cn(
-					`dark:border-white/8 flex items-center justify-between border-b
-					border-neutral-100 bg-white px-5 py-3.5 dark:bg-active`,
+					`dark:bg-active flex items-center justify-between border-b
+					border-neutral-100 bg-white px-5 py-3.5
+					dark:border-[var(--husk-overlay-divider)]`,
 					className
 				)}
 				{...props}
 			>
 				<div className="flex flex-col gap-0.5">
-					<span className="text-sm font-semibold leading-none text-neutral-900">
+					<span className="text-sm leading-none font-semibold text-neutral-900">
 						{title}
 					</span>
 					{description && (
@@ -112,7 +113,7 @@ export const KvRow = React.forwardRef<HTMLDivElement, KvRowProps>(
 			>
 				<div className="flex min-w-0 items-center gap-3 pr-4">
 					{icon && <div className="shrink-0 text-neutral-500">{icon}</div>}
-					<div className="flex flex-col">
+					<div className="flex min-w-0 flex-col">
 						<span className="font-normal text-neutral-800">{label}</span>
 						{description && (
 							<span className="mt-0.5 text-xs text-neutral-500">
@@ -182,9 +183,9 @@ export function ColorPill({
 					disabled={disabled}
 					style={{ backgroundColor: light ? '#FFFFFF' : value }}
 					className={cn(
-						`shadow-2xs flex h-8 select-none items-center gap-2 rounded-xl
+						`flex h-8 items-center gap-2 rounded-xl
 						border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] px-4
-						text-xs font-semibold transition-colors`,
+						text-xs font-semibold shadow-2xs transition-colors select-none`,
 						light
 							? 'text-zinc-800 hover:text-zinc-800'
 							: 'border-zinc-50/20 text-[#ffffff] hover:text-[#ffffff]',
@@ -210,7 +211,7 @@ export function ColorPill({
 			<PopoverContent
 				align="end"
 				sideOffset={6}
-				className="w-56 select-none p-3"
+				className="w-56 p-3 select-none"
 			>
 				<div className="flex flex-col gap-2.5">
 					<div className="flex items-center justify-between">

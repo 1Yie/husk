@@ -23,6 +23,10 @@ const RULES = [
 	],
 	['copied overlay surface', /dark:shadow-\[0_18px_44px/g],
 	['double-flipped ink', /text-white[^"]*dark:text-\[#/g],
+	[
+		'inverted white alpha in dark mode',
+		/dark:(?:hover:|focus:|active:|after:|before:|group-hover\/[\w]+:)*(?:bg|border|text|ring|divide)-white\//g,
+	],
 ];
 const ALLOW = new Set(['lib/theme.ts']);
 

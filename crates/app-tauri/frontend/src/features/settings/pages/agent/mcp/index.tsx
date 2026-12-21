@@ -4,7 +4,7 @@
 // they live on the 插件 page.
 
 import { SkeletonKvRows } from '@/components/ui/skeleton';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useState } from 'react';
 import {
 	Plus,
@@ -310,23 +310,24 @@ export function McpPane({
 					<Button
 						size="sm"
 						variant="outline"
-						className="h-7 w-7 shrink-0 p-0"
-						aria-label="重新加载"
+						className="h-7 shrink-0 gap-1.5 text-xs"
 						disabled={reloading}
 						onClick={() => void reload()}
 					>
 						<RefreshCw
 							className={cn('h-3.5 w-3.5', reloading && 'animate-spin')}
+							aria-hidden="true"
 						/>
+						重新加载
 					</Button>
 				</TooltipSimple>
 				<Button
 					size="sm"
 					variant="outline"
-					className="h-7 shrink-0 gap-1 text-xs"
+					className="h-7 shrink-0 gap-1.5 text-xs"
 					onClick={startCreate}
 				>
-					<Plus className="h-3.5 w-3.5" /> 添加
+					<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加
 				</Button>
 			</PaneToolbar>
 			<KvList>

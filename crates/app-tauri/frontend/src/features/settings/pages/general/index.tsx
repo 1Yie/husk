@@ -11,16 +11,13 @@ import {
 	FileText,
 	Globe,
 	Hourglass,
-	Layers,
 	Question,
 	ShieldCheck,
 	Sparkles,
-	SquarePen,
-	TriangleAlert,
 	Volume,
-	Zap,
 } from '@keyline-icons/react';
-import { toast } from 'sonner';
+import { availableModes } from '@/lib/permission-modes';
+import { toast } from '@/lib/toast';
 import { Switch } from '@/components/ui/switch';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { SkeletonControl } from '@/components/ui/skeleton';
@@ -29,49 +26,31 @@ import {
 	SettingRow,
 	SettingsCards,
 	SettingsSection,
-	Tag,
 	type SettingsCardOption,
 	type SettingSelectOption,
 } from '@/features/settings/components';
 import { THINKING_LEVELS } from '@/lib/thinking';
+import { sandboxStatusMeta } from '@/features/settings/lib/sandbox-status';
 import {
 	getDefaultPrefs,
+	getSandboxInfo,
+	type SandboxInfo,
 	setDefaultPrefs,
 	getAppConfig,
 	type DefaultPrefs,
 } from '@/lib/agent-ipc/sessions';
 
-const PERMISSION_OPTIONS: SettingsCardOption[] = [
-	{
-		value: 'auto',
-		label: '自动',
-		badge: <Tag>推荐</Tag>,
-		description: '自动执行常规操作，高风险操作需要确认',
-		icon: <Zap className="h-4 w-4" />,
-		iconTone: 'text-emerald-600 dark:text-emerald-300',
-	},
-	{
-		value: 'bypassPermissions',
-		label: '全部权限',
-		description: '文件修改和终端命令均自动执行',
-		icon: <TriangleAlert className="h-4 w-4" />,
-		iconTone: 'text-rose-600 dark:text-rose-300',
-	},
-	{
-		value: 'acceptEdits',
-		label: '仅接受编辑',
-		description: '自动修改文件，终端命令需要确认',
-		icon: <SquarePen className="h-4 w-4" />,
-		iconTone: 'text-sky-600 dark:text-sky-300',
-	},
-	{
-		value: 'default',
-		label: '每次确认',
-		description: '文件修改和终端命令均需确认',
-		icon: <ShieldCheck className="h-4 w-4" />,
-		iconTone: 'text-violet-600 dark:text-violet-300',
-	},
-];
+function permissionOptions(modes?: string[]): SettingsCardOption[] {
+	return availableModes(modes).map(
+		({ value, label, desc, icon: Icon, tone }) => ({
+			value,
+			label,
+			description: desc,
+			icon: <Icon className="h-4 w-4" />,
+			iconTone: tone,
+		})
+	);
+}
 
 const THINKING_OPTIONS = THINKING_LEVELS.map((l) => ({
 	value: l.value,
@@ -114,7 +93,7 @@ const SANDBOX_NETWORK_OPTIONS = [
 ];
 
 const SANDBOX_MEMORY_OPTIONS = [
-	{ value: 'default', label: '默认（2048 MB）' },
+	{ value: 'default', label: '默认（不限制）' },
 	{ value: '512', label: '512 MB' },
 	{ value: '1024', label: '1 GB' },
 	{ value: '4096', label: '4 GB' },
@@ -122,7 +101,7 @@ const SANDBOX_MEMORY_OPTIONS = [
 ];
 
 const SANDBOX_PROCS_OPTIONS = [
-	{ value: 'default', label: '默认（256）' },
+	{ value: 'default', label: '默认（不限制）' },
 	{ value: '64', label: '64' },
 	{ value: '128', label: '128' },
 	{ value: '512', label: '512' },
@@ -133,7 +112,7 @@ const SANDBOX_PROCS_OPTIONS = [
  * the same defaults the backend applies. */
 function prefsToState(prefs: DefaultPrefs) {
 	return {
-		permission: prefs.permission_mode || 'auto',
+		permission: prefs.permission_mode || 'default',
 		activeModelKey:
 			prefs.active_provider && prefs.active_model
 				? `${prefs.active_provider}/${prefs.active_model}`
@@ -155,7 +134,6 @@ function prefsToState(prefs: DefaultPrefs) {
 		questionTimeout: String(prefs.question_timeout_secs ?? 600),
 		// absent = default-off — only an explicit true turns it on.
 		sandboxEnabled: prefs.sandbox_enabled === true,
-		blueprintEnabled: prefs.blueprint_enabled !== false,
 		desktopNotify: prefs.desktop_notifications !== false,
 		notificationSound: prefs.notification_sound !== false,
 		sandboxNetwork: (prefs.sandbox_network || 'auto') as string,
@@ -193,10 +171,9 @@ export function GeneralPane() {
 	const [providers, setProviders] = useState<Record<string, any>>(
 		cached?.providers ?? {}
 	);
+	const [sandboxInfo, setSandboxInfo] = useState<SandboxInfo | null>(null);
+	const [sandboxSaving, setSandboxSaving] = useState(false);
 	const [sandboxEnabled, setSandboxEnabled] = useState(init.sandboxEnabled);
-	const [blueprintEnabled, setBlueprintEnabled] = useState(
-		init.blueprintEnabled
-	);
 	const [desktopNotify, setDesktopNotify] = useState(init.desktopNotify);
 	const [notificationSound, setNotificationSound] = useState(
 		init.notificationSound
@@ -207,17 +184,18 @@ export function GeneralPane() {
 
 	useEffect(() => {
 		let alive = true;
-		// Both requests settle before any state is applied: prefs alone would
+		// Wait for the full settings snapshot: prefs alone would
 		// show the stored model as the config default until providers arrive.
 		void Promise.all([
 			getDefaultPrefs(),
+			getSandboxInfo().catch(() => null),
 			getAppConfig()
 				.then(
 					(r) => ((r.config as any)?.providers ?? {}) as Record<string, any>
 				)
 				.catch(() => cached?.providers ?? {}),
 		])
-			.then(([prefs, provs]) => {
+			.then(([prefs, info, provs]) => {
 				cached = { prefs, providers: provs };
 				if (!alive) return;
 				const s = prefsToState(prefs);
@@ -231,8 +209,8 @@ export function GeneralPane() {
 				setCompactAt(s.compactAt);
 				setApprovalTimeout(s.approvalTimeout);
 				setQuestionTimeout(s.questionTimeout);
+				setSandboxInfo(info);
 				setSandboxEnabled(s.sandboxEnabled);
-				setBlueprintEnabled(s.blueprintEnabled);
 				setDesktopNotify(s.desktopNotify);
 				setNotificationSound(s.notificationSound);
 				setSandboxNetwork(s.sandboxNetwork);
@@ -247,6 +225,37 @@ export function GeneralPane() {
 		};
 	}, []);
 
+	const hasLimits = sandboxMem !== 'default' || sandboxProcs !== 'default';
+	const {
+		isolated,
+		limitsSupported,
+		status: sandboxStatus,
+	} = sandboxStatusMeta(sandboxInfo, sandboxEnabled, hasLimits);
+	const limitProps = (value: string, options: SettingSelectOption[]) => {
+		const editable = sandboxEnabled && limitsSupported;
+		// Keep the saved value visible and allow resetting it on a new backend.
+		return {
+			disabled:
+				sandboxSaving || !sandboxInfo || (!editable && value === 'default'),
+			options: editable
+				? options
+				: options.filter((o) => o.value === 'default' || o.value === value),
+		};
+	};
+
+	const saveSandbox = async (patch: DefaultPrefs, apply: () => void) => {
+		setSandboxSaving(true);
+		try {
+			await setDefaultPrefs(patch);
+			if (cached) cached = { ...cached, prefs: { ...cached.prefs, ...patch } };
+			apply();
+		} catch (error) {
+			toast.error('沙盒设置保存失败', { description: String(error) });
+		} finally {
+			setSandboxSaving(false);
+		}
+	};
+
 	const save = (patch: Parameters<typeof setDefaultPrefs>[0]) => {
 		if (cached) cached = { ...cached, prefs: { ...cached.prefs, ...patch } };
 		return setDefaultPrefs(patch).catch((e) =>
@@ -256,7 +265,7 @@ export function GeneralPane() {
 
 	/** Persist a waiting bound. A failed write is reported AND rolled back: a
 	 *  select still showing a limit the host never took is worse than the error. */
-	const saveTimeout = (
+	const saveWithRollback = (
 		patch: Parameters<typeof setDefaultPrefs>[0],
 		rollback: () => void
 	) =>
@@ -320,9 +329,11 @@ export function GeneralPane() {
 					value={permission}
 					onChange={(v) => {
 						setPermission(v);
-						void save({ permission_mode: v });
+						void saveWithRollback({ permission_mode: v }, () =>
+							setPermission(permission)
+						);
 					}}
-					options={PERMISSION_OPTIONS}
+					options={permissionOptions(cached?.prefs.permission_modes)}
 				/>
 			</SettingsSection>
 
@@ -350,6 +361,7 @@ export function GeneralPane() {
 						</SettingRow>
 						<SettingRow
 							title="代理模式"
+							description="仅用于编程模式，工作模式固定使用文档模式"
 							icon={<Bot className="h-4 w-4" />}
 							wideControl
 						>
@@ -475,8 +487,9 @@ export function GeneralPane() {
 									onChange={(v) => {
 										const prev = approvalTimeout;
 										setApprovalTimeout(v);
-										void saveTimeout({ approval_timeout_secs: Number(v) }, () =>
-											setApprovalTimeout(prev)
+										void saveWithRollback(
+											{ approval_timeout_secs: Number(v) },
+											() => setApprovalTimeout(prev)
 										);
 									}}
 									options={TIMEOUT_OPTIONS}
@@ -498,8 +511,9 @@ export function GeneralPane() {
 									onChange={(v) => {
 										const prev = questionTimeout;
 										setQuestionTimeout(v);
-										void saveTimeout({ question_timeout_secs: Number(v) }, () =>
-											setQuestionTimeout(prev)
+										void saveWithRollback(
+											{ question_timeout_secs: Number(v) },
+											() => setQuestionTimeout(prev)
 										);
 									}}
 									options={TIMEOUT_OPTIONS}
@@ -534,24 +548,6 @@ export function GeneralPane() {
 								/>
 							) : (
 								<SkeletonControl />
-							)}
-						</SettingRow>
-						<SettingRow
-							title="架构蓝图"
-							description="向智能体提供项目的模块与依赖信息"
-							icon={<Layers className="h-4 w-4" />}
-						>
-							{ready ? (
-								<Switch
-									checked={blueprintEnabled}
-									aria-label="架构蓝图"
-									onCheckedChange={(v) => {
-										setBlueprintEnabled(v);
-										void save({ blueprint_enabled: v });
-									}}
-								/>
-							) : (
-								<SkeletonControl kind="switch" />
 							)}
 						</SettingRow>
 					</KvListContent>
@@ -602,16 +598,22 @@ export function GeneralPane() {
 					<KvListContent>
 						<SettingRow
 							title="启用沙盒"
-							description="隔离命令执行环境"
+							description={sandboxStatus}
 							icon={<ShieldCheck className="h-4 w-4" />}
 						>
 							{ready ? (
 								<Switch
 									checked={sandboxEnabled}
+									disabled={
+										sandboxSaving ||
+										!sandboxInfo ||
+										(!isolated && !sandboxEnabled)
+									}
 									aria-label="启用沙盒"
 									onCheckedChange={(v) => {
-										setSandboxEnabled(v);
-										void save({ sandbox_enabled: v });
+										void saveSandbox({ sandbox_enabled: v }, () =>
+											setSandboxEnabled(v)
+										);
 									}}
 								/>
 							) : (
@@ -626,11 +628,12 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={sandboxNetwork}
+									disabled={sandboxSaving || !sandboxEnabled || !isolated}
 									onChange={(v) => {
-										setSandboxNetwork(v);
-										void save({
-											sandbox_network: v as 'auto' | 'allow' | 'deny',
-										});
+										void saveSandbox(
+											{ sandbox_network: v as 'auto' | 'allow' | 'deny' },
+											() => setSandboxNetwork(v)
+										);
 									}}
 									options={SANDBOX_NETWORK_OPTIONS}
 									ariaLabel="沙盒网络访问"
@@ -641,19 +644,27 @@ export function GeneralPane() {
 						</SettingRow>
 						<SettingRow
 							title="内存上限"
+							description={
+								sandboxInfo && !limitsSupported
+									? '当前后端不支持此上限'
+									: undefined
+							}
 							icon={<Cpu className="h-4 w-4" />}
 							wideControl
 						>
 							{ready ? (
 								<SettingSelect
 									value={sandboxMem}
+									{...limitProps(sandboxMem, SANDBOX_MEMORY_OPTIONS)}
 									onChange={(v) => {
-										setSandboxMem(v);
-										void save({
-											sandbox_max_memory_mb: v === 'default' ? null : Number(v),
-										});
+										void saveSandbox(
+											{
+												sandbox_max_memory_mb:
+													v === 'default' ? null : Number(v),
+											},
+											() => setSandboxMem(v)
+										);
 									}}
-									options={SANDBOX_MEMORY_OPTIONS}
 									ariaLabel="沙盒内存上限"
 								/>
 							) : (
@@ -662,19 +673,27 @@ export function GeneralPane() {
 						</SettingRow>
 						<SettingRow
 							title="进程数上限"
+							description={
+								sandboxInfo && !limitsSupported
+									? '当前后端不支持此上限'
+									: undefined
+							}
 							icon={<Activity className="h-4 w-4" />}
 							wideControl
 						>
 							{ready ? (
 								<SettingSelect
 									value={sandboxProcs}
+									{...limitProps(sandboxProcs, SANDBOX_PROCS_OPTIONS)}
 									onChange={(v) => {
-										setSandboxProcs(v);
-										void save({
-											sandbox_max_processes: v === 'default' ? null : Number(v),
-										});
+										void saveSandbox(
+											{
+												sandbox_max_processes:
+													v === 'default' ? null : Number(v),
+											},
+											() => setSandboxProcs(v)
+										);
 									}}
-									options={SANDBOX_PROCS_OPTIONS}
 									ariaLabel="沙盒进程数上限"
 								/>
 							) : (

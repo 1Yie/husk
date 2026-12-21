@@ -5,8 +5,14 @@ import {
 	useRef,
 	useState,
 } from 'react';
-import { Columns2, Minus, Plus, Rows2, Settings2 } from 'lucide-react';
-import { toast } from 'sonner';
+import {
+	Columns2,
+	Minus,
+	Plus,
+	Rows2,
+	SlidersHorizontal as Settings2,
+} from '@keyline-icons/react';
+import { toast } from '@/lib/toast';
 import { useSshProjects, type SshProject } from './ssh-projects';
 import { openSettings } from '@/lib/settings-bus';
 import { TerminalVisibilityTooltip } from '@/components/layout-controls';

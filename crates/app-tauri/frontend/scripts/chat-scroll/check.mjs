@@ -81,14 +81,230 @@ try {
 		const { checkCodeMode } = await import('./code-mode-check.mjs');
 		await checkCodeMode(page, url, pageErrors);
 	} else {
-		await checkScroll(page, url, pageErrors);
+		await checkTable(page, url);
+		assert.deepEqual(pageErrors, []);
+		if (!process.argv.includes('--table'))
+			await checkScroll(page, url, pageErrors);
 	}
 } finally {
 	await browser?.close();
 	await server.close();
 }
 
+async function checkTable(page, url) {
+	await page.emulateMedia({ reducedMotion: 'reduce' });
+	await page.goto(url + '?table');
+	const tables = page.locator('.answer-table table');
+	await tables.nth(1).waitFor({ timeout: 10000 });
+	const check = async (table, fraction, expected) => {
+		const state = await table.evaluate(async (el, fraction) => {
+			const view = el.parentElement;
+			const frame = view.parentElement;
+			view.scrollTop = (view.scrollHeight - view.clientHeight) * fraction;
+			view.scrollLeft = (view.scrollWidth - view.clientWidth) * fraction;
+			await new Promise((resolve) =>
+				requestAnimationFrame(() => requestAnimationFrame(resolve))
+			);
+			const header = el.tHead;
+			const delta =
+				header.getBoundingClientRect().top - view.getBoundingClientRect().top;
+			return {
+				delta,
+				shadowOffset:
+					parseFloat(getComputedStyle(frame, '::before').top) -
+					header.offsetHeight,
+				shadows: [
+					getComputedStyle(frame, '::before').opacity,
+					getComputedStyle(frame, '::after').opacity,
+					...Array.from(
+						frame.querySelectorAll('[data-x-shadow]'),
+						(node) => getComputedStyle(node).opacity
+					),
+				].join(''),
+			};
+		}, fraction);
+		assert.ok(Math.abs(state.delta) <= 1, 'header remains at viewport top');
+		assert.equal(state.shadowOffset, 0, 'top shadow starts below header');
+		assert.equal(
+			state.shadows,
+			expected,
+			'top, bottom, left and right shadows'
+		);
+	};
+	await check(tables.nth(1), 0, '0000');
+	await check(tables.first(), 0, '0101');
+	await check(tables.first(), 0.5, '1111');
+	await check(tables.first(), 1, '1010');
+	await page.emulateMedia({ reducedMotion: 'no-preference' });
+	console.log('Table scrolling passed', engine);
+}
+
+async function checkSplitTurn(page, url, kind) {
+	await page.goto(`${url}?paging=${kind}`);
+	await page.waitForSelector('[data-step-mounted]');
+	await page.waitForTimeout(600);
+	// Reveal locally trimmed turns before triggering the pending page load.
+	const top = kind === 'mixed' ? 220 : kind === 'long' ? 395 : 95;
+	const loading = page.getByText('正在加载更早的消息…');
+	for (let i = 0; i < 6 && !(await loading.isVisible()); i++) {
+		await page.locator('.stream-scroll').evaluate((root, top) => {
+			root.dispatchEvent(
+				new WheelEvent('wheel', { deltaY: -200, bubbles: true })
+			);
+			root.scrollTop = top;
+		}, top);
+		await page.waitForTimeout(350);
+	}
+	await loading.waitFor({ timeout: 4000 });
+	await page.waitForTimeout(1300);
+	// Identify the same prose by its contents, independently of the anchor
+	// implementation. Both its turn and its step id can change in the merge.
+	const text = kind === 'mixed' ? '第 25 步检查完成。' : 'Answer 21.';
+	const row = page.locator('[data-step-mounted]').filter({ hasText: text });
+	const position = () =>
+		row.evaluate((el) => {
+			const { top, bottom } = el.getBoundingClientRect();
+			return { id: el.id, top, bottom };
+		});
+	const before = await position();
+	assert.ok(before.bottom > 0 && before.top < 720, 'anchor starts in view');
+	if (kind === 'long') assert.ok(before.top < -200, 'reading mid-answer');
+	await page.evaluate(() => window.dispatchEvent(new Event('release-page')));
+	await page.waitForSelector('#chat-turn-t0', { state: 'attached' });
+	await page.waitForTimeout(600);
+	const after = await position();
+	assert.notEqual(before.id, after.id, 'page must rebuild the partial turn');
+	return after.top - before.top;
+}
+
+// Native wheel input, not scrollTop simulation. A correct final position can
+// hide both brief reversals and repeated writes that interrupt momentum.
+async function checkWheelScroll(page) {
+	await page.evaluate(() => {
+		const root = document.querySelector('.stream-scroll');
+		const prop = Object.getOwnPropertyDescriptor(
+			Element.prototype,
+			'scrollTop'
+		);
+		let writes = 0;
+		Object.defineProperty(root, 'scrollTop', {
+			configurable: true,
+			get: () => prop.get.call(root),
+			set(value) {
+				writes++;
+				prop.set.call(root, value);
+			},
+		});
+		// Sample after layout and the app's ResizeObserver corrections. A raw
+		// animation frame can see pre-layout positions that never get painted.
+		const tick = document.createElement('div');
+		tick.style.cssText = 'position:fixed;pointer-events:none';
+		document.body.append(tick);
+		let previous = new Map();
+		let distance = 0;
+		let worstReverse = 0;
+		const observer = new ResizeObserver(() => {
+			const next = new Map();
+			let movement;
+			for (const row of root.querySelectorAll('[data-step-mounted]')) {
+				const { top, bottom } = row.getBoundingClientRect();
+				if (bottom <= 0 || top >= innerHeight) continue;
+				next.set(row, top);
+				if (previous.has(row)) movement ??= top - previous.get(row);
+			}
+			previous = next;
+			distance += movement ?? 0;
+			worstReverse = Math.min(worstReverse, movement ?? 0);
+		});
+		observer.observe(tick);
+		let frame;
+		const sample = () => {
+			tick.style.width = tick.style.width === '1px' ? '2px' : '1px';
+			frame = requestAnimationFrame(sample);
+		};
+		sample();
+		window.stopWheelProbe = () => {
+			cancelAnimationFrame(frame);
+			observer.disconnect();
+			tick.remove();
+			delete root.scrollTop;
+			return {
+				writes,
+				worstReverse,
+				distance,
+				margin: root.firstElementChild.style.marginTop,
+			};
+		};
+	});
+	for (let i = 0; i < 36; i++) {
+		await page.mouse.wheel(0, -144);
+		await page.waitForTimeout(16);
+	}
+	await page.waitForTimeout(400);
+	const probe = await page.evaluate(() => window.stopWheelProbe());
+	console.log({ engine, probe });
+	assert.ok(probe.distance > 3000, 'wheel must traverse unmeasured answers');
+	assert.ok(probe.worstReverse >= -1, 'upward wheel must not twitch back');
+	assert.ok(
+		probe.writes <= 2,
+		'avoid repeated scrollTop writes during a gesture'
+	);
+	assert.equal(
+		probe.margin,
+		'',
+		'idle column must return to normal coordinates'
+	);
+}
+
 async function checkScroll(page, url, pageErrors) {
+	for (const kind of ['long', 'answer', 'mixed']) {
+		const drift = await checkSplitTurn(page, url, kind);
+		console.log({ engine, kind, drift });
+		assert.ok(Math.abs(drift) <= 1, `split turn (${kind}) must stay anchored`);
+	}
+	await page.goto(`${url}?paging`);
+	await page.waitForSelector('[data-step-mounted]');
+	await page.waitForTimeout(1200);
+	const movement = await page.evaluate(async () => {
+		const root = document.querySelector('.stream-scroll');
+		const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+		const up = (px) => {
+			root.dispatchEvent(
+				new WheelEvent('wheel', { deltaY: -px, bubbles: true })
+			);
+			root.scrollTop -= px;
+		};
+		up(20);
+		await wait(80);
+		const beforeGrowth = root.scrollTop;
+		const tail = root.firstElementChild.lastElementChild;
+		tail.style.height = '12px';
+		await wait(100);
+		const growth = root.scrollTop - beforeGrowth;
+		root.scrollTop = 550;
+		await wait(1400);
+		const target = document.getElementById('chat-turn-t6');
+		const y = () => target.getBoundingClientRect().top;
+		up(200);
+		const initial = y();
+		await wait(150);
+		const loading = y() - initial;
+		up(100);
+		await wait(100);
+		const beforePage = y();
+		window.dispatchEvent(new Event('release-page'));
+		await wait(600);
+		return {
+			growth,
+			loading,
+			prepend: y() - beforePage,
+			loaded: !!document.getElementById('chat-turn-t0'),
+		};
+	});
+	console.log({ engine, movement });
+	assert.ok(movement.loaded);
+	for (const key of ['growth', 'loading', 'prepend'])
+		assert.ok(Math.abs(movement[key]) <= 1, key);
 	await page.goto(`${url}?turns`);
 	await page.waitForSelector('[data-step-mounted]');
 	await page.waitForTimeout(1500);
@@ -99,10 +315,45 @@ async function checkScroll(page, url, pageErrors) {
 			.getAttribute('id');
 	const initialTurn = await firstTurn();
 	await page.locator('.stream-scroll').hover();
+	await checkWheelScroll(page);
 	await page.mouse.wheel(0, -100000);
 	await page.waitForTimeout(700);
 	const revealedTurn = await firstTurn();
 	const earlierReachable = initialTurn !== revealedTurn;
+	await page.waitForSelector('[data-turn-placeholder]', {
+		state: 'attached',
+		timeout: 4000,
+	});
+	const windowStats = await page.evaluate(async () => {
+		const root = document.querySelector('.stream-scroll');
+		const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+		const target = [...root.querySelectorAll('[data-turn-placeholder]')].at(-1);
+		const id = target.id;
+		const mounted = root.querySelectorAll('[id$="-user"]').length;
+		target.scrollIntoView({ block: 'start' });
+		await wait(400);
+		const restored = !!document.getElementById(id + '-user');
+		root.dispatchEvent(
+			new WheelEvent('wheel', { deltaY: -200, bubbles: true })
+		);
+		root.scrollTop = 1500;
+		await wait(300);
+		document.querySelector('[aria-label="回到底部"]').click();
+		await wait(40);
+		root.dispatchEvent(new WheelEvent('wheel', { deltaY: -20, bubbles: true }));
+		root.scrollTop = 1500;
+		await wait(700);
+		return {
+			mounted,
+			restored,
+			following: root.dataset.terminalPinned,
+			remaining: root.scrollHeight - root.scrollTop - root.clientHeight,
+		};
+	});
+	console.log({ engine, windowStats });
+	assert.ok(windowStats.mounted < 30 && windowStats.restored);
+	assert.equal(windowStats.following, 'false');
+	assert.ok(windowStats.remaining > 500);
 	await page.goto(url);
 	await page.waitForSelector('[data-step-mounted]');
 	await page.waitForTimeout(1500);

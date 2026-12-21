@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Streamdown, defaultRehypePlugins } from 'streamdown';
+import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
 import { openUrl } from '@/lib/agent-ipc/sessions';
 import { codeHighlightPlugin } from '@/lib/syntax-highlight';
 import {
@@ -190,6 +191,7 @@ export function WorkspaceMarkdown({
 	documentPath: string;
 	onNavigate: (target: MarkdownResourceTarget) => void;
 }) {
+	const navigation = useWorkspaceNavigation();
 	const navigate = useRef(onNavigate);
 	navigate.current = onNavigate;
 	const rehypePlugins = useMemo<
@@ -227,7 +229,8 @@ export function WorkspaceMarkdown({
 							href={href}
 							onClick={(event) => {
 								event.preventDefault();
-								void openUrl(href!).catch(() => {});
+								if (navigation) navigation.openWeb(href!);
+								else void openUrl(href!).catch(() => {});
 							}}
 						>
 							{children}
@@ -278,7 +281,7 @@ export function WorkspaceMarkdown({
 				);
 			},
 		}),
-		[root, documentPath]
+		[root, documentPath, navigation]
 	);
 	return (
 		<Streamdown

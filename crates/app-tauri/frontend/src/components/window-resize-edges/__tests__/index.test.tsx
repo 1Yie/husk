@@ -40,6 +40,27 @@ describe('frameless window resize edges', () => {
 		});
 		expect(document.documentElement.dataset.windowResizing).toBeUndefined();
 	});
+
+	test('macOS renders no custom edge strips but still flags live resize', async () => {
+		vi.resetModules();
+		vi.doMock('@/lib/platform', () => ({ isMac: true }));
+		const { WindowResizeEdges: MacEdges } = await import(
+			'@/components/window-resize-edges'
+		);
+		const { container, unmount } = render(<MacEdges />);
+		expect(container.querySelectorAll('[aria-hidden]')).toHaveLength(0);
+		await act(async () => {
+			window.dispatchEvent(new Event('resize'));
+		});
+		expect(document.documentElement.dataset.windowResizing).toBe('');
+		await act(async () => {
+			await new Promise((r) => setTimeout(r, 200));
+		});
+		expect(document.documentElement.dataset.windowResizing).toBeUndefined();
+		unmount();
+		vi.doUnmock('@/lib/platform');
+		vi.resetModules();
+	});
 	test('the edge steps aside for a scrollbar beneath it, and comes back off it', async () => {
 		const { container } = render(<WindowResizeEdges />);
 		await act(async () => {

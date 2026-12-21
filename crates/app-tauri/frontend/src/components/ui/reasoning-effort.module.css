@@ -11,6 +11,8 @@
 	--ss-blue-end: #0844bd;
 	--ss-fast-start: #bd74ff;
 	--ss-fast-end: #6423c9;
+	--ss-ultra-start: #9747f5;
+	--ss-ultra-end: #45149e;
 	--ss-fast-feather: 48px;
 	--ss-active-tick: #66a6ff;
 
@@ -26,6 +28,11 @@
 .root[data-accent='purple'] {
 	--ss-accent: #9333ea;
 	--ss-active-tick: #c084fc;
+}
+
+.root[data-accent='ultra'] {
+	--ss-accent: #7e22ce;
+	--ss-active-tick: #a855f7;
 }
 
 .root[data-theme='dark'] {
@@ -120,14 +127,14 @@
 	pointer-events: none;
 }
 
-.fastFill {
+.fastFill,
+.ultraFill {
 	position: absolute;
 	inset: 0 calc(-1 * var(--ss-fast-feather)) 0 0;
 	border-radius: inherit;
-	background: linear-gradient(90deg, var(--ss-fast-start), var(--ss-fast-end));
 	box-shadow: inherit;
 	/* Overscan moves the transparent feather outside the rail at rest, so no
-     blue seam remains after the wave settles. Only transform is animated. */
+     base seam remains after the wave settles. Only transform is animated. */
 	-webkit-mask-image: linear-gradient(
 		90deg,
 		transparent,
@@ -139,7 +146,21 @@
 	pointer-events: none;
 }
 
-.root[data-accent='purple'] .fastFill {
+.fastFill {
+	background: linear-gradient(90deg, var(--ss-fast-start), var(--ss-fast-end));
+}
+
+.ultraFill {
+	background: linear-gradient(
+		90deg,
+		var(--ss-ultra-start),
+		var(--ss-ultra-end)
+	);
+}
+
+.root[data-accent='purple'] .fastFill,
+.root[data-accent='ultra'] .fastFill,
+.root[data-accent='ultra'] .ultraFill {
 	transform: translateX(calc(-1 * var(--ss-fast-feather)));
 }
 
@@ -306,7 +327,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.fastFill {
+	.fastFill,
+	.ultraFill {
 		transition: none;
 	}
 	.frontSparkles {

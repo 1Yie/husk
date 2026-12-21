@@ -1,18 +1,15 @@
-// 「记忆」pane — the read/write side of the three memory write paths
-// (remember tool, /remember command, turn-end distillation). Persona is
-// key/value with a global or a workspace scope; facts + episodes are always
-// this workspace's.
+// Preferences can be global. Facts, episodes and Markdown pages belong to the workspace.
 
+import { MemoryListFooter, PREVIEW_COUNT, revealClass } from './memory-list';
+import { Knowledge } from './knowledge';
 import { ReviewMemory, MemoryStatus, layerLabel } from './review';
 import { SkeletonKvRows } from '@/components/ui/skeleton';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useEffect, useId, useState } from 'react';
 import {
 	Bin,
 	Brain,
-	ChevronDown,
-	ChevronUp,
 	CircleAlert,
 	CircleUser,
 	Clock,
@@ -21,6 +18,7 @@ import {
 	Globe,
 	Plus,
 	Radar,
+	RotateCcw,
 	Sparkles,
 	SquarePen,
 } from '@keyline-icons/react';
@@ -28,6 +26,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Progress } from '@/components/ui/progress';
 import { Switch } from '@/components/ui/switch';
+import { TooltipSimple } from '@/components/ui/tooltip';
 import {
 	Dialog,
 	DialogContent,
@@ -55,6 +54,7 @@ import {
 import { timeAgo } from '@/lib/time';
 import { cn } from '@/lib/utils';
 import {
+	setAutoPages,
 	cancelSemanticRecall,
 	clearMemory,
 	forgetMemory,
@@ -93,85 +93,8 @@ const confidenceTone = (c: number) =>
 /** Bytes → whole megabytes, the unit the semantic row reports in. */
 const toMb = (bytes: number) => Math.round(bytes / (1024 * 1024));
 
-// Shared with sidebar paging: fast requests must not flash a busy indicator.
-
-const PREVIEW_COUNT = 5;
-
-/** Rows past the preview fade in as the list grows, staggered within their
- *  batch; preview rows render plain so the first paint never animates. */
-const revealClass = (index: number) =>
-	index < PREVIEW_COUNT
-		? undefined
-		: cn(
-				'animate-in fade-in-0 slide-in-from-top-1 fill-mode-both duration-300 motion-reduce:animate-none',
-				[
-					'[animation-delay:0ms]',
-					'[animation-delay:40ms]',
-					'[animation-delay:80ms]',
-					'[animation-delay:120ms]',
-					'[animation-delay:160ms]',
-				][index % PREVIEW_COUNT]
-			);
-
-function MemoryListFooter({
-	label,
-	listId,
-	total,
-	visible,
-	onMore,
-	onCollapse,
-}: {
-	label: string;
-	listId: string;
-	total: number;
-	visible: number;
-	onMore: () => void;
-	onCollapse: () => void;
-}) {
-	if (total <= PREVIEW_COUNT) return null;
-	return (
-		<div
-			className="flex flex-wrap items-center justify-between gap-2 border-t
-				border-hairline px-5 py-2.5"
-		>
-			<span className="text-[11px] tabular-nums text-neutral-500">
-				已显示 {visible} / {total} 条
-			</span>
-			<div className="ml-auto flex items-center gap-1">
-				{visible > PREVIEW_COUNT && (
-					<Button
-						variant="ghost"
-						size="sm"
-						className="h-7 gap-1 text-xs text-neutral-500"
-						aria-label={`收起${label}`}
-						aria-controls={listId}
-						onClick={onCollapse}
-					>
-						<ChevronUp className="h-3.5 w-3.5" /> 收起
-					</Button>
-				)}
-				{visible < total && (
-					<Button
-						variant="ghost"
-						size="sm"
-						className="h-7 gap-1 text-xs text-neutral-600"
-						aria-label={`显示更多${label}`}
-						aria-controls={listId}
-						onClick={onMore}
-					>
-						显示更多{' '}
-						<span className="text-[11px] tabular-nums text-neutral-500">
-							剩余 {total - visible} 条
-						</span>
-						<ChevronDown className="h-3.5 w-3.5" />
-					</Button>
-				)}
-			</div>
-		</div>
-	);
-}
-
 export function MemoryPane() {
+	const [autoBusy, setAutoBusy] = useState(false);
 	const [ov, setOv] = useState<MemoryOverview | null>(null);
 	const [open, setOpen] = useState(false);
 	/** The preference being edited — saving overwrites it, so the key stays locked. */
@@ -205,7 +128,7 @@ export function MemoryPane() {
 				setOv(o);
 				if (o.semantic_ready) setModelLoaded(true);
 			})
-			.catch(() => {});
+			.catch((e) => toast.error('读取记忆失败', { description: String(e) }));
 	};
 	useEffect(reload, []);
 
@@ -341,7 +264,7 @@ export function MemoryPane() {
 
 	const clearOne = async (table: string, label: string) => {
 		try {
-			const r = await clearMemory(table);
+			const r = await clearMemory(table, ov?.page_workspace);
 			toast.success(`已清空${label}`, { description: `移除 ${r.removed} 条` });
 			reload();
 		} catch (e) {
@@ -427,7 +350,7 @@ export function MemoryPane() {
 	const inactive = !!ov && !ov.enabled;
 
 	const count = (n: number | undefined) => (
-		<span className="text-[11px] tabular-nums text-neutral-400">
+		<span className="text-[11px] text-neutral-400 tabular-nums">
 			{n ?? '–'} 条
 		</span>
 	);
@@ -482,6 +405,41 @@ export function MemoryPane() {
 								/>
 							}
 						/>
+						{ov?.page_workspace && (
+							<ItemRow
+								icon={
+									<ItemIcon>
+										<Folder className="h-4 w-4" />
+									</ItemIcon>
+								}
+								title="自动维护知识库"
+								description="将已核实的工作区记忆整理为 Markdown 和 Wiki，关闭后保留已有页面"
+								actions={
+									<Switch
+										aria-label="自动维护知识库"
+										checked={ov.auto_pages ?? true}
+										disabled={inactive || autoBusy}
+										onCheckedChange={async (enabled) => {
+											const ws = ov.page_workspace;
+											if (!ws) return;
+											setAutoBusy(true);
+											try {
+												await setAutoPages(ws, enabled);
+												setOv((o) =>
+													o?.page_workspace === ws
+														? { ...o, auto_pages: enabled }
+														: o
+												);
+											} catch (e) {
+												toast.error('保存失败', { description: String(e) });
+											} finally {
+												setAutoBusy(false);
+											}
+										}}
+									/>
+								}
+							/>
+						)}
 						{/* Off by default; the model behind it is a download, so turning it
 						 *  ON asks first. Turning it off is immediate. A build without the
 						 *  encoder gets no row at all — a switch that cannot do anything.
@@ -547,9 +505,13 @@ export function MemoryPane() {
 												<Button
 													variant="outline"
 													size="sm"
-													className="h-7 text-xs"
+													className="h-7 gap-1.5 text-xs"
 													onClick={retrySemantic}
 												>
+													<RotateCcw
+														className="h-3.5 w-3.5"
+														aria-hidden="true"
+													/>
 													重试
 												</Button>
 											)}
@@ -615,7 +577,7 @@ export function MemoryPane() {
 												/>
 												<span
 													className="flex items-center justify-between
-														text-[11px] tabular-nums text-neutral-500"
+														text-[11px] text-neutral-500 tabular-nums"
 												>
 													<span>
 														{progress &&
@@ -645,24 +607,26 @@ export function MemoryPane() {
 
 			{ov?.error && (
 				<div
-					className="flex items-start gap-2.5 rounded-xl border border-red-200
+					className="flex items-center gap-2.5 rounded-xl border border-red-200
 						bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30
 						dark:bg-red-500/10 dark:text-red-300"
 				>
-					<CircleAlert className="mt-px h-3.5 w-3.5 shrink-0" />
-					<div className="flex min-w-0 flex-col gap-0.5">
-						<span className="font-medium">记忆库无法打开</span>
-						<span className="break-all font-mono text-[11px] opacity-80">
-							{ov.error}
-						</span>
-						<span className="opacity-80">下方显示为空并非没有记忆</span>
-					</div>
+					<CircleAlert className="h-3.5 w-3.5 shrink-0" />
+					<span className="font-medium">记忆库被占用</span>
 				</div>
 			)}
 
+			{ov?.page_workspace && (
+				<Knowledge
+					key={ov.page_workspace}
+					workspace={ov.page_workspace}
+					pages={ov.pages ?? []}
+					inactive={inactive}
+					onChange={reload}
+				/>
+			)}
 			<SettingsSection
 				title="个人偏好"
-				description="全局或仅当前工作区，每轮对话都会附带"
 				actions={
 					<>
 						<ScopeTabs
@@ -694,10 +658,10 @@ export function MemoryPane() {
 						<Button
 							size="sm"
 							variant="outline"
-							className="h-7 gap-1 text-xs"
+							className="h-7 gap-1.5 text-xs"
 							onClick={startAdd}
 						>
-							<Plus className="h-3.5 w-3.5" /> 添加
+							<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加
 						</Button>
 					</>
 				}
@@ -734,15 +698,20 @@ export function MemoryPane() {
 										description={p.value}
 										actions={
 											<>
-												<Button
-													variant="ghost"
-													size="icon"
-													className="h-6 w-6"
-													title="编辑"
-													onClick={() => startEdit(p)}
-												>
-													<SquarePen className="h-3.5 w-3.5" />
-												</Button>
+												<TooltipSimple content="编辑">
+													<Button
+														variant="ghost"
+														size="icon"
+														className="h-6 w-6"
+														aria-label="编辑"
+														onClick={() => startEdit(p)}
+													>
+														<SquarePen
+															className="h-3.5 w-3.5"
+															aria-hidden="true"
+														/>
+													</Button>
+												</TooltipSimple>
 												<DeleteButton
 													confirmTitle="删除偏好"
 													confirmDescription={`确定要删除偏好「${p.key}」吗？关联的来源回合也会删除。此操作无法撤销。`}
@@ -784,10 +753,10 @@ export function MemoryPane() {
 										<Button
 											size="sm"
 											variant="outline"
-											className="h-7 gap-1 text-xs"
+											className="h-7 gap-1.5 text-xs"
 											onClick={startAdd}
 										>
-											<Plus className="h-3.5 w-3.5" /> 添加偏好
+											<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加偏好
 										</Button>
 									}
 								/>
@@ -965,13 +934,13 @@ export function MemoryPane() {
 								</ItemIcon>
 							}
 							title="全部记忆"
-							description="偏好、事实与经历一并清除，不可恢复"
+							description="清除偏好、事实、经历、Markdown 和 Wiki 全部版本"
 							actions={
 								<DeleteButton
 									variant="text"
 									label="全部清空"
 									confirmTitle="清空全部记忆"
-									confirmDescription="这会删除全局偏好、本工作区的偏好、事实、证据和经历，无法撤销。"
+									confirmDescription="这会删除全局偏好、本工作区的偏好、事实、证据、经历以及 Markdown 和 Wiki 的所有版本，无法撤销。"
 									confirmLabel="全部清空"
 									onConfirm={() => void clearOne('all', '全部记忆')}
 								/>

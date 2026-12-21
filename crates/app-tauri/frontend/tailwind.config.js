@@ -49,13 +49,13 @@ export default {
 					DEFAULT: alpha('var(--husk-n900)'),
 					foreground: 'var(--husk-white)',
 				},
-				'diff-add': '#16a34a',
-				'diff-add-surface': '#f0fdf4',
-				'diff-del': '#dc2626',
-				'diff-del-surface': '#fef2f2',
-				running: '#9333ea',
-				warn: '#d97706',
-				error: '#dc2626',
+				'diff-add': 'var(--husk-diff-add)',
+				'diff-add-surface': 'var(--husk-diff-add-surface)',
+				'diff-del': 'var(--husk-diff-del)',
+				'diff-del-surface': 'var(--husk-diff-del-surface)',
+				running: 'var(--husk-running)',
+				warn: 'var(--husk-warn)',
+				error: 'var(--husk-error)',
 				// Literal white/black — used for text on colored surfaces and for
 				// card backgrounds. In dark mode they invert so `bg-white` (a card
 				// in light) becomes the dark card tone and `text-white` stays

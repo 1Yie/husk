@@ -64,8 +64,37 @@ export const SURFACE_BUBBLE = 'bg-neutral-900 dark:bg-[var(--husk-card)]';
 export const INK_ON_BUBBLE = 'text-zinc-50';
 export const BORDER_ON_BUBBLE = 'border-zinc-700/60';
 
-/** Muted label ink that stays legible on both themes' panels. */
-export const INK_MUTED = 'text-neutral-500 dark:text-[#9a9aa4]';
+/** Muted label ink — `--husk-fg-muted` already clears AA in both themes. */
+export const INK_MUTED = 'text-text-muted';
+
+/** Non-inverting translucent neutrals derived from `--husk-fg` so dark borders,
+ *  tracks and subtle wells stay visible (never use `dark:*-white/*`, because
+ *  `white` maps to dark charcoal `--husk-white` in `.dark`). */
+export const SUBTLE_BORDER = 'border-[var(--husk-subtle-border)]';
+export const SUBTLE_SURFACE = 'bg-[var(--husk-subtle-surface)]';
+export const SUBTLE_SURFACE_HOVER =
+	'hover:bg-[var(--husk-subtle-surface-hover)]';
+export const SUBTLE_TRACK = 'bg-[var(--husk-subtle-track)]';
+export const SUBTLE_THUMB =
+	'bg-[var(--husk-subtle-thumb)] hover:bg-[var(--husk-subtle-thumb-hover)]';
+
+/** Unified keyboard focus ring for interactive controls. */
+export const FOCUS_RING =
+	'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--husk-accent)_55%,transparent)]';
+
+/** Shared mention/command/skill token styles for composer mirror & user bubble. */
+export const TOKEN_MIRROR_HIGHLIGHT =
+	'rounded-[5px] bg-[var(--husk-token-bg)] text-[var(--husk-token-fg)] ring-1 ring-[var(--husk-token-bg)] box-decoration-clone';
+export const TOKEN_CHIP_SURFACE =
+	'bg-[var(--husk-token-chip-bg)] text-[var(--husk-token-fg)] ring-1 ring-[var(--husk-token-ring)] ring-inset hover:bg-[var(--husk-token-chip-hover)]';
+
+/** Translucent floating capsule control shared by PillIsland and ImageLightbox. */
+export const SURFACE_FLOATING_PILL = [
+	'inline-flex h-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] text-[12px] shadow-[0_2px_8px_rgba(0,0,0,0.08)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]',
+	SURFACE_FROSTED,
+	SURFACE_FROSTED_HOVER,
+	FOCUS_RING,
+].join(' ');
 
 /** The activity heat-map's "nothing happened" cell — a flat neutral in BOTH
  *  themes. `--husk-n800` belongs to the inverted dark ramp, so it would paint
@@ -79,5 +108,6 @@ export const SURFACE_ACTIVITY_EMPTY = 'bg-neutral-100 dark:bg-[#33333c]';
  *  `bg-transparent` left them identical to the page background in dark mode. */
 export const SURFACE_INPUT =
 	'bg-white dark:bg-[var(--husk-card)] border-hairline';
+export const INPUT_FRAME = `${SURFACE_INPUT} rounded-xl border shadow-sm`;
 // To override this, cancel the same variant (`bg-transparent dark:bg-transparent`);
 // a plain `bg-transparent` leaves the dark surface in place.

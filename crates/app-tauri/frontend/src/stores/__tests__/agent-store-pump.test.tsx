@@ -1,6 +1,6 @@
 import { act } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 
 // Throw exactly once from the notification half of the event pump. Before the
 // `finally` guard this left `timer` null forever: the queue only grew and the
@@ -74,7 +74,7 @@ test('a throwing notification leaves the event pump alive', async () => {
 
 test('system feedback shows a toast without creating or scheduling a turn view', async () => {
 	notify.throws = 0;
-	const info = vi.spyOn(toast, 'info').mockReturnValue(1);
+	const info = vi.spyOn(toast, 'info').mockReturnValue('test');
 	dispose = initAgentStore();
 	const views = useAgentStore.getState().views;
 

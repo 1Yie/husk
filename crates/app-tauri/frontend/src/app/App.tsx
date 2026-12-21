@@ -3,12 +3,20 @@ import {
 	useCallback,
 	useEffect,
 	useLayoutEffect,
+	useMemo,
 	useRef,
 	useState,
 } from 'react';
+import { streams } from '@/stores/session-stream';
+import {
+	acknowledgeQueue,
+	streamStatus,
+	openSession as readSessionView,
+	type StreamSnapshot,
+} from '@/lib/agent-ipc/sessions';
 import { useLayoutStore } from '@/app/layout/layout-store';
-import { Toaster } from '@/components/ui/sonner';
-import { toast } from 'sonner';
+import { Toaster } from '@/components/ui/notch-toaster';
+import { toast } from '@/lib/toast';
 
 import { TerminalDock } from '@/features/terminal/terminal-dock';
 import {
@@ -42,9 +50,16 @@ import {
 	markSessionRead,
 	setSessionTitles,
 } from '@/lib/notifications';
-import { onOpenSettings, type SettingsTarget } from '@/lib/settings-bus';
 import {
+	onOpenOnboarding,
+	onOpenSettings,
+	type OnboardingStep,
+	type SettingsTarget,
+} from '@/lib/settings-bus';
+import {
+	getOnboardingState,
 	getWorkspaceInfo,
+	setOnboardingState,
 	type WorkspaceLinkDraft,
 	switchWorkspace,
 	removeWorkspace,
@@ -64,6 +79,7 @@ import {
 	onNotificationClick,
 	sidebarRow,
 	type WorkspaceInfo,
+	type SessionTarget,
 } from '@/lib/agent-ipc/index';
 import type { ProjectOverview } from '@/types';
 import type { SessionRow } from '@/types';
@@ -74,6 +90,8 @@ import {
 import { MainLayout } from '@/app/layout/main-layout/index';
 import { ChatPage } from '@/features/chat/pages/chat/index';
 import { SettingsPage } from '@/features/settings/pages/index';
+import { OnboardingOverlay } from '@/features/onboarding/index';
+import type { OnboardingFinishAction } from '@/features/onboarding/step-ready';
 import { RawHistoryDialog } from '@/features/chat/components/raw-history-dialog/index';
 import {
 	CreateWorkspaceDialog,
@@ -248,8 +266,7 @@ export function App() {
 			toast.warning('当前会话不会保存到磁盘', {
 				id: 'session-storage-warning',
 				description: workspace.storage_warning,
-				duration: Infinity,
-				closeButton: true,
+				duration: 0,
 			});
 		}
 	}, [workspace.storage_warning]);
@@ -257,6 +274,12 @@ export function App() {
 	// change in `activeId` re-renders this shell — and `useRunningKeys` keeps its
 	// identity while the same sessions run, so a streaming turn never does.
 	const activeId = useAgentStore((s) => s.activeId);
+	const conflict = useAgentStore(
+		(s) => s.views.get(`${s.workspaceRoot}:${s.activeId}`)?.historyConflict
+	);
+	const interrupted = useAgentStore(
+		(s) => s.views.get(`${s.workspaceRoot}:${s.activeId}`)?.interrupted
+	);
 	const setActiveId = useAgentStore((s) => s.setActiveId);
 	const loadView = useAgentStore((s) => s.loadView);
 	const prependItems = useAgentStore((s) => s.prependItems);
@@ -365,8 +388,9 @@ export function App() {
 				task_total?: number;
 				usage?: Parameters<typeof viewFromHistory>[1];
 				queued_prompts?: string[];
-			},
-			seq = navigation.current.seq
+			} & StreamSnapshot,
+			seq = navigation.current.seq,
+			recovering = false
 		) => {
 			// A subagent still running when the webview reloaded lost every event
 			// that drew its card, and history keeps no row for a child that has not
@@ -383,7 +407,7 @@ export function App() {
 				live.children.length > 0 ||
 				('parent_approval' in live && !!live.parent_approval) ||
 				('question' in live && !!live.question) ||
-				isRunningNow(root, id);
+				(r.stream?.running ?? isRunningNow(root, id));
 			// The changes panel is a session-level summary, not a page-level one: the
 			// mounted page is only the newest slice, so the file list is rebuilt from
 			// the whole log — in parallel, and a failure keeps the page-derived list
@@ -401,7 +425,9 @@ export function App() {
 					dangling: !running,
 					liveChildIds,
 				}),
-				paged ? changesFeed(id, SUMMARY_TOOLS).catch(() => null) : null,
+				paged
+					? changesFeed({ root, id }, SUMMARY_TOOLS).catch(() => null)
+					: null,
 				// The 子代理 sidebar is a session-level list, and the page is only the
 				// newest slice: asked even when the page holds the whole log, because a
 				// child's `delegate` row and the `answer_child` that settles it can land
@@ -420,16 +446,49 @@ export function App() {
 			// SessionMeta; seed it so the composer shows the same rows the actor
 			// still holds (live updates continue via QueuedPrompts events).
 			folded.queuedPrompts = r.queued_prompts ?? [];
+			folded.queueRevision = r.queue_revision;
+			folded.historyRevision = r.revision;
+			folded.instance = r.stream?.instance;
+			folded.interrupted = r.interrupted;
+			folded.historyConflict = r.stream?.conflict;
 			loadStamp('fold');
 			if (seq !== navigation.current.seq) return;
-			loadView(root, id, folded, {
-				historyStart,
-				historyTotal: r.history_total,
-				turnTotal: r.turn_total,
-				turnOffset: r.turn_offset,
-				runTotal: r.run_total,
-				taskTotal: r.task_total,
-			});
+			const key = `${root}:${id}`;
+			const before = viewNow(root, id);
+			const status = r.stream;
+			const replace =
+				!!status &&
+				!status.running &&
+				!status.conflict &&
+				(recovering ||
+					before?.historyConflict ||
+					(before?.instance != null && before.instance !== status.instance) ||
+					(before?.historyRevision != null &&
+						before.historyRevision !== r.revision) ||
+					(before?.queueRevision ?? 0) !== (r.queue_revision ?? 0) ||
+					before?.interrupted?.id !== r.interrupted?.id ||
+					streams.missing(key, status));
+			if (status && streams.newer(key, status) && (recovering || replace)) {
+				if (!recovering) releaseLoading();
+				return;
+			}
+			if (status && !status.running && !status.conflict)
+				streams.snapshot(key, status);
+			if (replace) folded.interactionRevision = revision;
+			loadView(
+				root,
+				id,
+				folded,
+				{
+					historyStart,
+					historyTotal: r.history_total,
+					turnTotal: r.turn_total,
+					turnOffset: r.turn_offset,
+					runTotal: r.run_total,
+					taskTotal: r.task_total,
+				},
+				replace
+			);
 			const currentRevision = viewNow(root, id)?.interactionRevision ?? 0;
 			if (revision === currentRevision)
 				restoreInteractions(root, id, revision, live);
@@ -479,10 +538,11 @@ export function App() {
 	// Non-null while the delete confirmation dialog is open — holds the row
 	// snapshot taken at click time so the dialog still shows the right title
 	// even if the session list refreshes in between.
-	const [pendingDelete, setPendingDelete] = useState<SessionRow | null>(null);
+	type Confirmation = SessionTarget & { title: string; seq: number };
+	const [pendingDelete, setPendingDelete] = useState<Confirmation | null>(null);
 	// Same pattern for the fork confirmation — duplicating a session's
 	// history is additive but irreversible, so it confirms first.
-	const [pendingFork, setPendingFork] = useState<SessionRow | null>(null);
+	const [pendingFork, setPendingFork] = useState<Confirmation | null>(null);
 	const [pendingRemoveWs, setPendingRemoveWs] = useState<
 		(ProjectOverview & { running?: boolean }) | null
 	>(null);
@@ -504,11 +564,30 @@ export function App() {
 	// Which page the next open lands on — a `/skills` style command asks for a
 	// specific one; the sidebar gear always starts at 常规.
 	const [settingsPage, setSettingsPage] = useState<SettingsTarget>('general');
+	// Initial onboarding overlay — auto-opens once on genuinely fresh installs
+	// (no config, no workspaces, pending status), and can be re-opened manually
+	// from About settings or the unconfigured Welcome banner.
+	const [onboardingOpen, setOnboardingOpen] = useState(false);
+	const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>(0);
+	const [onboardingManual, setOnboardingManual] = useState(false);
+	const [onboardingShouldShow, setOnboardingShouldShow] = useState(false);
+	const onboardingAutoOpened = useRef(false);
 	useEffect(
 		() =>
 			onOpenSettings((page) => {
+				setOnboardingOpen(false);
 				setSettingsPage(page);
 				setSettingsOpen(true);
+			}),
+		[]
+	);
+	useEffect(
+		() =>
+			onOpenOnboarding((step) => {
+				setSettingsOpen(false);
+				setOnboardingStep(step);
+				setOnboardingManual(true);
+				setOnboardingOpen(true);
 			}),
 		[]
 	);
@@ -517,8 +596,8 @@ export function App() {
 	// reads it directly, so there is nothing to lift into the shell. The veil
 	// and settings layers still sit above it here.
 	// Silent startup update check — starts only once the sessions are on screen,
-	// so the network call never competes with first load.
-	useStartupUpdateCheck(sessionsLoaded);
+	// so the network call never competes with first load or onboarding.
+	useStartupUpdateCheck(sessionsLoaded && !onboardingOpen);
 	// The trace dialog owns its paged reads.
 	const [rawOpen, setRawOpen] = useState(false);
 	const handleShowRaw = useCallback(() => {
@@ -528,28 +607,44 @@ export function App() {
 		setRawOpen(true);
 	}, [activeId, workspace.root]);
 
-	useEffect(() => {
-		void getWorkspaceInfo()
-			.then((ws) => {
-				if (ws && navigation.current.seq === 0) setWorkspace(ws);
-			})
-			.catch((e) => console.error('workspace_info failed:', e));
-	}, []);
 	// Hold the skeleton until boot resume resolves — no empty-pane flash.
+	// Single startup `workspace_info` read populates both the active workspace
+	// (when no user navigation beat it) and the welcome fallback `recents`.
 	const [wsReady, setWsReady] = useState(false);
 	useEffect(() => {
-		// Keep the recents list even when no workspace is open — the welcome page
-		// offers them as one-click reopen, and this is the only place that reads
-		// them before a project exists. `root`/`name` stay untouched: an
-		// already-active workspace is adopted through the normal open/switch
-		// flows, which also sync `activeId`.
 		void getWorkspaceInfo()
 			.then((ws) => {
-				setWorkspace((prev) => ({ ...prev, recents: ws.recents }));
+				if (!ws) return;
+				if (navigation.current.seq === 0) {
+					setWorkspace(ws);
+				} else {
+					setWorkspace((prev) => ({ ...prev, recents: ws.recents }));
+				}
 				setWsReady(true);
 			})
-			.catch(() => setWsReady(true));
+			.catch((e) => {
+				console.error('workspace_info failed:', e);
+				setWsReady(true);
+			});
+		void getOnboardingState()
+			.then((state) => {
+				if (state?.should_show) setOnboardingShouldShow(true);
+			})
+			.catch(() => {});
 	}, []);
+	useEffect(() => {
+		if (
+			!wsReady ||
+			!onboardingShouldShow ||
+			onboardingAutoOpened.current ||
+			settingsOpen
+		)
+			return;
+		onboardingAutoOpened.current = true;
+		setOnboardingManual(false);
+		setOnboardingStep(0);
+		setOnboardingOpen(true);
+	}, [wsReady, onboardingShouldShow, settingsOpen]);
 
 	// The manager has one active workspace. Order the mutating calls as well
 	// as their UI commits: dropping a late reply cannot undo a host switch.
@@ -561,11 +656,23 @@ export function App() {
 		id?: number;
 		veil?: boolean;
 		create?: boolean;
+		mutation?: 'delete' | 'fork';
+		discardConflict?: boolean;
+		confirmation?: Confirmation;
 		boot?: boolean;
 		links?: WorkspaceLinkDraft;
 	}) => {
 		const nav = navigation.current;
+		const target = request.confirmation;
+		if (
+			target &&
+			(target.seq !== nav.seq ||
+				target.root !== useAgentStore.getState().workspaceRoot)
+		)
+			return Promise.resolve();
 		const seq = ++nav.seq;
+		setPendingDelete(null);
+		setPendingFork(null);
 		const current = () => seq === nav.seq;
 		bootLoaded.current = true;
 		invalidate();
@@ -577,6 +684,34 @@ export function App() {
 				useAgentStore.getState();
 			const root = nav.hostRoot ?? previousRoot;
 			try {
+				if (target) {
+					if (root !== target.root)
+						throw new Error('工作区已切换，请重新选择会话');
+					const result =
+						request.mutation === 'delete'
+							? await deleteSession(target)
+							: await forkSession(target);
+					if ('deleted' in result) {
+						if (result.deleted !== target.id)
+							throw new Error('删除结果与目标会话不符');
+						dropView(target.root, target.id);
+						forgetToldFailures(target.root, target.id);
+						for (const warning of result.warnings) toast.error(warning);
+					}
+					if (!current()) return;
+					void refresh({ force: true });
+					if (request.mutation === 'fork' && previousId !== result.active)
+						evictDiscarded(previousRoot, previousId);
+					setActiveId(result.active);
+					if ('view_failed' in result && result.view_failed) {
+						releaseLoading();
+						return;
+					}
+					if (result.active > 0)
+						await mountLoadedView(target.root, result.active, result, seq);
+					else releaseLoading();
+					return;
+				}
 				const switched =
 					request.links || (request.root && request.root !== root)
 						? await switchWorkspace(request.root, request.links)
@@ -588,9 +723,11 @@ export function App() {
 				const id = request.id;
 				const result =
 					id !== undefined
-						? await openSession(selected, id)
+						? request.discardConflict
+							? await readSessionView(selected, id, 'reload_conflict')
+							: await openSession(selected, id)
 						: request.create
-							? { active: (await newSession()).id, history: [] }
+							? { active: (await newSession(selected)).id, history: [] }
 							: switched;
 				if (!current()) return;
 				if (!result || (id !== undefined && result.active !== id)) {
@@ -625,6 +762,13 @@ export function App() {
 					await mountLoadedView(selected, result.active, result, seq);
 				else releaseLoading();
 			} catch (e) {
+				if (target) {
+					if (current()) {
+						toast.error(String(e));
+						releaseLoading();
+					}
+					return;
+				}
 				// Opening a conversation can fail after switching the workspace.
 				// Read both fields from one locked snapshot before enabling input.
 				const ws = await getWorkspaceInfo().catch(() => null);
@@ -644,10 +788,104 @@ export function App() {
 		return nav.tail;
 	};
 
+	// Recover only the selected stream. Never restart an actor as a side effect
+	// of polling, or replace an in-flight draft with a partial checkpoint.
+	useEffect(() => {
+		const root = workspace.root,
+			id = activeId;
+		if (!root || !id || viewLoading) return;
+		const key = `${root}:${id}`;
+		let disposed = false,
+			busy = false;
+		const check = async () => {
+			if (disposed || busy || document.hidden) return;
+			busy = true;
+			const seq = navigation.current.seq;
+			const current = () => !disposed && seq === navigation.current.seq;
+			try {
+				const snapshot = await streamStatus(root, id);
+				const status = snapshot?.stream;
+				if (!current() || !status || streams.newer(key, status)) return;
+				const view = viewNow(root, id);
+				if (!view) return;
+				if (status.conflict) {
+					if (!view.historyConflict)
+						useAgentStore.setState((s) => ({
+							views: new Map(s.views).set(key, {
+								...view,
+								historyConflict: true,
+							}),
+						}));
+					return;
+				}
+				const missing = streams.missing(key, status);
+				if (status.running) {
+					if (missing) {
+						const revision = view.interactionRevision ?? 0;
+						const live = await activeChildren(root, id);
+						if (current()) restoreInteractions(root, id, revision, live);
+					}
+					return;
+				}
+				if (
+					!missing &&
+					!isRunningNow(root, id) &&
+					(snapshot.queue_revision ?? 0) === (view.queueRevision ?? 0) &&
+					snapshot.interrupted?.id === view.interrupted?.id &&
+					(!view.instance || view.instance === status.instance)
+				)
+					return;
+				const page = await readSessionView(root, id, 'recover_view');
+				if (
+					!current() ||
+					!page.stream ||
+					page.stream.running ||
+					page.stream.conflict
+				)
+					return;
+				await mountLoadedView(root, id, page, seq, true);
+				if (current()) refreshAgentChips();
+			} catch (error) {
+				if (current()) console.warn('Session refresh failed', error);
+			} finally {
+				busy = false;
+			}
+		};
+		const gap = (e: Event) => {
+			if ((e as CustomEvent).detail === key) void check();
+		};
+		const interval = window.setInterval(check, 15000);
+		window.addEventListener('focus', check);
+		window.addEventListener('husk:stream-gap', gap);
+		return () => {
+			disposed = true;
+			window.clearInterval(interval);
+			window.removeEventListener('focus', check);
+			window.removeEventListener('husk:stream-gap', gap);
+		};
+	}, [workspace.root, activeId, viewLoading, mountLoadedView]);
+
 	const handlePickWorkspace = () => setWorkspaceSetup(true);
 	const handleSwitchWorkspace = (path: string, { veil = false } = {}) => {
 		if (!path || (path === workspace.root && !viewLoading)) return;
 		return navigate({ root: path, veil });
+	};
+	const handleOnboardingSkip = useCallback(() => {
+		setOnboardingOpen(false);
+		setOnboardingShouldShow(false);
+		if (!onboardingManual) {
+			void setOnboardingState('skipped').catch(() => {});
+		}
+	}, [onboardingManual]);
+	const handleOnboardingFinish = (action: OnboardingFinishAction) => {
+		setOnboardingOpen(false);
+		setOnboardingShouldShow(false);
+		void setOnboardingState('completed').catch(() => {});
+		if (action === 'workspace') {
+			setWorkspaceSetup(true);
+		} else if (action === 'office' && workspace.office_root) {
+			void handleSwitchWorkspace(workspace.office_root, { veil: true });
+		}
 	};
 	const handleSwitchMode = (path: string) =>
 		handleSwitchWorkspace(path, { veil: true });
@@ -697,39 +935,35 @@ export function App() {
 			.catch(() => {}); // Failure is not evidence of deletion.
 	};
 
-	const handleDeleteSession = (id: number) => {
-		invalidate();
-		setViewLoading(true);
-		// Evict the cached view NOW — `loadView` never overwrites an existing
-		// entry, so a stale buffer would resurface the deleted session the
-		// next time its key is mounted.
-		dropView(workspace.root, id);
-		forgetToldFailures(workspace.root, id);
-		void deleteSession(id)
-			.then((r) => {
-				void refresh({ force: true });
-				// If the deleted session was on screen, the backend already
-				// switched to another — follow it and rebuild its view.
-				setActiveId(r.active);
-				if (r.active > 0) mountLoadedView(workspace.root, r.active, r);
-				else releaseLoading();
-			})
-			.catch(() => setViewLoading(false));
-	};
-
 	/** Older-history page — the stream's scroll-top trigger calls this;
 	 * folds the slice with a `baseIndex` so every item carries its global
 	 * `hi` and turn keys stay stable across prepends. */
 	const handleLoadOlder = useCallback(async () => {
 		if (!workspace.root || !activeId) return false;
+		const seq = navigation.current.seq;
+		const current = () => {
+			const state = useAgentStore.getState();
+			return (
+				seq === navigation.current.seq &&
+				state.workspaceRoot === workspace.root &&
+				state.activeId === activeId
+			);
+		};
+		if (!current()) return false;
 		// Read through the ref — this callback is re-invoked by the seek
 		// loop and by scroll events while older closure copies are still
 		// alive; the render-captured `active` would hand every call the
 		// same stale `before`.
 		const start = activeViewNow().historyStart ?? 0;
 		if (start <= 0) return false;
-		const r = await historyPage(activeId, start);
-		if (r.history.length === 0) return false;
+		const r = await historyPage(
+			{ root: workspace.root, id: activeId },
+			start
+		).catch((error) => {
+			if (current()) toast.error(String(error));
+			return null;
+		});
+		if (!current() || !r?.history.length) return false;
 		const folded = await viewFromHistoryChunked(
 			r.history,
 			undefined,
@@ -738,6 +972,7 @@ export function App() {
 		// The prepend commit mounts the whole new page in one commit (the
 		// scroll-restore needs real heights) — a transition keeps its render
 		// interruptible so the stream stays clickable while it lands.
+		if (!current() || activeViewNow().historyStart !== start) return false;
 		startTransition(() =>
 			prependItems(
 				workspace.root,
@@ -822,23 +1057,43 @@ export function App() {
 	// records, and warns louder when a running task would be interrupted.
 	const requestRemoveWorkspace = (p: ProjectOverview) => setPendingRemoveWs(p);
 
-	const doRemoveWorkspace = async (root: string) => {
+	// Serialize workspace removal through the same `navigation` queue as
+	// switches/opens so a slow `remove_workspace` or `getWorkspaceInfo` can
+	// never overwrite a newer navigation.
+	const doRemoveWorkspace = (root: string) => {
+		const nav = navigation.current;
+		const seq = ++nav.seq;
+		const current = () => seq === nav.seq;
 		invalidate();
-		const res = await removeWorkspace(root).catch(() => null);
-		void refresh({ force: true });
-		if (res?.removed_active) {
-			setActiveId(0);
-		}
-		const ws = await getWorkspaceInfo().catch(() => null);
-		if (ws) setWorkspace(ws);
+		const run = async () => {
+			if (!current()) return;
+			const res = await removeWorkspace(root).catch((e) => {
+				toast.error(`移除项目失败：${String(e)}`);
+				return null;
+			});
+			if (!current()) return;
+			void refresh({ force: true });
+			if (res?.removed_active) {
+				setActiveId(0);
+			}
+			const ws = await getWorkspaceInfo().catch(() => null);
+			if (!current()) return;
+			if (ws) setWorkspace(ws);
+		};
+		nav.tail = nav.tail.then(run, run);
+		return nav.tail;
 	};
 
-	// Meta edits: run, then re-read the tree; failures surface as a toast.
+	// Meta edits: run, then re-read the tree; failures still recover the
+	// invalidated sidebar instead of leaving it suspended until the next poll.
 	const editSession = (op: Promise<unknown>) => {
 		invalidate();
 		void op
 			.then(() => void refresh({ force: true }))
-			.catch((e) => toast.error(String(e)));
+			.catch((e) => {
+				toast.error(String(e));
+				void refresh();
+			});
 	};
 
 	const sessionActions: SessionActions = {
@@ -868,17 +1123,11 @@ export function App() {
 				})
 				.catch((e) => toast.error(String(e)));
 		},
-		fork: (id) => {
-			// Fork duplicates history — confirm before touching the store,
-			// same pattern as the delete dialog below.
-			const row = sessions.find((s) => s.id === id);
-			if (row) setPendingFork(row);
+		fork: (root, { id, title }) => {
+			setPendingFork({ root, id, title, seq: navigation.current.seq });
 		},
-		delete: (id) => {
-			// Deletion is destructive — park the row and let the dialog
-			// below confirm before touching the backend.
-			const row = sessions.find((s) => s.id === id);
-			if (row) setPendingDelete(row);
+		delete: (root, { id, title }) => {
+			setPendingDelete({ root, id, title, seq: navigation.current.seq });
 		},
 	};
 
@@ -890,52 +1139,46 @@ export function App() {
 		setPendingRename(null);
 	};
 
-	const doFork = (id: number) => {
-		invalidate();
-		// Backend activates the fork — mirror it locally + rebuild the
-		// stream view from the copied history.
-		setViewLoading(true);
-		void forkSession(id)
-			.then((r) => {
-				if (!r) {
-					setViewLoading(false);
-					return;
-				}
-				void refresh({ force: true });
-				setActiveId(r.id);
-				if (r.id > 0) mountLoadedView(workspace.root, r.id, r);
-				else releaseLoading();
-			})
-			.catch(() => setViewLoading(false));
-	};
-
 	// The backend reports `running` from live handles (including parked
 	// workspaces); overlaying `runningKeys` (fresh off `StateChanged`
 	// events) makes the orb appear the moment a turn starts instead of up
 	// to 2s later. Keys are `root:id` — no collision across projects, so a
 	// background workspace's running turn keeps its orb too.
-	const runningRoots = new Set(
-		[...runningKeys].map((key) => key.slice(0, key.lastIndexOf(':')))
+	const sidebarProjects = useMemo(() => {
+		const runningRoots = new Set(
+			[...runningKeys].map((key) => key.slice(0, key.lastIndexOf(':')))
+		);
+		return projects.map((p) => ({
+			...p,
+			running: p.running || runningRoots.has(p.root),
+			sessions: p.sessions.map((s) => ({
+				...s,
+				running: s.running || runningKeys.has(`${p.root}:${s.id}`),
+			})),
+		}));
+	}, [projects, runningKeys]);
+	const sidebarRecentEntries = useMemo(
+		() =>
+			sidebarRecents.map((e) => ({
+				...e,
+				row: {
+					...e.row,
+					running: e.row.running || runningKeys.has(`${e.root}:${e.row.id}`),
+				},
+			})),
+		[sidebarRecents, runningKeys]
 	);
-	const sidebarProjects = projects.map((p) => ({
-		...p,
-		running: p.running || runningRoots.has(p.root),
-		sessions: p.sessions.map((s) => ({
-			...s,
-			running: s.running || runningKeys.has(`${p.root}:${s.id}`),
-		})),
-	}));
 
 	// A missing workspace is also not a welcome until the summary resolves;
 	// a local user-selected pointer always wins over a stale no-active summary.
 	const noActiveSession =
 		sessionsLoaded && !sidebarError && !sidebarActive && !activeId;
 	// Office mode IS a workspace (the `~/.local/share/husk/office`
-	// pseudo-workspace) — the composer only offers「办公」in its mode
-	// dropdown while that workspace is active; everywhere else switching
-	// happens through the sidebar's 办公 block.
+	// pseudo-workspace). Prefer the host's canonical `is_office` flag so
+	// symlinked data dirs never split-brain the sidebar and chat pane.
 	const officeMode =
-		!!workspace.office_root && workspace.root === workspace.office_root;
+		workspace.is_office ??
+		(!!workspace.office_root && workspace.root === workspace.office_root);
 
 	return (
 		<>
@@ -944,14 +1187,7 @@ export function App() {
 				sidebar={
 					<SessionSidebar
 						projects={sidebarProjects}
-						recents={sidebarRecents.map((e) => ({
-							...e,
-							row: {
-								...e.row,
-								running:
-									e.row.running || runningKeys.has(`${e.root}:${e.row.id}`),
-							},
-						}))}
+						recents={sidebarRecentEntries}
 						paging={paging}
 						error={sidebarError}
 						onRetry={() => void refresh({ force: true })}
@@ -974,8 +1210,76 @@ export function App() {
 					/>
 				}
 			>
+				{conflict && (
+					<div
+						role="alert"
+						className="flex flex-wrap items-center gap-3 bg-amber-500/10 px-4
+							py-2 text-sm"
+					>
+						另一窗口已更新历史，待执行任务已暂停。
+						<button
+							type="button"
+							className="underline"
+							onClick={() =>
+								void navigate({
+									root: workspace.root,
+									mutation: 'fork',
+									confirmation: {
+										root: workspace.root,
+										id: activeId,
+										title: sessionTitle ?? '',
+										seq: navigation.current.seq,
+									},
+								})
+							}
+						>
+							保留本地副本
+						</button>
+						<button
+							type="button"
+							className="underline"
+							onClick={() =>
+								void navigate({
+									root: workspace.root,
+									id: activeId,
+									discardConflict: true,
+								})
+							}
+						>
+							放弃本地更改并重新加载
+						</button>
+					</div>
+				)}
+				{interrupted && (
+					<div role="alert" className="bg-amber-500/10 px-4 py-2 text-sm">
+						队列任务中断，结果未知。请核对执行记录，系统不会自动重试。
+						<pre className="max-h-24 overflow-auto whitespace-pre-wrap">
+							{interrupted.text}
+						</pre>
+						<button
+							type="button"
+							className="underline"
+							onClick={() =>
+								void acknowledgeQueue(workspace.root, activeId, interrupted.id)
+									.then(() =>
+										window.dispatchEvent(
+											new CustomEvent('husk:stream-gap', {
+												detail: `${workspace.root}:${activeId}`,
+											})
+										)
+									)
+									.catch((e) => toast.error(String(e)))
+							}
+						>
+							已核对，解除队列暂停
+						</button>
+					</div>
+				)}
 				<ChatPage
 					title={sessionTitle}
+					workspaceCovered={
+						settingsOpen || onboardingOpen || switchVeil || !wsReady
+					}
 					workspaceRoot={workspace.root}
 					officeMode={officeMode}
 					loading={viewLoading}
@@ -1010,6 +1314,19 @@ export function App() {
 					<SettingsPage
 						initialTab={settingsPage}
 						onClose={() => setSettingsOpen(false)}
+					/>
+				</div>
+			)}
+
+			{onboardingOpen && (
+				<div className="fixed inset-0 z-40">
+					<OnboardingOverlay
+						initialStep={onboardingStep}
+						manual={onboardingManual}
+						hasWorkspace={wsReady && !!workspace.root}
+						hasOffice={!!workspace.office_root}
+						onSkip={handleOnboardingSkip}
+						onFinish={handleOnboardingFinish}
 					/>
 				</div>
 			)}
@@ -1060,7 +1377,11 @@ export function App() {
 							size="sm"
 							onClick={() => {
 								if (!pendingFork) return;
-								doFork(pendingFork.id);
+								void navigate({
+									root: pendingFork.root,
+									mutation: 'fork',
+									confirmation: pendingFork,
+								});
 								setPendingFork(null);
 							}}
 						>
@@ -1221,7 +1542,11 @@ export function App() {
 							size="sm"
 							onClick={() => {
 								if (!pendingDelete) return;
-								handleDeleteSession(pendingDelete.id);
+								void navigate({
+									root: pendingDelete.root,
+									mutation: 'delete',
+									confirmation: pendingDelete,
+								});
 								setPendingDelete(null);
 							}}
 						>
@@ -1231,9 +1556,6 @@ export function App() {
 				</DialogContent>
 			</Dialog>
 
-			{/* Keep last in the tree: sonner renders its <ol> in place here, so
-          if its stylesheet ever fails to apply the unstyled element lands
-          below the shell instead of shoving it down from the top. */}
 			<Toaster />
 			<WindowResizeEdges />
 		</>

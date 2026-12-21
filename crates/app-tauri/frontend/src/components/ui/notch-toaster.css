@@ -1,0 +1,17 @@
+/* Keep the notch interactive over desktop window chrome at narrow widths. */
+.nt-root.nt-top-center .nt-shell {
+	-webkit-app-region: no-drag;
+	pointer-events: auto;
+}
+.nt-root .nt-label {
+	min-width: 0;
+}
+.nt-root .nt-label-slide {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.nt-root .nt-action,
+.nt-root .nt-dismiss {
+	flex: none;
+	white-space: nowrap;
+}

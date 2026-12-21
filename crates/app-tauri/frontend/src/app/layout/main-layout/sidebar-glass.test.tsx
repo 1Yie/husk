@@ -185,3 +185,17 @@ it('serializes remounts, replaces an obsolete release, and skips non-Tauri windo
 	render(<Fixture />);
 	expect(frames).toHaveLength(0);
 });
+
+it('recovers after a transient IPC error on the next layout resize instead of staying suspended', async () => {
+	const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+	boundary.invoke.mockRejectedValueOnce(new Error('detached WKWebView'));
+	const view = render(<Fixture />);
+	await frame();
+	expect(document.documentElement).not.toHaveAttribute('data-sidebar-glass');
+	expect(error).toHaveBeenCalledOnce();
+
+	boundary.invoke.mockResolvedValueOnce(true);
+	TestResizeObserver.resize(view.getByTestId('shell'));
+	await frame();
+	expect(document.documentElement).toHaveAttribute('data-sidebar-glass');
+});

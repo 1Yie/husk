@@ -77,8 +77,8 @@ export function UpdateDialog() {
 				</DialogHeader>
 
 				<ScrollArea
-					className="dark:bg-white/[0.03] min-h-0 rounded-lg border
-						border-hairline bg-neutral-50"
+					className="border-hairline min-h-0 rounded-lg border bg-neutral-50
+						dark:bg-[var(--husk-subtle-surface)]"
 				>
 					<div className="px-4 py-3 text-sm">
 						{info.notes?.trim() ? (
@@ -101,8 +101,8 @@ export function UpdateDialog() {
 						<>
 							<Progress value={indeterminate ? undefined : percent} />
 							<div
-								className="flex justify-between text-xs tabular-nums
-									text-neutral-500"
+								className="flex justify-between text-xs text-neutral-500
+									tabular-nums"
 							>
 								<span>{PHASE_LABEL[progress.phase]}</span>
 								{progress.phase === 'download' && progress.total > 0 && (
@@ -126,7 +126,7 @@ export function UpdateDialog() {
 					)}
 					{ready && state.relaunchError && (
 						<p
-							className="line-clamp-2 break-words text-xs text-red-600
+							className="line-clamp-2 text-xs break-words text-red-600
 								dark:text-red-400"
 							role="alert"
 						>
@@ -135,7 +135,7 @@ export function UpdateDialog() {
 					)}
 					{state.status === 'failed' && (
 						<p
-							className="line-clamp-2 break-words text-xs text-red-600
+							className="line-clamp-2 text-xs break-words text-red-600
 								dark:text-red-400"
 							role="alert"
 						>
@@ -143,7 +143,7 @@ export function UpdateDialog() {
 						</p>
 					)}
 					{!installing && !ready && info.manual_reason && (
-						<p className="line-clamp-2 break-words text-xs text-neutral-500">
+						<p className="line-clamp-2 text-xs break-words text-neutral-500">
 							{info.manual_reason}
 						</p>
 					)}

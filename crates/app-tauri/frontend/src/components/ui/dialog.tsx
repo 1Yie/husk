@@ -3,12 +3,17 @@ import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { X } from '@keyline-icons/react';
 
 import { cn } from '@/lib/utils';
-import { INK_OVERLAY_SECONDARY } from '@/lib/theme';
+import { FOCUS_RING, INK_OVERLAY_SECONDARY } from '@/lib/theme';
 
 const Dialog = DialogPrimitive.Root;
 const DialogTrigger = DialogPrimitive.Trigger;
 const DialogPortal = DialogPrimitive.Portal;
 const DialogClose = DialogPrimitive.Close;
+
+/** Signals descendants (such as `DeleteButton`) that they are already inside a
+ *  modal dialog, so destructive confirmations use an inline popover instead of
+ *  stacking a second dialog on top. */
+const InsideDialogContext = React.createContext(false);
 
 const DialogOverlay = React.forwardRef<
 	React.ElementRef<typeof DialogPrimitive.Overlay>,
@@ -17,9 +22,9 @@ const DialogOverlay = React.forwardRef<
 	<DialogPrimitive.Overlay
 		ref={ref}
 		className={cn(
-			`fixed inset-0 z-50 bg-[#09090b]/60 data-[state=open]:animate-in
-			data-[state=closed]:animate-out data-[state=closed]:fade-out-0
-			data-[state=open]:fade-in-0`,
+			`data-[state=open]:animate-in data-[state=closed]:animate-out
+			data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 fixed inset-0
+			z-50 bg-[#09090b]/60`,
 			className
 		)}
 		{...props}
@@ -41,25 +46,29 @@ const DialogContent = React.forwardRef<
 		<DialogPrimitive.Content
 			ref={ref}
 			className={cn(
-				`fixed left-[50%] top-[50%] z-50 grid w-full max-w-lg translate-x-[-50%]
-				translate-y-[-50%] gap-3 rounded-2xl border border-neutral-200 bg-white
-				p-4 shadow-popup dialog-content
-				data-[state=closed]:animate-out data-[state=closed]:fade-out-0
-				data-[state=closed]:zoom-out-95`,
+				`shadow-popup dialog-content data-[state=closed]:animate-out
+				data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 fixed
+				top-[50%] left-[50%] z-50 grid w-full max-w-lg translate-x-[-50%]
+				translate-y-[-50%] gap-3 overscroll-contain rounded-2xl border
+				border-neutral-200 bg-white p-4`,
 				className
 			)}
 			{...props}
 		>
-			{children}
+			<InsideDialogContext.Provider value={true}>
+				{children}
+			</InsideDialogContext.Provider>
 			{!hideClose && (
 				<DialogPrimitive.Close
-					className="absolute right-4 top-4 rounded-lg opacity-70
-						ring-offset-white transition-opacity hover:opacity-100
-						focus:outline-none focus:ring-2 focus:ring-neutral-950
-						focus:ring-offset-2 disabled:pointer-events-none
-						data-[state=open]:bg-neutral-100 data-[state=open]:text-neutral-500"
+					className={cn(
+						`absolute top-3 right-3 inline-flex h-7 w-7 cursor-pointer
+						items-center justify-center rounded-lg text-neutral-500
+						transition-colors hover:bg-neutral-100 hover:text-neutral-900
+						disabled:pointer-events-none`,
+						FOCUS_RING
+					)}
 				>
-					<X className="h-4 w-4" />
+					<X className="h-4 w-4" aria-hidden="true" />
 					<span className="sr-only">Close</span>
 				</DialogPrimitive.Close>
 			)}
@@ -103,7 +112,7 @@ const DialogTitle = React.forwardRef<
 	<DialogPrimitive.Title
 		ref={ref}
 		className={cn(
-			'text-lg font-semibold leading-none tracking-tight',
+			'text-lg leading-none font-semibold tracking-tight',
 			className
 		)}
 		{...props}
@@ -134,4 +143,5 @@ export {
 	DialogFooter,
 	DialogTitle,
 	DialogDescription,
+	InsideDialogContext,
 };

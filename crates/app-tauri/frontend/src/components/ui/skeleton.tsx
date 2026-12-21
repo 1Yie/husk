@@ -52,9 +52,9 @@ export function SkeletonKvRows({ rows = 3 }: { rows?: number }) {
 export function SkeletonKvList({ rows = 3 }: { rows?: number }) {
 	return (
 		<div
-			className="dark:border-white/10 shadow-2xs overflow-hidden rounded-2xl
-				border border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)]
-				bg-white dark:bg-active"
+			className="dark:bg-active overflow-hidden rounded-2xl border
+				border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] bg-white
+				shadow-2xs dark:border-[var(--husk-subtle-border)]"
 		>
 			<SkeletonKvRows rows={rows} />
 		</div>

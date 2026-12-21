@@ -1,7 +1,7 @@
 // 模型 pane — providers and their models (add / edit / delete).
 
 import { SkeletonKvList } from '@/components/ui/skeleton';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useEffect, useState } from 'react';
 import {
 	Bot,
@@ -48,27 +48,9 @@ import {
 	type Config as OrchConfig,
 } from './orch-settings';
 import { FastModeFields, fastModeDraft, validateFastMode } from './fast-mode';
+import { DEFAULT_BASES, KIND_OPTIONS } from './presets';
 
 /* ============================ 模型 ============================ */
-
-/** Provider kinds the config schema accepts — labeled by their real API
- * names (openai_completions IS the Chat Completions API). */
-const KIND_OPTIONS = [
-	{ value: 'openai_completions', label: 'OpenAI Chat Completions' },
-	{ value: 'openai_responses', label: 'OpenAI Responses' },
-	{ value: 'openai_codex_responses', label: 'OpenAI Codex (WebSocket)' },
-	{ value: 'anthropic', label: 'Anthropic (Claude)' },
-	{ value: 'gemini', label: 'Google Gemini' },
-];
-
-const DEFAULT_BASES: Record<string, string> = {
-	openai_completions: 'https://api.openai.com/v1',
-	openai_responses: 'https://api.openai.com/v1',
-	openai_codex_responses: 'https://chatgpt.com/backend-api/codex',
-	anthropic: 'https://api.anthropic.com',
-	// rig appends `/v1beta/models/...` itself; a `/v1beta` suffix here doubles it.
-	gemini: 'https://generativelanguage.googleapis.com',
-};
 /** Session-affinity header dialect (`sessionAffinityFormat`) — the header names
  * a multi-node gateway expects for one conversation's routing key. */
 const AFFINITY_FORMAT_OPTIONS = [
@@ -161,8 +143,8 @@ function Group({
 		<section className="flex flex-col gap-2.5">
 			<div className="flex items-baseline justify-between gap-2">
 				<span
-					className="text-[11px] font-semibold uppercase tracking-wide
-						text-neutral-500"
+					className="text-[11px] font-semibold tracking-wide text-neutral-500
+						uppercase"
 				>
 					{title}
 				</span>
@@ -694,7 +676,7 @@ export function ModelPane({
 					<div className="font-medium">
 						配置文件无法解析，已禁止编辑以免覆盖原文件
 					</div>
-					<div className="mt-1 break-all font-mono text-[11px]">
+					<div className="mt-1 font-mono text-[11px] break-all">
 						{loadError}
 					</div>
 				</div>
@@ -710,11 +692,11 @@ export function ModelPane({
 					<Button
 						size="sm"
 						variant="outline"
-						className="h-7 shrink-0 gap-1 text-xs"
+						className="h-7 shrink-0 gap-1.5 text-xs"
 						disabled={!!loadError || busy}
 						onClick={() => setProvOpen(true)}
 					>
-						<Plus className="h-3.5 w-3.5" /> 添加 API
+						<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加 API
 					</Button>
 				</div>
 
@@ -732,8 +714,8 @@ export function ModelPane({
 						return (
 							<KvList key={pk}>
 								<div
-									className="flex min-w-0 items-start gap-3 border-b
-										border-hairline px-4 py-3.5"
+									className="border-hairline flex min-w-0 items-start gap-3
+										border-b px-4 py-3.5"
 								>
 									<ItemIcon>
 										<Cpu aria-hidden="true" className="size-4" />
@@ -765,13 +747,13 @@ export function ModelPane({
 									</div>
 									<TooltipSimple content="编辑提供商" side="top">
 										<Button
-											size="sm"
+											size="icon"
 											variant="ghost"
 											aria-label="编辑提供商"
-											className="h-7 w-7 shrink-0 p-0 text-neutral-500"
+											className="h-6 w-6 shrink-0 text-neutral-500"
 											onClick={() => openEditProv(pk)}
 										>
-											<SquarePen className="h-3.5 w-3.5" />
+											<SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
 										</Button>
 									</TooltipSimple>
 								</div>
@@ -826,7 +808,7 @@ export function ModelPane({
 												title={meta.join('\n') || undefined}
 												onClick={() => openEditModel(pk, i)}
 												className="group flex w-full min-w-0 cursor-pointer
-													items-center gap-3 py-2.5 pl-5 pr-4 text-left
+													items-center gap-3 py-2.5 pr-4 pl-5 text-left
 													transition-colors
 													hover:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]
 													focus-visible:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]"
@@ -972,11 +954,11 @@ export function ModelPane({
 								<Button
 									size="sm"
 									variant="outline"
-									className="h-7 gap-1 text-xs"
+									className="h-7 gap-1.5 text-xs"
 									disabled={!!loadError}
 									onClick={() => setProvOpen(true)}
 								>
-									<Plus className="h-3.5 w-3.5" /> 添加 API
+									<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加 API
 								</Button>
 							}
 						/>

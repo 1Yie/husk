@@ -32,40 +32,45 @@ export function WindowControls({
 			className={cn('flex shrink-0 items-center gap-0.5', className)}
 		>
 			<WinButton
+				label="最小化"
 				onClick={() =>
 					void win.minimize().catch((e) => console.error('minimize:', e))
 				}
 			>
-				<Minus className="size-[18px]" />
+				<Minus className="size-[18px]" aria-hidden="true" />
 			</WinButton>
 			{maximize && (
 				<WinButton
+					label="最大化"
 					onClick={() =>
 						void win
 							.toggleMaximize()
 							.catch((e) => console.error('maximize:', e))
 					}
 				>
-					<Square className="size-[14px]" />
+					<Square className="size-[14px]" aria-hidden="true" />
 				</WinButton>
 			)}
 			<WinButton
+				label="关闭窗口"
 				danger
 				onClick={() =>
 					void win.close().catch((e) => console.error('close:', e))
 				}
 			>
-				<X className="size-[20px]" />
+				<X className="size-[20px]" aria-hidden="true" />
 			</WinButton>
 		</div>
 	);
 }
 
 function WinButton({
+	label,
 	children,
 	onClick,
 	danger,
 }: {
+	label: string;
 	children: React.ReactNode;
 	onClick: () => void;
 	danger?: boolean;
@@ -74,6 +79,7 @@ function WinButton({
 		<Button
 			variant="ghost"
 			size="icon-sm"
+			aria-label={label}
 			onClick={onClick}
 			className={cn(
 				'text-neutral-500',

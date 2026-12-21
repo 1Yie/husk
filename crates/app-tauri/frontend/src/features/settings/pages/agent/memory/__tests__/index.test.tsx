@@ -260,7 +260,7 @@ test("deleting a row forgets that row's scope, not the label in every scope", as
 
 	const row = (await screen.findByText('工作区值')).closest('.group')!;
 	await user.click(
-		row.querySelector<HTMLButtonElement>('button[title="删除"]')!
+		within(row as HTMLElement).getByRole('button', { name: '删除' })
 	);
 	await user.click(
 		within(await screen.findByRole('dialog')).getByRole('button', {
@@ -312,7 +312,9 @@ test('deleting the only search result leaves search available when the total dro
 	renderWithProviders(<MemoryPane />);
 	await user.type(await screen.findByPlaceholderText('搜索事实'), 'fact-6');
 	const row = screen.getByText('fact-6').closest('.group')!;
-	const remove = row.querySelector<HTMLButtonElement>('button[title="删除"]')!;
+	const remove = within(row as HTMLElement).getByRole('button', {
+		name: '删除',
+	});
 	await user.click(remove);
 	await user.click(await screen.findByRole('button', { name: '删除' }));
 	await waitFor(() =>
@@ -904,4 +906,27 @@ test('legacy detail shows a single notice and expands localized evidence and his
 	expect(await dialog.findByText('从旧版记忆库导入')).toBeInTheDocument();
 	await user.keyboard('{Escape}');
 	await waitFor(() => expect(open).toHaveFocus());
+});
+
+test('knowledge maintenance is switched only for the active workspace', async () => {
+	const user = userEvent.setup();
+	mockCommand(
+		'agent_session',
+		() => ({
+			...overview(0, 0),
+			page_workspace: 'workspace-id',
+			auto_pages: true,
+		}),
+		'memory_overview'
+	);
+	mockCommand('agent_session', () => null, 'memory_page_auto');
+	renderWithProviders(<MemoryPane />);
+	const toggle = await screen.findByRole('switch', { name: '自动维护知识库' });
+	expect(toggle).toBeChecked();
+	await user.click(toggle);
+	await waitFor(() => expect(toggle).not.toBeChecked());
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'memory_page_auto',
+		payload: { workspace: 'workspace-id', enabled: false },
+	});
 });

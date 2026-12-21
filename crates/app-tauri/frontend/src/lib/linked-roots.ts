@@ -1,7 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import * as agent from '@/lib/agent-ipc/index';
 import type { LinkAccess, LinkedRoot } from '@/lib/agent-ipc/index';
+
+const changed = 'husk:linked-roots-changed';
+const empty: LinkedRoot[] = [];
 
 export function useLinkedRoots(root: string) {
 	const [entries, setEntries] = useState<LinkedRoot[] | null>(null);
@@ -30,7 +33,12 @@ export function useLinkedRoots(root: string) {
 		setEntries(null);
 		setFailed(false);
 		void reload();
+		const changedRoot = (e: Event) => {
+			if ((e as CustomEvent).detail === root && !pending.current) void reload();
+		};
+		window.addEventListener(changed, changedRoot);
 		return () => {
+			window.removeEventListener(changed, changedRoot);
 			revision.current++;
 		};
 	}, [reload]);
@@ -50,6 +58,7 @@ export function useLinkedRoots(root: string) {
 			if (rows) {
 				setEntries(rows);
 				setFailed(false);
+				window.dispatchEvent(new CustomEvent(changed, { detail: root }));
 			} else {
 				refresh = true;
 			}
@@ -67,7 +76,7 @@ export function useLinkedRoots(root: string) {
 	};
 
 	return {
-		all: entries ?? [],
+		all: entries ?? empty,
 		loading: !entries && !failed,
 		failed,
 		ready,

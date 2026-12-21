@@ -1,4 +1,6 @@
 export interface WorkspaceFileTarget {
+	/** Only set for an absolute reference resolved against a confirmed linked root. */
+	linkedRoot?: string;
 	path: string;
 	line?: number;
 	column?: number;
@@ -164,7 +166,23 @@ export function workspaceFileHref(
 	return `${path.startsWith('/') ? path : `/${path}`}${target.line === undefined ? '' : `#L${target.line}${target.column === undefined ? '' : `C${target.column}`}`}`;
 }
 
+export function resolveWorkspaceLink(
+	href: string,
+	root: string,
+	linked: string[] = []
+) {
+	const primary = parseWorkspaceFileReference(href, root);
+	if (primary) return primary;
+	if (!/^(?:file:\/\/|\/|[a-z]:[\\/])/i.test(href)) return null;
+	for (const linkedRoot of linked) {
+		const target = parseWorkspaceFileReference(href, linkedRoot);
+		if (target) return { ...target, linkedRoot };
+	}
+	return null;
+}
+
 interface LinkNode {
+	value?: string;
 	type: string;
 	tagName?: string;
 	properties?: Record<string, unknown>;
@@ -172,14 +190,52 @@ interface LinkNode {
 }
 
 /** Runs after raw HTML parsing and before the unchanged sanitize/harden plugins. */
-export function workspaceFileLinks({ root }: { root: string }) {
+export function workspaceFileLinks({
+	root,
+	linked = [],
+	userMentions = false,
+}: {
+	root: string;
+	linked?: string[];
+	userMentions?: boolean;
+}) {
 	return (tree: LinkNode) => {
+		const local = (value: string) => {
+			const target = resolveWorkspaceLink(value, root, linked);
+			return target && workspaceFileHref(target, target.linkedRoot ?? root);
+		};
 		const visit = (node: LinkNode) => {
-			if (node.tagName === 'a' && typeof node.properties?.href === 'string') {
-				const target = parseWorkspaceFileReference(node.properties.href, root);
-				if (target) node.properties.href = workspaceFileHref(target, root);
+			if (node.tagName === 'a') {
+				if (typeof node.properties?.href === 'string') {
+					node.properties.href =
+						local(node.properties.href) ?? node.properties.href;
+				}
+				return;
 			}
-			node.children?.forEach(visit);
+			if (
+				!node.children ||
+				['pre', 'code', 'script', 'style', 'svg', 'math', 'button'].includes(
+					node.tagName ?? ''
+				)
+			)
+				return;
+			node.children.forEach((child, index, children) => {
+				if (child.tagName === 'code' && child.children?.length === 1) {
+					const text = child.children[0].value ?? '';
+					const href =
+						userMentions && text.startsWith('@')
+							? local(text.slice(1))
+							: /^https?:\/\/\S+$/i.test(text) && text;
+					if (href) {
+						children[index] = {
+							type: 'element',
+							tagName: 'a',
+							properties: { href },
+							children: [child],
+						};
+					}
+				} else visit(child);
+			});
 		};
 		visit(tree);
 	};

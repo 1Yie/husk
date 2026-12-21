@@ -16,7 +16,6 @@ import { framedShell, isMac } from '@/lib/platform';
 import { cn } from '@/lib/utils';
 import {
 	INK_OVERLAY_ERROR,
-	INK_OVERLAY_SECONDARY,
 	INK_OVERLAY_WARNING,
 } from '@/lib/theme';
 import { formatCacheRate } from '@/lib/cache-rate';
@@ -104,7 +103,7 @@ const CHIP_ICON = 'block h-3 w-3 flex-none';
 
 /** Context card categories, in draw order; empty ones are dropped. */
 const CONTEXT_CATEGORIES: {
-	key: keyof ContextBreakdown;
+	key: keyof Omit<ContextBreakdown, 'sources' | 'changed_sources'>;
 	label: string;
 	swatch: string;
 }[] = [
@@ -161,6 +160,61 @@ function contextComposition(
 	})).filter((c) => c.tokens > 0);
 }
 
+const SOURCE_LABELS = {
+	contract: '固定契约',
+	system: '其他系统消息',
+	user_instructions: '用户指令',
+	project_instructions: '项目指令',
+	rules: '规则',
+	runtime: '实时状态',
+	workspace: '工作区与模块',
+	git: 'Git 开场摘要',
+	skills: '技能索引',
+	subagents: '子代理索引',
+	deferred: '按需查询提示',
+	budget_limited: '预算裁剪提示',
+	schemas: '工具定义',
+	memory: '记忆召回',
+	compaction: '压缩摘要',
+	conversation: '对话',
+	events: '宿主事件',
+	reasoning: '思考过程',
+	calls: '工具调用',
+	tool_results: '工具结果',
+};
+
+function ContextSources({ breakdown }: { breakdown: ContextBreakdown }) {
+	const { sources, changed_sources: changed = [] } = breakdown;
+	if (!sources) return null;
+	const rows = Object.entries(SOURCE_LABELS).filter(
+		([key]) => sources[key] !== undefined || changed.includes(key)
+	);
+	if (!rows.length) return null;
+	return (
+		<details className="mx-3 mb-2">
+			<summary className="text-text-secondary hover:text-text-primary cursor-pointer py-1 text-[11.5px] transition-colors">
+				来源明细{changed.length > 0 && ` · ${changed.length} 项变化`}
+			</summary>
+			<p className="text-text-muted pb-1 text-[11px]">
+				发送前估算，变化相对上次请求
+			</p>
+			{rows.map(([key, label]) => (
+				<div key={key} className="flex items-center gap-2 py-0.5 text-[11.5px]">
+					<span className="text-text-muted">{label}</span>
+					{changed.includes(key) && (
+						<span className="text-accent text-[10.5px]">
+							{sources[key] === undefined ? '已移除' : '已变化'}
+						</span>
+					)}
+					<span className="text-text-primary ml-auto font-mono tabular-nums">
+						{fmtNum(sources[key] ?? 0)} tok
+					</span>
+				</div>
+			))}
+		</details>
+	);
+}
+
 /** Context-fill ring — the chip's at-a-glance meter. */
 function ContextRing({ pct }: { pct: number }) {
 	const r = 5.5;
@@ -184,7 +238,7 @@ function ContextRing({ pct }: { pct: number }) {
 				r={r}
 				fill="none"
 				strokeWidth="2"
-				className="stroke-[color-mix(in_srgb,var(--husk-n300)_80%,transparent)]"
+				className="stroke-[color-mix(in_srgb,var(--husk-fg)_15%,transparent)]"
 			/>
 			<circle
 				cx="7"
@@ -210,8 +264,8 @@ function SegmentBar({
 }) {
 	return (
 		<div
-			className="mx-3.5 mb-1 mt-2.5 flex h-1.5 gap-px overflow-hidden
-				rounded-full bg-[color-mix(in_srgb,var(--husk-n300)_80%,transparent)]"
+			className="mx-3 mt-2 mb-1 flex h-1.5 gap-px overflow-hidden rounded-full
+				bg-[color-mix(in_srgb,var(--husk-fg)_12%,transparent)]"
 		>
 			{segments.map((s, i) =>
 				s.value > 0 ? (
@@ -382,7 +436,7 @@ export function TitleBar({
 		git: gitInfo?.branch && (
 			<StatPopover
 				label={`Git 分支 ${gitInfo.branch}`}
-				className="w-64"
+				className="w-60"
 				trigger={
 					<>
 						<GitBranch className={CHIP_ICON} />
@@ -398,7 +452,7 @@ export function TitleBar({
 					</>
 				}
 			>
-				<CardHeader icon={<GitBranch className="h-4 w-4" />} title="Git" />
+				<CardHeader icon={<GitBranch className="h-3.5 w-3.5" />} title="Git" />
 				<CardDivider />
 				<CardBody>
 					<CardRow
@@ -422,15 +476,15 @@ export function TitleBar({
 						{!compact && (
 							<span>
 								{runs} 步 · {tasks} 调用
-								<span className="mx-1 text-neutral-400">·</span>
-								{fmtRate(toks)} tok/s
+								<span className="text-text-dim mx-1">·</span>
+								<span className="text-text-muted">{fmtRate(toks)} tok/s</span>
 							</span>
 						)}
 					</>
 				}
 			>
 				<CardHeader
-					icon={<Zap className="h-4 w-4" />}
+					icon={<Zap className="h-3.5 w-3.5" />}
 					title="生成活动"
 					value={`${fmtRate(toks)} tok/s`}
 				/>
@@ -452,23 +506,22 @@ export function TitleBar({
 		tokens: (
 			<StatPopover
 				label="Token 用量"
+				className="w-64"
 				trigger={
 					<>
 						<Database className={CHIP_ICON} />
 						{!compact && <span>{fmtCompact(totalTokens)} tok</span>}
 						{!compact && cacheRate !== null && (
-							<span className={INK_OVERLAY_SECONDARY}>缓存 {cacheRate}</span>
+							<span className="text-text-muted">缓存 {cacheRate}</span>
 						)}
 						{!compact && cost !== null && (
-							<span className={INK_OVERLAY_SECONDARY}>
-								{fmtCost(cost, sym)}
-							</span>
+							<span className="text-text-muted">{fmtCost(cost, sym)}</span>
 						)}
 					</>
 				}
 			>
 				<CardHeader
-					icon={<Database className="h-4 w-4" />}
+					icon={<Database className="h-3.5 w-3.5" />}
 					title="Token 用量"
 					value={`${fmtNum(totalTokens)} tok`}
 				/>
@@ -517,7 +570,7 @@ export function TitleBar({
 						</CardBody>
 					</>
 				)}
-				<p className={cn('px-3.5 pb-3 text-[11px]', INK_OVERLAY_SECONDARY)}>
+				<p className="text-text-muted px-3 pb-2.5 text-[11px]">
 					按最近一次请求统计
 				</p>
 			</StatPopover>
@@ -525,6 +578,8 @@ export function TitleBar({
 		context: (
 			<StatPopover
 				label="上下文窗口"
+				className="w-68 max-h-[var(--radix-popover-content-available-height)]
+					overflow-y-auto"
 				trigger={
 					<>
 						<ContextRing pct={pct} />
@@ -532,12 +587,23 @@ export function TitleBar({
 					</>
 				}
 			>
-				<div className="flex items-baseline gap-2 px-3.5 pt-3">
-					<span className={INK_OVERLAY_SECONDARY}>上下文已用</span>
-					<span className={`font-medium ${ctxColor ?? 'text-neutral-800'}`}>
+				<div className="flex items-center gap-1.5 px-3 pt-2.5">
+					<span className="text-text-primary text-[12px] font-medium">
+						上下文已用
+					</span>
+					<span
+						className={cn(
+							'font-mono text-[11.5px] font-medium tabular-nums',
+							ctxColor ?? 'text-text-primary'
+						)}
+					>
 						{pct}%
 					</span>
-					<span className="ml-auto tabular-nums text-neutral-800">
+					<span
+						className="text-text-secondary ml-auto rounded-sm
+							bg-[var(--husk-n100)] px-1.5 py-0.5 font-mono text-[11px]
+							leading-none tabular-nums dark:bg-[var(--husk-hover)]"
+					>
 						~{fmtCompact(prompt)} / {fmtCompact(ctxWin)}
 					</span>
 				</div>
@@ -560,7 +626,7 @@ export function TitleBar({
 					<CardRow
 						label="剩余空间"
 						value={`~${fmtCompact(Math.max(0, ctxWin - prompt))}`}
-						swatch="bg-[color-mix(in_srgb,var(--husk-n300)_80%,transparent)]"
+						swatch="bg-[color-mix(in_srgb,var(--husk-fg)_15%,transparent)]"
 						muted
 					/>
 				</CardBody>
@@ -574,10 +640,11 @@ export function TitleBar({
 						muted
 					/>
 				</CardBody>
+				{breakdown && <ContextSources breakdown={breakdown} />}
 				{onCompact && (
 					<>
 						<CardDivider />
-						<div className="px-3.5 py-2">
+						<div className="px-3 py-2">
 							<button
 								type="button"
 								data-tauri-drag-region="false"
@@ -586,20 +653,16 @@ export function TitleBar({
 								title={
 									busy && !compacting ? '回复进行中，结束后可压缩' : undefined
 								}
-								className="flex h-7 w-full items-center justify-center
-									rounded-md text-[12px] text-neutral-700 transition-colors
-									hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
+								className="border-hairline text-text-primary hover:bg-hover flex
+									h-7 w-full cursor-pointer items-center justify-center
+									rounded-sm border bg-[var(--husk-n100)] text-[11.5px]
+									font-medium transition-colors dark:bg-[var(--husk-card)]
 									disabled:cursor-default disabled:opacity-50"
 							>
 								{compacting ? '正在压缩…' : '压缩上下文'}
 							</button>
 						</div>
 					</>
-				)}
-				{breakdown && (
-					<p className={cn('px-3.5 pb-3 text-[11px]', INK_OVERLAY_SECONDARY)}>
-						各项为按字符估算后按实际用量缩放
-					</p>
 				)}
 			</StatPopover>
 		),
@@ -608,6 +671,7 @@ export function TitleBar({
 			todos && todos.totalCount > 0 ? (
 				<StatPopover
 					label={`任务清单 ${todos.doneCount}/${todos.totalCount}`}
+					className="w-64"
 					trigger={
 						<>
 							<ListCheck className={CHIP_ICON} />
@@ -626,8 +690,9 @@ export function TitleBar({
 					}
 				>
 					<CardHeader
-						icon={<ListCheck className="h-4 w-4" />}
+						icon={<ListCheck className="h-3.5 w-3.5" />}
 						title="任务清单"
+						value={`${todos.doneCount}/${todos.totalCount}`}
 					/>
 					<CardDivider />
 					<CardBody>
@@ -646,6 +711,7 @@ export function TitleBar({
 			children.length > 0 ? (
 				<StatPopover
 					label={`子代理 ${children.length} 个${waitingChildren > 0 ? `，${waitingChildren} 个等待中` : ''}`}
+					className="w-64"
 					trigger={
 						<>
 							<Bot className={CHIP_ICON} />
@@ -659,7 +725,11 @@ export function TitleBar({
 						</>
 					}
 				>
-					<CardHeader icon={<Bot className="h-4 w-4" />} title="子代理" />
+					<CardHeader
+						icon={<Bot className="h-3.5 w-3.5" />}
+						title="子代理"
+						value={children.length}
+					/>
 					<CardDivider />
 					<CardBody>
 						{children.slice(0, 8).map((c) => (
@@ -677,19 +747,21 @@ export function TitleBar({
 			cost !== null ? (
 				<StatPopover
 					label={`本轮成本 ${fmtCost(cost, sym)}`}
+					className="w-64"
 					trigger={
 						<>
 							<Receipt
 								aria-hidden="true"
-								className={cn('h-3 w-3 flex-none', INK_OVERLAY_SECONDARY)}
+								className={CHIP_ICON}
 							/>
 							{!compact && <span>{fmtCost(cost, sym)}</span>}
 						</>
 					}
 				>
 					<CardHeader
-						icon={<Receipt aria-hidden="true" className="h-3 w-3" />}
+						icon={<Receipt aria-hidden="true" className="h-3.5 w-3.5" />}
 						title="本轮成本"
+						value={fmtCost(cost, sym)}
 					/>
 					<CardDivider />
 					<CardBody>
@@ -742,16 +814,15 @@ export function TitleBar({
 						</span>
 					</TooltipSimple>
 					{onShowRaw && !noSession && (
-						<TooltipSimple content="查看原始对话 (JSON)" side="bottom">
+						<TooltipSimple content="执行轨迹" side="bottom">
 							<button
 								type="button"
 								data-tauri-drag-region="false"
 								onClick={onShowRaw}
-								className="ml-1 flex-none rounded p-1 text-neutral-500
-									transition-colors
-									hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
-									hover:text-neutral-700"
-								aria-label="查看原始对话 JSON"
+								className="text-text-muted hover:text-text-primary ml-1 flex h-7
+									w-7 flex-none cursor-pointer items-center justify-center
+									rounded-sm transition-colors hover:bg-[var(--husk-hover)]"
+								aria-label="执行轨迹"
 							>
 								<BarChartHorizontalStart className="h-3.5 w-3.5" />
 							</button>
@@ -767,14 +838,7 @@ export function TitleBar({
 			 * its detail card on hover; a click pins it. Below the collapse
 			 * threshold the chips shrink to icon + meter. */}
 			{!noWorkspace && (
-				// Optical nudge, not layout: these chips are 11px text sitting next to
-				// 18–20px window glyphs, so a box-perfect centre still reads a touch
-				// high. 1px down puts the row's visual mass on the same line as the
-				// minimise/maximise/close icons.
-				<div
-					className="mr-1 flex min-w-0 flex-none translate-y-[1px] items-center
-						gap-0.5"
-				>
+				<div className="mr-1 flex min-w-0 flex-none items-center gap-0.5">
 					{editableStrip ?? (
 						<StatusStrip order={strip.order} nodes={stripNodes(narrow)} />
 					)}

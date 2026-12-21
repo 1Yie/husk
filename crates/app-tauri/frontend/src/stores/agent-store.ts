@@ -30,6 +30,7 @@ import {
 	type StreamItem,
 } from '@/features/chat/hooks/stream-view';
 import { markSessionRead, notifyForEvent } from '@/lib/notifications';
+import { streams } from './session-stream';
 import { isAppInFront, onAppFront } from '@/lib/desktop-notify';
 
 /** Composite view key — workspace root + per-workspace session id. Internal:
@@ -121,7 +122,8 @@ interface AgentStore {
 			turnOffset?: number;
 			runTotal?: number;
 			taskTotal?: number;
-		}
+		},
+		replace?: boolean
 	) => void;
 	/** Prepend an older-history page — `items` are folded StreamItems already
 	 *  stamped with global `hi`s. Idempotent: a stale `before` resolves to a page
@@ -192,6 +194,7 @@ function pendingEvents(view: SessionView): UiEvent[] {
 		events.push({
 			ApprovalRequested: {
 				request_id: card.requestId,
+				call_id: row.callId,
 				child_id: row.childId,
 				tool_name: row.kind === 'tool' ? row.name : row.toolName,
 				diff: card.diff ?? '',
@@ -252,10 +255,10 @@ export const useAgentStore = create<AgentStore>((set) => ({
 	setWorkspaceRoot: (root) => set({ workspaceRoot: root }),
 	setActiveId: (id) => set({ activeId: id }),
 
-	loadView: (root, id, view, meta) =>
+	loadView: (root, id, view, meta, replace = false) =>
 		set((s) => {
 			const k = viewKey(root, id);
-			const existing = s.views.get(k);
+			const existing = replace ? undefined : s.views.get(k);
 			// A buffer the pump minted for a session that had no view yet holds only
 			// the events that streamed in — a fragment, and nothing would ever
 			// complete it. The fold in `view` is the record, so it REPLACES it; the
@@ -437,13 +440,50 @@ export const useAgentStore = create<AgentStore>((set) => ({
 			// stream is already appending to it, and splicing the snapshot's rows in
 			// behind rows that arrived after it would break the segment indexes.
 			if (opts?.keepRunning && card.segments?.length) return s;
+			// A display record may have already populated this child. Hydrate
+			// its prose and direct calls once, preserving recorded descendants.
+			const recorded = v.items.filter(
+				(row): row is Extract<StreamItem, { kind: 'tool' }> =>
+					row.kind === 'tool' &&
+					row.childId === childId &&
+					row.parent !== 'delegate' &&
+					row.hi != null &&
+					row.hi === card.hi
+			);
 			const items = v.items.slice();
+			let hydrated = rows;
+			if (recorded.length && rows.length) {
+				const old = new Set<StreamItem>(recorded);
+				for (let i = items.length - 1; i > at; i--)
+					if (old.has(items[i])) items.splice(i, 1);
+				const direct = new Set(
+					rows.flatMap((row) =>
+						row.kind === 'tool' && row.callId ? [row.callId] : []
+					)
+				);
+				const nested = recorded.filter(
+					(row) => row.parent && direct.has(row.parent)
+				);
+				const parents = new Set(nested.map((row) => row.parent));
+				const descendants = new Set(nested.map((row) => row.callId));
+				for (const row of recorded)
+					if (row.parent && descendants.has(row.parent)) {
+						nested.push(row);
+						descendants.add(row.callId);
+					}
+				hydrated = [
+					...rows.filter(
+						(row) => row.kind !== 'tool' || !parents.has(row.parent)
+					),
+					...nested,
+				];
+			}
 			items[at] = opts?.keepRunning
 				? { ...card, segments }
 				: { ...card, segments, transcriptLoaded: true };
 			// Right AFTER the card: the stream's fold walks items in order and
 			// attaches each row to the child its `childId` names.
-			items.splice(at + 1, 0, ...rows);
+			items.splice(at + 1, 0, ...hydrated);
 			const next = new Map(s.views);
 			next.set(k, { ...v, items });
 			return { views: next };
@@ -641,19 +681,28 @@ export function useDismissedChildren(
 	);
 }
 
-/** Header chips: git state, the active model's window size and its $/1M. */
-export function useAgentChips(routedModel?: string): {
+/** A legacy model name is priceable only when it identifies one deployment. */
+export function usageCost(
+	models: agent.ModelItem[] | undefined,
+	usage: Pick<SessionView['usage'], 'provider' | 'model'>
+) {
+	if (!usage.model) return undefined;
+	const matches = models?.filter(
+		(m) =>
+			m.model === usage.model &&
+			(usage.provider === undefined || m.provider === usage.provider)
+	);
+	return matches?.length === 1 ? matches[0].cost : undefined;
+}
+
+export function useAgentChips(usage: SessionView['usage']): {
 	gitInfo: agent.GitInfo | null;
 	ctxWindow: number;
 	modelCost: agent.ModelItem['cost'];
 } {
 	const gitInfo = useAgentStore((s) => s.gitInfo);
 	const ctxWindow = useAgentStore((s) => s.ctxWindow);
-	const modelCost = useAgentStore((s) =>
-		routedModel
-			? s.routeModels?.find((m) => m.model === routedModel)?.cost
-			: s.modelCost
-	);
+	const modelCost = useAgentStore((s) => usageCost(s.routeModels, usage));
 	return { gitInfo, ctxWindow, modelCost };
 }
 
@@ -675,8 +724,7 @@ export function activeViewNow(): SessionView {
  *  flip the composer picker already guards against with its own stamp. */
 let chipsSeq = 0;
 
-/** Exported for the composer: `setModel` is a fire-and-forget session command
- *  with no event to key off, so the picker triggers the refresh itself. */
+/** Refresh after the actor confirms a deployment or the selection changes. */
 export function refreshAgentChips() {
 	void agent
 		.getGitInfo()
@@ -702,9 +750,7 @@ export function refreshAgentChips() {
 				// back to THIS session's own recorded usage.
 				ctxWindow: cur?.context_window ?? 0,
 				modelCost: cur?.cost,
-				routeModels: info.models.filter(
-					(m) => m.provider === info.active_provider
-				),
+				routeModels: info.models,
 			});
 		})
 		.catch(() => {});
@@ -839,8 +885,10 @@ export function initAgentStore(): () => void {
 			const next = new Map(s.views);
 			// Group by session so each view copies its history once per batch.
 			const byView = new Map<string, AgentEventEnvelope['event'][]>();
-			for (const { session, event, root } of batch) {
+			for (const env of batch) {
+				const { session, event, root } = env;
 				const k = viewKey(root ?? '', session);
+				if (!streams.pending(k, env)) continue;
 				if (
 					typeof event === 'object' &&
 					'Custom' in event &&
@@ -892,6 +940,7 @@ export function initAgentStore(): () => void {
 				console.error('Invalid agent event skipped');
 				return;
 			}
+			if (!streams.accept(viewKey(env.root ?? '', env.session), env)) return;
 			if (typeof env.event !== 'object' || !('SystemMessage' in env.event)) {
 				queue.push(env);
 			}
@@ -900,6 +949,16 @@ export function initAgentStore(): () => void {
 				// below — "can the user see this" is about this instant, and a background
 				// session finishing is exactly what the bell exists for.
 				const s = useAgentStore.getState();
+				if (
+					typeof env.event === 'object' &&
+					'Custom' in env.event &&
+					env.event.Custom.kind === 'husk:model_changed' &&
+					(env.root ?? '') === s.workspaceRoot &&
+					env.session === s.activeId
+				) {
+					agent.notifyConfigChanged();
+					refreshAgentChips();
+				}
 				notifyForEvent(env, { root: s.workspaceRoot, id: s.activeId });
 			} catch (error) {
 				console.error('agent event notification failed:', error);
@@ -951,6 +1010,7 @@ export function initAgentStore(): () => void {
 	disposeStore = () => {
 		if (disposed) return;
 		disposed = true;
+		streams.clear();
 		if (timer !== null) clearTimeout(timer);
 		queue.length = 0;
 		unlisten?.();

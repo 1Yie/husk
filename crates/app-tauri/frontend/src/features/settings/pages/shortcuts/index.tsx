@@ -1,21 +1,27 @@
 // 快捷键设置 — one shared `ItemRow` per application action. A row captures the
 // next combination in place, so rebinding never needs a dialog.
 import { useEffect, useState } from 'react';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import {
 	Code,
+	Eraser,
 	FileText,
 	FolderOpen,
 	PanelLeft,
 	PanelRight,
 	Plus,
+	RotateCcw,
 	Settings,
+	SquarePen,
 	SquareTerminal,
-} from 'lucide-react';
+	X,
+} from '@keyline-icons/react';
 import { Button } from '@/components/ui/button';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
+import { TooltipSimple } from '@/components/ui/tooltip';
 import { ItemIcon, ItemRow } from '@/features/settings/components/item-list';
 import { SettingsSection } from '@/features/settings/components';
+import { cn } from '@/lib/utils';
 import {
 	bindingFromEvent,
 	bindingLabel,
@@ -79,10 +85,12 @@ export function ShortcutsSettings() {
 						type="button"
 						size="sm"
 						variant="outline"
+						className="h-7 gap-1.5 text-xs"
 						onClick={() => {
 							if (!resetAll()) toast.error('保存失败，已保留原快捷键');
 						}}
 					>
+						<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
 						恢复默认
 					</Button>
 				}
@@ -102,39 +110,63 @@ export function ShortcutsSettings() {
 										<>
 											<kbd
 												aria-label={`${item.label}的当前快捷键`}
-												className="min-w-[76px] rounded-md border
-													border-hairline bg-[var(--husk-bg)] px-2 py-1
-													text-center text-[11px] text-neutral-600
-													[font-family:inherit]"
+												className={cn(
+													`border-hairline mr-1.5 min-w-[76px] rounded-md border
+													bg-[var(--husk-bg)] px-2 py-1 text-center
+													[font-family:inherit] text-[11px] transition-colors`,
+													capturingThis
+														? `border-[var(--husk-accent)]
+															text-[var(--husk-accent)]`
+														: 'text-neutral-600'
+												)}
 											>
 												{capturingThis
 													? '按下组合…'
 													: bindingLabel(binding) || '未设置'}
 											</kbd>
-											<Button
-												type="button"
-												size="sm"
-												variant="ghost"
-												aria-label={`重新绑定${item.label}`}
-												onClick={() =>
-													setCapturing(capturingThis ? null : item.action)
-												}
+											<TooltipSimple
+												content={capturingThis ? '取消' : '重新绑定'}
 											>
-												{capturingThis ? '取消' : '重新绑定'}
-											</Button>
-											<Button
-												type="button"
-												size="sm"
-												variant="ghost"
-												aria-label={`清除${item.label}的快捷键`}
-												disabled={!binding}
-												onClick={() => {
-													if (!clearBinding(item.action))
-														toast.error('保存失败，已保留原快捷键');
-												}}
-											>
-												清除
-											</Button>
+												<Button
+													type="button"
+													size="icon"
+													variant="ghost"
+													className="h-6 w-6"
+													aria-label={
+														capturingThis
+															? `取消绑定${item.label}`
+															: `重新绑定${item.label}`
+													}
+													onClick={() =>
+														setCapturing(capturingThis ? null : item.action)
+													}
+												>
+													{capturingThis ? (
+														<X className="h-3.5 w-3.5" aria-hidden="true" />
+													) : (
+														<SquarePen
+															className="h-3.5 w-3.5"
+															aria-hidden="true"
+														/>
+													)}
+												</Button>
+											</TooltipSimple>
+											<TooltipSimple content="清除" disabled={!binding}>
+												<Button
+													type="button"
+													size="icon"
+													variant="ghost"
+													className="h-6 w-6"
+													aria-label={`清除${item.label}的快捷键`}
+													disabled={!binding}
+													onClick={() => {
+														if (!clearBinding(item.action))
+															toast.error('保存失败，已保留原快捷键');
+													}}
+												>
+													<Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+												</Button>
+											</TooltipSimple>
 										</>
 									}
 								/>

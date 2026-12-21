@@ -33,7 +33,17 @@ export function applyAppearance(cfg: AppearanceConfig) {
 	const root = document.documentElement;
 	root.dataset.replyDisplay = cfg.reply_display ?? 'auto';
 	const dark = isDarkMode(cfg);
+	const themeChanged = root.classList.contains('dark') !== dark;
+	if (themeChanged) {
+		root.dataset.themeSwitching = '';
+	}
 	root.classList.toggle('dark', dark);
+	if (themeChanged) {
+		void window.getComputedStyle(root).color;
+		requestAnimationFrame(() => {
+			delete root.dataset.themeSwitching;
+		});
+	}
 	// Accent: a dark override wins in dark mode, else the user's accent —
 	// it is meant to read on either surface.
 	root.style.setProperty(

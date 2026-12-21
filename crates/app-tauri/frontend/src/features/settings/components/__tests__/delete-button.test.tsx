@@ -1,6 +1,7 @@
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, test, vi } from 'vitest';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { DeleteButton } from '../delete-button';
 import { renderWithProviders } from '@/test/render';
 
@@ -44,5 +45,31 @@ test('the text variant titles the dialog with its label and custom confirm text'
 		await screen.findByRole('heading', { name: '全部清空' })
 	).toBeInTheDocument();
 	await user.click(screen.getByRole('button', { name: '全部清空' }));
+	expect(onConfirm).toHaveBeenCalledTimes(1);
+});
+
+test('inside an open dialog, DeleteButton confirms in a popover instead of stacking a second dialog', async () => {
+	const user = userEvent.setup();
+	const onConfirm = vi.fn();
+	renderWithProviders(
+		<Dialog defaultOpen>
+			<DialogContent aria-describedby={undefined}>
+				<DialogTitle>编辑提供商</DialogTitle>
+				<DeleteButton
+					variant="text"
+					label="删除提供商"
+					confirmDescription="确定要删除提供商吗？"
+					onConfirm={onConfirm}
+				/>
+			</DialogContent>
+		</Dialog>
+	);
+	expect(document.querySelectorAll('.dialog-content')).toHaveLength(1);
+	await user.click(screen.getByRole('button', { name: '删除提供商' }));
+	// Still only one modal dialog: the confirmation lives in a popover.
+	expect(document.querySelectorAll('.dialog-content')).toHaveLength(1);
+	expect(document.querySelector('[data-confirm-popover]')).toBeInTheDocument();
+	expect(screen.getByText('确定要删除提供商吗？')).toBeInTheDocument();
+	await user.click(screen.getByRole('button', { name: '删除' }));
 	expect(onConfirm).toHaveBeenCalledTimes(1);
 });

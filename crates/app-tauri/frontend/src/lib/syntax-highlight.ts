@@ -11,7 +11,10 @@
 //   * `highlightCodeToHtml` (tool capsules, raw history) wants an HTML string.
 
 import type { LanguageFactory, TokenizeResult } from '@twinkleplop/core';
-import { dark as themeDark } from '@twinkleplop/theme-github/tokens';
+import {
+	light as themeLight,
+	dark as themeDark,
+} from '@twinkleplop/theme-github/tokens';
 
 import { tokenize as bashGrammar } from '@twinkleplop/bash';
 import { tokenize as cssGrammar } from '@twinkleplop/css';
@@ -276,26 +279,20 @@ const UNPAINTED = new Set(['space', 'tab', 'newline', 'carriage_return']);
 interface Paint {
 	/** Becomes `color` / `--sdm-c` on the rendered span. */
 	color?: string;
+	dark?: string;
 	className?: string;
 }
 
 const EMPTY_PAINT: Paint = {};
 
-/**
- * Colour for a token type from the theme's GitHub Dark palette.
- *
- * Dark only, deliberately: the stylesheet pins every code block to the dark
- * surface (`[data-streamdown="code-block-body"]`, no light variant), so a
- * light-mode palette would paint types the stylesheet has no bucket for nearly
- * invisible on it. `--shiki-dark` carries the same value, which is the hook the
- * stylesheet already reads for dark mode.
- */
+// Keep both palettes in each cached result. Switching themes needs no re-tokenization.
 function paintOf(name: string | undefined): Paint {
 	if (!name || UNPAINTED.has(name)) return EMPTY_PAINT;
-	const dark = (themeDark as Record<string, string>)[name];
+	const dark = themeDark[name];
 	const bucket = CLASS_BUCKETS[name];
 	return {
-		color: dark,
+		color: themeLight[name] ?? dark,
+		dark,
 		className: bucket ? `token ${bucket}` : undefined,
 	};
 }
@@ -305,7 +302,10 @@ function styledToken(content: string, paint: Paint): HighlightToken {
 	return {
 		content,
 		color: paint.color,
-		htmlStyle: { color: paint.color, '--shiki-dark': paint.color },
+		htmlStyle: {
+			color: paint.color,
+			'--shiki-dark': paint.dark ?? paint.color,
+		},
 		htmlAttrs: paint.className ? { className: paint.className } : undefined,
 		offset: 0,
 	};
@@ -457,7 +457,7 @@ export const codeHighlightPlugin: StreamdownCodePlugin = {
 		return [...Object.keys(tokenizers), ...Object.keys(LAZY_GRAMMARS)];
 	},
 	getThemes() {
-		return ['github-dark', 'github-dark'];
+		return ['github-light', 'github-dark'];
 	},
 	supportsLanguage(language) {
 		return supportsLanguage(language);
@@ -516,7 +516,7 @@ export const codeHighlightPluginStreaming: StreamdownCodePlugin = {
 		return [...Object.keys(tokenizers), ...Object.keys(LAZY_GRAMMARS)];
 	},
 	getThemes() {
-		return ['github-dark', 'github-dark'];
+		return ['github-light', 'github-dark'];
 	},
 	supportsLanguage(language) {
 		return supportsLanguage(language);

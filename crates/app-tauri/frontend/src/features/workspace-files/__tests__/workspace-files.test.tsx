@@ -6,6 +6,7 @@ import {
 	within,
 } from '@testing-library/react';
 import { renderWithProviders as render } from '@/test/render';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DirectoryListing, FilePreview, WorkspaceEntry } from '../types';
 import { codeHighlightPlugin } from '@/lib/syntax-highlight';
@@ -74,6 +75,7 @@ describe('workspace files', () => {
 		const { rerender } = render(<WorkspaceFiles root="/fixture" />);
 		fireEvent.click(await screen.findByRole('button', { name: 'start.md' }));
 		expect(await screen.findByRole('link', { name: 'sibling' })).toBeVisible();
+		expect(screen.getByText('docs')).toBeVisible();
 		expect(screen.getByRole('tab', { name: '预览' })).toHaveAttribute(
 			'aria-selected',
 			'true'
@@ -189,11 +191,8 @@ describe('workspace files', () => {
 		expect(
 			await screen.findByRole('status', { name: '文件定位' })
 		).toHaveTextContent('预览范围');
-		expect(
-			screen
-				.getByLabelText('文件源码')
-				.querySelector('[aria-current="location"]')
-		).toBeNull();
+		const source = await screen.findByLabelText('文件源码');
+		expect(source.querySelector('[aria-current="location"]')).toBeNull();
 	});
 
 	it('keeps the latest external target when earlier reads settle late and discards old roots', async () => {
@@ -351,7 +350,7 @@ describe('workspace files', () => {
 		const restored = screen.getByRole('button', { name: 'main.ts' });
 		expect(screen.getByLabelText('工作区目录').scrollTop).toBe(72);
 		expect(restored).toHaveFocus();
-		expect(restored).toHaveAttribute('aria-current', 'true');
+		expect(restored).not.toHaveAttribute('aria-current');
 		expect(screen.queryByLabelText('文件预览')).toBeNull();
 		expect(
 			invoke.mock.calls.filter(
@@ -372,6 +371,7 @@ describe('workspace files', () => {
 		fireEvent.click(await screen.findByRole('button', { name: 'main.ts' }));
 		const source = await screen.findByLabelText('文件源码');
 		expect(source.querySelector('.token.keyword')).not.toBeNull();
+		expect(screen.getAllByText('main.ts')).toHaveLength(1);
 		expect(source.querySelector('span[style*="color"]')).toBeNull();
 		expect(source.querySelector('span[style*="--shiki-dark"]')).toBeNull();
 		const status = screen.getByLabelText('文件状态');
@@ -405,7 +405,7 @@ describe('workspace files', () => {
 		expect(
 			screen.getByLabelText('Markdown 预览').querySelector('svg, object, embed')
 		).toBeNull();
-		fireEvent.click(screen.getByRole('tab', { name: '源码' }));
+		await userEvent.setup().click(screen.getByRole('tab', { name: '源码' }));
 		expect((await screen.findByLabelText('文件源码')).textContent).toContain(
 			'# Workspace notes'
 		);
@@ -601,5 +601,63 @@ describe('workspace files', () => {
 		expect(await screen.findByText('CURRENT CONTENT')).toBeVisible();
 		await act(async () => first.resolve(text('first.txt', 'STALE CONTENT')));
 		expect(screen.queryByText('STALE CONTENT')).toBeNull();
+	});
+});
+
+it('previews an explicitly linked file and drops it when that root is removed', async () => {
+	const { WorkspaceNavigationContext } =
+		await import('@/lib/workspace-navigation');
+	invoke.mockImplementation(async (command) =>
+		command === 'workspace_list_files' ? listing([]) : text('a.ts')
+	);
+	const request = {
+		workspaceRoot: '/fixture',
+		linkedRoot: '/linked',
+		path: 'a.ts',
+		sessionId: 1,
+		activation: 1,
+	};
+	const files = (linked: string[]) => (
+		<WorkspaceNavigationContext.Provider
+			value={{ root: '/fixture', linked, openFile: vi.fn(), openWeb: vi.fn() }}
+		>
+			<WorkspaceFiles root="/fixture" openRequest={request} />
+		</WorkspaceNavigationContext.Provider>
+	);
+	const { rerender } = render(files(['/linked']));
+	await waitFor(() =>
+		expect(invoke).toHaveBeenCalledWith('workspace_preview_file', {
+			root: '/linked',
+			path: 'a.ts',
+		})
+	);
+	const user = userEvent.setup();
+	const picker = screen.getByRole('button', { name: '文件所在工作区' });
+	expect(picker).toHaveTextContent('/linked');
+	await user.click(picker);
+	expect(
+		await screen.findByRole('menuitemradio', { name: '/linked' })
+	).toHaveAttribute('aria-checked', 'true');
+	await user.click(screen.getByRole('menuitemradio', { name: '/fixture' }));
+	expect(picker).toHaveTextContent('/fixture');
+	expect(screen.queryByLabelText('文件预览')).toBeNull();
+	await waitFor(() =>
+		expect(invoke).toHaveBeenCalledWith(
+			'workspace_list_files',
+			expect.objectContaining({ root: '/fixture' })
+		)
+	);
+	await user.click(picker);
+	await user.click(
+		await screen.findByRole('menuitemradio', { name: '/linked' })
+	);
+	expect(picker).toHaveTextContent('/linked');
+	expect(await screen.findByLabelText('文件源码')).toBeVisible();
+	rerender(files([]));
+	expect(screen.queryByLabelText('文件所在工作区')).toBeNull();
+	expect(screen.queryByLabelText('文件预览')).toBeNull();
+	expect(invoke).not.toHaveBeenCalledWith('workspace_preview_file', {
+		root: '/fixture',
+		path: 'a.ts',
 	});
 });

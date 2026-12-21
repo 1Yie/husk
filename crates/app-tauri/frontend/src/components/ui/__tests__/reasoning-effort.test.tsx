@@ -123,11 +123,56 @@ describe('reasoning effort tier colour', () => {
 		expect(onChange).not.toHaveBeenCalled();
 	});
 
+	test('upgrading from Fast to Ultra Fast runs a second front reveal on the deeper layer, and stepping back keeps points active', () => {
+		const { container, rerender } = render(
+			<ReasoningEffort stops={['Low', 'High']} value={1} accent="purple" />
+		);
+		expect(container.querySelector('[data-fast-points]')).toBeInTheDocument();
+		expect(
+			container.querySelector('[data-fast-front]')
+		).not.toBeInTheDocument();
+
+		rerender(
+			<ReasoningEffort stops={['Low', 'High']} value={1} accent="ultra" />
+		);
+		expect(container.firstChild).toHaveAttribute('data-accent', 'ultra');
+		expect(
+			container.querySelector('[data-ultra-fill] [data-fast-front]')
+		).toBeInTheDocument();
+		expect(
+			container.querySelector('[data-fast-points]')
+		).not.toBeInTheDocument();
+
+		const event = new Event('transitionend', { bubbles: true });
+		Object.defineProperty(event, 'propertyName', { value: 'transform' });
+		fireEvent(container.querySelector('[data-ultra-fill]')!, event);
+		expect(
+			container.querySelector('[data-fast-front]')
+		).not.toBeInTheDocument();
+		expect(container.querySelector('[data-fast-points]')).toBeInTheDocument();
+
+		rerender(
+			<ReasoningEffort stops={['Low', 'High']} value={1} accent="purple" />
+		);
+		expect(
+			container.querySelector('[data-fast-front]')
+		).not.toBeInTheDocument();
+		expect(container.querySelector('[data-fast-points]')).toBeInTheDocument();
+	});
+
 	test("a restored Fast state skips the reveal's front sparkles", () => {
 		const { container } = render(<ReasoningEffort accent="purple" />);
 		expect(container.firstChild).toHaveAttribute('data-accent', 'purple');
 		expect(
 			container.querySelector('[data-fast-front]')
+		).not.toBeInTheDocument();
+
+		const { container: ultraContainer } = render(
+			<ReasoningEffort accent="ultra" />
+		);
+		expect(ultraContainer.firstChild).toHaveAttribute('data-accent', 'ultra');
+		expect(
+			ultraContainer.querySelector('[data-fast-front]')
 		).not.toBeInTheDocument();
 	});
 
@@ -169,6 +214,133 @@ describe('reasoning effort tier colour', () => {
 			expect(vi.getTimerCount()).toBe(0);
 		} finally {
 			vi.useRealTimers();
+		}
+	});
+
+	test('direct click glides smoothly to the clicked stop instead of teleporting, and respects reduced motion', () => {
+		const origMatchMedia = window.matchMedia;
+		const origRaf = window.requestAnimationFrame;
+		const origCancelRaf = window.cancelAnimationFrame;
+		const origNow = performance.now.bind(performance);
+		let reduced = false;
+		let now = 1000;
+		const frames = new Map<number, FrameRequestCallback>();
+		let nextFrameId = 1;
+		window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+			matches: query === '(prefers-reduced-motion: reduce)' ? reduced : false,
+			media: query,
+			onchange: null,
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn(),
+			addListener: vi.fn(),
+			removeListener: vi.fn(),
+			dispatchEvent: vi.fn(),
+		}));
+		window.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+			const id = nextFrameId++;
+			frames.set(id, cb);
+			return id;
+		});
+		window.cancelAnimationFrame = vi.fn((id: number) => {
+			frames.delete(id);
+		});
+		vi.spyOn(performance, 'now').mockImplementation(() => now);
+		const flushFrame = (time: number) => {
+			now = time;
+			const pending = [...frames.entries()];
+			frames.clear();
+			act(() => {
+				for (const [, cb] of pending) cb(now);
+			});
+		};
+		try {
+			const onChange = vi.fn();
+			const { container } = render(
+				<ReasoningEffort
+					stops={['Low', 'Medium', 'High', 'Max']}
+					value={3}
+					onChange={onChange}
+				/>
+			);
+			const slider = screen.getByRole('slider');
+			vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue({
+				left: 0,
+				top: 0,
+				right: 224,
+				bottom: 32,
+				width: 224,
+				height: 32,
+				x: 0,
+				y: 0,
+				toJSON: () => ({}),
+			});
+			const thumbLeft = () =>
+				Number.parseFloat(
+					container.querySelector<HTMLElement>('[data-effort-thumb]')!.style
+						.left
+				);
+			const initialLeft = thumbLeft();
+			// Click the leftmost stop (Low = index 0).
+			fireEvent.pointerDown(slider, { button: 0, clientX: 16, pointerId: 1 });
+			// Target stop updates immediately, while the thumb has not teleported yet.
+			expect(slider).toHaveAttribute('aria-valuenow', '0');
+			expect(thumbLeft()).toBe(initialLeft);
+
+			// Release mid-flight: glide continues smoothly without snapping or restarting.
+			flushFrame(1060);
+			const midLeft = thumbLeft();
+			expect(midLeft).toBeLessThan(initialLeft);
+			expect(midLeft).toBeGreaterThan(2.5);
+
+			fireEvent.pointerUp(slider, { button: 0, clientX: 16, pointerId: 1 });
+			expect(onChange).toHaveBeenCalledTimes(1);
+			expect(onChange).toHaveBeenCalledWith(0);
+			expect(thumbLeft()).toBe(midLeft);
+
+			flushFrame(1220);
+			const finalLeft = thumbLeft();
+			expect(finalLeft).toBeLessThan(midLeft);
+			expect(finalLeft).toBeCloseTo(2.4, 1);
+
+			// Reduced motion jumps straight to the clicked stop without intermediate frames.
+			reduced = true;
+			fireEvent.pointerDown(slider, { button: 0, clientX: 208, pointerId: 2 });
+			fireEvent.pointerUp(slider, { button: 0, clientX: 208, pointerId: 2 });
+			expect(thumbLeft()).toBeCloseTo(initialLeft, 1);
+		} finally {
+			window.matchMedia = origMatchMedia;
+			window.requestAnimationFrame = origRaf;
+			window.cancelAnimationFrame = origCancelRaf;
+			vi.spyOn(performance, 'now').mockImplementation(origNow);
+		}
+	});
+
+	test('follows the app .dark class instead of falling back to OS dark mode', async () => {
+		const origMatchMedia = window.matchMedia;
+		window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+			matches: query === '(prefers-color-scheme: dark)',
+			media: query,
+			onchange: null,
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn(),
+			addListener: vi.fn(),
+			removeListener: vi.fn(),
+			dispatchEvent: vi.fn(),
+		}));
+		document.documentElement.classList.remove('dark');
+		try {
+			const { container } = render(
+				<ReasoningEffort stops={['Low', 'High']} value={0} />
+			);
+			expect(container.firstChild).toHaveAttribute('data-theme', 'light');
+			await act(async () => {
+				document.documentElement.classList.add('dark');
+				await Promise.resolve();
+			});
+			expect(container.firstChild).toHaveAttribute('data-theme', 'dark');
+		} finally {
+			document.documentElement.classList.remove('dark');
+			window.matchMedia = origMatchMedia;
 		}
 	});
 });

@@ -1,68 +1,110 @@
-// One-line text that truncates, with the full text in a tooltip only when clipped.
+// Text that truncates (single line or clamped multi-line), with the full text
+// in a tooltip only when actually clipped.
 
 import { useCallback, useRef, useState } from 'react';
-import { TooltipSimple } from '@/components/ui/tooltip';
+import {
+	Tooltip,
+	TooltipContent,
+	TooltipSimple,
+	TooltipTrigger,
+} from '@/components/ui/tooltip';
 
-/** A `truncate`d line that reveals the full text in a tooltip ONLY when it is
- *  actually clipped — a row whose text fits stays quiet. The observer attaches
- *  from a callback ref, not `useRef` + an effect, because React recreates the
- *  span when it swaps between the bare and the tooltip-wrapped return.
- *
- *  Radix Tooltip, not a native `title`: the bubble appears only when the row is
- *  actually clipped, and Radix can position it against the row. */
+const WRAP_TOOLTIP_CLASS = `max-h-[min(20rem,var(--radix-tooltip-content-available-height))]
+	max-w-[min(24rem,var(--radix-tooltip-content-available-width))]
+	select-text overflow-y-auto overflow-x-hidden overscroll-contain
+	whitespace-pre-wrap [overflow-wrap:anywhere]`;
+
+/** Truncated text that reveals the full text in a tooltip ONLY when clipped.
+ *  - Default (single line): checks `scrollWidth > clientWidth + 1`.
+ *  - Multi-line (`lines`): checks `scrollHeight > clientHeight + 1`, keeps the
+ *    trigger mounted across overflow changes, and re-checks on pointer enter
+ *    so late font swaps never leave a stale measurement. */
 export function TruncatedText({
 	text,
 	className,
 	side = 'left',
 	wrapTooltip = false,
+	lines,
 }: {
 	text: string;
 	className?: string;
 	wrapTooltip?: boolean;
 	side?: 'top' | 'right' | 'bottom' | 'left';
+	/** Set for multi-line clamped boxes (e.g. `lines={3}` paired with `line-clamp-3`). */
+	lines?: number;
 }) {
 	const [clipped, setClipped] = useState(false);
+	const boxRef = useRef<HTMLElement | null>(null);
 	const roRef = useRef<ResizeObserver | null>(null);
+	const multiline = lines !== undefined;
+
+	const check = useCallback(() => {
+		const el = boxRef.current;
+		if (!el) return;
+		setClipped(
+			multiline
+				? el.scrollHeight > el.clientHeight + 1
+				: el.scrollWidth > el.clientWidth + 1
+		);
+	}, [multiline]);
+
 	// Keyed to `text`: a rename arrives through a config re-fetch and swaps the
 	// string WITHOUT changing the box, which the observer below cannot see. A
 	// changed ref identity makes React detach/reattach, re-running `check`.
 	const measure = useCallback(
-		(el: HTMLSpanElement | null) => {
+		(el: HTMLElement | null) => {
 			roRef.current?.disconnect();
 			roRef.current = null;
+			boxRef.current = el;
 			if (!el) return;
-			// `truncate` (overflow:hidden + nowrap) makes scrollWidth the full text
-			// width and clientWidth the visible box — +1 absorbs subpixel rounding.
-			const check = () => setClipped(el.scrollWidth > el.clientWidth + 1);
 			check();
+			if (typeof ResizeObserver === 'undefined') return;
 			const ro = new ResizeObserver(check);
 			ro.observe(el);
 			roRef.current = ro;
 		},
-		[text]
+		[text, check]
 	);
 
+	if (multiline) {
+		return (
+			<Tooltip>
+				<TooltipTrigger asChild>
+					<div ref={measure} onPointerEnter={check} className={className}>
+						{text}
+					</div>
+				</TooltipTrigger>
+				{clipped && (
+					<TooltipContent
+						side={side}
+						sideOffset={6}
+						className="max-w-[24rem] p-2.5 select-text"
+					>
+						<div
+							className="max-h-[min(20rem,var(--radix-tooltip-content-available-height))]
+								overflow-x-hidden overflow-y-auto overscroll-contain text-left
+								text-xs leading-relaxed break-words whitespace-pre-wrap
+								select-text"
+						>
+							{text}
+						</div>
+					</TooltipContent>
+				)}
+			</Tooltip>
+		);
+	}
+
 	const line = (
-		<span ref={measure} className={className}>
+		<span ref={measure} onPointerEnter={check} className={className}>
 			{text}
 		</span>
 	);
 	if (!clipped) return line;
-	// The default `side="left"` aims the bubble sideways so it never covers the
-	// rows below the pointer. Radix flips it automatically (avoidCollisions defaults true)
-	// when the left edge runs out of room.
 	return (
 		<TooltipSimple
 			content={text}
 			side={side}
-			className={
-				wrapTooltip
-					? `max-h-[min(20rem,var(--radix-tooltip-content-available-height))]
-						max-w-[min(24rem,var(--radix-tooltip-content-available-width))]
-						select-text overflow-y-auto overscroll-contain whitespace-pre-wrap
-						[overflow-wrap:anywhere]`
-					: undefined
-			}
+			className={wrapTooltip ? WRAP_TOOLTIP_CLASS : undefined}
 		>
 			{line}
 		</TooltipSimple>

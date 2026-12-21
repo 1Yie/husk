@@ -1,6 +1,7 @@
 'use client';
 
 import {
+	useCallback,
 	useEffect,
 	useId,
 	useLayoutEffect,
@@ -20,6 +21,8 @@ const REST_W = 27.2;
 const DRAG_W = 33.6;
 const REST_H = 27.2;
 const EDGE_PAD = (HEIGHT - REST_H) / 2;
+const DRAG_THRESHOLD = 4;
+const GLIDE_MS = 220;
 const FAST_FRONT_SPARKLES = [
 	{ x: 4, y: 6, size: 3.5, delay: 20 },
 	{ x: 15, y: 20, size: 2.5, delay: 130 },
@@ -210,7 +213,7 @@ export interface ReasoningEffortProps {
 	 *  its strength reads at a glance; absent keeps the dim caption colour. */
 	levelTones?: readonly (string | undefined)[];
 	/** Changes only the rail palette; geometry, gradient and interaction stay intact. */
-	accent?: 'blue' | 'purple';
+	accent?: 'blue' | 'purple' | 'ultra';
 	/** The surrounding panel has finished its opening animation. */
 	effectsEnabled?: boolean;
 	/** The gesture started/ended. A caller inside a popup suppresses its
@@ -237,12 +240,18 @@ export function ReasoningEffort({
 	const labelRef = useRef<HTMLDivElement>(null);
 	const valueRef = useRef(start);
 	const displayRef = useRef(start);
-	const openRef = useRef(1);
 	const draggingRef = useRef(false);
+	const scrubbingRef = useRef(false);
+	const pointerDownXRef = useRef(0);
+	const caughtUpRef = useRef(true);
+	const catchUpRunningRef = useRef(false);
+	const glideRafRef = useRef(0);
+	const glideTargetRef = useRef<number | null>(null);
 	const [display, setDisplay] = useState(start);
+	const [activeStop, setActiveStop] = useState(start);
 	// The label shoulder is part of the resting shape, not a drag-only state:
 	// the control always says which model and tier it stands for.
-	const [open, setOpen] = useState(1);
+	const open = 1;
 	const [dragging, setDragging] = useState(false);
 	const [theme, setTheme] = useState<'light' | 'dark'>('light');
 	// `null` until the label has been laid out once. A guess here is what made
@@ -256,24 +265,25 @@ export function ReasoningEffort({
 	const [plateauW, setPlateauW] = useState(plateauTarget);
 	/** False until the label has been measured for the first time. */
 	const plateauSettled = useRef(false);
-	const revealRef = useRef(1);
-	const [reveal, setReveal] = useState(1);
+	const reveal = 1;
 	const gradId = useId().replace(/:/g, '');
 	const previousAccent = useRef(accent);
 	const [paletteSettled, setPaletteSettled] = useState(true);
 	const [starPointsVisible, setStarPointsVisible] = useState(false);
-	const effectsReady = accent === 'purple' && effectsEnabled && paletteSettled;
+	const effectsReady = accent !== 'blue' && effectsEnabled && paletteSettled;
 	const ambientId = useRef(0);
 	const [ambientStars, setAmbientStars] = useState<
 		{ id: number; y: number; size: number; duration: number }[]
 	>([]);
 
 	useLayoutEffect(() => {
-		if (previousAccent.current === accent) return;
+		const previous = previousAccent.current;
+		if (previous === accent) return;
 		previousAccent.current = accent;
+		const entering =
+			accent === 'ultra' || (accent === 'purple' && previous === 'blue');
 		setPaletteSettled(
-			accent !== 'purple' ||
-				window.matchMedia('(prefers-reduced-motion: reduce)').matches
+			!entering || window.matchMedia('(prefers-reduced-motion: reduce)').matches
 		);
 	}, [accent]);
 
@@ -346,12 +356,9 @@ export function ReasoningEffort({
 				);
 				return;
 			}
-			if (el.closest('.dark')) {
-				setTheme('dark');
-				return;
-			}
 			setTheme(
-				window.matchMedia('(prefers-color-scheme: dark)').matches
+				el.closest('.dark') ||
+					document.documentElement.classList.contains('dark')
 					? 'dark'
 					: 'light'
 			);
@@ -364,54 +371,84 @@ export function ReasoningEffort({
 				attributes: true,
 				attributeFilter: ['data-theme'],
 			});
-		const media = window.matchMedia('(prefers-color-scheme: dark)');
-		media.addEventListener('change', read);
+		obs.observe(document.documentElement, {
+			attributes: true,
+			attributeFilter: ['class'],
+		});
 		return () => {
 			obs.disconnect();
-			media.removeEventListener('change', read);
 		};
 	}, []);
 
-	useEffect(() => {
+	const animateDisplayTo = useCallback((target: number) => {
+		cancelAnimationFrame(glideRafRef.current);
+		catchUpRunningRef.current = false;
+		glideTargetRef.current = target;
 		const reduce = window.matchMedia(
 			'(prefers-reduced-motion: reduce)'
 		).matches;
-		const toOpen = 1;
-		const fromOpen = openRef.current;
-		const fromValue = displayRef.current;
-		const targetValue = dragging ? fromValue : Math.round(valueRef.current);
-		if (reduce) {
-			openRef.current = toOpen;
-			setOpen(toOpen);
-			if (!dragging) {
-				valueRef.current = targetValue;
-				displayRef.current = targetValue;
-				setDisplay(targetValue);
-			}
+		if (reduce || Math.abs(target - displayRef.current) < 0.001) {
+			displayRef.current = target;
+			setDisplay(target);
 			return;
 		}
-		const start = performance.now();
-		let raf = 0;
+		const from = displayRef.current;
+		const startTime = performance.now();
 		const step = (now: number) => {
-			const t = Math.min(1, (now - start) / 220);
-			const e = easeOut(t);
-			const nextOpen = fromOpen + (toOpen - fromOpen) * e;
-			openRef.current = nextOpen;
-			setOpen(nextOpen);
-			if (!dragging) {
-				const nextValue = fromValue + (targetValue - fromValue) * e;
-				displayRef.current = nextValue;
-				setDisplay(nextValue);
-				if (t === 1) {
-					valueRef.current = targetValue;
-					displayRef.current = targetValue;
-				}
+			const t = Math.min(1, (now - startTime) / GLIDE_MS);
+			const next = from + (target - from) * easeOut(t);
+			displayRef.current = next;
+			setDisplay(next);
+			if (t < 1) {
+				glideRafRef.current = requestAnimationFrame(step);
+			} else {
+				displayRef.current = target;
+				setDisplay(target);
 			}
-			if (t < 1) raf = requestAnimationFrame(step);
 		};
-		raf = requestAnimationFrame(step);
-		return () => cancelAnimationFrame(raf);
-	}, [dragging]);
+		glideRafRef.current = requestAnimationFrame(step);
+	}, []);
+
+	const startCatchUp = useCallback(() => {
+		if (catchUpRunningRef.current) return;
+		const reduce = window.matchMedia(
+			'(prefers-reduced-motion: reduce)'
+		).matches;
+		if (reduce) {
+			caughtUpRef.current = true;
+			displayRef.current = valueRef.current;
+			setDisplay(valueRef.current);
+			return;
+		}
+		cancelAnimationFrame(glideRafRef.current);
+		glideTargetRef.current = null;
+		catchUpRunningRef.current = true;
+		let last = performance.now();
+		const step = (now: number) => {
+			if (!scrubbingRef.current) {
+				catchUpRunningRef.current = false;
+				return;
+			}
+			const dt = Math.min(32, Math.max(0, now - last));
+			last = now;
+			const target = valueRef.current;
+			const diff = target - displayRef.current;
+			if (Math.abs(diff) < 0.015) {
+				caughtUpRef.current = true;
+				catchUpRunningRef.current = false;
+				displayRef.current = target;
+				setDisplay(target);
+				return;
+			}
+			const next = displayRef.current + diff * (1 - Math.exp(-dt / 35));
+			displayRef.current = next;
+			setDisplay(next);
+			glideRafRef.current = requestAnimationFrame(step);
+		};
+		glideRafRef.current = requestAnimationFrame(step);
+	}, []);
+
+	useEffect(() => () => cancelAnimationFrame(glideRafRef.current), []);
 
 	// Layout effect, not effect: the plateau decides where the label sits, and a
 	// post-paint correction would show the label at its first guess and then snap
@@ -448,44 +485,6 @@ export function ReasoningEffort({
 		return () => cancelAnimationFrame(raf);
 	}, [plateauTarget]);
 
-	useEffect(() => {
-		const reduce = window.matchMedia(
-			'(prefers-reduced-motion: reduce)'
-		).matches;
-		// Always shown: the label is the control's own caption, not a tooltip.
-		const to = 1;
-		const from = revealRef.current;
-		if (reduce) {
-			revealRef.current = to;
-			setReveal(to);
-			return;
-		}
-		const delay = dragging ? 85 : 0;
-		const dur = dragging ? 132 : 90;
-		const start = performance.now();
-		let raf = 0;
-		const step = (now: number) => {
-			const elapsed = now - start - delay;
-			if (elapsed < 0) {
-				raf = requestAnimationFrame(step);
-				return;
-			}
-			const t = Math.min(1, elapsed / dur);
-			const next = from + (to - from) * easeOut(t);
-			revealRef.current = next;
-			setReveal(next);
-			if (t < 1) raf = requestAnimationFrame(step);
-		};
-		raf = requestAnimationFrame(step);
-		return () => cancelAnimationFrame(raf);
-	}, [dragging]);
-
-	function commit(next: number) {
-		valueRef.current = next;
-		displayRef.current = next;
-		setDisplay(next);
-	}
-
 	/** One call per gesture: releasing the pointer, or a key press. */
 	function report() {
 		onChange?.(Math.round(valueRef.current));
@@ -501,24 +500,50 @@ export function ReasoningEffort({
 	function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
 		if (event.button !== 0) return;
 		draggingRef.current = true;
+		scrubbingRef.current = false;
+		pointerDownXRef.current = event.clientX;
 		onDraggingChange?.(true);
 		try {
 			event.currentTarget.setPointerCapture(event.pointerId);
 		} catch {
 			/* Pointer capture needs a trusted event. */
 		}
-		setDragging(true);
-		commit(valueFrom(event.clientX));
+		const raw = valueFrom(event.clientX);
+		const snapped = Math.round(raw);
+		caughtUpRef.current = Math.abs(raw - displayRef.current) < 0.2;
+		valueRef.current = snapped;
+		setActiveStop(snapped);
+		animateDisplayTo(snapped);
 	}
 
 	function onPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
 		if (!draggingRef.current) return;
-		commit(valueFrom(event.clientX));
+		if (!scrubbingRef.current) {
+			if (Math.abs(event.clientX - pointerDownXRef.current) < DRAG_THRESHOLD)
+				return;
+			scrubbingRef.current = true;
+			setDragging(true);
+		}
+		const raw = valueFrom(event.clientX);
+		valueRef.current = raw;
+		setActiveStop(Math.round(raw));
+		if (caughtUpRef.current || Math.abs(raw - displayRef.current) < 0.02) {
+			caughtUpRef.current = true;
+			catchUpRunningRef.current = false;
+			cancelAnimationFrame(glideRafRef.current);
+			glideTargetRef.current = null;
+			displayRef.current = raw;
+			setDisplay(raw);
+		} else {
+			startCatchUp();
+		}
 	}
 
 	function onPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
 		if (!draggingRef.current) return;
 		draggingRef.current = false;
+		const wasScrubbing = scrubbingRef.current;
+		scrubbingRef.current = false;
 		try {
 			if (event.currentTarget.hasPointerCapture(event.pointerId)) {
 				event.currentTarget.releasePointerCapture(event.pointerId);
@@ -526,7 +551,15 @@ export function ReasoningEffort({
 		} catch {
 			/* Ignore when the event was not trusted. */
 		}
-		setDragging(false);
+		const snapped = Math.round(valueRef.current);
+		valueRef.current = snapped;
+		setActiveStop(snapped);
+		if (wasScrubbing) {
+			setDragging(false);
+			animateDisplayTo(snapped);
+		} else if (glideTargetRef.current !== snapped) {
+			animateDisplayTo(snapped);
+		}
 		onDraggingChange?.(false);
 		report();
 	}
@@ -543,18 +576,20 @@ export function ReasoningEffort({
 		else if (event.key === 'End') next = max;
 		else return;
 		event.preventDefault();
-		commit(next);
+		valueRef.current = next;
+		setActiveStop(next);
+		animateDisplayTo(next);
 		onChange?.(next);
 	}
 
 	useEffect(() => {
 		if (value == null) return;
-		const next = Math.round(value);
+		const next = clamp(Math.round(value), 0, Math.max(0, stops.length - 1));
 		if (next === Math.round(valueRef.current)) return;
 		valueRef.current = next;
-		displayRef.current = next;
-		setDisplay(next);
-	}, [value]);
+		setActiveStop(next);
+		animateDisplayTo(next);
+	}, [value, stops.length, animateDisplayTo]);
 
 	const center = centerFor(display, stops.length, track);
 	// Only dragging widens the thumb: the resting shape no longer tracks `open`,
@@ -573,7 +608,7 @@ export function ReasoningEffort({
 		thumbLeft = thumbRight - thumbW;
 	}
 	const fillW = Math.min(track, thumbRight + EDGE_PAD);
-	const active = Math.round(display);
+	const active = clamp(activeStop, 0, Math.max(0, stops.length - 1));
 	const level = stops[active];
 	// The tier text re-enters on a change, never on the first paint: entering the
 	// control must not look like an animation. Once any change has happened, a
@@ -605,6 +640,24 @@ export function ReasoningEffort({
 		}
 		if (Math.abs(w - textW) > 0.4) setTextW(w);
 	}, [level, theme, textW]);
+
+	const frontSparkles = (
+		<span className={s.frontSparkles} data-fast-front="" aria-hidden="true">
+			{FAST_FRONT_SPARKLES.map((star, index) => (
+				<span
+					key={index}
+					className={s.frontStar}
+					style={{
+						left: star.x,
+						top: star.y,
+						width: star.size,
+						height: star.size,
+						animationDelay: `${star.delay}ms`,
+					}}
+				/>
+			))}
+		</span>
+	);
 
 	return (
 		<div
@@ -701,27 +754,29 @@ export function ReasoningEffort({
 							}
 						}}
 					>
-						{accent === 'purple' && !paletteSettled && effectsEnabled && (
-							<span
-								className={s.frontSparkles}
-								data-fast-front=""
-								aria-hidden="true"
-							>
-								{FAST_FRONT_SPARKLES.map((star, index) => (
-									<span
-										key={index}
-										className={s.frontStar}
-										style={{
-											left: star.x,
-											top: star.y,
-											width: star.size,
-											height: star.size,
-											animationDelay: `${star.delay}ms`,
-										}}
-									/>
-								))}
-							</span>
-						)}
+						{accent === 'purple' &&
+							!paletteSettled &&
+							effectsEnabled &&
+							frontSparkles}
+					</div>
+					<div
+						className={s.ultraFill}
+						data-ultra-fill=""
+						aria-hidden="true"
+						onTransitionEnd={(event) => {
+							if (
+								event.target === event.currentTarget &&
+								event.propertyName === 'transform' &&
+								accent === 'ultra'
+							) {
+								setPaletteSettled(true);
+							}
+						}}
+					>
+						{accent === 'ultra' &&
+							!paletteSettled &&
+							effectsEnabled &&
+							frontSparkles}
 					</div>
 				</div>
 				<div
@@ -780,6 +835,7 @@ export function ReasoningEffort({
 				</div>
 				<div
 					className={s.thumb}
+					data-effort-thumb=""
 					style={{
 						left: thumbLeft,
 						width: thumbW,

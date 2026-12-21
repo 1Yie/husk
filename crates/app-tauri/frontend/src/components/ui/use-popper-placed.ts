@@ -5,9 +5,10 @@ import * as React from 'react';
 const POPPER_WRAPPER = '[data-radix-popper-content-wrapper]';
 
 // visibility:hidden blocks Radix autofocus. Opacity preserves focus while the
-// positioning gate prevents painting and pointer hits. !important also keeps
-// the entry animation from painting an unpositioned frame.
-export const POPPER_PENDING = '!opacity-0 !pointer-events-none';
+// positioning gate prevents painting and pointer hits. Suppressing animation
+// until placement settles ensures entry keyframes start at t=0 (opacity 0)
+// instead of ticking underneath opacity:0 and snapping in mid-flight.
+export const POPPER_PENDING = '!opacity-0 !pointer-events-none !animate-none';
 
 export function usePopperPlaced(): {
 	placed: boolean;

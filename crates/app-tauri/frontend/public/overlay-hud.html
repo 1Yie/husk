@@ -142,11 +142,7 @@
 			<button class="stop" id="stop" title="停止控制">停止</button>
 		</div>
 		<script>
-			// The `#action` text is PUSHED in from Rust via `webview.eval` on every
-			// computer/screenshot tool start & finish — there is deliberately no
-			// `__TAURI__.event.listen` here (the bridge isn't guaranteed to inject
-			// into this public-dir page, which is exactly why the HUD used to sit
-			// on "待命" forever).
+			// Acknowledge readiness only after Stop can reach the host.
 			document.getElementById('stop').addEventListener('click', async () => {
 				try {
 					await window.__TAURI__.core.invoke('stop_computer_control');
@@ -154,6 +150,7 @@
 					console.error('stop_computer_control failed:', e);
 				}
 			});
+			window.__TAURI__.core.invoke('computer_hud_ready').catch(console.error);
 		</script>
 	</body>
 </html>

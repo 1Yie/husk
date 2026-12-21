@@ -4,15 +4,15 @@ import {
 	ArrowRight,
 	Columns2,
 	Minus,
-	Pencil,
+	Pen as Pencil,
 	Plus,
 	RotateCcw,
 	Rows2,
-	Settings2,
+	SlidersHorizontal as Settings2,
 	SquareTerminal,
-	Trash2,
+	Bin as Trash2,
 	X,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import {
 	ContextMenu,
 	ContextMenuContent,

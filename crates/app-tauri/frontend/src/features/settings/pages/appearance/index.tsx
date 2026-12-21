@@ -6,11 +6,10 @@ import {
 	Hammer,
 	ListCheck,
 	Monitor,
-	Moon,
 	PanelBottom,
 	PanelRight,
 	Plus,
-	Sun,
+	RotateCcw,
 	Terminal,
 	Zap,
 } from '@keyline-icons/react';
@@ -40,9 +39,12 @@ import {
 } from '@/lib/agent-ipc/sessions';
 import { applyAppearance, broadcastAppearance } from '@/lib/appearance';
 import { cn } from '@/lib/utils';
-import { toast } from 'sonner';
-
-type ThemeMode = 'system' | 'light' | 'dark';
+import { toast } from '@/lib/toast';
+import {
+	THEMES,
+	ThemePreview,
+	type ThemeMode,
+} from '@/features/settings/pages/appearance/theme-preview';
 
 const STATUS_PREVIEW_VIEW: SessionView = {
 	...emptyView(),
@@ -82,114 +84,6 @@ const STATUS_PREVIEW_VIEW: SessionView = {
 		},
 	],
 };
-
-const THEMES = [
-	{ value: 'system', label: '跟随系统', Icon: Monitor },
-	{ value: 'light', label: '浅色', Icon: Sun },
-	{ value: 'dark', label: '深色', Icon: Moon },
-] as const;
-
-/** Literal zinc colours depict each theme independently of the current one. */
-function PreviewWindow({ dark }: { dark: boolean }) {
-	return (
-		<div
-			className={cn(
-				'flex h-full min-w-0 flex-1 p-2.5 pb-0',
-				dark ? 'bg-zinc-800' : 'bg-zinc-100'
-			)}
-		>
-			<div
-				className={cn(
-					'flex w-full overflow-hidden rounded-t-lg border border-b-0 shadow-sm',
-					dark
-						? 'border-zinc-600/50 bg-zinc-900'
-						: 'border-zinc-300/70 bg-[#ffffff]'
-				)}
-			>
-				<div
-					className={cn(
-						'flex w-[28%] flex-col gap-1.5 border-r p-2',
-						dark ? 'border-zinc-700 bg-zinc-800' : 'border-zinc-200 bg-zinc-50'
-					)}
-				>
-					<span
-						className={cn(
-							'mb-1 h-1 w-3/4 rounded-full',
-							dark ? 'bg-zinc-500' : 'bg-zinc-300'
-						)}
-					/>
-					<span
-						className={cn(
-							'h-1 w-full rounded-full',
-							dark ? 'bg-zinc-600' : 'bg-zinc-200'
-						)}
-					/>
-					<span
-						className={cn(
-							'h-1 w-2/3 rounded-full',
-							dark ? 'bg-zinc-600' : 'bg-zinc-200'
-						)}
-					/>
-				</div>
-				<div className="flex min-w-0 flex-1 flex-col gap-2 p-2.5">
-					<span
-						className={cn(
-							'h-1 w-1/2 rounded-full',
-							dark ? 'bg-zinc-500' : 'bg-zinc-300'
-						)}
-					/>
-					<span
-						className={cn(
-							'h-3 w-3/4 self-end rounded-md',
-							dark ? 'bg-zinc-700' : 'bg-zinc-100'
-						)}
-					/>
-					<div className="flex flex-col gap-1">
-						<span
-							className={cn(
-								'h-1 w-full rounded-full',
-								dark ? 'bg-zinc-700' : 'bg-zinc-200'
-							)}
-						/>
-						<span
-							className={cn(
-								'h-1 w-2/3 rounded-full',
-								dark ? 'bg-zinc-700' : 'bg-zinc-200'
-							)}
-						/>
-					</div>
-					<span
-						className={cn(
-							'mt-auto h-4 w-full rounded-md border',
-							dark
-								? 'border-zinc-700 bg-zinc-800'
-								: 'border-zinc-200 bg-zinc-50'
-						)}
-					/>
-				</div>
-			</div>
-		</div>
-	);
-}
-
-function ThemePreview({ mode }: { mode: ThemeMode }) {
-	return (
-		<div
-			aria-hidden="true"
-			className="border-hairline flex h-28 w-full overflow-hidden rounded-xl
-				border"
-		>
-			{mode === 'system' ? (
-				<>
-					<PreviewWindow dark={false} />
-					<PreviewWindow dark />
-				</>
-			) : (
-				<PreviewWindow dark={mode === 'dark'} />
-			)}
-		</div>
-	);
-}
 
 function ActivityPreview({ sidebar }: { sidebar: boolean }) {
 	const tasks = (
@@ -382,8 +276,10 @@ export function AppearanceSettings() {
 						<Button
 							size="sm"
 							variant="outline"
+							className="h-7 gap-1.5 text-xs"
 							onClick={() => setLoadAttempt((n) => n + 1)}
 						>
+							<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
 							重试
 						</Button>
 					}
@@ -478,7 +374,29 @@ export function AppearanceSettings() {
 				)}
 			</SettingsSection>
 
-			<SettingsSection title="状态栏">
+			<SettingsSection
+				title="状态栏"
+				actions={
+					<Button
+						type="button"
+						size="sm"
+						variant="outline"
+						className="h-7 gap-1.5 text-xs"
+						disabled={!loaded}
+						onClick={() => {
+							const items = fullStripOrder(null);
+							const visible = new Set(resolveStripOrder(null));
+							saveStrip({
+								items,
+								hidden: items.filter((id) => !visible.has(id)),
+							});
+						}}
+					>
+						<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+						恢复默认
+					</Button>
+				}
+			>
 				{!loaded ? (
 					<div className="p-4">
 						<Skeleton className="h-24 w-full rounded-xl" />
@@ -503,14 +421,6 @@ export function AppearanceSettings() {
 									items: fullStripOrder(strip),
 									hidden: toggleStatusItem(strip.hidden, id, visible),
 								}),
-							onReset: () => {
-								const items = fullStripOrder(null);
-								const visible = new Set(resolveStripOrder(null));
-								saveStrip({
-									items,
-									hidden: items.filter((id) => !visible.has(id)),
-								});
-							},
 						}}
 					/>
 				)}

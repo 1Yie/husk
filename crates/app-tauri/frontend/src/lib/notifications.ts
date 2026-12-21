@@ -6,7 +6,7 @@
 // are session-scoped signals, not history.
 
 import { useSyncExternalStore } from 'react';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import type { AgentEventEnvelope, AgentState, UiEvent } from '@/types';
 import { isAppInFront, sendDesktopNotification } from '@/lib/desktop-notify';
 import { playCue } from '@/lib/notification-sound';

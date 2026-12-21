@@ -29,8 +29,6 @@ export interface PlanStep {
 	title: string;
 	detail?: string;
 	files?: string[];
-	/** `.blueprint/` nodes the step changes. */
-	nodes?: string[];
 }
 
 /** The structured plan the plan-mode turn delivers via `submit_plan`. */
@@ -39,17 +37,11 @@ export interface PlanPayload {
 	steps: PlanStep[];
 	verification?: string[];
 	risks?: string[];
-	/** Proposed `.blueprint/` node-file changes — applied before any code. */
-	architecture?: string;
 }
 
 /** Product events the kernel forwards untouched (`UiEvent::Custom`). */
 export type CustomEvent =
 	| { kind: 'plan_submitted'; payload: { plan: string } }
-	| {
-			kind: 'blueprint_report';
-			payload: { errors: number; warnings: number; text: string };
-	  }
 	| { kind: string; payload: unknown };
 
 export type UiEvent =
@@ -124,6 +116,8 @@ export type UiEvent =
 	  }
 	| {
 			ApprovalRequested: {
+				reason?: string;
+				call_id?: string | null;
 				request_id: number;
 				tool_name: string;
 				diff: string;
@@ -196,7 +190,8 @@ export type UiCommand =
 	| { SetThinkingLevel: { level: string } }
 	| 'UndoLastTurn'
 	| 'Retry'
-	| { SetQueued: { items: string[] } }
+	| { SetQueued: { expected: string[]; items: string[] } }
+	| { SetQueuedAt: { expected: string[]; items: string[]; revision: number } }
 	| { Enqueue: { text: string } };
 
 /** The `agent://event` envelope — owning workspace root + session id +
@@ -204,6 +199,8 @@ export type UiCommand =
  * parked workspace's still-running actors from colliding with a
  * same-numbered session in the active one. */
 export interface AgentEventEnvelope {
+	instance?: number;
+	session_seq?: number;
 	/** Same sequence on retransmission by the single native forwarder. */
 	seq?: number;
 	/** Canonical root of the workspace that spawned the actor — captured
@@ -284,10 +281,14 @@ export interface SidebarPage {
  * `content` serializes as a plain string (None → ""), `tool_calls` uses the
  * OpenAI wire shape `{id, type:"function", function:{name, arguments}}`. */
 export interface ChatMessage {
+	images?: { path: string; media_type: string }[];
 	/** Host-owned display artifact. Never part of the model transcript. */
 	script_replay?: {
+		tool?: string;
 		source: string;
 		calls: {
+			parent_id?: string | null;
+			child_id?: number | null;
 			id: string;
 			name: string;
 			args: string;

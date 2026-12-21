@@ -3,7 +3,9 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
 	ArrowUpRight,
 	BookOpen,
+	ChevronRight,
 	Code,
+	Compass,
 	Cpu,
 	Globe,
 	Heart,
@@ -14,9 +16,10 @@ import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { Button } from '@/components/ui/button';
 import { ItemIcon, SettingsSection, Tag } from '@/features/settings/components';
 import { openUrl } from '@/lib/agent-ipc/sessions';
+import { openOnboarding } from '@/lib/settings-bus';
 import { useUpdateStore } from '@/features/update/update-store';
 import { cn } from '@/lib/utils';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import iconUrl from '@/assets/husk-icon.png';
 
 const REPO_URL = 'https://github.com/1Yie/husk';
@@ -125,7 +128,7 @@ export function AboutSettings() {
 					</div>
 				</div>
 				<div
-					className="flex flex-wrap items-center gap-3 border-t border-hairline
+					className="border-hairline flex flex-wrap items-center gap-3 border-t
 						px-5 py-3.5"
 				>
 					<ItemIcon className="mt-0">
@@ -143,10 +146,11 @@ export function AboutSettings() {
 						size="sm"
 						disabled={checking}
 						onClick={() => void handleCheck()}
-						className="ml-auto h-7 text-xs"
+						className="ml-auto h-7 gap-1.5 text-xs"
 					>
 						<RefreshCw
 							className={cn('h-3.5 w-3.5', checking && 'animate-spin')}
+							aria-hidden="true"
 						/>
 						{checking ? '检查中…' : '检查更新'}
 					</Button>
@@ -156,16 +160,39 @@ export function AboutSettings() {
 			<SettingsSection title="了解 Husk">
 				<KvList>
 					<KvListContent>
+						<button
+							type="button"
+							onClick={() => openOnboarding(0)}
+							className="group focus-visible:ring-accent flex w-full
+								cursor-pointer items-center gap-3 px-5 py-4 text-left
+								transition-colors hover:bg-neutral-50
+								focus-visible:bg-neutral-50 focus-visible:ring-2
+								focus-visible:outline-none focus-visible:ring-inset"
+						>
+							<ItemIcon className="mt-0">
+								<Compass className="h-4 w-4" />
+							</ItemIcon>
+							<span className="flex min-w-0 flex-1 flex-col gap-1">
+								<span className="text-sm text-neutral-800">初始引导</span>
+								<span className="truncate text-xs text-neutral-500">
+									重新查看功能介绍、模型配置与安全默认值
+								</span>
+							</span>
+							<ChevronRight
+								className="h-3.5 w-3.5 shrink-0 text-neutral-400
+									transition-colors group-hover:text-neutral-700"
+							/>
+						</button>
 						{LINKS.map(({ title, detail, url, Icon }) => (
 							<button
 								key={title}
 								type="button"
 								onClick={() => visit(url)}
-								className="group flex w-full items-center gap-3 px-5 py-4
-									text-left transition-colors hover:bg-neutral-50
-									focus-visible:bg-neutral-50 focus-visible:outline-none
-									focus-visible:ring-2 focus-visible:ring-inset
-									focus-visible:ring-accent"
+								className="group focus-visible:ring-accent flex w-full
+									items-center gap-3 px-5 py-4 text-left transition-colors
+									hover:bg-neutral-50 focus-visible:bg-neutral-50
+									focus-visible:ring-2 focus-visible:outline-none
+									focus-visible:ring-inset"
 							>
 								<ItemIcon className="mt-0">
 									<Icon className="h-4 w-4" />

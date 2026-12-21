@@ -4,12 +4,15 @@ import { Check, ChevronRight, Circle } from '@keyline-icons/react';
 
 import { cn } from '@/lib/utils';
 import {
-	INK_OVERLAY_SECONDARY,
-	OVERLAY_DIVIDER,
-	SURFACE_OVERLAY,
-	SURFACE_OVERLAY_FOCUS,
-	SURFACE_OVERLAY_OPEN,
-} from '@/lib/theme';
+	MENU_CHECKABLE_ITEM_CLASS,
+	MENU_CONTENT_CLASS,
+	MENU_ITEM_BASE_CLASS,
+	MENU_LABEL_CLASS,
+	MENU_SEPARATOR_CLASS,
+	MENU_SHORTCUT_CLASS,
+	MENU_SUB_TRIGGER_CLASS,
+	stopDialogScrollLock,
+} from '@/components/ui/menu-styles';
 import {
 	POPPER_PENDING,
 	usePopperPlacedRef,
@@ -68,16 +71,7 @@ const DropdownMenuSubTrigger = React.forwardRef<
 >(({ className, inset, children, ...props }, ref) => (
 	<DropdownMenuPrimitive.SubTrigger
 		ref={ref}
-		className={cn(
-			cn(
-				`flex cursor-pointer select-none items-center rounded-lg px-2 py-1.5
-				text-sm outline-none data-[disabled]:cursor-default`,
-				SURFACE_OVERLAY_FOCUS,
-				SURFACE_OVERLAY_OPEN
-			),
-			inset && 'pl-8',
-			className
-		)}
+		className={cn(MENU_SUB_TRIGGER_CLASS, inset && 'pl-8', className)}
 		{...props}
 	>
 		{children}
@@ -90,25 +84,15 @@ DropdownMenuSubTrigger.displayName =
 const DropdownMenuSubContent = React.forwardRef<
 	React.ElementRef<typeof DropdownMenuPrimitive.SubContent>,
 	React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.SubContent>
->(({ className, ...props }, ref) => {
+>(({ className, onWheel, onTouchMove, ...props }, ref) => {
 	const { placed, setRef } = usePopperPlacedRef(ref);
 	return (
 		<DropdownMenuPrimitive.Portal>
 			<DropdownMenuPrimitive.SubContent
 				ref={setRef}
-				className={cn(
-					`z-50 min-w-[8rem] overflow-hidden p-1 text-neutral-900 shadow-popup
-					duration-100 ease-out data-[state=open]:animate-in
-					data-[state=closed]:animate-out data-[state=closed]:fade-out-0
-					data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95
-					data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1
-					data-[side=left]:slide-in-from-right-1
-					data-[side=right]:slide-in-from-left-1
-					data-[side=top]:slide-in-from-bottom-1`,
-					SURFACE_OVERLAY,
-					!placed && POPPER_PENDING,
-					className
-				)}
+				onWheel={stopDialogScrollLock(onWheel)}
+				onTouchMove={stopDialogScrollLock(onTouchMove)}
+				className={cn(MENU_CONTENT_CLASS, !placed && POPPER_PENDING, className)}
 				{...props}
 			/>
 		</DropdownMenuPrimitive.Portal>
@@ -154,29 +138,10 @@ const DropdownMenuContent = React.forwardRef<
 						e.preventDefault();
 						onCloseAutoFocus?.(e);
 					}}
-					// An open modal Dialog scroll-locks everything outside itself: its
-					// document-level wheel/touch guard cancels any scroll whose target is
-					// not inside the dialog, and this menu is portalled to <body>. Stopping
-					// the event here keeps it from reaching that guard, so a menu opened
-					// from a dialog still scrolls.
-					onWheel={(e) => {
-						e.stopPropagation();
-						onWheel?.(e);
-					}}
-					onTouchMove={(e) => {
-						e.stopPropagation();
-						onTouchMove?.(e);
-					}}
+					onWheel={stopDialogScrollLock(onWheel)}
+					onTouchMove={stopDialogScrollLock(onTouchMove)}
 					className={cn(
-						`z-50 min-w-[8rem] overflow-hidden p-1 text-neutral-900 shadow-popup
-						duration-100 ease-out data-[state=open]:animate-in
-						data-[state=closed]:animate-out data-[state=closed]:fade-out-0
-						data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95
-						data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-1
-						data-[side=left]:slide-in-from-right-1
-						data-[side=right]:slide-in-from-left-1
-						data-[side=top]:slide-in-from-bottom-1`,
-						SURFACE_OVERLAY,
+						MENU_CONTENT_CLASS,
 						!placed && POPPER_PENDING,
 						className
 					)}
@@ -199,12 +164,8 @@ const DropdownMenuItem = React.forwardRef<
 	<DropdownMenuPrimitive.Item
 		ref={ref}
 		className={cn(
-			`relative flex cursor-pointer select-none items-center rounded-lg text-sm
-			outline-none transition-colors focus:text-neutral-900
-			data-[disabled]:pointer-events-none data-[disabled]:cursor-default
-			data-[disabled]:opacity-50`,
+			MENU_ITEM_BASE_CLASS,
 			density === 'compact' ? 'p-0' : 'px-2 py-1.5',
-			SURFACE_OVERLAY_FOCUS,
 			inset && 'pl-8',
 			className
 		)}
@@ -219,14 +180,7 @@ const DropdownMenuCheckboxItem = React.forwardRef<
 >(({ className, children, checked, ...props }, ref) => (
 	<DropdownMenuPrimitive.CheckboxItem
 		ref={ref}
-		className={cn(
-			`relative flex cursor-pointer select-none items-center rounded-lg py-1.5
-			pl-8 pr-2 text-sm outline-none transition-colors focus:text-neutral-900
-			data-[disabled]:pointer-events-none data-[disabled]:cursor-default
-			data-[disabled]:opacity-50`,
-			SURFACE_OVERLAY_FOCUS,
-			className
-		)}
+		className={cn(MENU_CHECKABLE_ITEM_CLASS, className)}
 		checked={checked}
 		{...props}
 	>
@@ -249,14 +203,7 @@ const DropdownMenuRadioItem = React.forwardRef<
 >(({ className, children, ...props }, ref) => (
 	<DropdownMenuPrimitive.RadioItem
 		ref={ref}
-		className={cn(
-			`relative flex cursor-pointer select-none items-center rounded-lg py-1.5
-			pl-8 pr-2 text-sm outline-none transition-colors focus:text-neutral-900
-			data-[disabled]:pointer-events-none data-[disabled]:cursor-default
-			data-[disabled]:opacity-50`,
-			SURFACE_OVERLAY_FOCUS,
-			className
-		)}
+		className={cn(MENU_CHECKABLE_ITEM_CLASS, className)}
 		{...props}
 	>
 		<span
@@ -279,12 +226,7 @@ const DropdownMenuLabel = React.forwardRef<
 >(({ className, inset, ...props }, ref) => (
 	<DropdownMenuPrimitive.Label
 		ref={ref}
-		className={cn(
-			'px-2 py-1.5 text-xs font-normal',
-			INK_OVERLAY_SECONDARY,
-			inset && 'pl-8',
-			className
-		)}
+		className={cn(MENU_LABEL_CLASS, inset && 'pl-8', className)}
 		{...props}
 	/>
 ));
@@ -296,7 +238,7 @@ const DropdownMenuSeparator = React.forwardRef<
 >(({ className, ...props }, ref) => (
 	<DropdownMenuPrimitive.Separator
 		ref={ref}
-		className={cn('mx-0 my-1 h-px', OVERLAY_DIVIDER, className)}
+		className={cn(MENU_SEPARATOR_CLASS, className)}
 		{...props}
 	/>
 ));
@@ -306,16 +248,7 @@ const DropdownMenuShortcut = ({
 	className,
 	...props
 }: React.HTMLAttributes<HTMLSpanElement>) => {
-	return (
-		<span
-			className={cn(
-				'ml-auto text-xs tracking-widest',
-				INK_OVERLAY_SECONDARY,
-				className
-			)}
-			{...props}
-		/>
-	);
+	return <span className={cn(MENU_SHORTCUT_CLASS, className)} {...props} />;
 };
 DropdownMenuShortcut.displayName = 'DropdownMenuShortcut';
 

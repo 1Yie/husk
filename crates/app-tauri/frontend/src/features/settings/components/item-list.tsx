@@ -2,27 +2,61 @@
 import * as React from 'react';
 import type { ReactNode } from 'react';
 import { ChevronRight, Search, X } from '@keyline-icons/react';
+import { Badge, type BadgeTone } from '@/components/ui/badge';
+import { EmptyState } from '@/components/ui/empty-state';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { TruncatedText } from '@/components/ui/truncated-text';
+import { FOCUS_RING } from '@/lib/theme';
 import { cn } from '@/lib/utils';
+
+export { EmptyState };
 
 export function Field({
 	label,
+	htmlFor,
 	children,
 }: {
 	label: string;
+	htmlFor?: string;
 	children: React.ReactNode;
 }) {
+	const autoId = React.useId();
+	const childEl = React.isValidElement<{ id?: string }>(children)
+		? children
+		: null;
+	const canBind =
+		childEl !== null &&
+		(typeof childEl.type === 'string'
+			? ['input', 'textarea'].includes(childEl.type)
+			: ['Input', 'Textarea'].includes(
+					(childEl.type as { displayName?: string; name?: string })
+						.displayName ??
+						(childEl.type as { name?: string }).name ??
+						''
+				));
+	const targetId =
+		htmlFor ?? childEl?.props.id ?? (canBind ? autoId : undefined);
+	const control =
+		canBind && childEl && !childEl.props.id && targetId
+			? React.cloneElement(childEl, { id: targetId })
+			: children;
+
 	return (
 		<div className="flex min-w-0 flex-col gap-1.5">
-			{/* A compat flag's name overflows the column, so the label truncates and
-          the tooltip carries the whole spelling — only while it is clipped. */}
-			<TruncatedText
-				text={label}
-				side="top"
-				className="block min-w-0 truncate text-xs text-neutral-600"
-			/>
-			{children}
+			<Label
+				htmlFor={targetId}
+				className="block min-w-0 text-xs font-normal text-neutral-600"
+			>
+				{/* A compat flag's name overflows the column, so the label truncates and
+            the tooltip carries the whole spelling — only while it is clipped. */}
+				<TruncatedText
+					text={label}
+					side="top"
+					className="block min-w-0 truncate"
+				/>
+			</Label>
+			{control}
 		</div>
 	);
 }
@@ -35,7 +69,7 @@ export function PaneToolbar({ children }: { children: ReactNode }) {
 	return <div className="flex flex-wrap items-center gap-2">{children}</div>;
 }
 
-/** Pill segmented control — the same shape as the fallback-chain controls. */
+/** Segmented filter controls — accessible toggle button group with focus rings. */
 export function ScopeTabs<T extends string>({
 	value,
 	onChange,
@@ -48,33 +82,39 @@ export function ScopeTabs<T extends string>({
 }) {
 	return (
 		<div
-			className="flex shrink-0 items-center gap-0.5 rounded-full bg-neutral-100
+			role="group"
+			className="flex shrink-0 items-center gap-0.5 rounded-xl bg-neutral-100
 				p-0.5"
 		>
-			{options.map((o) => (
-				<button
-					key={o.value}
-					type="button"
-					onClick={() => onChange(o.value)}
-					className={cn(
-						`flex h-6 cursor-pointer items-center gap-1.5 rounded-full px-2.5
-						text-xs transition-colors`,
-						value === o.value
-							? 'shadow-2xs bg-white text-neutral-900'
-							: 'text-neutral-500 hover:text-neutral-900'
-					)}
-				>
-					{o.label}
-					<span
+			{options.map((o) => {
+				const selected = value === o.value;
+				return (
+					<button
+						key={o.value}
+						type="button"
+						aria-pressed={selected}
+						onClick={() => onChange(o.value)}
 						className={cn(
-							'text-[10px] tabular-nums',
-							value === o.value ? 'text-neutral-500' : 'text-neutral-400'
+							`flex h-6 cursor-pointer items-center gap-1.5 rounded-lg px-2.5
+							text-xs transition-colors select-none`,
+							FOCUS_RING,
+							selected
+								? 'bg-white text-neutral-900 shadow-2xs'
+								: 'text-neutral-500 hover:text-neutral-900'
 						)}
 					>
-						{o.count ?? '–'}
-					</span>
-				</button>
-			))}
+						{o.label}
+						<span
+							className={cn(
+								'text-[10px] tabular-nums',
+								selected ? 'text-neutral-500' : 'text-neutral-400'
+							)}
+						>
+							{o.count ?? '–'}
+						</span>
+					</button>
+				);
+			})}
 		</div>
 	);
 }
@@ -91,25 +131,29 @@ export function SearchBox({
 	return (
 		<div className="relative ml-auto w-full min-w-0 sm:w-56">
 			<Search
-				className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5
+				aria-hidden="true"
+				className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5
 					-translate-y-1/2 text-neutral-400"
 			/>
 			<Input
 				value={value}
 				onChange={(e) => onChange(e.target.value)}
 				placeholder={placeholder}
-				className="h-7 rounded-lg pl-8 pr-7 text-xs"
+				className="h-7 rounded-lg pr-7 pl-8 text-xs"
 			/>
 			{value && (
 				<button
 					type="button"
 					aria-label="清除搜索"
 					onClick={() => onChange('')}
-					className="absolute right-1.5 top-1/2 flex h-4 w-4 -translate-y-1/2
-						cursor-pointer items-center justify-center rounded text-neutral-400
-						hover:text-neutral-700"
+					className={cn(
+						`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2
+						cursor-pointer items-center justify-center rounded-md
+						text-neutral-400 transition-colors hover:text-neutral-700`,
+						FOCUS_RING
+					)}
 				>
-					<X className="h-3 w-3" />
+					<X className="h-3 w-3" aria-hidden="true" />
 				</button>
 			)}
 		</div>
@@ -130,22 +174,22 @@ export function matchQuery(
 /** Solid fills for a label that sits on the icon corner: the translucent
  *  `TAG_TONES` would let the icon show through. */
 const BADGE_TONES = {
-	neutral:
-		'bg-neutral-300 text-neutral-700 dark:bg-neutral-300 dark:text-neutral-700',
+	neutral: 'bg-neutral-300 text-neutral-700',
 	success:
 		'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300',
 	warn: 'bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-300',
 	danger: 'bg-red-100 text-red-600 dark:bg-red-900 dark:text-red-300',
 } as const;
 
-const TAG_TONES = {
-	neutral: 'border-neutral-200 text-neutral-500',
-	success:
-		'border-transparent bg-emerald-500/15 text-emerald-600 dark:border-transparent dark:text-emerald-400',
-	warn: 'border-transparent bg-amber-500/15 text-amber-700 dark:border-transparent dark:text-amber-300',
-	danger:
-		'border-transparent bg-red-500/10 text-red-600 dark:border-transparent dark:text-red-400',
-} as const;
+const TAG_TONE_MAP: Record<
+	'neutral' | 'success' | 'warn' | 'danger',
+	BadgeTone
+> = {
+	neutral: 'subtle',
+	success: 'success',
+	warn: 'warn',
+	danger: 'danger',
+};
 
 /** Small rounded label beside an item title (scope, transport, state…). */
 export function Tag({
@@ -155,25 +199,22 @@ export function Tag({
 	className,
 	children,
 }: {
-	tone?: keyof typeof TAG_TONES;
+	tone?: keyof typeof TAG_TONE_MAP;
 	mono?: boolean;
 	icon?: ReactNode;
 	className?: string;
 	children: ReactNode;
 }) {
 	return (
-		<span
-			className={cn(
-				`inline-flex h-4 shrink-0 items-center gap-1 rounded-full border px-1.5
-				text-[10px] font-medium leading-none`,
-				mono && 'font-mono',
-				TAG_TONES[tone],
-				className
-			)}
+		<Badge
+			tone={TAG_TONE_MAP[tone]}
+			size="xs"
+			mono={mono}
+			className={className}
 		>
 			{icon}
 			{children}
-		</span>
+		</Badge>
 	);
 }
 
@@ -210,7 +251,7 @@ export function ItemIcon({
 			{status && (
 				<span
 					className={cn(
-						`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2
+						`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2
 						ring-white dark:ring-[var(--husk-active)]`,
 						DOT_TONES[status]
 					)}
@@ -219,8 +260,8 @@ export function ItemIcon({
 			{badge && (
 				<span
 					className={cn(
-						`absolute -bottom-1 -right-1 flex h-3.5 items-center rounded-full
-						px-1 text-[9px] font-semibold tabular-nums leading-none ring-2
+						`absolute -right-1 -bottom-1 flex h-3.5 items-center rounded-full
+						px-1 text-[9px] leading-none font-semibold tabular-nums ring-2
 						ring-white dark:ring-[var(--husk-active)]`,
 						BADGE_TONES[badge.tone ?? 'neutral']
 					)}
@@ -315,7 +356,7 @@ export const ItemRow = React.forwardRef<HTMLDivElement, ItemRowProps>(
 							{description}
 						</span>
 					) : emptyDescription ? (
-						<span className="text-xs italic text-neutral-400">
+						<span className="text-xs text-neutral-400 italic">
 							{emptyDescription}
 						</span>
 					) : null}
@@ -390,10 +431,10 @@ export function SettingRow({
 			</div>
 			<div
 				className={cn(
-					'ml-auto flex min-w-0 max-w-full items-center justify-end',
+					'ml-auto flex max-w-full min-w-0 items-center justify-end',
 					wideControl
-						? `flex-[0_1_200px] [&>button]:w-full [&>button]:min-w-0
-							[&>button]:max-w-full`
+						? `flex-[0_1_200px] [&>button]:w-full [&>button]:max-w-full
+							[&>button]:min-w-0`
 						: 'shrink-0'
 				)}
 			>
@@ -407,7 +448,7 @@ export function SettingRow({
  *  column, not the icon. */
 export function ItemDetail({ children }: { children: ReactNode }) {
 	return (
-		<div className="flex flex-col gap-2.5 pb-3.5 pl-16 pr-5">{children}</div>
+		<div className="flex flex-col gap-2.5 pr-5 pb-3.5 pl-16">{children}</div>
 	);
 }
 
@@ -422,8 +463,8 @@ export function ChipGroup({
 	return (
 		<div className="flex flex-col gap-1.5">
 			<span
-				className="text-[11px] font-semibold uppercase tracking-wide
-					text-neutral-400"
+				className="text-[11px] font-semibold tracking-wide text-neutral-400
+					uppercase"
 			>
 				{label}
 			</span>
@@ -449,36 +490,5 @@ export function Chip({
 			{icon}
 			{children}
 		</span>
-	);
-}
-
-/* --------------------------- empty state -------------------------- */
-
-/** Centered placeholder for a list with nothing to show. */
-export function EmptyState({
-	icon,
-	title,
-	description,
-	action,
-}: {
-	icon: ReactNode;
-	title: ReactNode;
-	description?: ReactNode;
-	action?: ReactNode;
-}) {
-	return (
-		<div className="flex flex-col items-center gap-2 px-5 py-10 text-center">
-			<div
-				className="flex h-9 w-9 items-center justify-center rounded-xl
-					bg-neutral-100 text-neutral-500"
-			>
-				{icon}
-			</div>
-			<span className="text-sm text-neutral-800">{title}</span>
-			{description && (
-				<span className="text-xs text-neutral-500">{description}</span>
-			)}
-			{action && <div className="mt-1">{action}</div>}
-		</div>
 	);
 }

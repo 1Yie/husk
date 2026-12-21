@@ -11,9 +11,9 @@
 }
 .workspace-files-loading-row {
 	display: flex;
-	height: 28px;
+	height: 32px;
 	align-items: center;
-	gap: 6px;
+	gap: 8px;
 }
 .workspace-files-loading-chevron {
 	width: 14px;

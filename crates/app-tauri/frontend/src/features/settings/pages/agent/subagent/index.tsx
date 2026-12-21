@@ -1,13 +1,14 @@
 // 子代理 pane — builtin specs plus `*.md` manifests.
 
 import { SkeletonKvRows } from '@/components/ui/skeleton';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useMemo, useState } from 'react';
 import { Bot, Plus, SquarePen } from '@keyline-icons/react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
+import { TooltipSimple } from '@/components/ui/tooltip';
 import {
 	SettingSelect,
 	type SettingSelectOption,
@@ -231,10 +232,10 @@ export function SubagentPane({
 				<Button
 					size="sm"
 					variant="outline"
-					className="h-7 shrink-0 gap-1 text-xs"
+					className="h-7 shrink-0 gap-1.5 text-xs"
 					onClick={startCreate}
 				>
-					<Plus className="h-3.5 w-3.5" /> 添加
+					<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加
 				</Button>
 			</PaneToolbar>
 
@@ -281,15 +282,24 @@ export function SubagentPane({
 										<Tag>只读来源</Tag>
 									) : (
 										<>
-											<Button
-												variant="ghost"
-												size="icon"
-												className="h-6 w-6"
-												title={a.builtin ? '编辑（生成覆盖配置）' : '编辑'}
-												onClick={() => void startEditSubagent(a)}
+											<TooltipSimple
+												content={a.builtin ? '编辑（生成覆盖配置）' : '编辑'}
 											>
-												<SquarePen className="h-3.5 w-3.5" />
-											</Button>
+												<Button
+													variant="ghost"
+													size="icon"
+													className="h-6 w-6"
+													aria-label={
+														a.builtin ? '编辑（生成覆盖配置）' : '编辑'
+													}
+													onClick={() => void startEditSubagent(a)}
+												>
+													<SquarePen
+														className="h-3.5 w-3.5"
+														aria-hidden="true"
+													/>
+												</Button>
+											</TooltipSimple>
 											{!a.builtin && (
 												<DeleteButton
 													confirmTitle="删除子代理"
@@ -323,10 +333,10 @@ export function SubagentPane({
 									<Button
 										size="sm"
 										variant="outline"
-										className="h-7 gap-1 text-xs"
+										className="h-7 gap-1.5 text-xs"
 										onClick={startCreate}
 									>
-										<Plus className="h-3.5 w-3.5" /> 添加子代理
+										<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加子代理
 									</Button>
 								)
 							}

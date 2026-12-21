@@ -26,7 +26,7 @@ function makeView(session = 7) {
 		const source =
 			scenario === 'script-tools'
 				? [
-						'await tools.blueprint({ action: "graph" });',
+						'await tools.smart_grep({ pattern: "workspace" });',
 						'for (const path of [".", "crates"]) await tools.list_dir({ path });',
 						'await tools.smart_read({ path: "Cargo.toml" });',
 						'await tools.list_dir({ path: "crates/app-tauri/frontend/src" });',
@@ -51,7 +51,7 @@ function makeView(session = 7) {
 		const calls =
 			scenario === 'script-tools'
 				? [
-						['blueprint', 'graph'],
+						['smart_grep', 'workspace'],
 						['list_dir', '.'],
 						['list_dir', 'crates'],
 						['smart_read', 'Cargo.toml'],

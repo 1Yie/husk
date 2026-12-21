@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EyeOff, Inbox, ListCheck, Terminal } from '@keyline-icons/react';
+import { Activity, EyeOff } from '@keyline-icons/react';
+import { useDockStore } from '@/features/chat/components/dock/state';
 
 vi.mock('@/lib/appearance', () => ({
 	useCurrencySymbol: () => '$',
@@ -188,6 +189,34 @@ describe('context card', () => {
 		expect(screen.getByText('~50K')).toBeTruthy();
 		expect(screen.getByText('思考过程')).toBeTruthy();
 		expect(screen.queryByText('记忆召回')).toBeNull();
+	});
+
+	it('keeps live source estimates separate from the scaled totals', async () => {
+		const v = viewWith();
+		v.contextBreakdown = {
+			system: 50,
+			tools: 50,
+			user: 0,
+			memory: 0,
+			assistant: 0,
+			reasoning: 0,
+			tool_calls: 0,
+			tool_results: 0,
+			other: 0,
+			sources: { project_instructions: 37, runtime: 13 },
+			changed_sources: ['runtime', 'git'],
+		};
+		renderBar(v);
+		fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
+		fireEvent.click(await screen.findByText('来源明细 · 2 项变化'));
+		expect(screen.getByText('37 tok')).toBeTruthy();
+		expect(screen.getByText('实时状态').parentElement?.textContent).toContain(
+			'已变化'
+		);
+		expect(
+			screen.getByText('Git 开场摘要').parentElement?.textContent
+		).toContain('已移除');
+		expect(screen.getAllByText('~50K')).toHaveLength(2);
 	});
 
 	it('falls back to the cache split without a breakdown', async () => {
@@ -397,7 +426,7 @@ describe('session activity', () => {
 	const activityBar = (view = activityView()) =>
 		renderBar(view, null, { activityHost: host });
 
-	it('opens even an empty card by default when it fits and uses a popover in a smaller chat', () => {
+	it('stays collapsed while empty on a wide chat, auto-expands on activity, and uses a popover when narrow', () => {
 		const room = document.createElement('div');
 		const size = vi.spyOn(room, 'clientWidth', 'get').mockReturnValue(1034);
 		document.documentElement.style.fontSize = '16px';
@@ -412,45 +441,144 @@ describe('session activity', () => {
 			);
 		try {
 			const trigger = screen.getByRole('button', { name: '会话活动' });
+			// Empty wide sessions start collapsed so chat width is not eaten by an empty card.
+			expect(trigger.getAttribute('aria-expanded')).toBe('false');
+			expect(within(room).queryByRole('complementary')).toBeNull();
+			const slot = room.firstElementChild as HTMLDivElement;
+			const animate = vi.fn((_keyframes: Keyframe[]) => ({ cancel: vi.fn() }));
+			Object.defineProperty(slot, 'animate', { value: animate });
+
+			// Incoming activity auto-expands the sidebar slot using resolved px keyframes.
+			update(activityView());
 			expect(trigger.getAttribute('aria-expanded')).toBe('true');
 			const card = within(room).getByRole('complementary');
-			expect(within(card).getByText('暂无会话活动')).toBeTruthy();
-			expect(card.style.width).toBe('10rem');
-			update(activityView());
 			expect(card.style.width).toBe('');
-			const slot = card.parentElement!;
-			const animate = vi.fn(() => ({ cancel: vi.fn() }));
-			Object.defineProperty(slot, 'animate', { value: animate });
 			expect(within(room).getByText('test')).toBeTruthy();
 			expect(screen.queryByRole('dialog', { name: '会话活动' })).toBeNull();
+			expect(animate).toHaveBeenCalledTimes(1);
+			const [autoShow] = animate.mock.calls;
+			expect(autoShow?.[0][0]?.width).toBe('0px');
+			expect(autoShow?.[0][1]?.width).toBe('274.5px');
+
+			// Manual collapse and re-expand animate smoothly without losing content.
 			fireEvent.click(trigger);
 			expect(within(room).queryByRole('complementary')).toBeNull();
 			fireEvent.click(trigger);
 			expect(within(room).getByText('1 运行中')).toBeTruthy();
-			expect(animate).toHaveBeenCalledTimes(2);
-			const [hide, show] = animate.mock.calls;
+			expect(animate).toHaveBeenCalledTimes(3);
+
+			// Expanding details attaches scroll-edge shadow management and carries across resize.
 			fireEvent.click(
 				within(room).getByRole('button', { name: '查看活动详情' })
 			);
+			const detailsRegion = within(room).getByRole('region', {
+				name: '活动详情',
+			});
+			expect(detailsRegion.parentElement?.dataset.scrollShadow).toBe('both');
+
 			size.mockReturnValue(927);
 			act(() => TestResizeObserver.resize(room));
 			expect(within(room).queryByRole('complementary')).toBeNull();
 			expect(screen.queryByRole('dialog', { name: '会话活动' })).toBeNull();
-			expect(animate.mock.calls[2]).toEqual(hide);
 			expect(openActivity().getByText('running checks')).toBeTruthy();
+
 			size.mockReturnValue(928);
 			act(() => TestResizeObserver.resize(room));
-			expect(animate.mock.calls[3]).toEqual(show);
 			expect(within(room).getByText('running checks')).toBeTruthy();
 			expect(screen.queryByRole('dialog', { name: '会话活动' })).toBeNull();
 
-			// A manually opened card stays visible when the last activity clears.
+			// Clearing the last activity in auto mode returns the slot width to the chat.
 			update(emptyView());
+			const wideTrigger = screen.getByRole('button', { name: '会话活动' });
+			expect(wideTrigger.getAttribute('aria-expanded')).toBe('false');
+			expect(within(room).queryByRole('complementary')).toBeNull();
+
+			// Manually opening while empty pins the empty card visible until dismissed.
+			fireEvent.click(wideTrigger);
 			const empty = within(room).getByText('暂无会话活动');
 			expect(empty.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
 			expect(within(room).getByRole('complementary').style.width).toBe('10rem');
 			expect(slot.style.width).toBe('calc(11rem)');
 		} finally {
+			unmount();
+			size.mockRestore();
+			document.documentElement.style.removeProperty('font-size');
+		}
+	});
+
+	it('keeps a stable trigger icon, shows status dots, and switches to EyeOff only when all activity is hidden', () => {
+		const bar = activityBar(emptyView());
+		const trigger = screen.getByRole('button', { name: '会话活动' });
+		const expectIcon = (Icon: typeof Activity) => {
+			const expected = render(<Icon className="h-4 w-4" aria-hidden="true" />);
+			expect(trigger.querySelector('svg')).toEqual(
+				expected.container.firstChild
+			);
+			expected.unmount();
+		};
+		const update = (view: ReturnType<typeof emptyView>) =>
+			bar.rerender(
+				<TooltipProvider>
+					<TitleBar view={view} activityHost={host} />
+				</TooltipProvider>
+			);
+
+		expectIcon(Activity);
+		expect(trigger.querySelector('span[aria-hidden="true"]')).toBeNull();
+
+		update(activityView());
+		expectIcon(Activity);
+		expect(
+			trigger.querySelector('span[aria-hidden="true"]')?.className
+		).toContain('bg-accent');
+
+		// Jobs-only state keeps the Activity icon instead of morphing into Terminal.
+		const failedJobView = {
+			...activityView(),
+			items: [],
+			bgJobs: [
+				{
+					...activityView().bgJobs[0],
+					state: {
+						kind: 'done' as const,
+						label: '退出码 1',
+						code: 1,
+						reason: 'exited' as const,
+					},
+				},
+			],
+		};
+		update(failedJobView);
+		expectIcon(Activity);
+		expect(
+			trigger.querySelector('span[aria-hidden="true"]')?.className
+		).toContain('bg-error');
+
+		const { setActivity } = useLayoutStore.getState();
+		try {
+			act(() => setActivity({ activityTodos: false, activityJobs: false }));
+			expectIcon(EyeOff);
+		} finally {
+			act(() => setActivity({ activityTodos: true, activityJobs: true }));
+		}
+	});
+
+	it('offers direct dock jump on jobs-only cards and avoids duplicating the dock in wide mode', () => {
+		const room = document.createElement('div');
+		const size = vi.spyOn(room, 'clientWidth', 'get').mockReturnValue(1034);
+		document.documentElement.style.fontSize = '16px';
+		const jobsOnly = { ...activityView(), items: [] };
+		const dock = useDockStore.getState();
+		dock.setOpen(false);
+		const { unmount } = renderBar(jobsOnly, null, { activityHost: room });
+		try {
+			const openBtn = within(room).getByRole('button', { name: '打开后台' });
+			fireEvent.click(openBtn);
+			expect(useDockStore.getState().open).toBe(true);
+			expect(useDockStore.getState().tab).toBe('jobs');
+			expect(within(room).queryByRole('complementary')).toBeNull();
+		} finally {
+			dock.setOpen(false);
 			unmount();
 			size.mockRestore();
 			document.documentElement.style.removeProperty('font-size');
@@ -486,38 +614,6 @@ describe('session activity', () => {
 		fireEvent.click(screen.getByRole('button', { name: '会话活动' }));
 		return within(screen.getByRole('dialog', { name: '会话活动' }));
 	}
-
-	it('updates the activity icon without opening the panel', () => {
-		const bar = activityBar(emptyView());
-		const trigger = screen.getByRole('button', { name: '会话活动' });
-		const expectIcon = (Icon: typeof Inbox) => {
-			const expected = render(<Icon aria-hidden />);
-			expect(trigger.querySelector('svg')).toEqual(
-				expected.container.firstChild
-			);
-			expected.unmount();
-		};
-		const update = (view: ReturnType<typeof emptyView>) =>
-			bar.rerender(
-				<TooltipProvider>
-					<TitleBar view={view} activityHost={host} />
-				</TooltipProvider>
-			);
-		expectIcon(Inbox);
-		update(activityView());
-		expectIcon(ListCheck);
-		update({ ...activityView(), items: [] });
-		expectIcon(Terminal);
-		update(emptyView());
-		expectIcon(Inbox);
-		const { setActivity } = useLayoutStore.getState();
-		try {
-			act(() => setActivity({ activityTodos: false, activityJobs: false }));
-			expectIcon(EyeOff);
-		} finally {
-			act(() => setActivity({ activityTodos: true, activityJobs: true }));
-		}
-	});
 
 	it('follows the current list and jobs while open, including a cleared list', () => {
 		const view = activityView();

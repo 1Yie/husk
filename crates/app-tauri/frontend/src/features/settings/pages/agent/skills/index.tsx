@@ -1,7 +1,7 @@
 // 技能 pane — pi skill dirs; only the two writable roots are editable.
 
 import { SkeletonKvRows } from '@/components/ui/skeleton';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { useMemo, useState } from 'react';
 import { Lock, Plus, Sparkles, SquarePen } from '@keyline-icons/react';
 import { Button } from '@/components/ui/button';
@@ -161,10 +161,10 @@ export function SkillsPane({
 				<Button
 					size="sm"
 					variant="outline"
-					className="h-7 shrink-0 gap-1 text-xs"
+					className="h-7 shrink-0 gap-1.5 text-xs"
 					onClick={startCreate}
 				>
-					<Plus className="h-3.5 w-3.5" /> 添加
+					<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加
 				</Button>
 			</PaneToolbar>
 
@@ -203,10 +203,10 @@ export function SkillsPane({
 									<Button
 										size="sm"
 										variant="outline"
-										className="h-7 gap-1 text-xs"
+										className="h-7 gap-1.5 text-xs"
 										onClick={startCreate}
 									>
-										<Plus className="h-3.5 w-3.5" /> 添加技能
+										<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加技能
 									</Button>
 								)
 							}
@@ -320,15 +320,17 @@ function SkillRow({
 			actions={
 				s.writable && (
 					<>
-						<Button
-							variant="ghost"
-							size="icon"
-							className="h-6 w-6"
-							title="编辑"
-							onClick={onEdit}
-						>
-							<SquarePen className="h-3.5 w-3.5" />
-						</Button>
+						<TooltipSimple content="编辑">
+							<Button
+								variant="ghost"
+								size="icon"
+								className="h-6 w-6"
+								aria-label="编辑"
+								onClick={onEdit}
+							>
+								<SquarePen className="h-3.5 w-3.5" aria-hidden="true" />
+							</Button>
+						</TooltipSimple>
 						<DeleteButton
 							confirmTitle="删除技能"
 							confirmDescription={`确定要删除技能「${s.name}」吗？技能文件将被删除，此操作无法撤销。`}
