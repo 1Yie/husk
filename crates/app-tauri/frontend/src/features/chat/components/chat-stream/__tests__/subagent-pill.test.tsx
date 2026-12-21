@@ -11,7 +11,7 @@ import { renderWithProviders } from '@/test/render';
 vi.mock('@/features/chat/components/chat-stream/markdown-stream', () => ({
 	MemoStreamdown: ({ text }: { text: string }) => <div>{text}</div>,
 }));
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const child = (childId: number, name: string, task: string) =>
 	({ childId, name, task, status: 'running' }) as const;

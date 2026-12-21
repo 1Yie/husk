@@ -1,0 +1,293 @@
+import { memo, useEffect, useMemo, useState } from 'react';
+import { FileCode, Terminal, Sparkles } from '@keyline-icons/react';
+import { ImageLightbox } from '../image-lightbox';
+import { TooltipSimple } from '@/components/ui/tooltip';
+import { TOKEN_CHIP_SURFACE } from '@/lib/theme';
+import { cn } from '@/lib/utils';
+import { readAttachment } from '@/lib/agent-ipc/sessions';
+import {
+	deleteCachedAttachmentImage,
+	getCachedAttachmentImage,
+	setCachedAttachmentImage,
+} from '@/lib/attachment-cache';
+import { commandDesc } from '../composer-bar/commands';
+import { chatMarkdownComponents, InlineCodePill } from './markdown-components';
+import { MemoStreamdown } from './markdown-stream';
+
+function basename(path: string) {
+	return path.split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+type Picture = { path: string; name: string };
+
+function useAttachmentImages(pictures: Picture[]) {
+	const [sources, setSources] = useState<Record<string, string | null>>(() => {
+		const seeded: Record<string, string | null> = {};
+		for (const p of pictures) {
+			const cached = getCachedAttachmentImage(p.path);
+			if (cached) seeded[p.path] = cached;
+		}
+		return seeded;
+	});
+	const setSource = (path: string, src: string | null) =>
+		setSources((prev) => ({ ...prev, [path]: src }));
+	useEffect(() => {
+		let alive = true;
+		for (const path of new Set(pictures.map((p) => p.path))) {
+			const cached = getCachedAttachmentImage(path);
+			if (cached) {
+				setSource(path, cached);
+				continue;
+			}
+			void readAttachment(path, { readOnly: true }).then(
+				(a) => {
+					if (a.data_url) setCachedAttachmentImage(path, a.data_url);
+					if (alive) setSource(path, a.data_url || null);
+				},
+				() => {
+					if (alive) setSource(path, null);
+				}
+			);
+		}
+		return () => {
+			alive = false;
+		};
+	}, [pictures]);
+
+	return pictures.map(({ path, name }) => ({
+		path,
+		name,
+		src: path in sources ? sources[path] : getCachedAttachmentImage(path),
+		onError: () => {
+			deleteCachedAttachmentImage(path);
+			setSource(path, null);
+		},
+	}));
+}
+
+function MentionPreview({ path }: { path: string }) {
+	const pictures = useMemo(() => [{ path, name: basename(path) }], [path]);
+	const [{ src, onError }] = useAttachmentImages(pictures);
+	return src ? (
+		<img
+			src={src}
+			alt={basename(path)}
+			onError={onError}
+			className="max-h-40 max-w-full rounded-md object-contain"
+		/>
+	) : null;
+}
+
+function SentImages({ pictures }: { pictures: Picture[] }) {
+	const images = useAttachmentImages(pictures);
+	return (
+		<div className="mb-1 flex max-w-full flex-wrap justify-end gap-2">
+			{images.map(({ path, name, src, onError }, index) => {
+				const key = `${path}:${index}`;
+				if (!src)
+					return (
+						<span
+							key={key}
+							className="flex size-20 max-w-full items-center justify-center
+								rounded-[10px] border border-neutral-200 bg-neutral-50 p-2
+								text-center text-xs text-neutral-500"
+							title={name}
+						>
+							{src === null ? (
+								<span className="line-clamp-3 break-all">{name}</span>
+							) : (
+								<span
+									role="status"
+									aria-label={`正在加载 ${name}`}
+									className="size-3.5 rounded-full border-2 border-neutral-300
+										border-t-neutral-800 motion-safe:animate-spin"
+								/>
+							)}
+						</span>
+					);
+				return (
+					<ImageLightbox key={key} images={images} startIndex={index}>
+						<button
+							type="button"
+							data-sent-image=""
+							aria-label={`查看图片 ${name}`}
+							title={name}
+							className="relative size-20 max-w-full cursor-zoom-in
+								overflow-hidden rounded-[10px] bg-neutral-50 after:absolute
+								after:inset-0 after:rounded-[inherit] after:ring-1
+								after:ring-[var(--husk-subtle-border)] after:ring-inset
+								hover:after:ring-[var(--husk-subtle-thumb)]"
+						>
+							<img
+								src={src}
+								alt={name}
+								onError={onError}
+								className="size-full object-cover"
+							/>
+						</button>
+					</ImageLightbox>
+				);
+			})}
+		</div>
+	);
+}
+
+function UserTokenChip({ token }: { token: string }) {
+	const file = token.startsWith('@');
+	const command = token.startsWith('/');
+	const value = token.slice(1);
+	const Icon = file ? FileCode : command ? Terminal : Sparkles;
+	const label = file ? basename(value) : token;
+	const desc = command ? commandDesc(value.split(/\s/)[0]) : undefined;
+	return (
+		<TooltipSimple
+			content={
+				<span
+					className="flex max-w-[min(19rem,80vw)] flex-col gap-1 text-left
+						[overflow-wrap:anywhere]"
+				>
+					{file && /\.(png|jpe?g|gif|webp|bmp)$/i.test(value) && (
+						<MentionPreview path={value} />
+					)}
+					<span>{file ? value : `${command ? '指令' : '技能'} ${token}`}</span>
+					{desc && <span>{desc}</span>}
+				</span>
+			}
+		>
+			<span
+				tabIndex={0}
+				className={cn(
+					`inline-flex max-w-[min(19rem,90%)] items-center gap-1 rounded-md
+					px-1.5 align-[-0.25em] text-[13px] leading-5 font-medium
+					transition-colors`,
+					TOKEN_CHIP_SURFACE
+				)}
+			>
+				<Icon className="size-3.5 shrink-0 opacity-80" />
+				<span className="truncate">{label}</span>
+			</span>
+		</TooltipSimple>
+	);
+}
+
+const userMarkdownComponents = {
+	...chatMarkdownComponents,
+	inlineCode: ({
+		children,
+		...props
+	}: React.ComponentPropsWithoutRef<'code'>) => {
+		const text =
+			typeof children === 'string'
+				? children.trim()
+				: Array.isArray(children)
+					? children
+							.map((c) => (typeof c === 'string' ? c : ''))
+							.join('')
+							.trim()
+					: '';
+		if (/^@.+|^[$/][\w.-]+(?:\s.*)?$/.test(text)) {
+			return <UserTokenChip token={text} />;
+		}
+		return <InlineCodePill {...props}>{children}</InlineCodePill>;
+	},
+};
+
+/** The kernel expands `@path` mentions into `` `<workspace-file …>` `` +
+ * fenced-content blocks, and `/skill`/`$skill` into a skill-prompt
+ * preamble — that text is for the model. The user bubble shows only the
+ * compact `@path` / `/name` chip. */
+const WORKSPACE_FILE_BLOCK =
+	/\s*`<workspace-file path="([^"]+)">`\s*(`{3,})\n(?:[\s\S]*?\n)?\2\s*/g;
+const ATTACHED_FILE_BLOCK =
+	/\s*<attached-file path="([^"]+)">\s*(`{3,})\n(?:[\s\S]*?\n)?\2\s*/g;
+const ATTACHMENT =
+	/^\s*?(?:<attached-image path="([^"]+)"(?:\s+name="([^"]*)")?\s*\/>|\[attached (image|text|any|binary): ([^\]]+?)(?: — [^\]]+)?\])[ \t]*$/gm;
+const SKILL_PROMPT_RE =
+	/^The user invoked the `([/$][^\s`]+)` skill\. Follow its instructions exactly\.\n\n---\n[\s\S]*$/;
+
+export function parseSentMessage(md: string, workspaceRoot?: string) {
+	const images: Picture[] = [];
+	const root = workspaceRoot?.replaceAll('\\', '/').replace(/\/$/, '');
+	const skill = SKILL_PROMPT_RE.exec(md);
+	if (skill) {
+		const args = /Skill arguments: ([\s\S]+)$/.exec(md)?.[1]?.trim();
+		md = `\`${skill[1]}\`${args ? ` ${args}` : ''}`;
+	}
+	const file = (_match: string, path: string) => ` \`@${path}\` `;
+	const res = md
+		.replace(WORKSPACE_FILE_BLOCK, file)
+		.replace(ATTACHED_FILE_BLOCK, file);
+	const attachment = (
+		_match: string,
+		image: string,
+		name: string,
+		kind: string,
+		ref: string
+	) => {
+		const path = image || ref;
+		// readAttachment stages external paths. Never do that automatically for a pasted marker.
+		const normalized = path.replaceAll('\\', '/');
+		if (
+			(image || kind === 'image') &&
+			root !== undefined &&
+			root !== '' &&
+			normalized.startsWith(root + '/') &&
+			!normalized.split('/').includes('..')
+		) {
+			images.push({ path, name: name || basename(path) });
+			return '';
+		}
+		return file(_match, path);
+	};
+	const body = res
+		.split(/(```[\s\S]*?```|`[^`\n]+`)/g)
+		.map((part, i) => {
+			if (i % 2) return part;
+			return part
+				.replace(ATTACHMENT, attachment)
+				.replace(
+					/(^|[\s（(，：])(@(?!@)[^\s`，。！？、；：,;）)]+?|[$/][a-zA-Z_][a-zA-Z0-9_.-]*?)(?=\s|[.:!?](?:\s|$)|[，。！？、；：）),;]|$)/g,
+					'$1`$2`'
+				);
+		})
+		.join('')
+		.replace(
+			/`(@[^`]+)` \((?:outside workspace|not found|binary file) — [^)]+\)/g,
+			'`$1`'
+		)
+		.trim();
+	return { body, images };
+}
+
+export const SentMessage = memo(function SentMessage({
+	text,
+	workspaceRoot,
+}: {
+	text: string;
+	workspaceRoot?: string;
+}) {
+	const { body, images } = useMemo(
+		() => parseSentMessage(text, workspaceRoot),
+		[text, workspaceRoot]
+	);
+	return (
+		<>
+			{images.length > 0 && <SentImages pictures={images} />}
+			{body && (
+				<div
+					className="w-fit max-w-full min-w-0 rounded-[22px] bg-neutral-100 px-4
+						py-3 text-[14px] leading-relaxed [overflow-wrap:anywhere]
+						select-text [&_p]:max-w-none [&_p:first-child]:mt-0
+						[&_p:last-child]:mb-0"
+				>
+					<MemoStreamdown
+						surface="chat"
+						text={body}
+						components={userMarkdownComponents}
+						userMentions
+					/>
+				</div>
+			)}
+		</>
+	);
+});

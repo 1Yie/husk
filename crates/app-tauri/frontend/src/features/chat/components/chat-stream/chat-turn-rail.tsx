@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
+import { FOCUS_RING } from '@/lib/theme';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { isLayoutResizing, onLayoutResizeEnd } from '@/lib/layout-resize';
 
@@ -66,7 +67,7 @@ export function ChatTurnRail({
 	const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
 	/** The drag surface, in state for the same reason as the root. */
 	const [trackEl, setTrackEl] = useState<HTMLDivElement | null>(null);
-	const activeElRef = useRef<HTMLDivElement>(null);
+	const activeElRef = useRef<HTMLButtonElement>(null);
 	const [isDragging, setIsDragging] = useState(false);
 	const [rowBudget, setRowBudget] = useState(MIN_ROWS);
 	/** Rows the wheel/drag slid the window by; reset when the conversation scrolls. */
@@ -195,8 +196,8 @@ export function ChatTurnRail({
 			<div
 				style={{ bottom: bottomInset }}
 				className={cn(
-					`pointer-events-none absolute inset-y-0 left-3 z-[15] flex select-none
-					flex-col items-center justify-center`,
+					`pointer-events-none absolute inset-y-0 left-3 z-[15] flex flex-col
+					items-center justify-center select-none`,
 					className
 				)}
 			>
@@ -272,23 +273,31 @@ export function ChatTurnRail({
 					</div>
 				}
 			>
-				<div
+				<button
+					type="button"
 					ref={isActive ? activeElRef : undefined}
+					aria-label={mark.previewTitle}
+					aria-current={isActive ? 'location' : undefined}
 					onClick={(e) => {
 						e.stopPropagation();
 						if (!hasDraggedRef.current) {
 							onSelectMark(mark);
 						}
 					}}
-					className="group/item pointer-events-auto relative flex h-[11px]
-						w-[20px] cursor-pointer items-center justify-center"
+					className={cn(
+						`group/item pointer-events-auto relative flex h-[11px] w-[20px]
+						cursor-pointer items-center justify-center rounded-sm after:absolute
+						after:-inset-x-0.5 after:-inset-y-1.5`,
+						FOCUS_RING
+					)}
 				>
 					{mark.type === 'top' || mark.type === 'end' ? (
 						// The two handles — 4 dashed dots at either end of the strip
 						<div
 							className={cn(
-								`flex items-center justify-center gap-[1.5px] transition-all
-									duration-150`,
+								`flex items-center justify-center gap-[1.5px]
+									transition-[transform,opacity] duration-150
+									motion-reduce:transition-none`,
 								isActive
 									? 'scale-110 opacity-100'
 									: 'opacity-40 group-hover/item:opacity-90'
@@ -313,7 +322,8 @@ export function ChatTurnRail({
 						// unloaded share; click pages up to that region).
 						<div
 							className={cn(
-								'rounded-full transition-all duration-150',
+								`rounded-full transition-[width,height,background-color]
+									duration-150 motion-reduce:transition-none`,
 								`h-[3px] w-[3px] bg-neutral-300 group-hover/item:h-[4px]
 									group-hover/item:w-[4px] group-hover/item:bg-neutral-500
 									dark:bg-[var(--husk-n300)]
@@ -324,7 +334,8 @@ export function ChatTurnRail({
 						// User mark: long dash (14×2px; active 14×3.5px)
 						<div
 							className={cn(
-								'rounded-full transition-all duration-150',
+								`rounded-full transition-[width,height,background-color]
+									duration-150 motion-reduce:transition-none`,
 								isActive
 									? `h-[3.5px] w-[14px] bg-neutral-900
 										shadow-[0_0_4px_rgba(255,255,255,0.35)]`
@@ -337,7 +348,8 @@ export function ChatTurnRail({
 						// Assistant mark: short dash (8×2px; active 9×3.5px)
 						<div
 							className={cn(
-								'rounded-full transition-all duration-150',
+								`rounded-full transition-[width,height,background-color]
+									duration-150 motion-reduce:transition-none`,
 								isActive
 									? `h-[3.5px] w-[9px] bg-neutral-900
 										shadow-[0_0_4px_rgba(255,255,255,0.35)]`
@@ -347,7 +359,7 @@ export function ChatTurnRail({
 							)}
 						/>
 					)}
-				</div>
+				</button>
 			</TooltipSimple>
 		);
 	};
@@ -379,9 +391,9 @@ export function ChatTurnRail({
 					aria-label={`${label}还有 ${count} 个标记`}
 				>
 					<span
-						className="select-none text-[11px] font-medium leading-none
-							text-neutral-400 transition-colors
-							group-hover/item:text-neutral-700 dark:text-[var(--husk-n400)]
+						className="text-[11px] leading-none font-medium text-neutral-400
+							transition-colors select-none group-hover/item:text-neutral-700
+							dark:text-[var(--husk-n400)]
 							dark:group-hover/item:text-[var(--husk-n200)]"
 					>
 						~
@@ -405,8 +417,8 @@ export function ChatTurnRail({
 			className={cn(
 				// The lane: the stream's height above the composer, never the window's.
 				// `pointer-events-none` so the strip can only take clicks on its rows.
-				`pointer-events-none absolute inset-y-0 left-3 z-[15] flex select-none
-				flex-col items-center`,
+				`pointer-events-none absolute inset-y-0 left-3 z-[15] flex flex-col
+				items-center select-none`,
 				className
 			)}
 		>

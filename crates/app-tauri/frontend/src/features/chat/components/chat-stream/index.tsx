@@ -35,10 +35,17 @@ import {
 	AssistantStatus,
 	formatElapsed,
 } from '@/features/chat/components/assistant-status/index';
+import { ChatSkeleton } from '@/features/chat/components/chat-skeleton/index';
+import { useScrollNavigation } from './use-scroll-navigation';
+import { createScrollWindow } from './scroll-window';
+import { createScrollCompensation } from './scroll-compensation';
+import { HistoryAnchor } from './history-anchor';
 import {
-	ChatSkeleton,
-	OlderPageSkeleton,
-} from '@/features/chat/components/chat-skeleton/index';
+	createHistoryState,
+	StepHistory,
+	useHistoryToggle,
+} from './history-state';
+import { estimateAnswerHeight } from './markdown-layout';
 import {
 	ToolChips,
 	type ToolChipRow,
@@ -47,22 +54,21 @@ import { summarizeActivity } from '../tool-chips/tool-activity';
 import { codeModeTerminal } from '@/features/chat/components/tool-chips/code-mode-trace';
 import {
 	Check,
+	CircleCheck,
+	CircleX,
 	Copy,
 	ArrowDown,
-	FileCode,
-	Terminal,
-	Sparkles,
+	FileDiff,
+	Package,
+	PanelRightClose,
+	PanelRightOpen,
 	TextQuote,
 	FileArrowRight,
 	RotateCcw,
 	GitReturn,
 } from '@keyline-icons/react';
-import {
-	chatMarkdownComponents,
-	InlineCodePill,
-} from '@/features/chat/components/chat-stream/markdown-components';
+import { SentMessage, parseSentMessage } from './sent-message';
 import { TooltipSimple } from '@/components/ui/tooltip';
-import { useScrollEdges } from '@/components/ui/scroll-edges';
 import {
 	ChatTurnRail,
 	type RailMark,
@@ -84,7 +90,7 @@ import {
 	DialogTitle,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { requestQuote, selectionWithin } from '@/lib/selection-bus';
 import { cn } from '@/lib/utils';
 import {
@@ -94,14 +100,6 @@ import {
 	SURFACE_FROSTED,
 	SURFACE_FROSTED_HOVER,
 } from '@/lib/theme';
-import {
-	CircleCheck,
-	CircleX,
-	FileDiff,
-	Package,
-	PanelRightClose,
-	PanelRightOpen,
-} from 'lucide-react';
 import { Orb } from '@/features/chat/components/agent-orb';
 import {
 	PillIsland,
@@ -112,290 +110,19 @@ import { summarizeChildren } from '@/lib/subagents';
 import type { SessionChild } from '@/features/chat/hooks/running-children';
 import { loadStamp } from '@/lib/load-probe';
 import { timeGreeting } from '@/lib/greeting';
-import { readAttachment } from '@/lib/agent-ipc/sessions';
 import { retryTurn, undoLastTurn } from '@/lib/agent-ipc/commands';
 import { PlanCard } from '@/features/chat/components/chat-stream/plan-card';
 import { ThinkingBlock } from '@/features/chat/components/chat-stream/turn-blocks';
-import { commandDesc } from '@/features/chat/components/composer-bar/commands';
 import type { PlanPayload } from '@/types';
-
-/** Image preview inside the `@`-chip tooltip — mounts on hover (Radix
- * portals content on open), resolves the staged path to a `data:` URL
- * via `read_attachment`, renders nothing while loading or on failure
- * (the tooltip still shows the filename + path rows below). */
-function AttachedImagePreview({ path }: { path: string }) {
-	const [src, setSrc] = useState<string | null>(null);
-	useEffect(() => {
-		let alive = true;
-		readAttachment(path)
-			.then((a) => {
-				if (alive && a.data_url) setSrc(a.data_url);
-			})
-			.catch(() => {});
-		return () => {
-			alive = false;
-		};
-	}, [path]);
-	if (!src) return null;
-	return (
-		<img
-			src={src}
-			alt={path.split('/').pop()}
-			className="max-h-40 w-auto max-w-[280px] rounded-md border
-				border-[color-mix(in_srgb,var(--husk-n700)_50%,transparent)]
-				bg-[color-mix(in_srgb,var(--husk-n950)_40%,transparent)] object-contain"
-		/>
-	);
-}
-
-/** Interactive token chip in user chat bubble distinguishing @, /, and $ mentions. */
-function UserTokenChip({ token }: { token: string }) {
-	const clean = token.trim();
-
-	if (clean.startsWith('@')) {
-		const fullPath = clean.slice(1);
-		const fileName = fullPath.split('/').filter(Boolean).pop() || fullPath;
-		const isImage = /\.(png|jpe?g|gif|webp|bmp)$/i.test(fullPath);
-		return (
-			<TooltipSimple
-				content={
-					<div
-						className="flex max-w-xs flex-col gap-1 break-all py-0.5 text-left"
-					>
-						{isImage && <AttachedImagePreview path={fullPath} />}
-						<div className="flex items-center gap-1.5">
-							<FileCode
-								className="h-3.5 w-3.5 shrink-0 text-blue-400
-									dark:text-blue-600"
-							/>
-							<span className="font-semibold text-neutral-100">{fileName}</span>
-						</div>
-						<div
-							className="rounded border
-								border-[color-mix(in_srgb,var(--husk-n700)_60%,transparent)]
-								bg-[color-mix(in_srgb,var(--husk-n950)_70%,transparent)] px-1.5
-								py-0.5 font-mono text-[11px] text-neutral-300"
-						>
-							{fullPath}
-						</div>
-					</div>
-				}
-				side="top"
-			>
-				<span
-					className="mx-0.5 inline-flex cursor-default select-none items-center
-						gap-1 rounded-[5px] border border-blue-500/30 bg-blue-500/15 px-1.5
-						py-0.5 align-middle font-mono text-[12px] font-medium text-blue-700
-						transition-colors hover:bg-blue-500/25 dark:border-blue-400/30
-						dark:bg-blue-400/20 dark:text-blue-300"
-				>
-					<FileCode
-						className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400"
-					/>
-					<span>@{fileName}</span>
-				</span>
-			</TooltipSimple>
-		);
-	}
-
-	if (clean.startsWith('/')) {
-		const cmdText = clean.slice(1);
-		const [cmdName, ...argsList] = cmdText.split(' ');
-		const args = argsList.join(' ').trim();
-		// Same catalog the composer's `/` panel lists — one set of descriptions.
-		const desc = commandDesc(cmdName);
-		return (
-			<TooltipSimple
-				content={
-					<div className="flex max-w-xs flex-col gap-1 py-0.5 text-left">
-						<div className="flex items-center gap-1.5">
-							<Terminal
-								className="h-3.5 w-3.5 shrink-0 text-violet-400
-									dark:text-violet-600"
-							/>
-							<span className="font-semibold text-neutral-100">
-								指令 /{cmdName}
-							</span>
-						</div>
-						{desc && (
-							<span className="text-[11.5px] text-neutral-300">{desc}</span>
-						)}
-						{args && (
-							<div
-								className="rounded border
-									border-[color-mix(in_srgb,var(--husk-n700)_60%,transparent)]
-									bg-[color-mix(in_srgb,var(--husk-n950)_70%,transparent)]
-									px-1.5 py-0.5 font-mono text-[11px] text-neutral-500"
-							>
-								参数: {args}
-							</div>
-						)}
-					</div>
-				}
-				side="top"
-			>
-				<span
-					className="mx-0.5 inline-flex cursor-default select-none items-center
-						gap-1 rounded-[5px] border border-violet-500/30 bg-violet-500/15
-						px-1.5 py-0.5 align-middle font-mono text-[12px] font-medium
-						text-violet-700 transition-colors hover:bg-violet-500/25
-						dark:border-violet-400/30 dark:bg-violet-400/20
-						dark:text-violet-300"
-				>
-					<Terminal
-						className="h-3.5 w-3.5 shrink-0 text-violet-600
-							dark:text-violet-400"
-					/>
-					<span>{clean}</span>
-				</span>
-			</TooltipSimple>
-		);
-	}
-
-	if (clean.startsWith('$')) {
-		const skillText = clean.slice(1);
-		const [skillName, ...argsList] = skillText.split(' ');
-		const args = argsList.join(' ').trim();
-		return (
-			<TooltipSimple
-				content={
-					<div className="flex max-w-xs flex-col gap-1 py-0.5 text-left">
-						<div className="flex items-center gap-1.5">
-							<Sparkles
-								className="h-3.5 w-3.5 shrink-0 text-amber-400
-									dark:text-amber-600"
-							/>
-							<span className="font-semibold text-neutral-100">
-								技能 ${skillName}
-							</span>
-						</div>
-						{args && (
-							<div
-								className="rounded border
-									border-[color-mix(in_srgb,var(--husk-n700)_60%,transparent)]
-									bg-[color-mix(in_srgb,var(--husk-n950)_70%,transparent)]
-									px-1.5 py-0.5 font-mono text-[11px] text-neutral-500"
-							>
-								参数: {args}
-							</div>
-						)}
-					</div>
-				}
-				side="top"
-			>
-				<span
-					className="mx-0.5 inline-flex cursor-default select-none items-center
-						gap-1 rounded-[5px] border border-amber-500/30 bg-amber-500/15
-						px-1.5 py-0.5 align-middle font-mono text-[12px] font-medium
-						text-amber-700 transition-colors hover:bg-amber-500/25
-						dark:border-amber-400/30 dark:bg-amber-400/20 dark:text-amber-300"
-				>
-					<Sparkles
-						className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400"
-					/>
-					<span>{clean}</span>
-				</span>
-			</TooltipSimple>
-		);
-	}
-
-	return null;
-}
-
-const userMarkdownComponents = {
-	...chatMarkdownComponents,
-	inlineCode: ({
-		children,
-		...props
-	}: React.ComponentPropsWithoutRef<'code'>) => {
-		const text =
-			typeof children === 'string'
-				? children.trim()
-				: Array.isArray(children)
-					? children
-							.map((c) => (typeof c === 'string' ? c : ''))
-							.join('')
-							.trim()
-					: '';
-		if (text.startsWith('@') || text.startsWith('/') || text.startsWith('$')) {
-			return <UserTokenChip token={text} />;
-		}
-		return <InlineCodePill {...props}>{children}</InlineCodePill>;
-	},
-};
-
-const UserMemoStreamdown = memo(function UserMemoStreamdown({
-	text,
-}: {
-	text: string;
-}) {
-	// Same chrome as the answer text; only the block styling differs.
-	return <MemoStreamdown text={text} components={userMarkdownComponents} />;
-});
-
-/** The kernel expands `@path` mentions into `` `<workspace-file …>` `` +
- * fenced-content blocks, and `/skill`/`$skill` into a skill-prompt
- * preamble — that text is for the model. The user bubble shows only the
- * compact `@path` / `/name` chip. */
-const WORKSPACE_FILE_BLOCK =
-	/\s*`<workspace-file path="([^"]+)">`\s*```\n[\s\S]*?```\s*/g;
-const ATTACHED_FILE_BLOCK =
-	/\s*<attached-file path="([^"]+)">\s*```[\s\S]*?```\s*/g;
-const ATTACHED_REF_BLOCK =
-	/\s*\[attached (?:image|text|any): ([^\]]+?)(?: — [^\]]+)?\]\s*/g;
-const ATTACHED_IMAGE_RE =
-	/\s*<attached-image path="([^"]+)"(?:\s+name="([^"]*)")?\s*\/>\s*/g;
-const SKILL_PROMPT_RE =
-	/^The user invoked the `([/$][^\s`]+)` skill\. Follow its instructions exactly\.\n\n---\n[\s\S]*$/;
-
-function collapsePromptArtifacts(md: string): string {
-	const skill = SKILL_PROMPT_RE.exec(md);
-	if (skill) {
-		const args = /Skill arguments: ([\s\S]+)$/.exec(md)?.[1]?.trim();
-		return `\`${skill[1]}${args ? ` ${args}` : ''}\``;
-	}
-	let res = md
-		.replace(WORKSPACE_FILE_BLOCK, (_m, p) => `\`@${p}\` `)
-		.replace(ATTACHED_FILE_BLOCK, (_m, p) => `\`@${p}\` `)
-		.replace(ATTACHED_REF_BLOCK, (_m, p) => `\`@${p}\` `)
-		.replace(ATTACHED_IMAGE_RE, (_m, p) => `\`@${p}\` `)
-		.replace(
-			/`(@[^`]+)` \((?:outside workspace|not found|binary file) — [^)]+\)/g,
-			'`$1`'
-		)
-		.replace(/\n{3,}/g, '\n\n')
-		.trim();
-
-	// Split by fenced code blocks (``` ... ```) so we never mutate code blocks
-	const codeBlockParts = res.split(/(```[\s\S]*?```)/g);
-	res = codeBlockParts
-		.map((block, bIdx) => {
-			if (bIdx % 2 === 1) return block;
-			const inlineParts = block.split(/(`[^`]+`)/g);
-			return inlineParts
-				.map((part, iIdx) => {
-					if (iIdx % 2 === 1) return part;
-					// In plain text, wrap bare @path, /cmd, $skill in backticks so markdown parses them as inlineCode
-					return part.replace(
-						/(^|\s)(@(?!@)[^\s`]+|\$(?!\$)[a-zA-Z0-9_.-]+|\/(?!\/)[a-zA-Z0-9_.-]+)(?=\s|[.,;:!?，。！？]|$)/g,
-						'$1`$2`'
-					);
-				})
-				.join('');
-		})
-		.join('');
-
-	return res;
-}
 
 /** Empty state for a fresh session — a large centered greeting plus a
  * hint pointing at the composer, replacing the old one-line caption. */
 function EmptyGreeting() {
 	const { label, tail, Icon, tone } = timeGreeting();
 	return (
-		<div className="my-auto flex select-none flex-col items-center gap-3 pb-16">
+		<div className="my-auto flex flex-col items-center gap-3 pb-16 select-none">
 			<span
-				className="flex items-center gap-3 text-[26px] font-medium leading-snug
+				className="flex items-center gap-3 text-[26px] leading-snug font-medium
 					tracking-tight text-neutral-800"
 			>
 				<Icon size={24} className={tone} />
@@ -411,8 +138,8 @@ function EmptyGreeting() {
 
 function getUserPreview(userText?: string): string {
 	if (!userText) return '用户提问';
-	return collapsePromptArtifacts(userText)
-		.replace(/[`]/g, '')
+	return parseSentMessage(userText)
+		.body.replace(/[`]/g, '')
 		.replace(/\s+/g, ' ')
 		.trim();
 }
@@ -496,10 +223,7 @@ interface Props extends WorkspaceLinkProps {
 	/** The composer's `/@/$` panel is up — the floating pills stand down so the
 	 *  panel does not collide with them. */
 	suppressPills?: boolean;
-	/** Fetch + prepend the next older page (scroll-top trigger). */
-	/** Fetch + prepend the next older page. Resolves `true` when a
-	 * page actually landed — `false` (empty/end) clears the pending
-	 * scroll-restore so a stale geometry can't be consumed later. */
+	/** Resolve true when an older page was prepended. */
 	onLoadOlder?: () => Promise<boolean>;
 }
 
@@ -529,10 +253,11 @@ type ActivityPhase =
 type AssistantStep =
 	| Extract<ActivityPhase, { type: 'thinking' }>
 	| (Extract<ActivityPhase, { type: 'tools' }> & { phases?: ActivityPhase[] })
-	| { type: 'text'; text: string; streaming: boolean }
+	| { type: 'text'; text: string; streaming: boolean; hi?: number }
 	| {
 			type: 'compaction';
 			manual: boolean;
+			stats?: Extract<StreamItem, { kind: 'compaction' }>['stats'];
 	  }
 	| { type: 'system'; text: string }
 	| { type: 'plan'; plan: PlanPayload };
@@ -580,16 +305,19 @@ function replyStage(view: SessionView, step?: AssistantStep) {
 /** Mounted-step window: only steps intersecting (plus overscan) this scroll
  *  root get their real TurnStep. Placeholders carry the rail target ids. */
 interface VirtualStepApi {
+	historyState: ReturnType<typeof createHistoryState>;
+	resumeAnchoring: () => void;
+	width: () => number;
+	restoreTurn: (el: HTMLElement, previous: number) => void;
 	observe: (el: Element, onChange: (visible: boolean) => void) => () => void;
-	/** Track a mounted step's height. A change to a step lying wholly above
-	 *  the viewport is given back to scrollTop — see `scrollAnchorDelta`. */
+	/** Track height changes above the reader, including within a long step. */
 	measure: (
 		el: HTMLElement,
 		height: number,
 		onHeight: (height: number) => void
 	) => () => void;
-	/** A history prepend/reveal has already restored the viewport. */
-	settle: () => void;
+	/** Restore a history prepend/reveal and consume its measurement batch. */
+	settle: (delta: number) => void;
 	/** Synchronous "is this inside the window the reader will see?" — read in
 	 *  a step's first layout pass so the steps on screen mount BEFORE the
 	 *  first paint. The observer's first report only arrives after a frame,
@@ -708,7 +436,7 @@ function TurnFooter({
 	return (
 		<div
 			className={cn(
-				'flex select-none items-center gap-1.5 text-[11px] text-neutral-500',
+				'flex items-center gap-1.5 text-[11px] text-neutral-500 select-none',
 				align === 'end' ? 'justify-end' : 'justify-start'
 			)}
 		>
@@ -798,7 +526,7 @@ function TurnFooter({
 				{formatTurnTime(ts)}
 			</span>
 			{durationMs != null && durationMs >= 1000 && (
-				<span className="cursor-default tabular-nums text-neutral-400">
+				<span className="cursor-default text-neutral-400 tabular-nums">
 					耗时 {formatElapsed(durationMs)}
 				</span>
 			)}
@@ -926,7 +654,11 @@ function foldTurnSpans(
 		}
 
 		if (item.kind === 'compaction') {
-			const step = { type: 'compaction' as const, manual: item.manual };
+			const step = {
+				type: 'compaction' as const,
+				manual: item.manual,
+				stats: item.stats,
+			};
 			if (!currentTurn) {
 				flush(idx);
 				out.push({
@@ -999,9 +731,11 @@ function foldTurnSpans(
 			if (lastStep?.type === 'text') {
 				lastStep.text = item.text;
 				lastStep.streaming = item.streaming;
+				lastStep.hi = item.hi;
 			} else {
 				t.steps.push({
 					type: 'text',
+					hi: item.hi,
 					text: item.text,
 					streaming: item.streaming,
 				});
@@ -1065,11 +799,16 @@ function foldTurnSpans(
 						}
 						return null;
 					};
-					const parentRow = byId ?? scanTurn();
+					// Within a child, an explicit invocation id takes priority over
+					// the agent card. Never search another child's calls by name.
+					const parentRow = byId
+						? (findParent(byId.children ?? []) ?? byId)
+						: scanTurn();
 					if (parentRow) {
 						const child: ToolChipRow = {
 							id: toolRowId(item, idx),
 							callId: item.callId,
+							imagePaths: item.imagePaths,
 							// A subagent is a second agent, not a tool call: give it its
 							// own card so it does not read as one more line in the list.
 							kind: item.parent === 'delegate' ? 'agent' : undefined,
@@ -1132,6 +871,7 @@ function foldTurnSpans(
 					? {
 							id: toolRowId(item, idx),
 							callId: item.callId,
+							imagePaths: item.imagePaths,
 							// A delegated subagent's own card: a second agent, so it gets the
 							// agent card and carries the id a `SteerChild` names.
 							kind: item.parent === 'delegate' ? 'agent' : undefined,
@@ -1388,7 +1128,7 @@ function CappedAssistantText({
 	text: string;
 	animating?: boolean;
 }) {
-	const [expanded, setExpanded] = useState(false);
+	const [expanded, setExpanded] = useHistoryToggle('full');
 	const capped = !animating && !expanded && text.length > MAX_TEXT_CHARS;
 	const shown = capped ? sliceAtBoundary(text, MAX_TEXT_CHARS) : text;
 	return (
@@ -1397,6 +1137,7 @@ function CappedAssistantText({
           it is what the reader is watching arrive. */}
 			<MemoStreamdown
 				text={shown}
+				surface="answer"
 				animating={animating}
 				streamFx="animate"
 				visualAnswers
@@ -1407,7 +1148,7 @@ function CappedAssistantText({
 				<button
 					type="button"
 					onClick={() => setExpanded(true)}
-					className="mt-1 select-none text-[12px] text-neutral-500
+					className="mt-1 text-[12px] text-neutral-500 select-none
 						hover:text-neutral-600"
 				>
 					… 还有 {text.length - shown.length} 字符，点击展开全部
@@ -1478,15 +1219,9 @@ const TurnStep = memo(
 				!PLAIN_MARKUP.test(step.text);
 
 			return (
-				// No colour here: every markdown block in `chatMarkdownComponents`
-				// paints its own tone (prose is `neutral-800`), so a surface-level
-				// declaration would never win. Only the plain fast path needs one.
 				<div className="w-full min-w-0 text-[14px] [&_p]:max-w-none">
 					{plain ? (
-						<div
-							className="whitespace-pre-wrap break-words leading-relaxed
-								text-neutral-800"
-						>
+						<div className="husk-answer break-words whitespace-pre-wrap">
 							{step.text}
 						</div>
 					) : (
@@ -1510,7 +1245,11 @@ const TurnStep = memo(
 						sessionKey={scope}
 						workspaceRoot={workspaceRoot}
 						renderProse={(text) => (
-							<MemoStreamdown text={text} animating={streaming && isLastStep} />
+							<MemoStreamdown
+								surface="tool"
+								text={text}
+								animating={streaming && isLastStep}
+							/>
 						)}
 					/>
 				);
@@ -1550,6 +1289,7 @@ const TurnStep = memo(
 								rows={phase.rows}
 								renderProse={(text) => (
 									<MemoStreamdown
+										surface="tool"
 										text={text}
 										animating={
 											summary.mode === 'tools' && (!tail || phase === tail)
@@ -1572,8 +1312,8 @@ const TurnStep = memo(
 					// otherwise becomes this row's min-content width, pushing
 					// it past the column and clipping the tail of every
 					// wrapped line. Same fix as the user bubble above.
-					className="w-full min-w-0 select-none break-words py-1 font-mono
-						text-xs text-neutral-500 [overflow-wrap:anywhere]"
+					className="w-full min-w-0 py-1 font-mono text-xs
+						[overflow-wrap:anywhere] break-words text-neutral-500 select-none"
 				>
 					{step.text}
 				</div>
@@ -1581,7 +1321,57 @@ const TurnStep = memo(
 		}
 
 		if (step.type === 'compaction') {
-			return <AssistantStatus mode="compacted" thinkingText="" />;
+			const { stats, manual } = step;
+			if (!stats) return <AssistantStatus mode="compacted" thinkingText="" />;
+			const { before, after, remaining, removed } = stats;
+			const saved = before - after;
+			const tokens = (n: number) => n.toLocaleString('zh-CN');
+			return (
+				<AssistantStatus
+					mode="compacted"
+					thinkingText=""
+					open={open}
+					onOpenChange={onOpenChange}
+				>
+					<div
+						className="text-text-secondary ml-6 flex flex-col gap-1 pb-1 text-xs
+							leading-5 tabular-nums"
+					>
+						<div>
+							{manual ? '手动压缩' : '自动压缩'}
+							{before > 0 && (
+								<>
+									{' '}
+									· 节省{' '}
+									{((saved / before) * 100).toLocaleString('zh-CN', {
+										maximumFractionDigits: 1,
+									})}
+									%
+									<span className="inline-block">
+										（{tokens(saved)} token）
+									</span>
+								</>
+							)}
+						</div>
+						<div>
+							估算占用 {tokens(before)} →{' '}
+							<span className="inline-block">{tokens(after)} token</span>
+						</div>
+						{(remaining !== undefined || removed !== undefined) && (
+							<div>
+								{remaining !== undefined &&
+									`窗口剩余约 ${tokens(remaining)} token`}
+								{remaining !== undefined && removed !== undefined && ' · '}
+								{removed !== undefined && (
+									<span className="inline-block">
+										移除 {tokens(removed)} 条消息
+									</span>
+								)}
+							</div>
+						)}
+					</div>
+				</AssistantStatus>
+			);
 		}
 
 		if (step.type === 'plan') {
@@ -1613,10 +1403,8 @@ const TurnStep = memo(
  *
  *  Keyed session-first: turn ids are `t{hi}` — an index into ONE history — so
  *  a flat key let session B's `t12` placeholder inherit session A's height
- *  and land the scroll at the wrong offset. The inner map is plain
- *  `stepId → height` (the last measurement, whatever width it was taken at —
- *  a stale-width height still beats the length estimate), so the seed lookup
- *  is O(1) instead of a scan over every cached step.
+ *  and land the scroll at the wrong offset. Each bucket includes the measured content width so
+ *  resizing a split pane cannot seed another layout with stale heights.
  *
  *  Bounded: sessions evict oldest-first, and touching a session moves it to
  *  the young end of the outer map (insertion order). */
@@ -1641,7 +1429,14 @@ function rememberStepHeight(scope: string, id: string, height: number) {
 	stepHeights.set(scope, bucket);
 	if (!bucket.has(id)) stepHeightEntries += 1;
 	bucket.set(id, height);
-	while (stepHeightEntries > STEP_HEIGHT_CACHE_MAX && stepHeights.size > 1) {
+	while (stepHeightEntries > STEP_HEIGHT_CACHE_MAX) {
+		if (stepHeights.size === 1) {
+			const first = bucket.keys().next().value;
+			if (first === undefined) break;
+			bucket.delete(first);
+			stepHeightEntries--;
+			continue;
+		}
 		const oldest = stepHeights.entries().next().value;
 		if (oldest === undefined) break;
 		stepHeights.delete(oldest[0]);
@@ -1694,18 +1489,17 @@ function DockGlyph({
 	);
 }
 
-/** Overscan around the viewport inside which steps are mounted. */
-const STEP_OVERSCAN = 600;
-
-/** Placeholder height before a step has been measured. Text blocks get a
- *  length-based estimate; status rows are ~one collapsed header. The first
+/** Placeholder height before a step has been measured. Markdown gets a
+ *  block-based estimate; status rows are ~one collapsed header. The first
  *  mount measures and caches the real height. */
-function estimateStepHeight(step: AssistantStep): number {
+function estimateStepHeight(step: AssistantStep, width?: number): number {
 	switch (step.type) {
 		case 'text':
-			return Math.max(
-				28,
-				Math.min(520, 28 + Math.ceil(step.text.length / 72) * 22)
+			return estimateAnswerHeight(
+				step.text.length > MAX_TEXT_CHARS
+					? sliceAtBoundary(step.text, MAX_TEXT_CHARS)
+					: step.text,
+				width
 			);
 		case 'plan':
 			return 104;
@@ -1755,8 +1549,19 @@ const VirtualStep = memo(function VirtualStep({
 		(open: boolean) => onStepOpenChange(turnId, stepIdx, open),
 		[onStepOpenChange, turnId, stepIdx]
 	);
+	// A prepend can change both turnId and stepIdx. Keep the real height:
+	// a short estimate could put the end of a visible answer above the reader.
+	const textIndex = step.type === 'text' ? step.hi : undefined;
+	const cacheId =
+		textIndex != null ? `text:${textIndex}` : `${id}:${step.type}`;
+	const history = useMemo(
+		() => (api ? { id: cacheId, state: api.historyState } : null),
+		[api, cacheId]
+	);
 	const [height, setHeight] = useState(
-		() => recallStepHeight(scope, id) ?? estimateStepHeight(step)
+		() =>
+			recallStepHeight(`${scope}:${api?.width()}`, cacheId) ??
+			estimateStepHeight(step, api?.width())
 	);
 	const wrapRef = useRef<HTMLDivElement>(null);
 	const measuredRef = useRef(height);
@@ -1779,6 +1584,19 @@ const VirtualStep = memo(function VirtualStep({
 	// First layout pass: a step already inside the (final) viewport mounts in
 	// this commit, before paint — no blank-placeholder frame. Steps further
 	// away keep waiting for the observer, exactly as before.
+	// The first session render precedes installation of the shared observer.
+	// Seed those placeholders from their real column width before paint.
+	useLayoutEffect(() => {
+		if (api || mounted || !wrapRef.current) return;
+		const cached = recallStepHeight(
+			`${scope}:${wrapRef.current.clientWidth}`,
+			cacheId
+		);
+		if (cached != null) {
+			measuredRef.current = cached;
+			setHeight(cached);
+		}
+	}, [api, mounted, scope, cacheId]);
 	const firstCheckRef = useRef(false);
 	useLayoutEffect(() => {
 		if (mounted || firstCheckRef.current || !api || !wrapRef.current) return;
@@ -1833,10 +1651,10 @@ const VirtualStep = memo(function VirtualStep({
 		if (!el) return;
 		const actual = boxHeight(el);
 		measuredRef.current = actual;
-		rememberStepHeight(scope, id, actual);
+		rememberStepHeight(`${scope}:${el.clientWidth}`, cacheId, actual);
 		const track = (h: number) => {
 			measuredRef.current = h;
-			rememberStepHeight(scope, id, h);
+			rememberStepHeight(`${scope}:${el.clientWidth}`, cacheId, h);
 		};
 		// The shared observer batches mount swaps and later growth together.
 		if (api) return api.measure(el, placeholderRef.current, track);
@@ -1845,7 +1663,7 @@ const VirtualStep = memo(function VirtualStep({
 		});
 		ro.observe(el);
 		return () => ro.disconnect();
-	}, [mounted, id, scope, api]);
+	}, [mounted, cacheId, scope, api]);
 
 	useLayoutEffect(() => {
 		if (mounted) return;
@@ -1859,23 +1677,27 @@ const VirtualStep = memo(function VirtualStep({
 		<div
 			ref={wrapRef}
 			id={id}
+			data-history-text={textIndex}
 			data-step-placeholder={mounted ? undefined : ''}
 			data-step-mounted={mounted ? '' : undefined}
+			data-step-live={liveRef.current ? '' : undefined}
 			style={mounted ? undefined : { height }}
 			className="w-full"
 		>
 			{mounted && (
-				<TurnStep
-					step={step}
-					scope={scope}
-					isLastStep={isLastStep}
-					streaming={streaming}
-					allowPlain={allowPlainRef.current}
-					open={open}
-					onOpenChange={onOpenChange}
-					workspaceRoot={workspaceRoot}
-					onOpenWorkspaceFile={onOpenWorkspaceFile}
-				/>
+				<StepHistory.Provider value={history}>
+					<TurnStep
+						step={step}
+						scope={scope}
+						isLastStep={isLastStep}
+						streaming={streaming}
+						allowPlain={allowPlainRef.current}
+						open={open}
+						onOpenChange={onOpenChange}
+						workspaceRoot={workspaceRoot}
+						onOpenWorkspaceFile={onOpenWorkspaceFile}
+					/>
+				</StepHistory.Provider>
 			)}
 		</div>
 	);
@@ -1913,6 +1735,7 @@ function scrollTravel(el: HTMLElement): number | null {
  * `streaming` is `view.streaming && isLast` — folded in by the caller so
  * a non-last turn's props stay stable while a turn runs. */
 const ChatTurn = memo(function ChatTurn({
+	windowed,
 	turn,
 	retryable,
 	streaming,
@@ -1922,6 +1745,7 @@ const ChatTurn = memo(function ChatTurn({
 	workspaceRoot,
 	onOpenWorkspaceFile,
 }: WorkspaceLinkProps & {
+	windowed: boolean;
 	turn: Turn;
 	/** Carries the retry control — the last ANSWER turn, which is not always
 	 *  the structurally last one (a manual-compaction block sits after it). */
@@ -1935,6 +1759,42 @@ const ChatTurn = memo(function ChatTurn({
 	openSteps?: ReadonlySet<number>;
 	onStepOpenChange: (turnId: string, stepIdx: number, open: boolean) => void;
 }) {
+	// After local reveals or pagination, retain a measured rail target but
+	// recycle everything inside distant turns on either side of the reader.
+	const api = useContext(VirtualStepContext);
+	const shell = useRef<HTMLDivElement>(null);
+	const [spacer, setSpacer] = useState(0);
+	const previousHeight = useRef(0);
+	useLayoutEffect(() => {
+		const el = shell.current;
+		if (!api || !el) return;
+		if (spacer && !windowed) setSpacer(0);
+		if (!spacer && previousHeight.current)
+			api.restoreTurn(el, previousHeight.current);
+		previousHeight.current = spacer;
+	}, [api, spacer, windowed]);
+	useEffect(() => {
+		const el = shell.current;
+		if (!windowed || !api || !el) return;
+		let timer = 0;
+		const stop = api.observe(el, (visible) => {
+			window.clearTimeout(timer);
+			if (visible) setSpacer(0);
+			else
+				timer = window.setTimeout(() => {
+					if (
+						!isLayoutResizing() &&
+						!api.isNear(el) &&
+						!el.contains(document.activeElement)
+					)
+						setSpacer(boxHeight(el));
+				}, 650);
+		});
+		return () => {
+			window.clearTimeout(timer);
+			stop();
+		};
+	}, [windowed, api]);
 	const target = {
 		root: workspaceRoot || scope.slice(0, scope.lastIndexOf(':')),
 		id: Number(scope.split(':').pop()) || 0,
@@ -1947,15 +1807,20 @@ const ChatTurn = memo(function ChatTurn({
 			step.type === 'tools' &&
 			step.rows.some((row) => row.uiType === 'diff' || !!row.approval?.diff)
 	);
-	// Regex-heavy collapse (workspace-file expansions, skill preambles) —
-	// once per turn, not once per flush.
-	const collapsedUser = useMemo(
-		() => (turn.userText ? collapsePromptArtifacts(turn.userText) : ''),
-		[turn]
-	);
 	const copyText = useMemo(() => assistantCopyText(turn), [turn]);
+	if (spacer)
+		return (
+			<div
+				ref={shell}
+				id={`chat-turn-${turn.id}`}
+				data-turn-placeholder=""
+				className="w-full shrink-0"
+				style={{ height: spacer }}
+			/>
+		);
 	return (
 		<div
+			ref={shell}
 			id={`chat-turn-${turn.id}`}
 			className="flex w-full flex-col gap-3"
 			// Every mounted turn lays out for real. `content-visibility: auto`
@@ -1973,24 +1838,7 @@ const ChatTurn = memo(function ChatTurn({
 					id={`chat-turn-${turn.id}-user`}
 					className="ms-auto flex w-fit max-w-[80%] flex-col items-end gap-1"
 				>
-					{/* `w-fit` sizes the bubble to content, but a single unbroken
-              line (a pasted log / URL) inflates `max-content` and pushes the
-              bubble past the 80% cap. `max-w-full` clamps it to the wrapper's
-              80%, and `min-w-0` on the text lets `overflow-wrap:anywhere`
-              actually break mid-word instead of overflowing. The bubble owns
-              the surface (`bg-neutral-100`) and the type size; the prose tone
-              comes from the markdown map, as in the answer. */}
-					<div
-						className="flex w-fit max-w-full flex-col gap-2 rounded-xl
-							bg-neutral-100 px-3.5 py-2.5 text-[14px]"
-					>
-						<div
-							className="min-w-0 max-w-full select-text break-words
-								leading-relaxed [overflow-wrap:anywhere] [&_p]:max-w-none"
-						>
-							<UserMemoStreamdown text={collapsedUser} />
-						</div>
-					</div>
+					<SentMessage text={turn.userText} workspaceRoot={target.root} />
 					{turn.ts != null && (
 						<TurnFooter align="end" ts={turn.ts} copyText={turn.userText} />
 					)}
@@ -2074,8 +1922,11 @@ export function ChatStream({
 	onOpenWorkspaceFile,
 }: Props) {
 	const scrollRef = useRef<HTMLDivElement>(null);
-	useScrollEdges(scrollRef, 'shadow-top');
+	const compensation = useRef<ReturnType<
+		typeof createScrollCompensation
+	> | null>(null);
 	const endRef = useRef<HTMLDivElement>(null);
+	const contentWidth = useRef(0);
 	const [virtualApi, setVirtualApi] = useState<VirtualStepApi | null>(null);
 	// Turn ids use global history positions; step ordinals are within the
 	// full turn, so trimming the mounted window cannot change this identity.
@@ -2099,7 +1950,12 @@ export function ChatStream({
 	);
 	const pinnedRef = useRef(true);
 	// A programmatic smooth scroll (rail jump, scroll-to-bottom) is running.
-	const isSmoothScrollingRef = useRef(false);
+	const {
+		active: isSmoothScrollingRef,
+		generation,
+		cancel,
+		navigate,
+	} = useScrollNavigation(scrollRef, sessionKey);
 	const [isAtBottom, setIsAtBottom] = useState(true);
 	// Index of the last user item seen — a newly appended one means the
 	// user just submitted, which always re-pins to the bottom.
@@ -2113,7 +1969,9 @@ export function ChatStream({
 	useLayoutEffect(() => {
 		const root = scrollRef.current;
 		if (!root || typeof IntersectionObserver === 'undefined') return;
-		const callbacks = new Map<Element, (visible: boolean) => void>();
+		const windowing = createScrollWindow(root, isLayoutResizing);
+		const scroll = createScrollCompensation(root, windowing.syncPosition);
+		compensation.current = scroll;
 		const isNear = (el: Element) => {
 			// Follow the final bottom viewport, not a stale pre-snap scrollTop.
 			const rootRect = root.getBoundingClientRect();
@@ -2123,61 +1981,81 @@ export function ChatStream({
 				? Math.max(0, root.scrollHeight - root.clientHeight)
 				: root.scrollTop;
 			return (
-				top + r.height >= viewTop - STEP_OVERSCAN &&
-				top <= viewTop + root.clientHeight + STEP_OVERSCAN
+				top + r.height >= viewTop - windowing.margin() &&
+				top <= viewTop + root.clientHeight + windowing.margin()
 			);
 		};
-		const io = new IntersectionObserver(
-			(entries) => {
-				if (isLayoutResizing()) return;
-				for (const entry of entries)
-					callbacks.get(entry.target)?.(entry.isIntersecting);
-			},
-			{ root, rootMargin: `${STEP_OVERSCAN}px 0px ${STEP_OVERSCAN}px 0px` }
-		);
 		// Bottom-follow and smooth rail jumps own their own final alignment.
 		const measurements = createStepMeasurements(
 			root,
-			() => !pinnedRef.current && !isSmoothScrollingRef.current
+			() => !pinnedRef.current && !isSmoothScrollingRef.current,
+			scroll
 		);
+		const column = root.firstElementChild;
+		if (column) {
+			const style = getComputedStyle(column);
+			contentWidth.current = Math.round(
+				column.clientWidth -
+					(parseFloat(style.paddingLeft) || 0) -
+					(parseFloat(style.paddingRight) || 0)
+			);
+		}
 		setVirtualApi({
+			historyState: createHistoryState(),
+			resumeAnchoring: measurements.resumeAnchoring,
+			width: () => contentWidth.current,
 			measure: measurements.observe,
 			settle: measurements.settle,
-			observe: (el, onChange) => {
-				callbacks.set(el, onChange);
-				io.observe(el);
-				return () => {
-					callbacks.delete(el);
-					io.unobserve(el);
-				};
-			},
+			observe: windowing.observe,
 			isNear,
+			restoreTurn(el, previous) {
+				if (pinnedRef.current || isSmoothScrollingRef.current) return;
+				const rect = el.getBoundingClientRect();
+				if (rect.top + previous <= root.getBoundingClientRect().top + 0.5)
+					scroll.adjust(rect.height - previous);
+			},
 		});
 		const unsubscribe = onLayoutResizeEnd(() => {
-			for (const [el, onChange] of callbacks) {
-				if (el.isConnected) onChange(isNear(el));
-			}
+			scroll.finish();
+			windowing.refresh(isNear);
 		});
 		return () => {
+			compensation.current = null;
 			unsubscribe();
-			io.disconnect();
+			windowing.disconnect();
 			measurements.disconnect();
-			callbacks.clear();
 		};
 	}, []);
 
-	// Last real scroll gesture (wheel/touch). A snap's own scroll event can
-	// be dispatched AFTER more content grew the column — `content-visibility`
-	// resolves its 320px intrinsic guesses into real heights, and WebKit has
-	// no scroll anchoring to absorb that growth — so the event reads "not at
-	// bottom" and used to strand the session mid-list. Rule: a bare scroll
-	// event may turn follow-mode ON (at bottom), but only a gesture may turn
-	// it OFF. A timer-based hold re-armed by every resize did the opposite —
-	// during backfill it never expired and fought the user's own scrolling.
-	const gestureAtRef = useRef(0);
-	const noteUserScroll = useCallback(() => {
-		gestureAtRef.current = performance.now();
-	}, []);
+	useLayoutEffect(() => {
+		if (!isAtBottom) virtualApi?.resumeAnchoring();
+	}, [isAtBottom, virtualApi]);
+
+	// Only reader input may detach follow mode. Geometry corrections can
+	// also emit scroll events, including during the initial backfill.
+	const gestureAtRef = useRef(-Infinity);
+	const touchY = useRef(0);
+	const noteUserScroll = useCallback(
+		(up = false) => {
+			const interrupted = isSmoothScrollingRef.current;
+			cancel();
+			const el = scrollRef.current;
+			// Only detach follow mode when the stream actually has scroll range;
+			// an empty or short stream that fits in the viewport never fires a
+			// follow-up scroll event to restore `isAtBottom`, so detaching here
+			// would strand the return-to-bottom arrow on screen.
+			const canScroll =
+				el !== null &&
+				(el.scrollHeight - el.clientHeight > 1 || el.scrollTop > 1);
+			if ((up && canScroll) || interrupted) {
+				pinnedRef.current = false;
+				setIsAtBottom(false);
+			}
+			gestureAtRef.current = performance.now();
+			compensation.current?.gesture();
+		},
+		[cancel]
+	);
 	// Keyboard paging (PgUp/arrows/Home/space) scrolls the stream whenever
 	// focus is not in a text field — the scroller itself is not focusable, so
 	// listen on the document. Without it the bottom pin dragged a keyboard
@@ -2192,7 +2070,11 @@ export function ChatStream({
 				)
 			)
 				return;
-			noteUserScroll();
+			if (e.key === 'Home' || e.key === 'End') compensation.current?.finish();
+			noteUserScroll(
+				['ArrowUp', 'PageUp', 'Home'].includes(e.key) ||
+					(e.key === ' ' && e.shiftKey)
+			);
 		};
 		document.addEventListener('keydown', onKey, true);
 		return () => document.removeEventListener('keydown', onKey, true);
@@ -2222,10 +2104,12 @@ export function ChatStream({
 		// "not at bottom" event — caused by our own snap racing intrinsic-size
 		// growth — read as "the user is scrolling up", leaving the session
 		// stranded mid-list. Only a gesture made AFTER the mount counts.
-		gestureAtRef.current = 0;
+		gestureAtRef.current = -Infinity;
 		requestAnimationFrame(() => {
-			snapBottom();
-			requestAnimationFrame(snapBottom);
+			if (pinnedRef.current) snapBottom();
+			requestAnimationFrame(() => {
+				if (pinnedRef.current) snapBottom();
+			});
 		});
 	}, [sessionKey, snapBottom]);
 
@@ -2251,17 +2135,14 @@ export function ChatStream({
 		// lands on the true height. One rAF re-snap catches fonts or images
 		// settling a frame later — nothing else to chase.
 		snapBottom();
-		requestAnimationFrame(snapBottom);
+		requestAnimationFrame(() => {
+			if (pinnedRef.current) snapBottom();
+		});
 	}, [landed, loading, view.items, snapBottom]);
 
 	// ---------- older-history pagination ----------
-	// Scroll-near-top fetches the next older page; the prepend grows the
-	// column above the viewport, so `restoreRef` carries pre-fetch
-	// geometry and the items effect adds back the delta — viewport stays
-	// glued to the same message instead of jumping.
 	const fetchingRef = useRef(false);
 	const [fetching, setFetching] = useState(false);
-	const restoreRef = useRef<{ top: number; height: number } | null>(null);
 	/** `historyStart` at which the backend answered "no more history" — stops
 	 *  the short-column fill from re-asking while `hasMore` catches up. */
 	const stalledRef = useRef<number | null>(null);
@@ -2270,54 +2151,29 @@ export function ChatStream({
 
 	const maybeLoadOlder = useCallback(async (): Promise<boolean> => {
 		const el = scrollRef.current;
-		// `!landed` gate: before the mount snap fires, programmatic scrolls
-		// (skeleton rAF snap, RO re-pins) can sit under 480px and trigger a
-		// fetch whose restore then lands AFTER the landing snap — committing
-		// in the same batch and overwriting it, so the session opened at a
-		// mid-list anchor instead of the newest message.
+		// Wait for the initial bottom alignment before testing for older pages.
 		if (!el || !onLoadOlder || !hasMore || !landed || fetchingRef.current)
 			return false;
 		fetchingRef.current = true;
 		setFetching(true);
-		restoreRef.current = { top: el.scrollTop, height: el.scrollHeight };
-		let prepended = false;
 		try {
-			prepended = await onLoadOlder();
+			return await onLoadOlder();
 		} finally {
-			// Empty page → historyStart never moved → the historyStart effect
-			// won't consume this restore; drop it so it can't be eaten by the
-			// NEXT successful prepend (it would apply a stale viewport delta).
-			if (!prepended) restoreRef.current = null;
 			fetchingRef.current = false;
 			setFetching(false);
 		}
-		// Return whether a page actually landed: callers must tell "loaded a
-		// page" from "bailed out" (no more history / nothing to do).
-		return prepended;
 	}, [hasMore, onLoadOlder, landed]);
 
 	const scrollToBottom = () => {
+		compensation.current?.finish();
 		pinnedRef.current = true;
 		setIsAtBottom(true);
-		isSmoothScrollingRef.current = true;
 		const el = scrollRef.current;
-		if (el) {
-			el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-			setTimeout(() => {
-				isSmoothScrollingRef.current = false;
-				// Trailing assert — growth during the animation can leave the
-				// scroll short of the new bottom; snap whatever's left.
-				const el2 = scrollRef.current;
-				if (el2) el2.scrollTo({ top: el2.scrollHeight, behavior: 'instant' });
-				pinnedRef.current = true;
-				setIsAtBottom(true);
-			}, 450);
-		} else {
-			endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-			setTimeout(() => {
-				isSmoothScrollingRef.current = false;
-			}, 500);
-		}
+		if (el)
+			navigate(
+				() => el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' }),
+				snapBottom
+			);
 		if (marks.length > 0) {
 			activeIdxRef.current = marks.length - 1;
 			setActiveMarkId(marks[marks.length - 1].id);
@@ -2524,27 +2380,10 @@ export function ChatStream({
 		startTransition(() => setHiddenTop(hiddenByBudget));
 	}, [turns.length, hidden, hiddenByBudget, backfilling, loading]);
 
-	// Reveal trimmed turns above the viewport, keeping the reader's position:
-	// the geometry is captured before the state change and the height the
-	// revealed turns add is given back to scrollTop in the same commit.
-	const revealRestoreRef = useRef<{ top: number; height: number } | null>(null);
 	const revealTrimmed = useCallback((to: number) => {
-		const el = scrollRef.current;
-		if (el && revealRestoreRef.current === null) {
-			revealRestoreRef.current = { top: el.scrollTop, height: el.scrollHeight };
-		}
 		setBackfilling(false);
 		setHiddenTop((h) => Math.min(h ?? to, Math.max(0, to)));
 	}, []);
-	useLayoutEffect(() => {
-		const r = revealRestoreRef.current;
-		const el = scrollRef.current;
-		revealRestoreRef.current = null;
-		if (!r || !el) return;
-		el.scrollTop = r.top + (el.scrollHeight - r.height);
-		virtualApi?.settle();
-	}, [hidden, virtualApi]);
-
 	// The stream must always leave the reader something to scroll with. A column
 	// with no scroll range emits no scroll event at all, and BOTH ways older
 	// content arrives hang off that event: the trimmed-turn reveal, and the
@@ -2834,30 +2673,6 @@ export function ChatStream({
 		markTopsRef.current = tops;
 	}, []);
 
-	const appliedStartRef = useRef(view.historyStart);
-	// Layout effect, like the trimmed-turn reveal: the prepend commits inside a
-	// transition, whose passive effects run AFTER paint — one frame showed the
-	// new page's top before the restore pulled the reader back.
-	useLayoutEffect(() => {
-		// Consume the restore geometry ONLY when a page actually prepended
-		// (historyStart moved). Before this guard, any streaming delta that
-		// landed while the page IPC was in flight ate the restore — the real
-		// prepend then mounted with no compensation and jumped the viewport.
-		if (view.historyStart === appliedStartRef.current) return;
-		appliedStartRef.current = view.historyStart;
-		const r = restoreRef.current;
-		const el = scrollRef.current;
-		restoreRef.current = null;
-		// `!landed`: a restore captured off the skeleton would overwrite the
-		// landing snap — this effect runs AFTER the landing effect in a
-		// batched commit, and the newest message is the right anchor until
-		// the user has actually landed anyway. Consume + drop it instead.
-		if (!r || !el || !landed) return;
-		el.scrollTop = r.top + (el.scrollHeight - r.height);
-		virtualApi?.settle();
-		measureMarks();
-	}, [view.historyStart, view.items, measureMarks, landed, virtualApi]);
-
 	const [activeMarkId, setActiveMarkId] = useState<string>('mark-top');
 	/** Index of `activeMarkId` inside `marks` — `updateActiveMark` starts its
 	 *  walk here, so a scroll frame measures one or two marks instead of all. */
@@ -2976,7 +2791,7 @@ export function ChatStream({
 			// growth. Deferring it to requestAnimationFrame painted the grown
 			// column unpinned for one frame, then snapped — a line-height bounce
 			// on every streamed delta.
-			if (pinnedRef.current)
+			if (pinnedRef.current && !isSmoothScrollingRef.current)
 				el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });
 			// A column or viewport that changed height without the window resizing
 			// (first layout after a hidden window, the dock opening) may have
@@ -2996,7 +2811,12 @@ export function ChatStream({
 				updateActiveMark();
 			}, 250);
 		};
-		const ro = new ResizeObserver(geometryChanged);
+		const ro = new ResizeObserver((entries) => {
+			for (const entry of entries)
+				if (entry.target === col && entry.contentRect?.width)
+					contentWidth.current = Math.round(entry.contentRect.width);
+			geometryChanged();
+		});
 		const unsubscribe = onLayoutResizeEnd(geometryChanged);
 		ro.observe(col);
 		// The viewport too: the dock shrinks the scroller, not the column.
@@ -3042,6 +2862,8 @@ export function ChatStream({
 			lastUserKey !== lastUserIdxRef.current &&
 			!prepended
 		) {
+			cancel();
+			compensation.current?.finish();
 			pinnedRef.current = true;
 			endRef.current?.scrollIntoView({ block: 'end' });
 		}
@@ -3054,7 +2876,14 @@ export function ChatStream({
 				setActiveMarkId(marks[marks.length - 1].id);
 			}
 		}
-	}, [lastUserKey, markTargets, sessionKey, loading, view.historyStart]);
+	}, [
+		lastUserKey,
+		markTargets,
+		sessionKey,
+		loading,
+		view.historyStart,
+		cancel,
+	]);
 
 	const markRafRef = useRef(0);
 	const onScroll = () => {
@@ -3063,7 +2892,12 @@ export function ChatStream({
 		if (isLayoutResizing()) return;
 		const el = scrollRef.current;
 		if (!el) return;
-		const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+		compensation.current?.progress();
+		const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+		// Clamp `scrollTop` at 0 so macOS WKWebView top rubber-band overscroll
+		// (`scrollTop < 0`) on a non-overflowing stream does not look scrolled up.
+		const atBottom =
+			maxScroll <= 1 || maxScroll - Math.max(0, el.scrollTop) <= 1;
 		// Programmatic smooth scrolls emit intermediate events far from the
 		// bottom — letting them rewrite pinnedRef kills follow-mode mid-
 		// animation, and content growth during the animation then strands
@@ -3082,7 +2916,7 @@ export function ChatStream({
 			// Use this event's gesture-qualified pin state. Landing, smooth
 			// scrolling and programmatic geometry changes still keep their pin.
 			if (hidden > 0) {
-				if (landed && !pinnedRef.current && revealRestoreRef.current === null) {
+				if (landed && !pinnedRef.current) {
 					revealTrimmed(hidden - REVEAL_CHUNK);
 				}
 			} else void maybeLoadOlder();
@@ -3098,16 +2932,22 @@ export function ChatStream({
 	};
 
 	const handleSelectMark = (mark: RailMark) => {
+		compensation.current?.finish();
+		cancel();
+		const request = generation.current;
+		const jump = (el: HTMLElement, id = el.id) =>
+			navigate(
+				() => el.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+				() => document.getElementById(id)?.scrollIntoView({ block: 'start' })
+			);
 		if (mark.type === 'top') {
 			pinnedRef.current = false;
 			setIsAtBottom(false);
 			activeIdxRef.current = 0;
 			setActiveMarkId(mark.id);
-			isSmoothScrollingRef.current = true;
-			scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-			setTimeout(() => {
-				isSmoothScrollingRef.current = false;
-			}, 500);
+			navigate(() =>
+				scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+			);
 			return;
 		}
 
@@ -3127,11 +2967,7 @@ export function ChatStream({
 			if (mark.targetId) {
 				const mounted = document.getElementById(mark.targetId);
 				if (mounted) {
-					isSmoothScrollingRef.current = true;
-					mounted.scrollIntoView({ behavior: 'smooth', block: 'start' });
-					setTimeout(() => {
-						isSmoothScrollingRef.current = false;
-					}, 500);
+					jump(mounted);
 					return;
 				}
 			}
@@ -3172,6 +3008,7 @@ export function ChatStream({
 						});
 					});
 				for (let i = 0; i < 400; i++) {
+					if (generation.current !== request) return;
 					const cur = viewRef.current;
 					const hs = cur.historyStart ?? 0;
 					const inYet =
@@ -3181,13 +3018,13 @@ export function ChatStream({
 						await nextFrame(); // a page is already loading — let it land
 						continue;
 					}
-					// maybeLoadOlder carries the fetching guard + scroll-restore
-					// bookkeeping — calling onLoadOlder directly could double-fetch.
+					// Share the in-flight guard with scroll-driven pagination.
 					const prepended = await maybeLoadOlder();
 					if (!prepended && !fetchingRef.current) break; // history ended
 					await nextFrame();
 				}
 				await nextFrame();
+				if (generation.current !== request) return;
 				const loaded = turnsRef.current;
 				let target: (typeof loaded)[number] | undefined;
 				const off = viewRef.current.turnOffset;
@@ -3209,11 +3046,7 @@ export function ChatStream({
 				if (el) {
 					pinnedRef.current = false;
 					setIsAtBottom(false);
-					isSmoothScrollingRef.current = true;
-					el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-					setTimeout(() => {
-						isSmoothScrollingRef.current = false;
-					}, 500);
+					jump(el);
 				}
 			})();
 			return;
@@ -3226,30 +3059,22 @@ export function ChatStream({
 		setActiveMarkId(mark.id);
 
 		if (isLast) {
-			isSmoothScrollingRef.current = true;
-			endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-			setTimeout(() => {
-				isSmoothScrollingRef.current = false;
-				// Growth during the animation (intrinsic-size guesses resolving)
-				// can leave the smooth scroll short of the real bottom — snap the
-				// remainder, same as the scroll-to-bottom button does.
-				snapBottom();
-			}, 500);
+			navigate(
+				() =>
+					endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }),
+				snapBottom
+			);
 			return;
 		}
 
-		const el = document.getElementById(mark.targetId);
+		const el =
+			document.getElementById(mark.targetId) ??
+			(mark.turnId
+				? document.getElementById(`chat-turn-${mark.turnId}`)
+				: null);
 		if (el) {
 			const targetId = mark.targetId;
-			isSmoothScrollingRef.current = true;
-			el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-			setTimeout(() => {
-				isSmoothScrollingRef.current = false;
-				// Virtualized steps mount below the anchor while the smooth scroll
-				// runs; snap once at the end so the mark lands on the step, not on
-				// the pre-mount placeholder offset.
-				document.getElementById(targetId)?.scrollIntoView({ block: 'start' });
-			}, 500);
+			jump(el, targetId);
 			return;
 		}
 		// Trimmed off the mounted window — mount down to its turn, then land.
@@ -3259,13 +3084,10 @@ export function ChatStream({
 		if (turnIdx >= 0 && turnIdx < hidden) {
 			revealTrimmed(turnIdx);
 			requestAnimationFrame(() => {
+				if (generation.current !== request) return;
 				const target = document.getElementById(mark.targetId);
 				if (!target) return;
-				isSmoothScrollingRef.current = true;
-				target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-				setTimeout(() => {
-					isSmoothScrollingRef.current = false;
-				}, 500);
+				jump(target);
 			});
 			return;
 		}
@@ -3273,11 +3095,9 @@ export function ChatStream({
 		// margin mounts the content before it enters the viewport.
 		const t = markTopsRef.current.find((x) => x.id === mark.id)?.top;
 		if (t != null && scrollRef.current) {
-			isSmoothScrollingRef.current = true;
-			scrollRef.current.scrollTo({ top: t - 24, behavior: 'smooth' });
-			setTimeout(() => {
-				isSmoothScrollingRef.current = false;
-			}, 500);
+			navigate(() =>
+				scrollRef.current?.scrollTo({ top: t - 24, behavior: 'smooth' })
+			);
 		}
 	};
 
@@ -3381,7 +3201,7 @@ export function ChatStream({
 					<>
 						<span
 							className={cn(
-								'flex-none whitespace-nowrap font-mono tabular-nums',
+								'flex-none font-mono whitespace-nowrap tabular-nums',
 								INK_OVERLAY_SUCCESS
 							)}
 						>
@@ -3389,7 +3209,7 @@ export function ChatStream({
 						</span>
 						<span
 							className={cn(
-								'flex-none whitespace-nowrap font-mono tabular-nums',
+								'flex-none font-mono whitespace-nowrap tabular-nums',
 								INK_OVERLAY_ERROR
 							)}
 						>
@@ -3397,7 +3217,7 @@ export function ChatStream({
 						</span>
 					</>
 				) : (
-					<span className="flex-none whitespace-nowrap font-mono tabular-nums">
+					<span className="flex-none font-mono whitespace-nowrap tabular-nums">
 						{dockCount} 个文件
 					</span>
 				),
@@ -3488,6 +3308,8 @@ export function ChatStream({
 	}
 	// The arrow yields to whichever pills are up — one rule for the row.
 	const anyPill = pills.length > 0;
+	const hideScrollToBottom =
+		isAtBottom || loading || (view.items.length === 0 && !view.streaming);
 
 	return (
 		<ContextMenu>
@@ -3495,8 +3317,8 @@ export function ChatStream({
 				<div
 					ref={streamRootRef}
 					onContextMenu={syncSelection}
-					className="relative flex min-h-0 w-full flex-1 select-text flex-col
-						bg-white"
+					className="relative flex min-h-0 w-full flex-1 flex-col bg-white
+						select-text"
 				>
 					{/* The rail's lane stops where the floating composer starts, so the
           strip can never be laid over it. */}
@@ -3514,8 +3336,34 @@ export function ChatStream({
 						data-terminal-pinned={isAtBottom}
 						ref={scrollRef}
 						onScroll={onScroll}
-						onWheel={noteUserScroll}
-						onTouchStart={noteUserScroll}
+						onWheel={(e) => {
+							if (e.ctrlKey || (e.deltaY === 0 && e.deltaX !== 0)) return;
+							// A wheel inside a scrollable tool result may never reach
+							// the stream. Leave follow mode alone until its own edge.
+							if (e.deltaY < 0) {
+								for (
+									let node = e.target as HTMLElement | null;
+									node && node !== e.currentTarget;
+									node = node.parentElement
+								) {
+									if (
+										node.scrollTop > 0 &&
+										/auto|scroll/.test(getComputedStyle(node).overflowY)
+									)
+										return;
+								}
+							}
+							noteUserScroll(e.deltaY < 0);
+						}}
+						onTouchStart={(e) => {
+							touchY.current = e.touches[0].clientY;
+							noteUserScroll();
+						}}
+						onTouchMove={(e) => {
+							const y = e.touches[0].clientY;
+							noteUserScroll(y > touchY.current);
+							touchY.current = y;
+						}}
 						// Middle-click autoscroll is a reader scroll too (keyboard paging
 						// is caught at document level — see the SCROLL_KEYS effect).
 						onPointerDown={noteMiddleClick}
@@ -3526,7 +3374,7 @@ export function ChatStream({
 						<div
 							className={cn(
 								`mx-auto flex min-h-full w-full max-w-3xl shrink-0 flex-col
-								gap-4 pr-4 pt-4`,
+								gap-4 pt-4 pr-4`,
 								loading || view.items.length > 0 ? 'pl-11' : 'pl-4'
 							)}
 						>
@@ -3540,40 +3388,45 @@ export function ChatStream({
 										<EmptyGreeting />
 									)}
 
-									{hasMore &&
-										(fetching ? (
-											// Skeleton rows stand in for the incoming page — reads
-											// as content resolving above the fold, not a label.
-											<OlderPageSkeleton />
-										) : (
-											<div
-												className="flex justify-center py-1"
-												aria-live="polite"
-											>
-												<span className="text-muted-foreground/60 text-[11px]">
-													继续上滑加载更早的消息
-												</span>
-											</div>
-										))}
-
-									<VirtualStepContext.Provider value={virtualApi}>
-										{visibleTurns.map((turn, turnIdx) => {
-											const isLast = turnIdx === visibleTurns.length - 1;
-											return (
-												<ChatTurn
-													key={turn.id}
-													turn={turn}
-													retryable={turnIdx === lastAnswerIdx}
-													streaming={view.streaming && isLast}
-													scope={sessionKey ?? ''}
-													openSteps={openSteps.get(turn.id)}
-													onStepOpenChange={onStepOpenChange}
-													workspaceRoot={workspaceRoot}
-													onOpenWorkspaceFile={onOpenWorkspaceFile}
-												/>
-											);
-										})}
-									</VirtualStepContext.Provider>
+									{hasMore && (
+										<div
+											className="text-muted-foreground/60 flex h-6 shrink-0
+												items-center justify-center text-[11px]"
+											aria-live="polite"
+										>
+											{fetching
+												? '正在加载更早的消息…'
+												: '继续上滑加载更早的消息'}
+										</div>
+									)}
+									<HistoryAnchor
+										root={scrollRef}
+										hidden={hidden}
+										start={view.historyStart}
+										settle={virtualApi?.settle}
+									>
+										<VirtualStepContext.Provider value={virtualApi}>
+											{visibleTurns.map((turn, turnIdx) => {
+												const isLast = turnIdx === visibleTurns.length - 1;
+												return (
+													<ChatTurn
+														key={turn.id}
+														windowed={
+															visibleTurns.length > MAX_MOUNTED && !isLast
+														}
+														turn={turn}
+														retryable={turnIdx === lastAnswerIdx}
+														streaming={view.streaming && isLast}
+														scope={sessionKey ?? ''}
+														openSteps={openSteps.get(turn.id)}
+														onStepOpenChange={onStepOpenChange}
+														workspaceRoot={workspaceRoot}
+														onOpenWorkspaceFile={onOpenWorkspaceFile}
+													/>
+												);
+											})}
+										</VirtualStepContext.Provider>
+									</HistoryAnchor>
 
 									{/* The turn clock stays mounted across every activity change. */}
 									{view.streaming && (
@@ -3615,8 +3468,8 @@ export function ChatStream({
 							bottom: `${(composerH ?? (bottomPad ? bottomPad - 24 : 140)) + 12}px`,
 						}}
 						className={cn(
-							`absolute left-1/2 z-30 flex -translate-x-1/2 select-none
-							items-center transition-opacity duration-200 ease-out`,
+							`absolute left-1/2 z-30 flex -translate-x-1/2 items-center
+							transition-opacity duration-200 ease-out select-none`,
 							// The composer's command panel takes this space — the row fades out
 							// rather than being painted through it.
 							suppressPills && 'pointer-events-none opacity-0'
@@ -3628,18 +3481,19 @@ export function ChatStream({
 								// No `overflow-hidden`: it would clip the round button's shadow.
 								// The button fades out as the box collapses, so it never shows
 								// outside the reserved space.
-								'flex-none transition-all duration-200 ease-out',
+								`flex-none transition-[width,margin-left,transform,opacity]
+								duration-200 ease-out motion-reduce:transition-none`,
 								anyPill
 									? // Beside the pill: the slot grows from zero, the pill yields
 										// to the right edge it just opened up.
-										isAtBottom
+										hideScrollToBottom
 										? 'pointer-events-none ml-0 w-0 opacity-0'
 										: 'ml-2 w-8 opacity-100'
 									: // Alone: the button keeps its width so the row's centre never
 										// moves — it only fades, rising from the composer's edge.
 										cn(
 											'ml-0 w-8',
-											isAtBottom
+											hideScrollToBottom
 												? 'pointer-events-none translate-y-2 opacity-0'
 												: 'translate-y-0 opacity-100'
 										)
@@ -3651,12 +3505,11 @@ export function ChatStream({
 									onClick={scrollToBottom}
 									aria-label="回到底部"
 									className={cn(
-										`flex h-8 w-8 cursor-pointer items-center justify-center
-										rounded-full border
+										`hover:text-text-primary flex h-8 w-8 cursor-pointer
+										items-center justify-center rounded-full border
 										border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)]
 										shadow-[0_2px_8px_rgba(0,0,0,0.08)] transition-transform
-										hover:text-text-primary active:scale-95
-										dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]`,
+										active:scale-95 dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]`,
 										SURFACE_FROSTED,
 										SURFACE_FROSTED_HOVER,
 										INK_OVERLAY_SECONDARY

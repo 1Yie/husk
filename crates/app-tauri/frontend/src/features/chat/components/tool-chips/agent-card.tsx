@@ -2,7 +2,7 @@
 // task it was handed, then its body. The chat card and the sidebar's 工作过程
 // share the body (`AgentTranscript`), so a child reads the same in both places.
 
-import { useState } from 'react';
+import { useHistoryToggle } from '../chat-stream/history-state';
 import { ActivityChevron } from '../activity-chevron';
 import {
 	Check,
@@ -13,7 +13,7 @@ import {
 	CornerDownRight,
 	FileText,
 	MessageSquare,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import { Orb } from '@/features/chat/components/agent-orb/index';
 import { ThinkingBlock } from '@/features/chat/components/chat-stream/turn-blocks';
 import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
@@ -52,14 +52,14 @@ function MutedNote({ text }: { text: string }) {
 				return (
 					<div
 						key={i}
-						className="flex select-text items-start gap-1.5 text-[11.5px]
-							leading-relaxed text-neutral-500"
+						className="flex items-start gap-1.5 text-[11.5px] leading-relaxed
+							text-neutral-500 select-text"
 					>
 						<Icon className="mt-[3px] h-3 w-3 shrink-0 text-neutral-400" />
 						{label ? (
 							<span className="shrink-0 font-medium">{label}</span>
 						) : null}
-						<span className="min-w-0 whitespace-pre-wrap break-words">
+						<span className="min-w-0 break-words whitespace-pre-wrap">
 							{rest}
 						</span>
 					</div>
@@ -106,7 +106,7 @@ export function AgentTranscript({
 	const prose = (text: string, key?: string) => (
 		<div
 			key={key}
-			className="select-text text-[12.5px] leading-relaxed text-neutral-700"
+			className="text-[12.5px] leading-relaxed text-neutral-700 select-text"
 		>
 			{renderProse ? (
 				renderProse(text)
@@ -226,8 +226,8 @@ export function AgentTranscript({
 					</div>
 					{row.waiting ? (
 						<div
-							className="mt-0.5 select-text whitespace-pre-wrap text-[12px]
-								leading-relaxed text-amber-700/90"
+							className="mt-0.5 text-[12px] leading-relaxed whitespace-pre-wrap
+								text-amber-700/90 select-text"
 						>
 							{row.waiting}
 						</div>
@@ -275,7 +275,7 @@ export function AgentCard({
 	renderRow: (row: ToolChipRow) => React.ReactNode;
 	defaultOpen?: boolean;
 }) {
-	const [open, setOpen] = useState(defaultOpen);
+	const [open, setOpen] = useHistoryToggle(`agent:${row.id}`, defaultOpen);
 	const body = row.status === 'aborted' ? bodyOf(row) : '';
 	const state =
 		row.waiting != null
@@ -291,7 +291,7 @@ export function AgentCard({
 				className="focus-visible:ring-ring flex min-h-7 w-full items-center
 					gap-1.5 rounded-md px-1.5 py-1 text-left text-xs text-neutral-500
 					transition-colors hover:bg-neutral-100 focus-visible:ring-2"
-				onClick={() => setOpen((o) => !o)}
+				onClick={() => setOpen(!open)}
 				type="button"
 			>
 				<span
@@ -314,15 +314,15 @@ export function AgentCard({
 					<TooltipSimple
 						content={
 							<div
-								className="max-h-60 max-w-xl select-text overflow-y-auto
-									whitespace-pre-wrap break-all text-xs leading-relaxed"
+								className="max-h-60 max-w-xl overflow-y-auto text-xs
+									leading-relaxed break-all whitespace-pre-wrap select-text"
 							>
 								{row.chip}
 							</div>
 						}
 						side="top"
 						sideOffset={6}
-						className="max-w-xl select-text p-2.5 shadow-xl"
+						className="max-w-xl p-2.5 shadow-xl select-text"
 					>
 						<span
 							className="min-w-0 flex-1 cursor-pointer truncate text-[11.5px]

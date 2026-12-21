@@ -1,4 +1,5 @@
 import { useId, useState } from 'react';
+import { useAnswerToggle } from '../chat-stream/history-state';
 import {
 	Renderer,
 	defineComponent,
@@ -6,20 +7,20 @@ import {
 } from '@openuidev/react-lang';
 import { z } from 'zod/v4';
 import {
-	ChartNoAxesColumn,
+	ChartColumn as ChartNoAxesColumn,
 	ChartPie,
 	Target,
 	History,
 	Columns2,
 	ChartBar,
-	Table2,
+	Table as Table2,
 	ChartNoAxesCombined,
 	ListOrdered,
 	PanelsTopLeft,
 	ArrowUpDown,
 	ArrowUp,
 	ArrowDown,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import {
 	asTable,
 	baselineNote,
@@ -358,7 +359,7 @@ function Targets({ card }: { card: Card }) {
 
 function Panel({ card }: { card: Card }) {
 	const { title, rows, kind, unit } = card;
-	const [table, setTable] = useState(false);
+	const [table, setTable] = useAnswerToggle('table');
 	const Icon = icons[kind];
 	const graph = catalog[kind].chart;
 	return (

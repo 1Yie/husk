@@ -149,3 +149,68 @@ test('collapsed zero-height nodes sharing a top are ordered by DOM, not callback
 	expect(root.scrollTop).toBe(950);
 	measurements.disconnect();
 });
+
+test('a long answer compensates only layout shifts above the paragraph being read', () => {
+	const { root, step } = geometry();
+	const before = document.createElement('div');
+	root.prepend(before);
+	const answer = document.createElement('div');
+	answer.className = 'husk-chat-code husk-answer';
+	step.append(answer);
+	const image = document.createElement('p');
+	const list = document.createElement('ol');
+	const first = document.createElement('li');
+	const reading = document.createElement('li');
+	const table = document.createElement('div');
+	answer.append(image, list, table);
+	list.append(first, reading);
+
+	const place = (el: Element, top: number, height: number) => {
+		el.getBoundingClientRect = () =>
+			({ top, height, bottom: top + height }) as DOMRect;
+	};
+	place(before, -600, 100);
+	place(step, -500, 900);
+	place(image, -500, 300);
+	place(list, -200, 300);
+	place(first, -200, 150);
+	place(reading, -50, 150);
+	place(table, 100, 300);
+	const measurements = createStepMeasurements(root, () => true);
+	measurements.observe(step, 900, () => {});
+	measurements.observe(before, 100, () => {});
+
+	// Previous step +80, image +120, first list item -20, table below +90.
+	// The old reading item is now completely below the viewport edge.
+	place(before, -600, 180);
+	place(step, -420, 1090);
+	place(image, -420, 420);
+	place(list, 0, 280);
+	place(first, 0, 130);
+	place(reading, 130, 150);
+	place(table, 280, 390);
+	BatchResizeObserver.instance.batch([
+		{ target: step, height: 1090 },
+		{ target: before, height: 180 },
+	]);
+	expect(root.scrollTop).toBe(1180);
+
+	// Simulate the resulting viewport displacement, then shrink only the table.
+	place(step, -600, 1000);
+	place(image, -600, 420);
+	place(list, -180, 280);
+	place(first, -180, 130);
+	place(reading, -50, 150);
+	place(table, 100, 300);
+	BatchResizeObserver.instance.resize(step, 1000);
+	expect(root.scrollTop).toBe(1180);
+	measurements.disconnect();
+});
+
+test('an entire rich answer above the reader is compensated only once', () => {
+	const inside = vi.fn(() => 100);
+	expect(
+		stepBatchScrollDelta([{ top: -800, previous: 500, height: 600, inside }], 0)
+	).toBe(100);
+	expect(inside).not.toHaveBeenCalled();
+});

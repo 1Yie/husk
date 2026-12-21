@@ -2,7 +2,7 @@
 // running child can be reached while its card streams in the page.
 
 import { useState } from 'react';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { Input } from '@/components/ui/input';
 import {
 	stopChild,

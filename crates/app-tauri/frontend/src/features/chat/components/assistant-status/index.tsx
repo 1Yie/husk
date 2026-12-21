@@ -3,8 +3,7 @@ import {
 	Orb,
 	type OrbVariant,
 } from '@/features/chat/components/agent-orb/index';
-import { Brain, CircleAlert } from 'lucide-react';
-import { Check } from '@keyline-icons/react';
+import { Brain, Check, CircleAlert } from '@keyline-icons/react';
 import { ActivityChevron } from '../activity-chevron';
 import { Button } from '@/components/ui/button';
 import {
@@ -13,6 +12,7 @@ import {
 	CollapsibleTrigger,
 } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
+import { SURFACE_FROSTED, SURFACE_FROSTED_HOVER } from '@/lib/theme';
 import { ReasoningBody } from '@/features/chat/components/chat-stream/reasoning-body';
 
 /** The live modes — i.e. the states the row is actively working in, as
@@ -240,7 +240,7 @@ export function AssistantStatus({
 	// computed here rather than next to the label below.
 	const live = liveMode(mode);
 	if (!mode) return null;
-	if (mode === 'compacted') {
+	if (mode === 'compacted' && children == null) {
 		return (
 			<div
 				role="status"
@@ -257,17 +257,19 @@ export function AssistantStatus({
 
 	const label =
 		activityLabel ??
-		(mode === 'reply'
-			? '正在回复'
-			: mode === 'tools'
-				? '正在调用工具'
-				: mode === 'compacting'
-					? '正在压缩上下文'
-					: mode === 'thinking'
-						? '思考中'
-						: mode === 'tools_done'
-							? (doneLabel ?? '工具调用')
-							: '思考过程');
+		(mode === 'compacted'
+			? '上下文已压缩'
+			: mode === 'reply'
+				? '正在回复'
+				: mode === 'tools'
+					? '正在调用工具'
+					: mode === 'compacting'
+						? '正在压缩上下文'
+						: mode === 'thinking'
+							? '思考中'
+							: mode === 'tools_done'
+								? (doneLabel ?? '工具调用')
+								: '思考过程');
 	const canToggle = Boolean(thinkingText) || children != null;
 	const previewText = (
 		mode === 'thinking'
@@ -302,12 +304,16 @@ export function AssistantStatus({
 							`h-7 w-fit max-w-full min-w-0 justify-start gap-2 px-1.5
 							text-[13px] font-normal text-neutral-500 hover:bg-transparent
 							hover:text-neutral-700 disabled:opacity-100`,
-							pinned &&
-								`rounded-full bg-white/95 ring-1 ring-neutral-200/70
+							pinned && [
+								SURFACE_FROSTED,
+								SURFACE_FROSTED_HOVER,
+								`rounded-full
 								shadow-[0_1px_3px_rgba(0,0,0,0.08),0_4px_12px_-2px_rgba(0,0,0,0.14)]
-								dark:shadow-[0_1px_3px_rgba(0,0,0,0.3),0_4px_12px_-2px_rgba(0,0,0,0.45)]
-								backdrop-blur-sm hover:bg-white`,
-							live && canToggle && 'text-neutral-700'
+								ring-1 ring-[var(--husk-subtle-border)]
+								dark:shadow-[0_1px_3px_rgba(0,0,0,0.3),0_4px_12px_-2px_rgba(0,0,0,0.45)]`,
+							],
+							live && canToggle && 'text-neutral-700',
+							mode === 'compacted' && 'text-text-secondary text-xs font-medium'
 						)}
 						disabled={!canToggle}
 					>

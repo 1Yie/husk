@@ -1,11 +1,7 @@
 import type { ReactNode } from 'react';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
-import {
-	INK_OVERLAY_SECONDARY,
-	SURFACE_FROSTED,
-	SURFACE_FROSTED_HOVER,
-} from '@/lib/theme';
+import { INK_OVERLAY_SECONDARY, SURFACE_FLOATING_PILL } from '@/lib/theme';
 
 /** One capsule on the row above the composer. The row decides whether its
  *  text shows; the caller only says what the capsule is. */
@@ -31,7 +27,7 @@ export function pillCollapsed(index: number, count: number): boolean {
 
 /** One class pair so expanded and collapsed text can never animate differently. */
 const PILL_TEXT =
-	'flex min-w-0 items-center gap-1.5 overflow-hidden transition-[max-width,margin-left,opacity] duration-200 ease-out';
+	'flex min-w-0 items-center gap-1.5 overflow-hidden transition-[max-width,margin-left,opacity] duration-200 ease-out motion-reduce:transition-none';
 const PILL_TEXT_OPEN = 'ml-1.5 max-w-[180px] opacity-100';
 const PILL_TEXT_COLLAPSED =
 	'ml-0 max-w-0 opacity-0 ' +
@@ -39,16 +35,14 @@ const PILL_TEXT_COLLAPSED =
 	'group-focus-visible:ml-1.5 group-focus-visible:max-w-[180px] group-focus-visible:opacity-100';
 
 const PILL_BUTTON = cn(
-	'group flex h-8 items-center gap-0 rounded-full border px-2 text-[12px] transition-transform duration-200 ease-out active:scale-95 cursor-pointer',
-	SURFACE_FROSTED,
-	'border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] shadow-[0_2px_8px_rgba(0,0,0,0.08)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)]',
+	'group gap-0 px-2 transition-transform duration-200 ease-out active:scale-95 motion-reduce:transition-none',
+	SURFACE_FLOATING_PILL,
 	// One look whether the panel behind it is open or closed — an open panel is
 	// not a selected tab. Hover is the only state change.
 	// Foreground tokens already follow the theme; a second neutral inversion
 	// makes small dark-mode labels nearly the same colour as the capsule.
 	INK_OVERLAY_SECONDARY,
-	'hover:text-text-primary',
-	SURFACE_FROSTED_HOVER
+	'hover:text-text-primary'
 );
 
 /** The capsules above the composer as one row. Spacing is the row's `gap`, so
@@ -58,7 +52,7 @@ const PILL_BUTTON = cn(
 export function PillIsland({ pills }: { pills: IslandPill[] }) {
 	if (pills.length === 0) return null;
 	return (
-		<div data-pill-island="" className="flex select-none items-center gap-2">
+		<div data-pill-island="" className="flex items-center gap-2 select-none">
 			{pills.map((pill, i) => {
 				const collapsed = pillCollapsed(i, pills.length);
 				return (

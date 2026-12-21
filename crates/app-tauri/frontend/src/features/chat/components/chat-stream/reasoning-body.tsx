@@ -140,14 +140,15 @@ export const ReasoningBody = function ReasoningBody({
 
 	return (
 		<div
-			className="mt-1 w-full min-w-0 select-text pl-6 text-[13px] font-normal
-				leading-relaxed text-neutral-500"
+			className="mt-1 w-full min-w-0 pl-6 text-[13px] leading-relaxed
+				font-normal text-neutral-500 select-text"
 		>
 			{pages.slice(0, shown).map((page, i) => (
 				<MemoStreamdown
 					key={i}
 					text={page}
 					animating={animating && i === pages.length - 1}
+					surface="thinking"
 					components={thinkingMarkdownComponents}
 				/>
 			))}

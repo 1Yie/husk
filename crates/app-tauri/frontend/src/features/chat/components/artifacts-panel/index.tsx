@@ -1,3 +1,4 @@
+import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
 // ArtifactsList — the 产物 tab body of the unified session dock: every file
 // the session produced (office docs, downloaded assets), with open / save-as
 // / reveal actions per row. Fed by `SessionView.artifacts` (applyEvent live,
@@ -8,29 +9,30 @@ import {
 	FileText,
 	FileSpreadsheet,
 	FileImage,
-	FileArchive,
+	FileZip as FileArchive,
 	File as FileIcon,
-	ExternalLink,
+	SquareArrowOutUpRight as ExternalLink,
 	Download,
 	FolderOpen,
 	Package,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { openPath, revealPath, saveArtifact } from '@/lib/agent-ipc/index';
 import {
 	DOCK_GLYPH_LANE,
-	DOCK_ICON_BUTTON,
 	DOCK_ROW,
+	DockActionButton,
 	DockEmpty,
 	DockSummary,
 	DockToolbar,
+	splitPath,
 } from '@/features/chat/components/dock/panel-ui';
 import type { Artifact } from '@/features/chat/hooks/stream-view';
 
 export function ExtIcon({ ext }: { ext: string }) {
 	const cls = 'h-3.5 w-3.5 flex-none';
-	switch (ext) {
+	switch (ext.toLowerCase()) {
 		case 'pptx':
 		case 'ppt':
 			return <FileText className={cn(cls, 'text-orange-500')} />;
@@ -70,42 +72,12 @@ export function ExtIcon({ ext }: { ext: string }) {
 	}
 }
 
-/** `path/to/file.pptx` → (`path/to/`, `file.pptx`) — same split the
- *  changes rows use (name bold, dir muted). */
-function splitPath(p: string): { dir: string; base: string } {
-	const i = p.lastIndexOf('/');
-	if (i < 0) return { dir: '', base: p };
-	return { dir: p.slice(0, i + 1), base: p.slice(i + 1) };
-}
-
-function ActionButton({
-	label,
-	icon: Icon,
-	onClick,
-}: {
-	label: string;
-	icon: typeof ExternalLink;
-	onClick: () => void;
-}) {
-	return (
-		<button
-			type="button"
-			aria-label={label}
-			title={label}
-			onClick={(e) => {
-				e.stopPropagation();
-				onClick();
-			}}
-			className={cn(DOCK_ICON_BUTTON, 'h-5 w-5')}
-		>
-			<Icon className="h-3 w-3" />
-		</button>
-	);
-}
-
 function ArtifactRow({ artifact }: { artifact: Artifact }) {
 	const { dir, base } = splitPath(artifact.path);
+	const navigation = useWorkspaceNavigation();
 	const open = () =>
+		navigation ? navigation.openFile({ path: artifact.path }) : external();
+	const external = () =>
 		void openPath(artifact.path).catch((e) => toast.error(`打开失败：${e}`));
 	return (
 		<div className="w-full">
@@ -114,7 +86,10 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
 				tabIndex={0}
 				onClick={open}
 				onKeyDown={(e) => {
-					if (e.key === 'Enter' || e.key === ' ') {
+					if (
+						e.currentTarget === e.target &&
+						(e.key === 'Enter' || e.key === ' ')
+					) {
 						e.preventDefault();
 						open();
 					}
@@ -125,9 +100,9 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
 					<ExtIcon ext={artifact.ext} />
 				</span>
 				<span className="min-w-0 flex-1 truncate text-[12px]">
-					<span className="font-medium text-text-primary">{base}</span>
+					<span className="text-text-primary font-medium">{base}</span>
 					{dir && (
-						<span className="ml-1.5 text-[10.5px] text-text-muted">{dir}</span>
+						<span className="text-text-muted ml-1.5 text-[10.5px]">{dir}</span>
 					)}
 				</span>
 				{/* Actions float over the row's right edge — absolute + hidden, so
@@ -135,18 +110,19 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
             whole list). The card-toned backdrop keeps the name/dir text
             readable underneath. */}
 				<span
-					className="absolute right-1 top-1/2 hidden -translate-y-1/2
-						items-center gap-0.5 rounded-lg border border-hairline p-0.5
-						shadow-sidebar-active backdrop-blur-sm group-focus-within:flex
+					className="border-hairline shadow-sidebar-active absolute top-1/2
+						right-1 hidden -translate-y-1/2 items-center gap-0.5 rounded-lg
+						border p-0.5 backdrop-blur-sm group-focus-within:flex
 						group-hover:flex"
 					style={{
 						background: 'color-mix(in srgb, var(--husk-card) 92%, transparent)',
 					}}
 				>
-					<ActionButton label="打开" icon={ExternalLink} onClick={open} />
-					<ActionButton
+					<DockActionButton label="打开" onClick={external}>
+						<ExternalLink className="h-3 w-3" aria-hidden="true" />
+					</DockActionButton>
+					<DockActionButton
 						label="另存为"
-						icon={Download}
 						onClick={() =>
 							void saveArtifact(artifact.path)
 								.then((r) => {
@@ -154,16 +130,19 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
 								})
 								.catch((e) => toast.error(`另存失败：${e}`))
 						}
-					/>
-					<ActionButton
+					>
+						<Download className="h-3 w-3" aria-hidden="true" />
+					</DockActionButton>
+					<DockActionButton
 						label="在文件夹中显示"
-						icon={FolderOpen}
 						onClick={() =>
 							void revealPath(artifact.path).catch((e) =>
 								toast.error(`打开位置失败：${e}`)
 							)
 						}
-					/>
+					>
+						<FolderOpen className="h-3 w-3" aria-hidden="true" />
+					</DockActionButton>
 				</span>
 			</div>
 		</div>
@@ -179,9 +158,9 @@ export function ArtifactsList({ artifacts }: { artifacts: Artifact[] }) {
 			</DockToolbar>
 			<div
 				data-dock-scroll=""
-				className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+				className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
 			>
-				<div className="flex w-full flex-col gap-0.5 px-2 pb-3 pt-1.5">
+				<div className="flex w-full flex-col gap-0.5 px-2 pt-1.5 pb-3">
 					{artifacts.length === 0 ? (
 						<DockEmpty
 							icon={Package}

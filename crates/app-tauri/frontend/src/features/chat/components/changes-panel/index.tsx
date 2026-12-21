@@ -9,10 +9,10 @@ import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import {
 	ChevronDown,
 	ChevronRight,
-	FilePlus2,
+	FilePlus as FilePlus2,
 	FileDiff,
-	FileX2,
-} from 'lucide-react';
+	FileX as FileX2,
+} from '@keyline-icons/react';
 import { DiffView } from '@/features/chat/components/diff-view';
 import {
 	DOCK_CHEVRON_LANE,
@@ -22,7 +22,9 @@ import {
 	DockEmpty,
 	DockSummary,
 	DockToolbar,
+	splitPath,
 } from '@/features/chat/components/dock/panel-ui';
+import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
 import { cn } from '@/lib/utils';
 import type { FileChange } from '@/features/chat/hooks/stream-view';
 
@@ -44,14 +46,6 @@ function KindIcon({ kind }: { kind: FileChange['kind'] }) {
 	}
 }
 
-/** `path/to/file.rs` → (`path/to`, `file.rs`) — the row shows the file
- * name bold and its directory muted, same convention as editor tabs. */
-function splitPath(p: string): { dir: string; base: string } {
-	const i = p.lastIndexOf('/');
-	if (i < 0) return { dir: '', base: p };
-	return { dir: p.slice(0, i + 1), base: p.slice(i + 1) };
-}
-
 /** Memoized on the entry itself: `recordFileChanges` replaces only the entry
  *  it touched, so a new write re-renders that file's row and nothing else. */
 const FileRow = memo(function FileRow({
@@ -63,48 +57,65 @@ const FileRow = memo(function FileRow({
 	open: boolean;
 	onToggle: (path: string) => void;
 }) {
+	const navigation = useWorkspaceNavigation();
 	const { dir, base } = splitPath(change.path);
 	return (
 		<div className="w-full">
-			<button
-				type="button"
-				aria-expanded={open}
-				onClick={() => onToggle(change.path)}
-				className={DOCK_ROW}
-			>
-				<span className={DOCK_CHEVRON_LANE}>
-					{open ? (
-						<ChevronDown className="h-3 w-3" />
-					) : (
-						<ChevronRight className="h-3 w-3" />
-					)}
-				</span>
-				<span className={DOCK_GLYPH_LANE}>
-					<KindIcon kind={change.kind} />
-				</span>
-				<span className="min-w-0 flex-1 truncate text-[12px]">
-					<span className="font-medium text-text-primary">{base}</span>
-					{dir && (
-						<span className="ml-1.5 text-[10.5px] text-text-muted">{dir}</span>
-					)}
-				</span>
-				{change.pending && <DockChip tone="amber">待批准</DockChip>}
-				<span
-					className="flex flex-none items-center gap-1.5 font-mono text-[10.5px]
-						tabular-nums"
+			<div className={DOCK_ROW}>
+				<button
+					type="button"
+					aria-expanded={open}
+					onClick={() => onToggle(change.path)}
+					aria-label={open ? '收起差异' : '展开差异'}
+					className="flex h-full items-center"
 				>
-					{change.adds > 0 && (
-						<span className="text-emerald-600 dark:text-emerald-400">
-							+{change.adds}
-						</span>
-					)}
-					{change.dels > 0 && (
-						<span className="text-rose-600 dark:text-rose-400">
-							−{change.dels}
-						</span>
-					)}
-				</span>
-			</button>
+					<span className={DOCK_CHEVRON_LANE}>
+						{open ? (
+							<ChevronDown className="h-3 w-3" />
+						) : (
+							<ChevronRight className="h-3 w-3" />
+						)}
+					</span>
+				</button>
+				<button
+					type="button"
+					className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+					title={change.path}
+					onClick={() =>
+						navigation
+							? navigation.openFile({ path: change.path })
+							: onToggle(change.path)
+					}
+				>
+					<span className={DOCK_GLYPH_LANE}>
+						<KindIcon kind={change.kind} />
+					</span>
+					<span className="min-w-0 flex-1 truncate text-[12px]">
+						<span className="text-text-primary font-medium">{base}</span>
+						{dir && (
+							<span className="text-text-muted ml-1.5 text-[10.5px]">
+								{dir}
+							</span>
+						)}
+					</span>
+					{change.pending && <DockChip tone="amber">待批准</DockChip>}
+					<span
+						className="flex flex-none items-center gap-1.5 font-mono
+							text-[10.5px] tabular-nums"
+					>
+						{change.adds > 0 && (
+							<span className="text-emerald-600 dark:text-emerald-400">
+								+{change.adds}
+							</span>
+						)}
+						{change.dels > 0 && (
+							<span className="text-rose-600 dark:text-rose-400">
+								−{change.dels}
+							</span>
+						)}
+					</span>
+				</button>
+			</div>
 			{/* Patch cards span the full row width — the panel is too narrow
           for a filename-alignment gutter. */}
 			{open && (
@@ -113,7 +124,7 @@ const FileRow = memo(function FileRow({
 						<div key={p.n} className="min-w-0">
 							{change.patches.length > 1 && (
 								<div
-									className="mb-1 px-2 text-[10px] font-medium text-text-muted"
+									className="text-text-muted mb-1 px-2 text-[10px] font-medium"
 								>
 									{p.tool} · 第 {p.n} 次修改
 								</div>
@@ -124,12 +135,12 @@ const FileRow = memo(function FileRow({
 					{/* A git row can have no patch to draw: git keeps no line diff for a
               binary file, and an oversized one is dropped rather than rendered. */}
 					{change.patches.length === 0 && change.binary && (
-						<div className="px-2 text-[10.5px] text-text-muted">二进制文件</div>
+						<div className="text-text-muted px-2 text-[10.5px]">二进制文件</div>
 					)}
 					{change.patches.length === 0 &&
 						!change.binary &&
 						change.truncated && (
-							<div className="px-2 text-[10.5px] text-text-muted">
+							<div className="text-text-muted px-2 text-[10.5px]">
 								文件过大，未显示差异
 							</div>
 						)}
@@ -224,9 +235,9 @@ export const ChangesList = memo(function ChangesList({
 			</DockToolbar>
 			<div
 				data-dock-scroll=""
-				className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+				className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
 			>
-				<div className="flex w-full flex-col gap-0.5 px-2 pb-3 pt-1.5">
+				<div className="flex w-full flex-col gap-0.5 px-2 pt-1.5 pb-3">
 					{changes.length === 0 ? (
 						<DockEmpty
 							icon={FileDiff}

@@ -62,6 +62,25 @@ describe('queued payload', () => {
 		]);
 	});
 
+	test('a Markdown file containing triple-backtick fences round-trips intact', () => {
+		const readme: Attachment = {
+			...text,
+			path: '/ws/README.md',
+			name: 'README.md',
+			content:
+				'# Guide\n\n```ts\nconst x = 1;\n```\n\nTrailing paragraph after fence',
+		};
+		const payload = buildPayload('看文档', [readme, image]);
+		expect(payload).toContain('````\n# Guide');
+		expect(splitQueuedPayload(payload)).toEqual({
+			text: '看文档',
+			paths: [
+				{ path: '/ws/README.md', kind: 'text' },
+				{ path: '/ws/.husk/shot.png', kind: 'image' },
+			],
+		});
+	});
+
 	test('an attachment-only payload has empty text', () => {
 		const payload = buildPayload('', [image]);
 		expect(splitQueuedPayload(payload)).toEqual({

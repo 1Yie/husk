@@ -54,6 +54,7 @@ export function useAgentSession() {
 	const buckets = useRef(new Map<string, SidebarPageState>());
 	const failures = useRef(new Map<string, PageFailure>());
 	const visiblePages = useRef(new Map<string, Set<symbol>>());
+	const hiddenPages = useRef(new Set<string>());
 	const summaryRevision = useRef(0);
 	const summaryRecoveryUsed = useRef(false);
 	const epoch = useRef(0);
@@ -256,13 +257,19 @@ export function useAgentSession() {
 					setError(undefined);
 					setLoaded(true);
 					const roots = new Set(next.projects.map((p) => p.root));
+					const targets: [string, string, boolean, SidebarPageState, PageFailure | undefined, string | undefined][] = [];
+					let anyLoading = false;
 					for (const [key, previous] of buckets.current) {
 						const [root, archived] = JSON.parse(key) as [string, boolean];
 						if (!roots.has(root)) {
 							buckets.current.delete(key);
 							failures.current.delete(key);
+							hiddenPages.current.delete(key);
 							continue;
 						}
+						// Collapsed/unmounted project lists stay parked until re-expanded;
+						// ordinary 2s polls never waste sequential `sidebar_rows` IPC on them.
+						if (!force && hiddenPages.current.has(key)) continue;
 						const failure = failures.current.get(key);
 						if (previous.pages === 0) {
 							// First-page failures recover only while their list is mounted.
@@ -297,7 +304,11 @@ export function useAgentSession() {
 							loading,
 							error: pendingPageError,
 						});
-						publish();
+						anyLoading ||= loading;
+						targets.push([key, root, archived, previous, failure, pendingPageError]);
+					}
+					if (anyLoading) publish();
+					for (const [key, root, archived, previous, failure, pendingPageError] of targets) {
 						try {
 							const retained: ProjectSessionRow[] = [];
 							for (let i = 0; i < previous.rows.length; i += 30) {
@@ -402,18 +413,28 @@ export function useAgentSession() {
 	const ensurePage = useCallback(
 		(root: string, archived = false) => {
 			const key = keyFor(root, archived);
+			const wasHidden = hiddenPages.current.delete(key);
 			const token = Symbol();
 			const viewers = visiblePages.current.get(key) ?? new Set<symbol>();
 			viewers.add(token);
 			visiblePages.current.set(key, viewers);
-			resumeVisiblePages();
+			const existing = buckets.current.get(key);
+			if (wasHidden && existing && existing.pages > 0) {
+				// Re-expanding a previously collapsed list refreshes its cached rows
+				// against the current summary generation immediately.
+				void refresh();
+			} else {
+				resumeVisiblePages();
+			}
 			return () => {
 				viewers.delete(token);
-				if (!viewers.size && visiblePages.current.get(key) === viewers)
+				if (!viewers.size && visiblePages.current.get(key) === viewers) {
 					visiblePages.current.delete(key);
+					hiddenPages.current.add(key);
+				}
 			};
 		},
-		[resumeVisiblePages]
+		[refresh, resumeVisiblePages]
 	);
 
 	const retryPage = useCallback(
@@ -432,12 +453,15 @@ export function useAgentSession() {
 		[refresh, loadMore]
 	);
 
-	const newSession = useCallback(async () => {
-		invalidate();
-		const id = await agent.newSession();
-		const rows = await refresh({ force: true });
-		return { id, rows };
-	}, [invalidate, refresh]);
+	const newSession = useCallback(
+		async (root: string) => {
+			invalidate();
+			const id = await agent.newSession(root);
+			const rows = await refresh({ force: true });
+			return { id, rows };
+		},
+		[invalidate, refresh]
+	);
 	const openSession = useCallback(
 		async (root: string, id: number) => {
 			invalidate();
@@ -457,6 +481,7 @@ export function useAgentSession() {
 			mounted.current = false;
 			invalidate();
 			visiblePages.current.clear();
+			hiddenPages.current.clear();
 			clearInterval(timer);
 		};
 	}, [refresh, invalidate]);

@@ -43,6 +43,6 @@ describe('builtin command catalog', () => {
 	test('descriptions come from the same catalog the panel renders', () => {
 		expect(commandDesc('clear')).toBe('清空当前会话');
 		expect(commandDesc('remember')).toBe('记住一条偏好');
-		expect(findCommand('blueprint')?.args).toBe('[init|check|graph]');
+		expect(findCommand('blueprint')).toBeUndefined();
 	});
 });

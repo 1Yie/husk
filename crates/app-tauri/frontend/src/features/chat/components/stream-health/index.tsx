@@ -1,7 +1,7 @@
 // Dropped deltas represent lost text; control events are never dropped.
 
 import { useEffect, useRef, useState } from 'react';
-import { Activity, TriangleAlert } from 'lucide-react';
+import { Activity, TriangleAlert } from '@keyline-icons/react';
 import {
 	CardBody,
 	CardDivider,
@@ -10,7 +10,6 @@ import {
 	StatPopover,
 } from '@/components/title-bar/stat-popover';
 import { getUiStats, onAgentEvent } from '@/lib/agent-ipc/index';
-import { INK_OVERLAY_SECONDARY } from '@/lib/theme';
 import type { UiStats } from '@/types';
 
 /** Kernel counters, polled — they are cumulative atomics, so a slow poll
@@ -110,7 +109,7 @@ export function StreamHealth({
 								[5, 11, 8, 4].map((height, index) => (
 									<span
 										key={index}
-										className="w-0.5 rounded-full bg-accent
+										className="bg-accent w-0.5 rounded-full
 											motion-safe:animate-pulse"
 										style={{ height, animationDelay: `${index * -250}ms` }}
 									/>
@@ -128,7 +127,7 @@ export function StreamHealth({
 			}
 		>
 			<CardHeader
-				icon={<Activity className="h-4 w-4" />}
+				icon={<Activity className="h-3.5 w-3.5" />}
 				title="生成状态"
 				value={state}
 			/>
@@ -148,12 +147,12 @@ export function StreamHealth({
 					)}
 				</CardBody>
 			) : (
-				<p className={`px-3.5 py-3 ${INK_OVERLAY_SECONDARY}`}>
+				<p className="text-text-muted px-3 py-2.5 text-[11.5px]">
 					队列统计暂不可用
 				</p>
 			)}
 			{lost && (
-				<p className="px-3.5 pb-3 text-neutral-800">
+				<p className="text-text-secondary px-3 pb-2.5 text-[11.5px]">
 					{ipcLost
 						? '部分会话事件未送达。重新加载窗口可恢复已保存的记录和待处理请求。'
 						: '文本增量已丢失，控制事件保持完整。界面消费速度落后于生成速度。'}

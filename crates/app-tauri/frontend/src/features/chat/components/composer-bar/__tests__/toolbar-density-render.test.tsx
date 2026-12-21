@@ -54,7 +54,7 @@ describe('composer toolbar density', () => {
 		await user.click(screen.getByRole('button', { name: '模式与权限' }));
 		// Both groups stay one click away, each item naming itself in full.
 		expect(
-			await screen.findByRole('menuitem', { name: /构建/ })
+			await screen.findByRole('menuitem', { name: /^构建/ })
 		).toBeInTheDocument();
 		expect(screen.getByRole('menuitem', { name: /默认/ })).toBeInTheDocument();
 		expect(screen.getByRole('menuitem', { name: /计划/ })).toBeInTheDocument();
@@ -106,5 +106,25 @@ describe('composer toolbar density', () => {
 		expect(
 			screen.getByRole('button', { name: /当前模型: Model A/ })
 		).toHaveTextContent('Low');
+	});
+
+	test('office mode hides agent mode but keeps the permission picker at every width', async () => {
+		for (const width of [720, 480, 360]) {
+			reportedWidth = width;
+			const user = userEvent.setup();
+			const { unmount } = renderWithProviders(
+				<ComposerBar view={emptyView()} sessionKey="/office:1" officeMode />
+			);
+			await screen.findByRole('button', { name: /当前模型: Model A/ });
+			expect(screen.queryByRole('button', { name: /^代理模式/ })).toBeNull();
+			expect(screen.queryByRole('button', { name: '模式与权限' })).toBeNull();
+			const permBtn = screen.getByRole('button', { name: /^权限模式/ });
+			expect(permBtn).toBeInTheDocument();
+			await user.click(permBtn);
+			expect(
+				await screen.findByRole('menuitem', { name: /自动/ })
+			).toBeInTheDocument();
+			unmount();
+		}
 	});
 });

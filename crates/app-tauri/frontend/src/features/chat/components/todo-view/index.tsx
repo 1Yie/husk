@@ -3,6 +3,7 @@
 
 import { useMemo } from 'react';
 import { Check, ListCheck } from '@keyline-icons/react';
+import { Progress } from '@/components/ui/progress';
 import { TruncatedText } from '@/components/ui/truncated-text';
 import { cn } from '@/lib/utils';
 import type { SessionView } from '@/features/chat/hooks/stream-view';
@@ -135,13 +136,13 @@ export function TodoView({ content }: Props) {
 
 	return (
 		<div
-			className="shadow-2xs w-full select-text rounded-xl border
-				border-neutral-200 bg-neutral-50 p-3"
+			className="w-full rounded-xl border border-neutral-200 bg-neutral-50 p-3
+				shadow-2xs select-text"
 		>
 			<div
-				className="mb-2 flex select-none items-center justify-between gap-3
-					border-b border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]
-					pb-2.5"
+				className="mb-2 flex items-center justify-between gap-3 border-b
+					border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)] pb-2.5
+					select-none"
 			>
 				<div className="flex min-w-0 items-center gap-2">
 					<ListCheck
@@ -157,16 +158,11 @@ export function TodoView({ content }: Props) {
 					)}
 				</div>
 				<div className="flex shrink-0 items-center gap-2.5">
-					<div
-						className="h-1.5 w-24 overflow-hidden rounded-full bg-neutral-200"
+					<TodoProgress done={doneCount} total={totalCount} className="w-24" />
+					<span
+						className="font-mono text-[11px] font-medium text-neutral-500
+							tabular-nums"
 					>
-						<div
-							className="h-full rounded-full bg-emerald-500 transition-all
-								duration-300"
-							style={{ width: `${percentage}%` }}
-						/>
-					</div>
-					<span className="font-mono text-[11px] font-medium text-neutral-500">
 						{doneCount}/{totalCount} ({percentage}%)
 					</span>
 				</div>
@@ -216,24 +212,17 @@ export function TodoProgress({
 	total: number;
 	className?: string;
 }) {
+	const pct = total > 0 ? Math.round((done / total) * 100) : 0;
 	return (
-		<span
-			role="progressbar"
+		<Progress
+			tone="emerald"
+			value={pct}
 			aria-label="任务进度"
 			aria-valuenow={done}
 			aria-valuemin={0}
 			aria-valuemax={total}
-			className={cn(
-				'h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-neutral-200',
-				className
-			)}
-		>
-			<span
-				className="block h-full rounded-full bg-emerald-500 transition-[width]
-					duration-300 motion-reduce:transition-none"
-				style={{ width: `${Math.round((done / total) * 100)}%` }}
-			/>
-		</span>
+			className={cn('w-16 shrink-0', className)}
+		/>
 	);
 }
 
@@ -257,9 +246,11 @@ export function TodoRows({
 						item.depth > 0 && 'ml-4',
 						item.status === 'completed'
 							? compact
-								? 'text-text-secondary'
+								? 'text-text-muted'
 								: 'text-neutral-500'
-							: 'text-neutral-800',
+							: compact
+								? 'text-text-primary'
+								: 'text-neutral-800',
 						!compact &&
 							item.status !== 'completed' &&
 							'hover:bg-[color-mix(in_srgb,var(--husk-n100)_60%,transparent)]'
@@ -277,8 +268,8 @@ export function TodoRows({
 					</span>
 					<span
 						className={cn(
-							'flex h-5 shrink-0 select-none items-center font-mono text-[11px]',
-							compact ? 'text-text-secondary' : 'text-neutral-500'
+							'flex h-5 shrink-0 items-center font-mono text-[11px] select-none',
+							compact ? 'text-text-muted' : 'text-neutral-500'
 						)}
 					>
 						#{item.label}
@@ -290,7 +281,7 @@ export function TodoRows({
 									wrapTooltip
 									text={item.text}
 									className={cn(
-										'truncate text-[13px] leading-5',
+										'truncate text-[12px] leading-5',
 										item.status === 'completed' && 'line-through',
 										item.status === 'in_progress' && 'font-medium'
 									)}
@@ -299,8 +290,7 @@ export function TodoRows({
 									<TruncatedText
 										wrapTooltip
 										text={item.note}
-										className="truncate text-[11.5px] leading-5
-											text-text-secondary"
+										className="text-text-muted truncate text-[11px] leading-4"
 									/>
 								)}
 							</>
@@ -308,7 +298,7 @@ export function TodoRows({
 							<>
 								<span
 									className={cn(
-										'break-words text-[13px] leading-5',
+										'text-[13px] leading-5 break-words',
 										item.status === 'completed' && 'line-through opacity-75',
 										item.status === 'in_progress' && 'font-medium'
 									)}
@@ -317,7 +307,7 @@ export function TodoRows({
 								</span>
 								{item.note && (
 									<span
-										className="break-words text-[11.5px] leading-5
+										className="text-[11.5px] leading-5 break-words
 											text-neutral-500"
 									>
 										{item.note}

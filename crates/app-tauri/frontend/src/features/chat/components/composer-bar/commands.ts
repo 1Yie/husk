@@ -19,12 +19,6 @@ export const BUILTIN_COMMANDS: readonly BuiltinCommand[] = [
 	{ name: 'compact', desc: '压缩上下文', kind: 'send' },
 	{ name: 'undo', desc: '撤销上一轮的文件修改', kind: 'send' },
 	{ name: 'remember', desc: '记住一条偏好', kind: 'send', args: '<内容>' },
-	{
-		name: 'blueprint',
-		desc: '架构蓝图',
-		kind: 'send',
-		args: '[init|check|graph]',
-	},
 	// `forget` is deliberately absent: it still works typed, but forgetting a
 	// preference is not a thing to advertise in a desktop picker.
 	{ name: 'model', desc: '切换模型', kind: 'local' },
@@ -43,12 +37,33 @@ export function commandDesc(name: string): string | undefined {
 	return findCommand(name)?.desc;
 }
 
-/** The local command a bare submission names, if any — Enter on `/model` must
- *  run the picker instead of sending the word to the kernel. Anything with
- *  arguments stays text: `/diff HEAD~1` is the user's business, not ours. */
+/** A bare local command opens its UI; `/model provider/id` goes to the host. */
 export function localCommandOf(text: string): BuiltinCommand | undefined {
 	const match = /^\/(\S+)$/.exec(text.trim());
 	if (!match) return undefined;
 	const cmd = findCommand(match[1]);
 	return cmd?.kind === 'local' ? cmd : undefined;
+}
+
+export function commandError(
+	text: string,
+	attached: boolean
+): string | undefined {
+	const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+	if (!match) return;
+	const [, name, args = ''] = match;
+	if (!findCommand(name) && name !== 'forget') return;
+	if (attached) return `/${name} 不支持附件，请先移除附件`;
+	if (name === 'remember') return args ? undefined : '请输入要记住的内容';
+	if (name === 'forget')
+		return /^\S+$/.test(args) ? undefined : '用法：/forget <名称>';
+	if (name === 'model')
+		return !args || /^[^\s/]+(?:\/|\s+)\S+$/.test(args)
+			? undefined
+			: '用法：/model <提供商>/<模型>';
+	if (args) return `/${name} 不接受参数，请单独发送`;
+}
+
+export function canSteer(text: string): boolean {
+	return !/^[/\$][\p{L}\p{N}_.:-]+(?:\s|$)/u.test(text.trimStart());
 }

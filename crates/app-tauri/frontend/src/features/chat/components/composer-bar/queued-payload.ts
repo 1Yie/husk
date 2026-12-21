@@ -17,23 +17,44 @@ export interface SplitQueuedPayload {
 	paths: QueuedAttachmentRef[];
 }
 
+/** Compute a backtick fence strictly longer than any backtick run in `body`
+ *  (minimum 3) so Markdown files containing ``` code blocks never prematurely
+ *  close `<attached-file>` blocks. */
+function backtickFence(body: string): string {
+	let longest = 0;
+	let run = 0;
+	for (let i = 0; i < body.length; i++) {
+		if (body.charCodeAt(i) === 96) {
+			run++;
+			if (run > longest) longest = run;
+		} else {
+			run = 0;
+		}
+	}
+	return '`'.repeat(Math.max(3, longest + 1));
+}
+
 /** One whole block per match, each opening on a paragraph break. A text block
- *  runs to its closing fence; the lazy body stops at the first fence that
- *  closes it — `buildPayload` writes the fence as the block's last line, so the
- *  body's own text never reads as a block of its own. */
+ *  uses a dynamic backtick fence (3+ backticks) matched via backreference `\2`
+ *  so embedded ``` code blocks inside attached Markdown files stay intact. */
 const BLOCK =
-	/\n\n(?:<attached-file path="([^"]+)">\n```\n[\s\S]*?\n```(?=\n\n|$)|<attached-image path="([^"]+)"(?: name="[^"]*")?\/>|\[attached binary: (.+?) — binary file, not inlined\])/g;
+	/\n\n(?:<attached-file path="([^"]+)">\n(`{3,})\n(?:[\s\S]*?\n)?\2(?=\n\n|$)|<attached-image path="([^"]+)"(?: name="[^"]*")?\/>|\[attached binary: (.+?) — binary file, not inlined\])/g;
 
 /** The prompt a composer submission sends: trimmed text, then one block per attachment. */
 export function buildPayload(text: string, attachments: Attachment[]): string {
 	const blocks = attachments
-		.map((a) =>
-			a.kind === 'text' && a.content != null
-				? `\n\n<attached-file path="${a.path}">\n\`\`\`\n${a.content}${a.truncated ? '\n… (truncated)' : ''}\n\`\`\``
-				: a.kind === 'image'
-					? `\n\n<attached-image path="${a.path}" name="${a.name.replace(/"/g, '')}"/>`
-					: `\n\n[attached binary: ${a.path} — binary file, not inlined]`
-		)
+		.map((a) => {
+			const safePath = a.path.replace(/"/g, '');
+			if (a.kind === 'text' && a.content != null) {
+				const body = `${a.content}${a.truncated ? '\n… (truncated)' : ''}`;
+				const fence = backtickFence(body);
+				return `\n\n<attached-file path="${safePath}">\n${fence}\n${body}\n${fence}`;
+			}
+			if (a.kind === 'image') {
+				return `\n\n<attached-image path="${safePath}" name="${a.name.replace(/"/g, '')}"/>`;
+			}
+			return `\n\n[attached binary: ${safePath} — binary file, not inlined]`;
+		})
 		.join('');
 	return `${text.trim()}${blocks}`;
 }
@@ -44,7 +65,7 @@ export function splitQueuedPayload(payload: string): SplitQueuedPayload {
 	const matches = Array.from(payload.matchAll(BLOCK));
 	const text = payload.slice(0, matches[0]?.index ?? payload.length);
 	const paths: QueuedAttachmentRef[] = matches.map((m) => {
-		const [, file, image, binary] = m;
+		const [, file, , image, binary] = m;
 		if (file !== undefined) return { path: file, kind: 'text' };
 		if (image !== undefined) return { path: image, kind: 'image' };
 		return { path: binary ?? '', kind: 'binary' };

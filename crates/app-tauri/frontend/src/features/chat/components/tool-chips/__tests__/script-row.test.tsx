@@ -1,5 +1,6 @@
 import { fireEvent, screen, within } from '@testing-library/react';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
+import { mockCommand } from '@/test/tauri';
 import { ToolChips, toolActivityPreview, type ToolChipRow } from '../index';
 import { applyEvents } from '@/features/chat/hooks/apply-event';
 import { emptyView } from '@/features/chat/hooks/stream-view';
@@ -7,6 +8,81 @@ import { viewFromHistory } from '@/features/chat/hooks/view-from-history';
 import { ChatStream } from '@/features/chat/components/chat-stream';
 import { renderWithProviders } from '@/test/render';
 import type { UiEvent } from '@/types';
+
+test('tool images load on demand, stay on the latest call and leave details alone', async () => {
+	const tool = {
+		name: 'screenshot',
+		call_id: 'same',
+		parent: null,
+		child_id: null,
+	};
+	const call = [
+		{ ToolCallStarted: { ...tool, args_preview: 'screenshot' } },
+		{
+			ToolCallFinished: {
+				...tool,
+				ok: true,
+				content: 'captured',
+				ui_type: undefined,
+			},
+		},
+	];
+	const images = {
+		Custom: {
+			kind: 'tool.images',
+			payload: {
+				...tool,
+				images: [
+					{ path: '/project/.husk/shot.png', media_type: 'image/png' },
+					{ path: '/other/restricted.png', media_type: 'image/png' },
+				],
+			},
+		},
+	};
+	const repeated = applyEvents(emptyView(), [
+		{ UserPrompt: 'first' },
+		...call,
+		{ UserPrompt: 'second' },
+		...call,
+		images,
+	]);
+	expect(
+		repeated.items
+			.filter((item) => item.kind === 'tool')
+			.map((item) => item.imagePaths)
+	).toEqual([undefined, images.Custom.payload.images.map((i) => i.path)]);
+	const view = applyEvents(emptyView(), [
+		{ UserPrompt: 'second' },
+		...call,
+		images,
+	]);
+	const preview = vi.fn((_args?: Record<string, unknown>) => ({
+		kind: 'image',
+		name: 'shot.png',
+		data: 'YWJj',
+		mime: 'image/png',
+	}));
+	mockCommand('workspace_preview_file', preview);
+	renderWithProviders(
+		<ChatStream view={view} workspaceRoot="/project" sessionKey="/project:7" />
+	);
+	fireEvent.click(screen.getByRole('button', { name: '已截图' }));
+	expect(preview).not.toHaveBeenCalled();
+	fireEvent.click(screen.getByRole('button', { name: '查看图片，共 2 张' }));
+	expect(await screen.findByRole('img', { name: 'shot.png' })).toBeVisible();
+	expect(preview.mock.calls[0][0]).toMatchObject({
+		root: '/project',
+		path: '.husk/shot.png',
+	});
+	fireEvent.click(screen.getByRole('button', { name: '下一张' }));
+	expect(await screen.findByRole('alert')).toHaveTextContent(
+		'图片不在已授权的工作区内'
+	);
+	expect(preview).toHaveBeenCalledTimes(1);
+	fireEvent.click(screen.getByRole('button', { name: '关闭图片' }));
+	expect(screen.queryByRole('dialog')).toBeNull();
+	expect(screen.queryByText('captured')).toBeNull();
+});
 
 test('scripts in one round show their own calls and output inline', () => {
 	const events: UiEvent[] = [{ UserPrompt: '检查项目' }];
@@ -84,6 +160,35 @@ test('scripts in one round show their own calls and output inline', () => {
 	}
 	expect(screen.queryByText('执行详情')).toBeNull();
 });
+
+test.each([
+	['aborted', 'failed', 1],
+	['done', 'completed', 2],
+] as const)(
+	'shows partial tool failures when the script is %s',
+	(status, result, count) => {
+		const row: ToolChipRow = {
+			id: 'outer',
+			label: 'codemode',
+			status,
+			chip: 'return 1',
+			detail: [`Script ${result}\nWall time: 1.00s\n`],
+			children: Array.from({ length: 6 }, (_, i) => ({
+				id: String(i),
+				label: 'smart_read',
+				chip: i + '.rs',
+				status: i === 0 ? 'aborted' : i < count ? 'rejected' : 'done',
+			})),
+		};
+		renderWithProviders(<ToolChips rows={[row]} />);
+		const call = screen.getByRole('button', { name: /^Code Mode/ });
+		expect(call).toHaveTextContent('调用工具 6 次');
+		expect(within(call).getByText(`${count} 个失败`)).not.toHaveClass(
+			'sr-only'
+		);
+		expect(screen.getByText('已中断')).toBeVisible();
+	}
+);
 
 test('failed scripts share the tool toggle and keep nested calls available like a batch', () => {
 	const row: ToolChipRow = {
@@ -202,7 +307,7 @@ test('Code Mode previews use the current tool and the number of observed calls',
 	};
 	expect(toolActivityPreview([script])).toBe('Code Mode');
 	const children: ToolChipRow[] = [
-		'blueprint',
+		'smart_grep',
 		'list_dir',
 		'list_dir',
 		'smart_read',
@@ -239,6 +344,7 @@ test('a reloaded script keeps its source and independent child results across a 
 				role: 'tool',
 				tool_call_id: 'program',
 				content: 'Script completed\nWall time: 0.15s\nfiltered',
+				images: [{ path: '/project/screen.png', media_type: 'image/png' }],
 				script_replay: {
 					source: 'return 42',
 					calls: [
@@ -263,10 +369,17 @@ test('a reloaded script keeps its source and independent child results across a 
 		{ callId: 'a', parent: 'program', childIndex: 0, hi: 50, ok: true },
 		{ callId: 'b', parent: 'program', childIndex: 1, hi: 50, ok: false },
 	]);
-	renderWithProviders(<ChatStream view={view} sessionKey="/project:7" />);
-	fireEvent.click(screen.getByRole('button', { name: /1 次工具调用/ }));
+	renderWithProviders(
+		<ChatStream view={view} workspaceRoot="/project" sessionKey="/project:7" />
+	);
 	fireEvent.click(
-		screen.getByRole('button', { name: /^Code Mode.*调用工具 2 次/ })
+		screen.getByRole('button', { name: /2 次工具调用.*1 个失败/ })
+	);
+	expect(
+		screen.getByRole('button', { name: '查看图片，共 1 张' })
+	).toBeVisible();
+	fireEvent.click(
+		screen.getByRole('button', { name: /^Code Mode.*调用工具 2 次.*1 个失败/ })
 	);
 	expect(document.querySelector('[data-code-line]')).toHaveTextContent(
 		'return 42'
@@ -274,4 +387,24 @@ test('a reloaded script keeps its source and independent child results across a 
 	fireEvent.click(screen.getByRole('button', { name: /b.rs.*已中断/ }));
 	expect(document.body).toHaveTextContent('second result');
 	expect(document.body).not.toHaveTextContent('first result');
+});
+
+test('only confirmed placeholder executions fail on replay, even across pages', () => {
+	const view = viewFromHistory(
+		['/* archived program */', "store('count', 1)", undefined].map(
+			(source, i) => ({
+				role: 'tool' as const,
+				tool_call_id: String(i),
+				content: 'Script completed\nWall time: 0.05s',
+				script_replay: source ? { source, calls: [] } : undefined,
+			})
+		),
+		null,
+		0
+	);
+	expect(view.items.filter((item) => item.kind === 'tool')).toMatchObject([
+		{ args: '', ok: false, content: expect.stringContaining('未执行有效脚本') },
+		{ args: "store('count', 1)", ok: true },
+		{ args: '', ok: true },
+	]);
 });

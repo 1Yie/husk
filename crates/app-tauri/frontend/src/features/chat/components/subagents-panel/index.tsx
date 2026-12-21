@@ -5,7 +5,7 @@
 // the reader clears the finished ones, which the store remembers per session.
 // The dock owns the frame.
 
-import { useCallback, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
 	Bot,
 	ChevronDown,
@@ -13,13 +13,9 @@ import {
 	CircleCheck,
 	CircleSlash,
 	CircleX,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
-import {
-	Tooltip,
-	TooltipContent,
-	TooltipTrigger,
-} from '@/components/ui/tooltip';
+import { TruncatedText } from '@/components/ui/truncated-text';
 import { Orb } from '@/features/chat/components/agent-orb';
 import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
 import { AgentTranscript } from '@/features/chat/components/tool-chips/agent-card';
@@ -82,72 +78,6 @@ const STATUS_CHIP: Record<ChildStatus, DockChipTone> = {
 	aborted: 'neutral',
 };
 
-/** The task a child was handed: three lines in the card, the whole text in a
- *  hover panel that scrolls. A native `title` cannot carry it — the webview
- *  draws that itself, unclamped, and a long task buries the window under it. */
-function TaskText({ text }: { text: string }) {
-	const [clipped, setClipped] = useState(false);
-	const boxRef = useRef<HTMLDivElement | null>(null);
-	const roRef = useRef<ResizeObserver | null>(null);
-	// The clamp hides what overflows, so a box shorter than its content is
-	// exactly a task that was cut.
-	const check = useCallback(() => {
-		const el = boxRef.current;
-		if (el) setClipped(el.scrollHeight > el.clientHeight + 1);
-	}, []);
-	// Keyed to `text`: the box outlives the string, so only a new ref identity
-	// makes React detach and re-attach, re-running the measurement.
-	const measure = useCallback(
-		(el: HTMLDivElement | null) => {
-			roRef.current?.disconnect();
-			roRef.current = null;
-			boxRef.current = el;
-			if (!el || typeof ResizeObserver === 'undefined') return;
-			check();
-			const ro = new ResizeObserver(check);
-			ro.observe(el);
-			roRef.current = ro;
-		},
-		[text, check]
-	);
-
-	// The clamped box is the trigger even while nothing opens: a task long
-	// enough to need the panel must not remount the card under the pointer.
-	// Hovering re-measures: a box measured before its font swapped in can read as
-	// fitting, and nothing resizes it afterwards to wake the observer.
-	return (
-		<Tooltip>
-			<TooltipTrigger asChild>
-				<div
-					ref={measure}
-					onPointerEnter={check}
-					className="mt-0.5 line-clamp-3 text-[11.5px] leading-relaxed
-						text-neutral-500 dark:text-neutral-400"
-				>
-					{text}
-				</div>
-			</TooltipTrigger>
-			{clipped && (
-				// Scrollable and hoverable: Radix keeps the bubble open while the
-				// pointer is over it, so the reader can scroll the rest of the task.
-				<TooltipContent
-					side="top"
-					sideOffset={6}
-					className="max-w-[24rem] select-text p-2.5"
-				>
-					<div
-						className="max-h-[min(20rem,var(--radix-tooltip-content-available-height))]
-							select-text overflow-y-auto overflow-x-hidden overscroll-contain
-							whitespace-pre-wrap break-words text-left text-xs leading-relaxed"
-					>
-						{text}
-					</div>
-				</TooltipContent>
-			)}
-		</Tooltip>
-	);
-}
-
 /** The one line a collapsed 工作过程 shows: the tool the child is in now, else
  *  the last thing it said. */
 function glanceOf(row: ToolChipRow): string {
@@ -183,7 +113,7 @@ function ChildCard({
 		<div
 			data-child-status={child.status}
 			className={cn(
-				`flex w-full flex-col gap-2 rounded-lg border border-hairline px-3
+				`border-hairline flex w-full flex-col gap-2 rounded-lg border px-3
 				py-2.5`,
 				// A finished card steps back so the ones still out read first.
 				live
@@ -196,8 +126,8 @@ function ChildCard({
 				<div className="min-w-0 flex-1">
 					<div className="flex items-center gap-1.5">
 						<span
-							className="min-w-0 truncate font-mono text-[11.5px]
-								text-text-primary"
+							className="text-text-primary min-w-0 truncate font-mono
+								text-[11.5px]"
 							title={child.name}
 						>
 							{child.name}
@@ -213,7 +143,15 @@ function ChildCard({
 					</div>
 					{/* The task is what a steer answers: three lines here, the rest in
               the hover panel. */}
-					{child.task && <TaskText text={child.task} />}
+					{child.task && (
+						<TruncatedText
+							lines={3}
+							side="top"
+							text={child.task}
+							className="mt-0.5 line-clamp-3 text-[11.5px] leading-relaxed
+								text-neutral-500 dark:text-neutral-400"
+						/>
+					)}
 				</div>
 			</div>
 			{/* A parked child takes the text only after it resumes — saying so beats
@@ -223,7 +161,7 @@ function ChildCard({
 					<div
 						className={cn(
 							DOCK_INSET,
-							'select-text px-2.5 py-1.5 text-[11.5px] leading-relaxed'
+							'px-2.5 py-1.5 text-[11.5px] leading-relaxed select-text'
 						)}
 					>
 						{child.waiting}
@@ -260,8 +198,8 @@ function ChildCard({
 						<span className="shrink-0">{row ? '工作过程' : '报告'}</span>
 						{row && !workOpen && (
 							<span
-								className="flex min-w-0 flex-1 items-center gap-1
-									text-text-muted"
+								className="text-text-muted flex min-w-0 flex-1 items-center
+									gap-1"
 							>
 								<span className="min-w-0 truncate">{glanceOf(row)}</span>
 								{calls > 0 && (
@@ -280,7 +218,11 @@ function ChildCard({
 							<AgentTranscript
 								row={row}
 								renderProse={(text) => (
-									<MemoStreamdown text={text} animating={false} />
+									<MemoStreamdown
+										surface="chat"
+										text={text}
+										animating={false}
+									/>
 								)}
 								renderRow={(c) => <ToolChips key={c.id} rows={[c]} />}
 							/>
@@ -290,8 +232,8 @@ function ChildCard({
 						<div
 							className={cn(
 								DOCK_INSET,
-								`mt-1.5 max-h-64 select-text overflow-y-auto whitespace-pre-wrap
-								break-words px-2.5 py-2 text-[11.5px] leading-relaxed`
+								`mt-1.5 max-h-64 overflow-y-auto px-2.5 py-2 text-[11.5px]
+								leading-relaxed break-words whitespace-pre-wrap select-text`
 							)}
 						>
 							{child.report}
@@ -348,9 +290,9 @@ export function SubagentsList({
 			</DockToolbar>
 			<div
 				data-dock-scroll=""
-				className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+				className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
 			>
-				<div className="flex w-full flex-col gap-2 px-2 pb-3 pt-2">
+				<div className="flex w-full flex-col gap-2 px-2 pt-2 pb-3">
 					{children.length === 0 && (
 						<DockEmpty
 							icon={Bot}
@@ -369,8 +311,8 @@ export function SubagentsList({
 					))}
 					{ended.length > 0 && live.length > 0 && (
 						<div
-							className="px-1 pt-1 text-[10.5px] font-medium tracking-wide
-								text-text-muted"
+							className="text-text-muted px-1 pt-1 text-[10.5px] font-medium
+								tracking-wide"
 						>
 							已结束
 						</div>

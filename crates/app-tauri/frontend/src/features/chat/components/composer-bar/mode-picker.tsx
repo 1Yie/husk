@@ -21,60 +21,18 @@ import {
 	ChevronsUpDown,
 	Check,
 	FileText,
-	Shield,
-	PenLine,
-	Zap,
-	Ban,
-	ShieldX,
 	Hammer,
 	Route,
 	Flag,
 	SlidersHorizontal,
 } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
-import { INK_OVERLAY_SECONDARY, OVERLAY_HEADING } from '@/lib/theme';
+import { OVERLAY_HEADING } from '@/lib/theme';
 import type { ToolbarDensity } from '@/features/chat/components/composer-bar/toolbar-density';
 import { useRef } from 'react';
 
-// Each mode carries its own icon so the trigger and the menu tell the modes
-// apart at a glance, instead of one shield for every choice.
-export const PERMISSION_MODES = [
-	{
-		value: 'default',
-		label: '默认',
-		desc: '编辑与命令均需手动确认',
-		icon: Shield,
-		tone: 'text-emerald-700 dark:text-emerald-400',
-	},
-	{
-		value: 'acceptEdits',
-		label: '接受编辑',
-		desc: '自动允许文件修改，终端命令仍需确认',
-		icon: PenLine,
-		tone: 'text-cyan-700 dark:text-cyan-400',
-	},
-	{
-		value: 'auto',
-		label: '自动',
-		desc: '自动执行修改与常规命令，仅高危指令确认',
-		icon: Zap,
-		tone: 'text-amber-700 dark:text-amber-400',
-	},
-	{
-		value: 'dontAsk',
-		label: '不询问',
-		desc: '仅允许只读操作，拒绝所有修改与命令',
-		icon: Ban,
-		tone: 'text-slate-600 dark:text-slate-300',
-	},
-	{
-		value: 'bypassPermissions',
-		label: '跳过权限',
-		desc: '完全信任，自动跳过所有确认',
-		icon: ShieldX,
-		tone: 'text-red-600 dark:text-red-400',
-	},
-] as const;
+import { PERMISSION_MODES, availableModes } from '@/lib/permission-modes';
+export { PERMISSION_MODES };
 
 // Icons follow the mode's job: build makes things, plan charts a route,
 // goal holds a flag to reach. `office` keeps the document glyph.
@@ -82,35 +40,31 @@ export const AGENT_MODES = [
 	{
 		value: 'build',
 		label: '构建',
-		desc: '完整工具集 — 读写、执行、验证',
 		icon: Hammer,
 		tone: 'text-blue-600 dark:text-blue-400',
 	},
 	{
 		value: 'plan',
 		label: '计划',
-		desc: '只读分析，产出实施方案，批准后执行',
 		icon: Route,
 		tone: 'text-violet-600 dark:text-violet-400',
 	},
 	{
 		value: 'goal',
 		label: '目标',
-		desc: '自主推进直到目标达成或明确受阻',
 		icon: Flag,
 		tone: 'text-orange-700 dark:text-orange-400',
 	},
 	{
 		value: 'office',
 		label: '工作',
-		desc: 'Word / Excel / PPT — 创建与编辑 Office 文档',
 		icon: FileText,
 		tone: 'text-blue-600 dark:text-blue-400',
 	},
 ] as const;
 
 type ModeSpec =
-	(typeof AGENT_MODES)[number] | (typeof PERMISSION_MODES)[number];
+	(typeof AGENT_MODES)[number] | ReturnType<typeof availableModes>[number];
 
 function ModeIcon({ mode }: { mode: ModeSpec }) {
 	const Icon = mode.icon;
@@ -175,9 +129,9 @@ function PickerTrigger({
 	);
 }
 
-/** One mode choice: the mode's icon and label on the first line, what it means
- *  underneath. Shared by every tier's menu, so the collapsed menu at the
- *  tightest density reads exactly like the full ones. */
+/** One mode choice: the mode's icon and label on a single row. Shared by every
+ *  tier's menu, so the collapsed menu at the tightest density reads exactly
+ *  like the full ones. */
 function ModeItem({
 	mode,
 	active,
@@ -193,21 +147,13 @@ function ModeItem({
 		<DropdownMenuItem
 			onSelect={() => onSelect(mode.value)}
 			disabled={disabled}
-			className="flex cursor-pointer flex-col items-start gap-0.5 px-2 py-2"
+			className="justify-between gap-2 text-xs font-medium text-neutral-800"
 		>
-			<div className="flex w-full items-center justify-between">
-				<span
-					className="flex items-center gap-1.5 text-xs font-medium
-						text-neutral-800"
-				>
-					<ModeIcon mode={mode} />
-					{mode.label}
-				</span>
-				{active && <Check className="h-3.5 w-3.5 shrink-0 text-neutral-800" />}
-			</div>
-			<span className={cn('text-[11px] leading-tight', INK_OVERLAY_SECONDARY)}>
-				{mode.desc}
+			<span className="flex items-center gap-2">
+				<ModeIcon mode={mode} />
+				{mode.label}
 			</span>
+			{active && <Check className="h-3.5 w-3.5 shrink-0 text-neutral-800" />}
 		</DropdownMenuItem>
 	);
 }
@@ -222,6 +168,7 @@ export function ModePicker({
 	officeMode,
 	mode,
 	modeLabel,
+	permissionModes,
 	switchMode,
 	density = 'full',
 }: {
@@ -234,12 +181,13 @@ export function ModePicker({
 	officeMode?: boolean;
 	mode: string;
 	modeLabel: string;
+	permissionModes?: string[];
 	switchMode: (m: string) => Promise<void>;
 	/** The toolbar's own width tier (see toolbar-density.ts). */
 	density?: ToolbarDensity;
 }) {
-	const permission =
-		PERMISSION_MODES.find((m) => m.value === mode) ?? PERMISSION_MODES[0];
+	const modes = availableModes(permissionModes);
+	const permission = modes.find((m) => m.value === mode) ?? PERMISSION_MODES[0];
 	const agent =
 		AGENT_MODES.find((m) => m.value === agentMode) ?? AGENT_MODES[0];
 	// `office` never appears in the agent-mode menu — it's a workspace-level mode
@@ -278,7 +226,7 @@ export function ModePicker({
 					<DropdownMenuContent
 						align="start"
 						side="top"
-						className="w-64"
+						className="w-44"
 						onKeyDownCapture={trackKeyboardClose}
 						onCloseAutoFocus={() => restoreFocus(collapsedTrigger.current)}
 					>
@@ -302,7 +250,7 @@ export function ModePicker({
 						</DropdownMenuLabel>
 						<DropdownMenuSeparator />
 						<DropdownMenuGroup>
-							{PERMISSION_MODES.map((m) => (
+							{modes.map((m) => (
 								<ModeItem
 									key={m.value}
 									mode={m}
@@ -316,8 +264,8 @@ export function ModePicker({
 			)}
 
 			{/* Office mode is workspace-scoped — every session there is `office` by
-          construction, so neither the agent-mode nor the permission picker
-          applies. The thinking-level picker stays. */}
+          construction, so the agent-mode picker hides, while the permission
+          gate still applies and its picker stays accessible at every width. */}
 			{!officeMode && density !== 'tight' && (
 				<DropdownMenu>
 					<PickerTrigger
@@ -327,7 +275,7 @@ export function ModePicker({
 						label={agentModeLabel}
 						icon={<ModeIcon mode={agent} />}
 					/>
-					<DropdownMenuContent align="start" side="top" className="w-64">
+					<DropdownMenuContent align="start" side="top" className="w-44">
 						<DropdownMenuLabel className={OVERLAY_HEADING}>
 							代理模式
 						</DropdownMenuLabel>
@@ -346,7 +294,7 @@ export function ModePicker({
 				</DropdownMenu>
 			)}
 
-			{!officeMode && density !== 'tight' && (
+			{(officeMode || density !== 'tight') && (
 				<DropdownMenu>
 					<PickerTrigger
 						labelled={labelled}
@@ -355,13 +303,13 @@ export function ModePicker({
 						label={modeLabel}
 						icon={<ModeIcon mode={permission} />}
 					/>
-					<DropdownMenuContent align="start" side="top" className="w-64">
+					<DropdownMenuContent align="start" side="top" className="w-44">
 						<DropdownMenuLabel className={OVERLAY_HEADING}>
 							权限模式
 						</DropdownMenuLabel>
 						<DropdownMenuSeparator />
 						<DropdownMenuGroup>
-							{PERMISSION_MODES.map((m) => (
+							{modes.map((m) => (
 								<ModeItem
 									key={m.value}
 									mode={m}

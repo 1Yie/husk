@@ -1,26 +1,27 @@
+import type { ComponentType } from 'react';
 import {
 	Blocks,
 	BookmarkPlus,
 	Camera,
 	CircleCheck,
-	CircleHelp,
+	CircleQuestion as CircleHelp,
 	ClipboardList,
 	Download,
 	Eye,
-	FilePenLine,
-	FilePlus2,
+	FilePen as FilePenLine,
+	FilePlus as FilePlus2,
 	FileText,
 	FileX,
 	FlaskConical,
 	FolderOpen,
-	FolderSymlink,
+	FolderArrowUpRight as FolderSymlink,
 	Globe,
 	Hourglass,
 	Image,
-	Import,
+	FileArrowDown as Import,
 	ListChecks,
-	MessageCircleQuestion,
-	MessageSquareReply,
+	MessageQuestion as MessageCircleQuestion,
+	Reply as MessageSquareReply,
 	Minus,
 	Monitor,
 	Move,
@@ -35,13 +36,20 @@ import {
 	Target,
 	Users,
 	Wrench,
-	type LucideIcon,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import { displayToolLabel } from './display-label';
 import { parseTodos } from '@/features/chat/components/todo-view/index';
+import type { OperationDisplay } from '@/lib/agent-ipc/code-mode';
 import type { ToolChipRow } from './index';
 
-type Action = [icon: LucideIcon, running: string, done: string];
+type ToolActivityIcon = ComponentType<{
+	className?: string;
+	size?: number | string;
+	strokeWidth?: number | string;
+	'aria-hidden'?: boolean | 'true' | 'false';
+}>;
+
+type Action = [icon: ToolActivityIcon, running: string, done: string];
 const read: Action = [FileText, '正在读取', '已读取'];
 const search: Action = [Search, '正在搜索', '已搜索'];
 const run: Action = [SquareTerminal, '正在运行', '已运行'];
@@ -93,8 +101,6 @@ const actions: Record<string, Action> = {
 	delegate: [Users, '正在委派子代理', '已委派子代理'],
 	wait_child: [Hourglass, '正在等待子代理', '收到子代理结果'],
 	// Coding tools.
-	blueprint: [Network, '正在查看蓝图', '已查看蓝图'],
-	blueprint_edit: [Network, '正在更新蓝图', '已更新蓝图'],
 	skill: [Sparkles, '正在加载技能', '已加载技能'],
 	submit_plan: [ClipboardList, '正在提交计划', '已提交计划'],
 	remember: [BookmarkPlus, '正在记住', '已记住'],
@@ -119,7 +125,7 @@ const actions: Record<string, Action> = {
 	office_view: [Eye, '正在预览文档', '已预览文档'],
 	office_validate: [CircleCheck, '正在校验文档', '已校验文档'],
 	office_help: ask,
-	office_skill: [Sparkles, '正在加载办公技能', '已加载办公技能'],
+	office_skill: [Sparkles, '正在加载文档技能', '已加载文档技能'],
 	office_raw: edit,
 	office_exec: run,
 };
@@ -224,25 +230,58 @@ export function toolAction(row: ToolChipRow) {
 	};
 }
 
-// A batch is a transport envelope. Keep exceptional reports and approvals
-// reachable, but don't repeat a successful report already shown per item.
-export function activityRows(rows: ToolChipRow[]): ToolChipRow[] {
-	return rows.flatMap((row) => {
-		if (row.label !== 'batch_execute' || !row.children?.length || row.approval)
-			return [row];
-		const report = row.detail?.[0];
-		if (
-			row.status === 'running' ||
-			(row.status === 'done' &&
-				(!report ||
-					(report.startsWith('[batch_execute') &&
-						!report.includes('batch output cap reached') &&
-						Number(report.match(/(\d+) calls/)?.[1]) === row.children.length)))
-		) {
-			return row.children;
-		}
-		return [row];
-	});
+// Count a group once or count its operations, never both. Trace operations
+// can mirror child tool events, so prefer the trace when it has mixed results.
+export function mixedOperations(operations: OperationDisplay[]) {
+	const completed = operations.filter((op) => op.state === 'completed');
+	const failed = completed.filter((op) => op.error_kind).length;
+	return failed && failed < completed.length
+		? { total: completed.length, failed }
+		: undefined;
+}
+
+export function partialFailures(
+	row: ToolChipRow
+): { total: number; failed: number } | undefined {
+	if (
+		row.kind === 'agent' ||
+		(row.status !== 'done' && row.status !== 'aborted')
+	)
+		return;
+	const operations = row.codeMode?.operations;
+	const mixed = operations && mixedOperations(operations);
+	if (mixed) return mixed;
+	if (!row.children?.length) return;
+	const counts = countCalls(row.children);
+	if (counts.failed && counts.hasSuccess) return counts;
+}
+
+function countCalls(rows: ToolChipRow[]) {
+	let total = 0;
+	let failed = 0;
+	let hasSuccess = false;
+	for (const row of rows) {
+		const group = partialFailures(row);
+		hasSuccess ||= !!group || row.status === 'done';
+		total += group?.total ?? 1;
+		failed +=
+			group?.failed ??
+			Number(row.status === 'aborted' || row.status === 'rejected');
+	}
+	return { total, failed, hasSuccess };
+}
+
+// Only the activity summary counts leaf operations. The list always
+// retains its batch header, report and independently expandable children.
+function activityRows(rows: ToolChipRow[]): ToolChipRow[] {
+	return rows.flatMap((row) =>
+		row.label === 'batch_execute' &&
+		row.children?.length &&
+		!row.approval &&
+		(row.status === 'running' || row.status === 'done')
+			? row.children
+			: [row]
+	);
 }
 
 export function summarizeActivity(
@@ -310,18 +349,18 @@ export function summarizeActivity(
 			label: '正在汇总批量结果',
 			detail: formatChipArgs(batch),
 		} as const;
-	const failed = calls.filter(
-		(row) => row.status === 'aborted' || row.status === 'rejected'
-	).length;
-	const single = calls.length === 1 ? toolAction(calls[0]) : null;
+	const { total, failed } = countCalls(calls);
+	const single = total === 1 ? toolAction(calls[0]) : null;
 	const label = hasThinking
-		? `已思考并调用 ${calls.length} 次工具`
+		? `已思考并调用 ${total} 次工具`
 		: single?.localized
 			? single.label
-			: `${calls.length} 次工具调用`;
+			: `${total} 次工具调用`;
 	const script = !hasThinking && single && calls[0].label === 'codemode';
 	const detail = failed
-		? `${failed} 项未完成`
+		? failed < total
+			? `${failed} 个失败`
+			: `${failed} 项未完成`
 		: script
 			? [single.name, single.detail].filter(Boolean).join(' ')
 			: single?.localized && !hasThinking
@@ -337,7 +376,9 @@ export function formatChipArgs(row: ToolChipRow): string {
 		return children?.length ? `调用工具 ${children.length} 次` : '';
 	}
 	if (label === 'batch_execute') {
-		const count = chip?.match(/^(\d+) calls?$/)?.[1];
+		const count =
+			row.detail?.[0]?.match(/^\[batch_execute — (\d+) calls?\b/)?.[1] ??
+			chip?.match(/^(\d+) calls?$/)?.[1];
 		return count
 			? `${count} 项`
 			: children?.length

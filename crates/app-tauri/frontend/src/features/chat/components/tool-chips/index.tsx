@@ -1,6 +1,10 @@
-import { memo, useMemo, useRef, useState } from 'react';
-import { activityRows, formatChipArgs, toolAction } from './tool-activity';
+import { useWorkspaceNavigation, webAddress } from '@/lib/workspace-navigation';
+import { resolveWorkspaceLink } from '@/features/workspace-files/file-reference';
+import { memo, useContext, useMemo, useRef, useState } from 'react';
+import { StepHistory } from '../chat-stream/history-state';
+import { formatChipArgs, partialFailures, toolAction } from './tool-activity';
 import { ActivityChevron } from '../activity-chevron';
+import { ToolImages } from '../image-lightbox';
 import { AgentCard } from '@/features/chat/components/tool-chips/agent-card';
 import { CodeModeCard } from '@/features/chat/components/tool-chips/code-mode-card';
 
@@ -126,8 +130,8 @@ const HighlightedLine = memo(function HighlightedLine({
 	if (/\(content_hash:\s*[a-f0-9]+\)/i.test(line)) {
 		return (
 			<div
-				className="mb-1 whitespace-pre border-b border-neutral-200 pb-1.5
-					font-mono font-medium text-text-secondary"
+				className="text-text-secondary mb-1 border-b border-neutral-200 pb-1.5
+					font-mono font-medium whitespace-pre"
 			>
 				{line}
 			</div>
@@ -142,14 +146,14 @@ const HighlightedLine = memo(function HighlightedLine({
 		const highlighted = highlightCodeToHtml(code, lang);
 		return (
 			<div
-				className="rounded-xs -mx-1 whitespace-pre px-1 font-mono leading-5
+				className="-mx-1 rounded-xs px-1 font-mono leading-5 whitespace-pre
 					transition-colors
 					hover:bg-[color-mix(in_srgb,var(--husk-n200)_40%,transparent)]"
 			>
 				<span
 					data-code-line-number=""
-					className="mr-2 inline-block min-w-[2.5rem] select-none text-right
-						font-mono text-text-secondary"
+					className="text-text-secondary mr-2 inline-block min-w-[2.5rem]
+						text-right font-mono select-none"
 				>
 					{prefix}
 				</span>
@@ -162,8 +166,8 @@ const HighlightedLine = memo(function HighlightedLine({
 	if (/^[….]*\s*\[truncated\s*—.*\]\s*[….]*$/i.test(line)) {
 		return (
 			<div
-				className="mt-1 whitespace-pre border-t border-neutral-200 pt-1.5
-					font-mono font-medium text-amber-600 dark:text-amber-400/90"
+				className="mt-1 border-t border-neutral-200 pt-1.5 font-mono font-medium
+					whitespace-pre text-amber-600 dark:text-amber-400/90"
 			>
 				{line}
 			</div>
@@ -174,7 +178,7 @@ const HighlightedLine = memo(function HighlightedLine({
 	const highlighted = highlightCodeToHtml(line, lang);
 	return (
 		<div
-			className="rounded-xs -mx-1 whitespace-pre px-1 font-mono leading-5
+			className="-mx-1 rounded-xs px-1 font-mono leading-5 whitespace-pre
 				transition-colors
 				hover:bg-[color-mix(in_srgb,var(--husk-n200)_40%,transparent)]"
 		>
@@ -231,7 +235,8 @@ function isDiffText(text: string): boolean {
 }
 
 export type ToolChipRow = {
-	/** Calls emitted inside this one. Ordinary batches display their children inline. */
+	imagePaths?: string[];
+	/** Calls emitted inside this one. Batches retain a parent row and an indented list. */
 	children?: ToolChipRow[];
 	/** A delegated subagent: rendered as an agent card — name, task, prose
 	 * body — instead of a tool line, because it is a second agent, not a call. */
@@ -343,9 +348,9 @@ function DetailLines({
 				<button
 					type="button"
 					onClick={() => setRevealed((r) => r + EXPAND_STEP)}
-					className="mt-1 w-full select-none border-t border-neutral-200 pt-1.5
-						text-center font-mono text-[11px] text-text-secondary
-						hover:text-text-primary"
+					className="text-text-secondary hover:text-text-primary mt-1 w-full
+						border-t border-neutral-200 pt-1.5 text-center font-mono text-[11px]
+						select-none"
 				>
 					… 还有 {hidden} 行，点击再展开 {Math.min(EXPAND_STEP, hidden)} 行
 				</button>
@@ -369,8 +374,7 @@ const DetailScroll = memo(function DetailScroll({
 			<div
 				ref={ref}
 				className="max-h-[400px] overflow-x-auto overflow-y-auto px-3 py-1
-					font-mono text-[11.5px] leading-relaxed text-neutral-700
-					select-text"
+					font-mono text-[11.5px] leading-relaxed text-neutral-700 select-text"
 			>
 				{/* The frame thing the vertical pair measures — one box that grows
 				    with every revealed line. */}
@@ -390,16 +394,16 @@ const TodoDetail = memo(function TodoDetail({ content }: { content: string }) {
 	if (items.length === 0) {
 		return (
 			<div
-				className="max-h-[400px] select-text overflow-y-auto px-3 py-1
-					font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap
-					text-neutral-700"
+				className="max-h-[400px] overflow-y-auto px-3 py-1 font-mono
+					text-[11.5px] leading-relaxed whitespace-pre-wrap text-neutral-700
+					select-text"
 			>
 				{content}
 			</div>
 		);
 	}
 	return (
-		<div className="max-h-[400px] select-text overflow-y-auto px-2 py-1">
+		<div className="max-h-[400px] overflow-y-auto px-2 py-1 select-text">
 			<TodoRows items={items} />
 		</div>
 	);
@@ -418,40 +422,37 @@ export function ToolChips({
 	 * its final report read as prose, not as tool output). */
 	renderProse?: (text: string) => React.ReactNode;
 }) {
-	const [openRows, setOpenRows] = useState<Set<string>>(new Set());
-	const [closedRows, setClosedRows] = useState<Set<string>>(new Set());
-
+	const navigation = useWorkspaceNavigation();
+	const step = useContext(StepHistory);
+	const [overrides, setOverrides] = useState(new Map<string, boolean>());
+	const rowKey = (id: string) => `${step?.id}:tool:${id}`;
 	const isRowOpen = (row: ToolChipRow) => {
-		if (closedRows.has(row.id)) return false;
-		if (openRows.has(row.id)) return true;
+		const key = rowKey(row.id);
+		const override = overrides.get(key) ?? step?.state.toggles.get(key);
+		if (override != null) return override;
 		if (row.approval && !row.approval.resolved) return true;
-		if (row.label === 'todo' || row.uiType === 'todo') return true;
-		return false;
+		return row.label === 'todo' || row.uiType === 'todo';
 	};
 
 	const toggleRow = (id: string, currentlyOpen: boolean) => {
-		if (currentlyOpen) {
-			setOpenRows((prev) => {
-				const next = new Set(prev);
-				next.delete(id);
-				return next;
-			});
-			setClosedRows((prev) => new Set(prev).add(id));
-		} else {
-			setClosedRows((prev) => {
-				const next = new Set(prev);
-				next.delete(id);
-				return next;
-			});
-			setOpenRows((prev) => new Set(prev).add(id));
-		}
+		const key = rowKey(id);
+		step?.state.toggles.set(key, !currentlyOpen);
+		setOverrides((prev) => new Map(prev).set(key, !currentlyOpen));
 	};
 
 	if (rows.length === 0) return null;
 
-	const shown = activityRows(rows);
-
 	const renderRow = (row: ToolChipRow, depth = 0) => {
+		const root = workspaceRoot || navigation?.root;
+		const pictures =
+			root && row.imagePaths?.length ? (
+				<ToolImages
+					key={sessionKey}
+					paths={row.imagePaths}
+					root={root}
+					linked={navigation?.linked}
+				/>
+			) : null;
 		if (row.kind === 'agent') {
 			return (
 				<AgentCard
@@ -463,11 +464,14 @@ export function ToolChips({
 			);
 		}
 
+		const partial = partialFailures(row);
+		const failedCount = partial?.failed;
 		if (row.label === 'code_mode') {
 			const approvals = row.children?.filter((child) => child.approval) ?? [];
 			return (
 				<div key={row.id} className="w-full">
 					<CodeModeCard
+						partialCount={failedCount}
 						key={`${workspaceRoot}:${row.codeMode?.identity?.session_id}:${row.codeMode?.executionId}`}
 						trace={
 							row.codeMode ?? {
@@ -526,6 +530,7 @@ export function ToolChips({
 								: null
 						}
 					/>
+					{pictures}
 				</div>
 			);
 		}
@@ -551,18 +556,21 @@ export function ToolChips({
 				? '待批准'
 				: row.status === 'rejected'
 					? '已拒绝'
-					: header?.[1] === 'failed'
-						? '失败'
-						: row.status === 'aborted' ||
-							  (row.approval?.resolved && !row.approval?.approved)
-							? '已中断'
-							: row.status === 'queued'
-								? '排队中'
-								: row.status === 'running'
-									? '进行中'
-									: '完成';
+					: failedCount
+						? `${failedCount} 个失败`
+						: header?.[1] === 'failed'
+							? '失败'
+							: row.status === 'aborted' ||
+								  (row.approval?.resolved && !row.approval?.approved)
+								? '已中断'
+								: row.status === 'queued'
+									? '排队中'
+									: row.status === 'running'
+										? '进行中'
+										: '完成';
 
 		const isDiff =
+			row.label !== 'batch_execute' &&
 			!script &&
 			(row.uiType === 'diff' ||
 				Boolean(row.approval?.diff) ||
@@ -574,6 +582,7 @@ export function ToolChips({
 				: (row.approval?.diff ?? (isDiff ? detailText : null));
 
 		const isTodo =
+			row.label !== 'batch_execute' &&
 			!script &&
 			(row.label === 'todo' ||
 				row.uiType === 'todo' ||
@@ -588,8 +597,34 @@ export function ToolChips({
 			detail: fullChipText,
 			localized,
 		} = toolAction(row);
-		const displayChipText = delegates ? '' : fullChipText;
+		const displayChipText = delegates
+			? ''
+			: script && partial
+				? `调用工具 ${partial.total} 次`
+				: fullChipText;
+		const url = webAddress(displayChipText);
+		const file =
+			navigation &&
+			/^(?:smart_read|read_file|fs_read|read|apply_patch|edit_file|write_file|fs_write|fuzzy_patch|view_image|office_(?:create|open|save))$/.test(
+				row.label
+			) &&
+			!/[,\n]|^\{/.test(displayChipText)
+				? resolveWorkspaceLink(
+						displayChipText,
+						navigation.root,
+						navigation.linked
+					)
+				: null;
+		const preview =
+			navigation && url
+				? () => navigation.openWeb(url)
+				: navigation && file
+					? () => navigation.openFile(file)
+					: undefined;
+		const Summary = preview ? 'div' : 'button';
+		const toggle = hasDetail ? () => toggleRow(row.id, rowOpen) : undefined;
 		const quiet =
+			!failedCount &&
 			!row.approval &&
 			(row.status === 'done' || (localized && row.status === 'running'));
 		const showParent =
@@ -606,66 +641,108 @@ export function ToolChips({
 					</div>
 				)}
 				{showParent && (
-					<button
-						aria-expanded={hasDetail ? rowOpen : undefined}
-						className={cn(
-							`flex min-h-7 w-fit max-w-full items-center gap-2
-							rounded-md px-1.5 text-left text-[13px] font-normal
-							text-neutral-500 transition-colors select-none`,
-							hasDetail
-								? `cursor-pointer hover:text-neutral-800 focus-visible:ring-1
-									focus-visible:ring-neutral-400`
-								: 'cursor-default',
-							rowOpen && 'text-neutral-700'
-						)}
-						onClick={() => {
-							if (hasDetail) toggleRow(row.id, rowOpen);
-						}}
-						type="button"
-					>
-						<Icon
-							size={15}
-							strokeWidth={1.7}
-							aria-hidden
-							className="shrink-0 opacity-80"
-						/>
-						<span className="shrink-0">{delegates ? '委派结果' : label}</span>
-						{localized && <span className="sr-only">{name}</span>}
-						{displayChipText ? (
-							<TooltipSimple
-								content={
-									<div
-										className="max-h-60 max-w-xl overflow-y-auto font-mono
-											text-xs leading-relaxed break-all whitespace-pre-wrap
-											select-text"
-									>
-										{script && row.children
-											? scriptToolBreakdown(row.children)
-											: fullChipText}
-									</div>
-								}
-								side="top"
-								sideOffset={6}
-								className="max-w-xl p-2.5 shadow-xl select-text"
-							>
-								<span className="min-w-0 truncate text-inherit">
-									{displayChipText}
-								</span>
-							</TooltipSimple>
-						) : null}
-						<span
+					<>
+						<Summary
+							aria-expanded={!preview && hasDetail ? rowOpen : undefined}
 							className={cn(
-								quiet ? 'sr-only' : 'shrink-0 text-xs',
-								!quiet &&
-									row.status !== 'running' &&
-									row.status !== 'queued' &&
-									'text-amber-700 dark:text-amber-400'
+								`flex min-h-7 w-fit max-w-full items-center gap-2 rounded-md
+								px-1.5 text-left text-[13px] font-normal text-neutral-500
+								transition-colors select-none`,
+								preview &&
+									hasDetail &&
+									'inline-flex max-w-[calc(100%-1.75rem)] align-middle',
+								hasDetail
+									? `cursor-pointer hover:text-neutral-800 focus-visible:ring-1
+										focus-visible:ring-neutral-400`
+									: 'cursor-default',
+								rowOpen && 'text-neutral-700',
+								pictures && 'inline-flex max-w-[calc(100%-6rem)] align-middle'
 							)}
+							onClick={toggle}
+							type={preview ? undefined : 'button'}
 						>
-							{statusText}
-						</span>
-						{hasDetail && <ActivityChevron open={rowOpen} />}
-					</button>
+							<Icon
+								size={15}
+								strokeWidth={1.7}
+								aria-hidden
+								className="shrink-0 opacity-80"
+							/>
+							<span className="shrink-0">{delegates ? '委派结果' : label}</span>
+							{localized && <span className="sr-only">{name}</span>}
+							{displayChipText ? (
+								<TooltipSimple
+									content={
+										<div
+											className="max-h-60 max-w-xl overflow-y-auto font-mono
+												text-xs leading-relaxed break-all whitespace-pre-wrap
+												select-text"
+										>
+											{script && row.children
+												? scriptToolBreakdown(row.children)
+												: fullChipText}
+										</div>
+									}
+									side="top"
+									sideOffset={6}
+									className="max-w-xl p-2.5 shadow-xl select-text"
+								>
+									<span
+										className={cn(
+											'min-w-0 truncate text-inherit',
+											preview && 'cursor-pointer'
+										)}
+										role={preview ? 'link' : undefined}
+										tabIndex={preview ? 0 : undefined}
+										title={preview && url ? '在侧栏打开网页' : undefined}
+										onClick={
+											preview &&
+											((event) => {
+												event.stopPropagation();
+												preview();
+											})
+										}
+										onKeyDown={
+											preview &&
+											((event) => {
+												if (event.key === 'Enter') {
+													event.preventDefault();
+													preview();
+												}
+											})
+										}
+									>
+										{displayChipText}
+									</span>
+								</TooltipSimple>
+							) : null}
+							<span
+								className={cn(
+									quiet ? 'sr-only' : 'shrink-0 text-xs',
+									!quiet &&
+										row.status !== 'running' &&
+										row.status !== 'queued' &&
+										'text-amber-700 dark:text-amber-400'
+								)}
+							>
+								{statusText}
+							</span>
+							{hasDetail && !preview && <ActivityChevron open={rowOpen} />}
+						</Summary>
+						{hasDetail && preview && (
+							<button
+								type="button"
+								className="text-text-muted hover:bg-hover inline-flex h-7 w-7
+									cursor-pointer items-center justify-center rounded-md
+									align-middle"
+								aria-label={rowOpen ? '收起工具详情' : '展开工具详情'}
+								aria-expanded={rowOpen}
+								onClick={toggle}
+							>
+								<ActivityChevron open={rowOpen} />
+							</button>
+						)}
+						{pictures}
+					</>
 				)}
 
 				{hasDetail ? (
@@ -716,7 +793,7 @@ export function ToolChips({
 				{/* Center the 1px guide on the 15px icon after the 0.375rem inset. */}
 				{!delegates && row.children && row.children.length > 0 ? (
 					<div
-						className="ml-[calc(0.375rem+7px)] mt-1 flex flex-col gap-1 border-l
+						className="mt-1 ml-[calc(0.375rem+7px)] flex flex-col gap-1 border-l
 							border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]
 							pl-2.5"
 					>
@@ -730,8 +807,8 @@ export function ToolChips({
 	/* The collapse header lives on the status row above (`AssistantStatus`
 	 *  owns open state + the "N 次工具调用" label) — this is just the rows. */
 	return (
-		<div className="flex w-full min-w-0 flex-col gap-1">
-			{shown.map((row) => renderRow(row))}
+		<div data-history-rows="" className="flex w-full min-w-0 flex-col gap-1">
+			{rows.map((row) => renderRow(row))}
 		</div>
 	);
 }

@@ -3,6 +3,7 @@
 // other half of "same stream, two sources".
 
 import type { AgentEventEnvelope } from '@/types';
+import { compactionStats, emptyView } from '@/features/chat/hooks/stream-view';
 import {
 	codeModeTerminal,
 	reduceCodeMode,
@@ -310,6 +311,7 @@ const ARTIFACT_WRITERS = new Set([
 	'office_batch',
 	'office_merge',
 	'office_import',
+	// Retained for legacy transcript replay (old sessions before resident tools were removed).
 	'office_save',
 	'web_download',
 ]);
@@ -470,6 +472,20 @@ function appendChildTool(
 	if (i < 0) return;
 	const it = items[i];
 	if (it.kind !== 'tool') return;
+	// Nested calls are rendered inside their own parent, so they must
+	// not consume a slot in the agent's top-level tool sequence.
+	if (
+		childId != null &&
+		items
+			.slice(i + 1)
+			.some(
+				(row) =>
+					row.kind === 'tool' &&
+					row.childId === childId &&
+					row.callId === parent
+			)
+	)
+		return;
 	const segments = it.segments ?? [];
 	const index = segments.filter((s) => s.kind === 'tool').length;
 	items[i] = { ...it, segments: [...segments, { kind: 'tool', index }] };
@@ -662,7 +678,6 @@ function applyEventInto(
 			...v,
 			items,
 			// A steer that lost the race is run as this prompt — same retirement.
-			orchModel: undefined,
 			pendingSteers: retirePendingSteer(v.pendingSteers, ev.UserPrompt),
 			turnOpen: true,
 			pendingQuestion: undefined,
@@ -817,6 +832,10 @@ function applyEventInto(
 						it.callId === callId &&
 						it.childId === childId &&
 						(it.queued === true ||
+							(it.name === name &&
+								it.parent === parent &&
+								it.startedAt !== undefined &&
+								it.content === undefined) ||
 							(name === 'code_mode' &&
 								it.name === name &&
 								it.codeMode !== undefined))
@@ -824,6 +843,14 @@ function applyEventInto(
 			: -1;
 		const queued = queuedAt >= 0 ? items[queuedAt] : undefined;
 		if (queued && queued.kind === 'tool') {
+			// A repeated start must not append another row or child segment.
+			if (
+				!queued.queued &&
+				queued.startedAt !== undefined &&
+				queued.parent === parent &&
+				queued.args === ev.ToolCallStarted.args_preview
+			)
+				return v;
 			items[queuedAt] = {
 				...queued,
 				args: ev.ToolCallStarted.args_preview,
@@ -851,6 +878,33 @@ function applyEventInto(
 		if (parent && parent !== 'delegate')
 			appendChildTool(items, childId, parent);
 		return { ...v, items };
+	}
+	if ('Custom' in ev && ev.Custom.kind === 'tool.images') {
+		const data = ev.Custom.payload as {
+			call_id: string;
+			name: string;
+			images: { path: string }[];
+		};
+		if (!data?.call_id || !Array.isArray(data.images)) return v;
+		const imagePaths = data.images
+			.map((image) => image?.path)
+			.filter((path) => typeof path === 'string' && path.length > 0);
+		if (!imagePaths.length) return v;
+		for (let i = items.length - 1; i >= 0; i--) {
+			const item = items[i];
+			if (item.kind === 'user' && !item.steer) break;
+			if (
+				item.kind === 'tool' &&
+				!item.parent &&
+				item.childId == null &&
+				item.callId === data.call_id &&
+				item.name === data.name
+			) {
+				items[i] = { ...item, imagePaths };
+				return { ...v, items };
+			}
+		}
+		return v;
 	}
 	if ('ToolCallFinished' in ev) {
 		const t = ev.ToolCallFinished;
@@ -880,7 +934,7 @@ function applyEventInto(
 				it.kind === 'approval' &&
 				!it.resolved &&
 				it.childId === childId &&
-				it.toolName === t.name
+				(it.callId ? it.callId === t.call_id : it.toolName === t.name)
 			) {
 				items[i] = { ...it, resolved: true, approved: t.ok };
 				break;
@@ -999,7 +1053,7 @@ function applyEventInto(
 				const it = items[i];
 				if (
 					it.kind === 'tool' &&
-					it.name === a.tool_name &&
+					(a.call_id ? it.callId === a.call_id : it.name === a.tool_name) &&
 					!it.queued &&
 					!items.some(
 						(candidate) =>
@@ -1024,6 +1078,7 @@ function applyEventInto(
 					requestId: a.request_id,
 					diff: a.diff,
 					fuzzy: a.fuzzy,
+					reason: a.reason,
 					actions: a.actions,
 					resolved: false,
 				},
@@ -1033,11 +1088,13 @@ function applyEventInto(
 		if (!attached) {
 			items.push({
 				kind: 'approval',
+				callId: a.call_id ?? undefined,
 				childId,
 				requestId: a.request_id,
 				toolName: a.tool_name,
 				diff: a.diff,
 				fuzzy: a.fuzzy,
+				reason: a.reason,
 				actions: a.actions,
 				resolved: false,
 			});
@@ -1146,11 +1203,18 @@ function applyEventInto(
 		}
 		return { ...v, items };
 	}
-	if ('Custom' in ev && ev.Custom.kind === 'orch.route') {
+	if (
+		'Custom' in ev &&
+		(ev.Custom.kind === 'orch.route' || ev.Custom.kind === 'usage.deployment')
+	) {
 		// Only the parent request owns the next Usage measurement.
-		const route = ev.Custom.payload as { model?: string; child_id?: number };
+		const route = ev.Custom.payload as {
+			provider?: string;
+			model?: string;
+			child_id?: number;
+		};
 		if (!route?.model || route.child_id !== undefined) return v;
-		return { ...v, orchModel: route.model };
+		return { ...v, orchModel: route.model, usageProvider: route.provider };
 	}
 	if ('Usage' in ev) {
 		// Some wires emit an all-zero Usage on a degraded/failed round. That is
@@ -1179,16 +1243,12 @@ function applyEventInto(
 			u.prompt_tokens === 0 &&
 			u.completion_tokens === 0 &&
 			u.cached_tokens === 0 &&
-			v.usage.prompt > 0
+			(v.usage.prompt > 0 ||
+				v.usage.completion > 0 ||
+				v.usage.cachedTokens > 0 ||
+				v.usage.cacheWriteTokens > 0)
 		) {
-			return {
-				...v,
-				runTotal,
-				usage: {
-					...v.usage,
-					contextWindow: u.context_window || v.usage.contextWindow,
-				},
-			};
+			return { ...v, runTotal };
 		}
 		// Replace the chars/4 estimate with the exact decode rate now that
 		// real completion_tokens exist.
@@ -1199,11 +1259,11 @@ function applyEventInto(
 				: v.toksPerSec;
 		return {
 			...v,
-			orchModel: undefined,
 			toksPerSec,
 			runTotal,
 			usage: {
 				model: v.orchModel,
+				provider: v.usageProvider,
 				prompt: ev.Usage.prompt_tokens,
 				completion: ev.Usage.completion_tokens,
 				contextWindow: ev.Usage.context_window,
@@ -1218,7 +1278,12 @@ function applyEventInto(
 	if ('Compacted' in ev) {
 		closeOpenThinking(items);
 		const c = ev.Compacted;
-		items.push({ kind: 'compaction', manual: c.manual, ts: Date.now() });
+		items.push({
+			kind: 'compaction',
+			manual: c.manual,
+			stats: compactionStats(c),
+			ts: Date.now(),
+		});
 		return {
 			...v,
 			items,
@@ -1227,6 +1292,8 @@ function applyEventInto(
 			contextBreakdown: undefined,
 			usage: {
 				...v.usage,
+				model: undefined,
+				provider: undefined,
 				prompt: c.after_tokens,
 				// The pre-compaction cache reading describes a request body that no
 				// longer exists — leaving it would make the uncached chip under-read
@@ -1283,17 +1350,37 @@ function applyEventInto(
 		items[index] = { ...item, codeMode: next };
 		return { ...v, items };
 	}
+	if ('Custom' in ev && ev.Custom.kind === 'husk:history_cleared') {
+		return {
+			...emptyView(),
+			historyStart: 0,
+			historyTotal: 0,
+			runTotal: 0,
+			taskTotal: 0,
+			turnTotal: 0,
+			codeMode: v.codeMode,
+			queuedPrompts: v.queuedPrompts,
+			queueRevision: v.queueRevision,
+			instance: v.instance,
+			interrupted: v.interrupted,
+			pendingSteers: v.pendingSteers,
+			bgJobs: v.bgJobs,
+			bgJobsAt: v.bgJobsAt,
+		};
+	}
 	if ('Custom' in ev && ev.Custom.kind === 'husk:session_counts') {
 		// Authoritative counts of the just-persisted history.
 		const p = ev.Custom.payload as {
 			runs?: number;
 			tasks?: number;
 			turns?: number;
+			revision?: string;
 		} | null;
 		if (typeof p?.runs !== 'number' || typeof p?.tasks !== 'number') return v;
 		return {
 			...v,
 			runTotal: p.runs,
+			historyRevision: p.revision ?? v.historyRevision,
 			taskTotal: p.tasks,
 			// `turns` is optional: a payload without it leaves the opening
 			// snapshot's figure alone.
@@ -1312,6 +1399,9 @@ function applyEventInto(
 		// shape has no cache-write slot. Payload is the round's token count.
 		const payload = ev.Custom.payload;
 		const tokens = typeof payload === 'number' ? payload : Number(payload) || 0;
+		// A measured Usage already reset writes. A zero extension can also
+		// follow a discarded empty reading and must preserve the prior sample.
+		if (!tokens) return v;
 		return { ...v, usage: { ...v.usage, cacheWriteTokens: tokens } };
 	}
 	if ('Custom' in ev && ev.Custom.kind === 'husk:context_breakdown') {
@@ -1339,22 +1429,6 @@ function applyEventInto(
 				ts: Date.now(),
 			});
 		}
-		return { ...v, items };
-	}
-	if ('Custom' in ev && ev.Custom.kind === 'blueprint_report') {
-		// Same shape the persisted notice row replays as: errors draw as a
-		// `⚠` line, warnings-only as a plain system line.
-		closeOpenThinking(items);
-		const { errors, text } = ev.Custom.payload as {
-			errors: number;
-			text: string;
-		};
-		items.push({
-			kind: 'system',
-			text: errors > 0 ? `⚠ ${text}` : text,
-			standalone: !v.turnOpen,
-			ts: Date.now(),
-		});
 		return { ...v, items };
 	}
 	if (
@@ -1423,6 +1497,14 @@ function applyEventInto(
 				};
 				return { ...v, items };
 		}
+	}
+	if ('Custom' in ev && ev.Custom.kind === 'husk:history_conflict')
+		return { ...v, historyConflict: true };
+	if ('Custom' in ev && ev.Custom.kind === 'husk:queue_revision') {
+		const revision = (ev.Custom.payload as { revision?: number })?.revision;
+		return Number.isSafeInteger(revision)
+			? { ...v, queueRevision: revision }
+			: v;
 	}
 	if ('QueuedPrompts' in ev) {
 		// The kernel's parked list is the single source of truth — every

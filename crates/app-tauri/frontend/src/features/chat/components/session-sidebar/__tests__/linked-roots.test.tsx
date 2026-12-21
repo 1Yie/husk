@@ -1,7 +1,7 @@
 import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, test, vi } from 'vitest';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { emptyView } from '@/features/chat/hooks/stream-view';
 import { renderWithProviders } from '@/test/render';
 import { deferred, mockCommand } from '@/test/tauri';
@@ -9,7 +9,7 @@ import { SessionSidebar } from '../index';
 import { ComposerBar } from '../../composer-bar';
 import { LinkedRootsDialog } from '@/components/linked-roots';
 
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const panel = (root = '/a') => (
 	<LinkedRootsDialog target={{ root, returnFocus: null }} onClose={vi.fn()} />

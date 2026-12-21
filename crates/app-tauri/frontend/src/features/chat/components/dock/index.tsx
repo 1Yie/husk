@@ -15,10 +15,11 @@ import {
 	useState,
 	type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { useBrowserDock } from './use-browser-dock';
 import { DockTabs } from './dock-tabs';
 import { WorkspaceTools } from './workspace-tools';
 import { DockEmpty } from './panel-ui';
-import { FolderOpen } from 'lucide-react';
+import { FolderOpen } from '@keyline-icons/react';
 import type { WorkspaceFileRequest } from '@/features/workspace-files/file-reference';
 import { DirectoryLoadingSkeleton } from '@/features/workspace-files/loading';
 import { cn } from '@/lib/utils';
@@ -46,6 +47,7 @@ import {
 	type DockTab,
 } from './state';
 
+const BrowserPanel = lazy(() => import('../browser-panel'));
 const WorkspaceFiles = lazy(() =>
 	import('@/features/workspace-files').then((module) => ({
 		default: module.WorkspaceFiles,
@@ -64,6 +66,7 @@ export function SessionDock({
 	session = 0,
 	onJobs,
 	open: openProp,
+	workspaceCovered = false,
 	snap = false,
 	onOpenWorkspace,
 	officeMode = false,
@@ -89,6 +92,7 @@ export function SessionDock({
 	/** Whether the sidebar is shown. Defaults to the store flag. Workspace
 	 *  tools are available even without session-generated content. */
 	open?: boolean;
+	workspaceCovered?: boolean;
 	/** Apply open/close instantly, without the slide — set by the page for the
 	 *  commit that follows a session switch, which is a jump, not a toggle. */
 	snap?: boolean;
@@ -172,13 +176,20 @@ export function SessionDock({
 		};
 	}, [open, resizing, setWidth]);
 
-	const startDrag = (e: ReactPointerEvent) => {
+	const startDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
 		e.preventDefault();
+		try {
+			e.currentTarget.setPointerCapture?.(e.pointerId);
+		} catch {
+			// Synthetic test PointerEvents without an active pointerId throw here.
+		}
 		dragRef.current = { x: e.clientX, width, next: width, frame: 0 };
 		setResizing(true);
 	};
 
+	const webTab = useBrowserDock(root, session, open, tab, workspaceCovered);
 	const counts: Record<DockTab, number> = {
+		browser: 0,
 		tools: 0,
 		files: 0,
 		changes: changes.length,
@@ -186,10 +197,14 @@ export function SessionDock({
 		jobs: jobs.length,
 		subagents: subagents.length,
 	};
-	const tabs = availableDockTabs(counts, { browserOpen, officeMode });
+	const tabs = availableDockTabs(counts, { browserOpen, officeMode, webTab });
 	// The stored tab can point at the list that just emptied (a new session,
 	// /clear) — fall back to whichever one is on screen.
-	const activeTab = resolveDockTab(tab, counts, { browserOpen, officeMode });
+	const activeTab = resolveDockTab(tab, counts, {
+		browserOpen,
+		officeMode,
+		webTab,
+	});
 
 	return (
 		<div
@@ -241,16 +256,18 @@ export function SessionDock({
 						: {}),
 				}}
 				className={cn(
-					`relative flex h-full flex-none select-none flex-col overflow-hidden
-					border-hairline`,
+					`border-hairline relative flex h-full flex-none flex-col
+					overflow-hidden select-none`,
 					framedShell
 						? 'rounded-lg border'
 						: 'border-l bg-[color-mix(in_srgb,var(--husk-n50)_70%,transparent)]',
-					resizing || snap
-						? ''
-						: `transition-transform duration-300 ease-out
+					activeTab !== 'browser' && [
+						!resizing &&
+							!snap &&
+							`transition-transform duration-300 ease-out
 							motion-reduce:transition-none`,
-					open ? 'translate-x-0' : 'translate-x-full'
+						open ? 'translate-x-0' : 'translate-x-full',
+					]
 				)}
 			>
 				{tabs.length > 0 && (
@@ -275,14 +292,27 @@ export function SessionDock({
 						activeTab === 'files'
 							? 'overflow-hidden'
 							: activeTab === 'tools'
-								? 'flex flex-col overflow-y-auto overflow-x-hidden'
+								? 'flex flex-col overflow-x-hidden overflow-y-auto'
 								: 'flex min-h-0 flex-col overflow-hidden'
 					)}
 				>
-					{activeTab === 'tools' ? (
+					{activeTab === 'browser' ? (
+						<Suspense
+							fallback={open ? <DirectoryLoadingSkeleton header /> : null}
+						>
+							<BrowserPanel
+								workspaceCovered={workspaceCovered}
+								key={JSON.stringify([root, session])}
+								root={root}
+								id={session}
+								open={open}
+							/>
+						</Suspense>
+					) : activeTab === 'tools' ? (
 						<WorkspaceTools
 							root={root}
 							hasChanges={changes.length > 0}
+							changesCount={changes.length}
 							changesDescription={
 								workspaceChanges?.error
 									? '工作区改动读取失败'
@@ -293,6 +323,7 @@ export function SessionDock({
 							officeMode={officeMode}
 							onReview={() => setTab('changes')}
 							onFiles={() => setTab('files')}
+							onBrowser={() => setTab('browser')}
 							onOpenWorkspace={onOpenWorkspace}
 						/>
 					) : activeTab === 'files' ? (

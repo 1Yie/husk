@@ -1,4 +1,8 @@
 import React from 'react';
+import { ScrollShadowsX, useScrollEdges } from '@/components/ui/scroll-edges';
+import { StepHistory } from './history-state';
+import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
+import { resolveWorkspaceLink } from '@/features/workspace-files/file-reference';
 import { ChevronDown } from '@keyline-icons/react';
 import { renderWithTwemoji } from '@/lib/twemoji';
 
@@ -10,7 +14,7 @@ import { renderWithTwemoji } from '@/lib/twemoji';
  * first. Plain concatenation, not `cn()`: tailwind-merge drops a `leading-*`
  * that precedes a `text-<size>` (which sets line-height too).
  */
-function domProps<T extends { node?: unknown; className?: string }>(
+export function domProps<T extends { node?: unknown; className?: string }>(
 	props: T,
 	ours: string
 ): Omit<T, 'node' | 'className'> & { className: string } {
@@ -62,15 +66,8 @@ function firstFadeStyle(
 	return found;
 }
 
-/**
- * Inline code pill. Its chrome comes from `index.css` (`code:not(pre code)`),
- * which is the one declaration set every inline code in the app shares — the
- * error boundary, the file preview and this map all render a bare `<code>`.
- * Restating the pill here would be overridden by those `!important` rules, so
- * the component carries only the streaming fade, and a surface that needs a
- * different one tunes `--inline-code-size` / `--inline-code-fg` (see the
- * reasoning variant).
- */
+/** The answer stylesheet and the default inline-code rule supply their own
+ * chrome. Both surfaces share the same streaming fade. */
 export function InlineCodePill({
 	children,
 	...props
@@ -87,19 +84,53 @@ export function InlineCodePill({
 	);
 }
 
+export function MarkdownTableViewport({
+	children,
+}: {
+	children: React.ReactNode;
+}) {
+	const ref = React.useRef<HTMLDivElement>(null);
+	useScrollEdges(ref);
+	// Keep the top gradient on the stationary frame. WebKit counts a
+	// pseudo-element below a sticky thead as extra scrollable content.
+	React.useLayoutEffect(() => {
+		const frame = ref.current?.parentElement;
+		const header = ref.current?.querySelector('thead');
+		if (!frame || !header) return;
+		const measure = () => {
+			frame.style.setProperty(
+				'--table-header-height',
+				header.offsetHeight + 'px'
+			);
+		};
+		measure();
+		const resize = new ResizeObserver(measure);
+		resize.observe(header);
+		return () => {
+			resize.disconnect();
+			frame.style.removeProperty('--table-header-height');
+		};
+	}, []);
+	return (
+		<div className="markdown-table-frame relative isolate min-w-0">
+			<div ref={ref} className="max-h-[400px] w-full overflow-auto select-text">
+				{children}
+			</div>
+			<ScrollShadowsX scrollRef={ref} />
+		</div>
+	);
+}
+
 export const chatMarkdownComponents = {
 	// Same scroll contract as the tool-output card: card shell + plain
 	// overflow-x/y-auto inner + the global 6px scrollbar — no bespoke
 	// scrollbar class, no wheel remapping.
 	table: ({ children, ...props }: React.ComponentPropsWithoutRef<'table'>) => (
 		<div
-			className="shadow-2xs my-4 w-full max-w-full overflow-hidden rounded-xl
-				border border-neutral-200 bg-neutral-50"
+			className="my-4 w-full max-w-full overflow-hidden rounded-xl border
+				border-neutral-200 bg-neutral-50 shadow-2xs"
 		>
-			<div
-				className="max-h-[400px] w-full select-text overflow-x-auto
-					overflow-y-auto"
-			>
+			<MarkdownTableViewport>
 				{/* `w-max min-w-full`: the table is as wide as its content wants and
             never narrower than the card, so the x-scroller above can actually
             scroll. A `w-full` table is pinned to the card and auto layout then
@@ -112,13 +143,10 @@ export const chatMarkdownComponents = {
 				>
 					{children}
 				</table>
-			</div>
+			</MarkdownTableViewport>
 		</div>
 	),
 	thead: ({ children, ...props }: React.ComponentPropsWithoutRef<'thead'>) => (
-		// No sticky here — every sticky element inside the scroll tree is a
-		// per-frame layout recalc on WebKitGTK; a table's header can just
-		// scroll away with its body.
 		<thead
 			{...domProps(
 				props,
@@ -171,30 +199,63 @@ export const chatMarkdownComponents = {
 		</td>
 	),
 
-	img: ({ src, alt, ...props }: React.ComponentPropsWithoutRef<'img'>) => (
-		// A `<span>`, not a `<figure>`: the pipeline puts a lone image inside a
-		// paragraph, and a block element there is invalid nesting — the browser
-		// keeps it, but the paragraph's line box then shapes the caption row.
-		<span className="my-4 flex max-w-full flex-col items-center">
-			<img
-				src={src}
-				alt={alt}
-				loading="lazy"
-				onClick={() => {
-					if (src) window.open(src, '_blank');
-				}}
-				{...domProps(
-					props,
-					'max-w-full h-auto rounded-xl border border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] shadow-xs object-contain transition-all hover:shadow-md cursor-zoom-in'
+	img: function ChatImage({
+		src,
+		alt,
+		onLoad,
+		...props
+	}: React.ComponentPropsWithoutRef<'img'>) {
+		const navigation = useWorkspaceNavigation();
+		const images = React.useContext(StepHistory)?.state.images;
+		// Native width/height reserve the intrinsic ratio at any column width.
+		// Do not retain large inline data URLs or override author dimensions.
+		const key =
+			src && src.length <= 2048 && !src.startsWith('data:') ? src : null;
+		const size =
+			key && !props.width && !props.height ? images?.get(key) : undefined;
+		return (
+			// A `<span>`, not a `<figure>`: the pipeline puts a lone image inside a
+			// paragraph, and a block element there is invalid nesting — the browser
+			// keeps it, but the paragraph's line box then shapes the caption row.
+			<span className="my-4 flex max-w-full flex-col items-center">
+				<img
+					src={src}
+					alt={alt}
+					loading="lazy"
+					{...size}
+					onLoad={(event) => {
+						const { naturalWidth: width, naturalHeight: height } =
+							event.currentTarget;
+						if (key && images && width && height) {
+							images.set(key, { width, height });
+							if (images.size > 256) images.delete(images.keys().next().value!);
+						}
+						onLoad?.(event);
+					}}
+					onClick={(event) => {
+						if (!src || event.currentTarget.closest('a')) return;
+						if (!navigation) return void window.open(src, '_blank');
+						if (/^https?:\/\//i.test(src)) return navigation.openWeb(src);
+						const file = resolveWorkspaceLink(
+							src,
+							navigation.root,
+							navigation.linked
+						);
+						if (file) navigation.openFile(file);
+					}}
+					{...domProps(
+						props,
+						'max-w-full h-auto rounded-xl border border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] shadow-xs object-contain transition-shadow hover:shadow-md cursor-zoom-in'
+					)}
+				/>
+				{alt && (
+					<span className="mt-2 block text-center text-xs text-neutral-500">
+						{renderWithTwemoji(alt)}
+					</span>
 				)}
-			/>
-			{alt && (
-				<span className="mt-2 block text-center text-xs text-neutral-500">
-					{renderWithTwemoji(alt)}
-				</span>
-			)}
-		</span>
-	),
+			</span>
+		);
+	},
 
 	blockquote: ({
 		children,
@@ -348,7 +409,7 @@ export const chatMarkdownComponents = {
 		<details
 			{...domProps(
 				props,
-				'group my-2 rounded-xl border border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] bg-[color-mix(in_srgb,var(--husk-n50)_60%,transparent)] p-2.5 transition-all text-sm leading-relaxed'
+				'group my-2 rounded-xl border border-[color-mix(in_srgb,var(--husk-n200)_90%,transparent)] bg-[color-mix(in_srgb,var(--husk-n50)_60%,transparent)] p-2.5 transition-colors text-sm leading-relaxed'
 			)}
 		>
 			{renderWithTwemoji(children)}
@@ -365,8 +426,8 @@ export const chatMarkdownComponents = {
 			)}
 		>
 			<ChevronDown
-				className="duration-250 h-3.5 w-3.5 shrink-0 -rotate-90 text-neutral-500
-					transition-transform ease-out group-open:rotate-0"
+				className="h-3.5 w-3.5 shrink-0 -rotate-90 text-neutral-500
+					transition-transform duration-250 ease-out group-open:rotate-0"
 			/>
 			<span>{renderWithTwemoji(children)}</span>
 		</summary>

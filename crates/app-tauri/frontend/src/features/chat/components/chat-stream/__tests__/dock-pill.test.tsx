@@ -78,4 +78,52 @@ describe('dock pill', () => {
 			.closest('[data-pill-island]')?.parentElement;
 		expect(row).toHaveClass('opacity-0', 'pointer-events-none');
 	});
+
+	test('the return-to-bottom arrow stays hidden on an empty or non-overflowing stream', () => {
+		const { container } = renderStream({ dockCount: 1, dockTab: 'changes' });
+		const scroller = container.querySelector<HTMLElement>('.stream-scroll')!;
+		vi.spyOn(scroller, 'scrollHeight', 'get').mockReturnValue(700);
+		vi.spyOn(scroller, 'clientHeight', 'get').mockReturnValue(700);
+
+		const arrowSlot = screen.getByRole('button', {
+			name: '回到底部',
+		}).parentElement!;
+
+		// Wheel up/down and macOS negative rubber-band overscroll on an empty
+		// stream must never detach follow mode or reveal the arrow.
+		fireEvent.wheel(scroller, { deltaY: -120 });
+		fireEvent.wheel(scroller, { deltaY: 120 });
+		Object.defineProperty(scroller, 'scrollTop', {
+			value: -24,
+			writable: true,
+			configurable: true,
+		});
+		fireEvent.scroll(scroller);
+
+		expect(scroller).toHaveAttribute('data-terminal-pinned', 'true');
+		expect(arrowSlot).toHaveClass('opacity-0', 'pointer-events-none');
+	});
+
+	test('the return-to-bottom arrow stays hidden on a short non-empty stream without overflow', () => {
+		const { container } = renderStream({
+			view: {
+				...emptyView(),
+				items: [
+					{ kind: 'user', text: 'hi', hi: 0, ts: 1 },
+					{ kind: 'assistant', text: 'hello', streaming: false, hi: 1 },
+				],
+			},
+		});
+		const scroller = container.querySelector<HTMLElement>('.stream-scroll')!;
+		vi.spyOn(scroller, 'scrollHeight', 'get').mockReturnValue(600);
+		vi.spyOn(scroller, 'clientHeight', 'get').mockReturnValue(600);
+
+		const arrowSlot = screen.getByRole('button', {
+			name: '回到底部',
+		}).parentElement!;
+
+		fireEvent.wheel(scroller, { deltaY: -80 });
+		expect(scroller).toHaveAttribute('data-terminal-pinned', 'true');
+		expect(arrowSlot).toHaveClass('opacity-0', 'pointer-events-none');
+	});
 });

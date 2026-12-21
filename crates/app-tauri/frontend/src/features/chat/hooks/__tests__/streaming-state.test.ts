@@ -608,6 +608,10 @@ test('a mid-turn compaction does not split the answer into two bubbles', () => {
 		streaming: true,
 	});
 	expect(view.usage.prompt).toBe(100);
+	expect(view.items.at(-1)).toMatchObject({
+		kind: 'compaction',
+		stats: { before: 900, after: 100, removed: 3, remaining: 900 },
+	});
 	expect(view.items.at(-1)).not.toHaveProperty('note');
 	expect(view.items.map((it) => it.kind)).toEqual([
 		'user',
@@ -1161,5 +1165,49 @@ test('Finished stops the thinking orb while the final response can still replace
 	const final = applyEvent(finished, { AssistantMessage: '最终回答' });
 	expect(final.items.filter((row) => row.kind === 'assistant')).toEqual([
 		expect.objectContaining({ text: '最终回答', streaming: false }),
+	]);
+});
+
+test('parallel approvals follow the invocation id even when another read started last', () => {
+	const read = (id: string) => ({
+		name: 'smart_read',
+		call_id: id,
+		args_preview: id + '.ts',
+		parent: 'batch1',
+	});
+	const v = applyEvents(emptyView(), [
+		{ ToolCallStarted: read('a') },
+		{ ToolCallStarted: read('b') },
+		{
+			ApprovalRequested: {
+				request_id: 300,
+				tool_name: 'smart_read',
+				call_id: 'a',
+				diff: 'read a.ts',
+				fuzzy: false,
+			},
+		},
+		{ ToolCallFinished: { ...read('b'), ok: true, content: 'b' } },
+	]);
+	expect(pendingApprovalOf(v)).toMatchObject({ requestId: 300, args: 'a.ts' });
+	expect(
+		pendingApprovalOf(
+			applyEvent(v, {
+				ToolCallFinished: { ...read('a'), ok: true, content: 'a' },
+			})
+		)
+	).toBeNull();
+});
+
+test('repeated start events leave one completed batch child', () => {
+	const call = { name: 'smart_read', call_id: 'a', parent: 'batch-1' };
+	const start = { ToolCallStarted: { ...call, args_preview: 'a.ts' } };
+	const view = applyEvents(emptyView(), [
+		start,
+		start,
+		{ ToolCallFinished: { ...call, content: 'ok', ok: true } },
+	]);
+	expect(view.items).toMatchObject([
+		{ kind: 'tool', callId: 'a', content: 'ok' },
 	]);
 });

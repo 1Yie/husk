@@ -15,7 +15,7 @@ import { renderWithProviders } from '@/test/render';
 vi.mock('@/features/chat/components/chat-stream/markdown-stream', () => ({
 	MemoStreamdown: ({ text }: { text: string }) => <div>{text}</div>,
 }));
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 /** One card's wrapper — scoped by its header, since a batch draws one card per
  *  child and both stay open together. */

@@ -42,7 +42,6 @@ function picker() {
 
 async function openThinking(user: ReturnType<typeof userEvent.setup>) {
 	await user.click(screen.getByRole('button', { name: /当前模型:/ }));
-	await user.click(screen.getByRole('menuitem', { name: '模型' }));
 	await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
 }
 

@@ -4,11 +4,10 @@
 import { memo } from 'react';
 import {
 	ClipboardList,
-	CheckCircle2,
-	AlertTriangle,
-	FileCode2,
-	Boxes,
-} from 'lucide-react';
+	CircleCheck as CheckCircle2,
+	TriangleAlert as AlertTriangle,
+	FileCode as FileCode2,
+} from '@keyline-icons/react';
 import type { PlanPayload } from '@/types';
 import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
 
@@ -27,16 +26,20 @@ export const PlanCard = memo(function PlanCard({
 				bg-[color-mix(in_srgb,var(--husk-n100)_60%,transparent)]"
 		>
 			{/* Header — the plan's one-paragraph outcome. */}
-			<div className="flex items-start gap-2 px-3 pb-1.5 pt-2.5">
+			<div className="flex items-start gap-2 px-3 pt-2.5 pb-1.5">
 				<ClipboardList className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neutral-500" />
 				<div className="min-w-0 flex-1">
 					<span className="text-[12px] font-semibold text-neutral-800">
 						实施方案
 					</span>
 					<div
-						className="select-text text-[13px] leading-relaxed text-neutral-700"
+						className="text-[13px] leading-relaxed text-neutral-700 select-text"
 					>
-						<MemoStreamdown text={plan.summary} animating={false} />
+						<MemoStreamdown
+							surface="chat"
+							text={plan.summary}
+							animating={false}
+						/>
 					</div>
 				</div>
 			</div>
@@ -50,38 +53,31 @@ export const PlanCard = memo(function PlanCard({
 								className="mt-px flex h-4 w-4 shrink-0 items-center
 									justify-center rounded-full
 									bg-[color-mix(in_srgb,var(--husk-n300)_60%,transparent)]
-									font-mono text-[10px] tabular-nums text-neutral-600"
+									font-mono text-[10px] text-neutral-600 tabular-nums"
 							>
 								{i + 1}
 							</span>
 							<div className="min-w-0 flex-1">
 								<div
-									className="select-text text-[13px] font-medium leading-snug
-										text-neutral-800"
+									className="text-[13px] leading-snug font-medium
+										text-neutral-800 select-text"
 								>
 									{s.title}
 								</div>
 								{s.detail && (
 									<div
-										className="select-text text-[12px] leading-relaxed
-											text-neutral-600"
+										className="text-[12px] leading-relaxed text-neutral-600
+											select-text"
 									>
-										<MemoStreamdown text={s.detail} animating={false} />
+										<MemoStreamdown
+											surface="chat"
+											text={s.detail}
+											animating={false}
+										/>
 									</div>
 								)}
-								{((s.nodes?.length ?? 0) > 0 || (s.files?.length ?? 0) > 0) && (
+								{(s.files?.length ?? 0) > 0 && (
 									<div className="mt-0.5 flex flex-wrap gap-1">
-										{(s.nodes ?? []).map((n) => (
-											<span
-												key={`node:${n}`}
-												className="inline-flex items-center gap-1 rounded
-													bg-[color-mix(in_srgb,var(--husk-n300)_55%,transparent)]
-													px-1.5 py-px text-[10px] font-medium text-neutral-700"
-											>
-												<Boxes className="h-2.5 w-2.5" />
-												{n}
-											</span>
-										))}
 										{(s.files ?? []).map((f) => (
 											<span
 												key={f}
@@ -99,29 +95,6 @@ export const PlanCard = memo(function PlanCard({
 						</li>
 					))}
 				</ol>
-			)}
-
-			{/* Blueprint changes — applied first when the plan executes. */}
-			{plan.architecture && (
-				<div
-					className="border-t
-						border-[color-mix(in_srgb,var(--husk-n300)_50%,transparent)] px-3
-						py-1.5"
-				>
-					<div
-						className="flex items-center gap-1.5 text-[11px] font-medium
-							text-neutral-600"
-					>
-						<Boxes className="h-3 w-3" />
-						架构变更
-					</div>
-					<div
-						className="select-text pl-4 text-[12px] leading-relaxed
-							text-neutral-600"
-					>
-						<MemoStreamdown text={plan.architecture} animating={false} />
-					</div>
-				</div>
 			)}
 
 			{/* Verification + risks — two slim footer sections. */}
@@ -142,8 +115,8 @@ export const PlanCard = memo(function PlanCard({
 						{verification.map((v, i) => (
 							<li
 								key={i}
-								className="select-text pl-4 font-mono text-[11px]
-									text-neutral-600"
+								className="pl-4 font-mono text-[11px] text-neutral-600
+									select-text"
 							>
 								{v}
 							</li>
@@ -168,7 +141,7 @@ export const PlanCard = memo(function PlanCard({
 						{risks.map((r, i) => (
 							<li
 								key={i}
-								className="select-text pl-4 text-[11px] text-neutral-600"
+								className="pl-4 text-[11px] text-neutral-600 select-text"
 							>
 								{r}
 							</li>
@@ -184,18 +157,10 @@ export const PlanCard = memo(function PlanCard({
  * the copy button both hand the executor this exact text. */
 export function planToMarkdown(plan: PlanPayload): string {
 	const lines: string[] = [`## 实施方案\n`, plan.summary];
-	if (plan.architecture) {
-		// The executor applies node-file changes before touching code.
-		lines.push(
-			`\n### 架构变更（先更新 .blueprint/，再改代码）`,
-			plan.architecture
-		);
-	}
 	lines.push(`\n### 步骤`);
 	(plan.steps ?? []).forEach((s, i) => {
 		lines.push(`${i + 1}. **${s.title}**`);
 		if (s.detail) lines.push(`   ${s.detail}`);
-		if (s.nodes?.length) lines.push(`   节点：${s.nodes.join('、')}`);
 		if (s.files?.length) lines.push(`   文件：${s.files.join('、')}`);
 	});
 	if (plan.verification?.length) {

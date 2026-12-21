@@ -105,7 +105,9 @@ describe('unified session dock', () => {
 			await Promise.resolve();
 		});
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-		expect(screen.getByText('当前没有未提交改动')).toBeVisible();
+		expect(screen.queryByText('正在读取工作区改动')).not.toBeInTheDocument();
+		expect(screen.queryByText('工作区改动读取失败')).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: '查看工作区改动' })).toBeDisabled();
 	});
 
 	test('a failed refresh retains file rows with an explicit stale warning', async () => {
@@ -160,7 +162,8 @@ describe('unified session dock', () => {
 		});
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 		expect(screen.queryByText('retained.ts')).not.toBeInTheDocument();
-		expect(screen.getByText('当前没有未提交改动')).toBeVisible();
+		expect(screen.queryByText('工作区改动读取失败')).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: '查看工作区改动' })).toBeDisabled();
 	});
 
 	test('even a previously empty snapshot is stale, not clean, after a failed refresh', async () => {
@@ -173,7 +176,8 @@ describe('unified session dock', () => {
 		await act(async () => {
 			await Promise.resolve();
 		});
-		expect(screen.getByText('当前没有未提交改动')).toBeVisible();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(screen.queryByText('正在读取工作区改动')).not.toBeInTheDocument();
 		mockCommand(
 			'agent_session',
 			() => Promise.reject('scan failed'),
@@ -185,6 +189,7 @@ describe('unified session dock', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent(
 			'显示上次成功结果，可能已过期'
 		);
+		expect(screen.getByRole('alert')).toHaveTextContent('工作区改动读取失败');
 		expect(screen.queryByText('当前没有未提交改动')).not.toBeInTheDocument();
 	});
 
@@ -293,18 +298,15 @@ describe('unified session dock', () => {
 			<SessionDock changes={[change('a.ts')]} artifacts={[]} jobs={[job()]} />
 		);
 		const home = screen.getByRole('button', { name: '工作区工具' });
-		expect(home.querySelector('svg')).toHaveClass(
-			'lucide-house',
-			'h-3.5',
-			'w-3.5'
-		);
+		expect(home.querySelector('svg')).toHaveAttribute('data-icon', 'house');
+		expect(home.querySelector('svg')).toHaveClass('h-3.5', 'w-3.5');
 		expect(
 			screen.getByRole('tab', { name: /后台/ }).querySelector('svg')
-		).toHaveClass('lucide-square-terminal');
+		).toHaveAttribute('data-icon', 'square-terminal');
 		fireEvent.click(home);
 		expect(
 			screen.getByRole('button', { name: /打开终端/ }).querySelector('svg')
-		).toHaveClass('lucide-square-terminal');
+		).toHaveAttribute('data-icon', 'square-terminal');
 	});
 
 	test('tools and the file browser preserve the remembered deliverable view', () => {

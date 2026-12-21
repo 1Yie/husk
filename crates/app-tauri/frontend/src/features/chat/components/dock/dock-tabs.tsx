@@ -3,11 +3,12 @@ import {
 	Bot,
 	FileDiff,
 	FolderOpen,
+	Globe,
 	House,
 	MoreHorizontal,
 	Package,
 	SquareTerminal,
-} from 'lucide-react';
+} from '@keyline-icons/react';
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -18,6 +19,7 @@ import { cn } from '@/lib/utils';
 import type { DockTab } from './state';
 
 const META = {
+	browser: { Icon: Globe, label: '浏览器', unit: '项' },
 	tools: { Icon: House, label: '工具', unit: '项' },
 	files: { Icon: FolderOpen, label: '文件', unit: '项' },
 	changes: { Icon: FileDiff, label: '改动', unit: '个文件' },
@@ -64,14 +66,18 @@ function Caption({ tab, count }: { tab: DockTab; count: number }) {
 	const { Icon, label } = META[tab];
 	return (
 		<>
-			<Icon className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+			<Icon
+				className="h-3.5 w-3.5 flex-none"
+				data-icon={tab === 'jobs' ? 'square-terminal' : tab}
+				aria-hidden="true"
+			/>
 			<span>{label}</span>
 			{count > 0 && (
 				<span
-					className="flex min-w-4 flex-none items-center justify-center
-						rounded-full
+					className="text-text-secondary flex min-w-4 flex-none items-center
+						justify-center rounded-full
 						bg-[color-mix(in_srgb,var(--husk-n300)_45%,transparent)] px-1
-						font-mono text-[10px] tabular-nums leading-4 text-text-secondary"
+						font-mono text-[10px] leading-4 tabular-nums"
 				>
 					{count}
 				</span>
@@ -156,20 +162,44 @@ export function DockTabs({
 					aria-label="侧栏"
 					className="flex h-full min-w-0 items-center gap-1"
 				>
-					{shown.map((tab) => (
+					{shown.map((tab, index) => (
 						<button
 							key={tab}
 							type="button"
 							role="tab"
 							data-dock-tab={tab}
 							aria-selected={active === tab}
+							tabIndex={
+								active === tab || (!shown.includes(active) && index === 0)
+									? 0
+									: -1
+							}
 							aria-label={labelFor(tab, counts[tab])}
 							onClick={() => onSelect(tab)}
+							onKeyDown={(e) => {
+								if (!shown.length) return;
+								let next = -1;
+								if (e.key === 'ArrowRight') next = (index + 1) % shown.length;
+								else if (e.key === 'ArrowLeft')
+									next = (index - 1 + shown.length) % shown.length;
+								else if (e.key === 'Home') next = 0;
+								else if (e.key === 'End') next = shown.length - 1;
+								if (next >= 0) {
+									e.preventDefault();
+									const targetTab = shown[next];
+									onSelect(targetTab);
+									lane.current
+										?.querySelector<HTMLButtonElement>(
+											`[data-dock-tab="${targetTab}"]`
+										)
+										?.focus();
+								}
+							}}
 							className={cn(
 								TAB,
 								active === tab
-									? `border-hairline bg-card font-medium text-text-primary
-										shadow-sidebar-active`
+									? `border-hairline bg-card text-text-primary
+										shadow-sidebar-active font-medium`
 									: 'text-text-secondary hover:bg-hover hover:text-text-primary'
 							)}
 						>
@@ -228,7 +258,7 @@ export function DockTabs({
 										{counts[tab] > 0 && (
 											<span
 												className="ml-auto pl-4 font-mono text-[11px]
-													tabular-nums text-neutral-500"
+													text-neutral-500 tabular-nums"
 											>
 												{counts[tab]}
 											</span>
@@ -252,7 +282,7 @@ export function DockTabs({
 						'border-hairline bg-card text-text-primary shadow-sidebar-active'
 				)}
 			>
-				<House className="h-3.5 w-3.5" aria-hidden="true" />
+				<House className="h-3.5 w-3.5" data-icon="house" aria-hidden="true" />
 			</button>
 		</div>
 	);

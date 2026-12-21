@@ -1,0 +1,361 @@
+.husk-chat-code {
+	--md-ink: var(--husk-n800);
+	--md-muted: var(--husk-n600);
+	--md-rule: var(--husk-n200);
+	--md-code-bg: #f6f7f9;
+}
+.dark .husk-chat-code {
+	--md-rule: #3b3c43;
+	--md-code-bg: #2c2d33;
+}
+/* Short plain preambles share the answer font without a Markdown renderer. */
+.husk-answer {
+	color: var(--husk-n800);
+	--md-inline-bg: #f0f1f4;
+	--md-link: #235c99;
+	--md-gap: 12px;
+	font-family:
+		-apple-system, BlinkMacSystemFont, 'PingFang SC', var(--husk-ui-font),
+		sans-serif;
+	font-size: 15px;
+	line-height: 25px;
+}
+.dark .husk-answer {
+	--md-inline-bg: #303139;
+	--md-link: #91bef4;
+}
+.husk-answer > * {
+	margin-block: 0;
+}
+.husk-answer > * + * {
+	margin-block-start: var(--md-gap);
+}
+.husk-answer :is(p, ul, ol, li) {
+	font-size: inherit;
+	line-height: inherit;
+	color: inherit;
+}
+.husk-answer :is(h1, h2, h3, h4, h5, h6) {
+	color: var(--husk-n900);
+	font-weight: 600;
+	letter-spacing: normal;
+	border: 0;
+	padding: 0;
+	font-size: 15px;
+	line-height: 23px;
+}
+.husk-answer h1 {
+	font-size: 19px;
+	line-height: 28px;
+}
+.husk-answer h2 {
+	font-size: 17px;
+	line-height: 25px;
+}
+.husk-answer :is(h4, h5, h6) {
+	font-weight: 550;
+}
+.husk-answer > * + h1 {
+	margin-top: 26px;
+}
+.husk-answer > * + h2 {
+	margin-top: 22px;
+}
+.husk-answer > * + h3 {
+	margin-top: 18px;
+}
+.husk-answer > * + :is(h4, h5, h6) {
+	margin-top: 14px;
+}
+.husk-answer > :is(h1, h2, p) + :is(ul, ol),
+.husk-answer > :is(h1, h2) + * {
+	margin-top: 8px;
+}
+.husk-answer > :is(h3, h4, h5, h6) + * {
+	margin-top: 6px;
+}
+.husk-answer :is(strong, b, [data-streamdown='strong']) {
+	font-weight: 600;
+	color: inherit;
+}
+.husk-answer li::marker {
+	color: var(--md-muted);
+}
+.husk-answer li + li {
+	margin-top: 4px;
+}
+.husk-answer li:has(> input[type='checkbox']) {
+	list-style: none;
+}
+.husk-answer :is(li, blockquote) > :is(p, ol, ul) {
+	margin-block: 4px;
+}
+.husk-answer :is(li, blockquote) > :first-child {
+	margin-top: 0;
+}
+.husk-answer :is(li, blockquote) > :last-child {
+	margin-bottom: 0;
+}
+.husk-answer a {
+	color: var(--md-link);
+	text-decoration: underline;
+	text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	text-underline-offset: 3px;
+	font-weight: inherit;
+}
+.husk-answer a:is(:hover, :focus-visible) {
+	text-decoration-color: currentColor;
+}
+.husk-answer hr {
+	margin-block: 22px;
+	border-color: var(--md-rule);
+}
+.husk-answer blockquote {
+	border-left: 2px solid var(--md-rule);
+	border-radius: 0;
+	padding: 0 0 0 12px;
+	background: none;
+	font-size: 14px;
+	line-height: 23px;
+	font-style: normal;
+	color: var(--md-muted);
+}
+.husk-answer code:not(pre code) {
+	background: var(--md-inline-bg);
+	color: inherit;
+	padding: 2px 4px;
+	border-radius: 4px;
+	font:
+		450 0.85em/1.4 'JetBrains Mono',
+		ui-monospace,
+		monospace;
+	overflow-wrap: anywhere;
+	-webkit-box-decoration-break: clone;
+	box-decoration-break: clone;
+}
+/* The header and body share one horizontal scroll position. Anchor the
+   upper shadow below the sticky header, including when its height changes. */
+.markdown-table-frame thead {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	background: var(--husk-n50);
+}
+.markdown-table-frame[data-scroll-shadow]::before {
+	top: var(--table-header-height, 0);
+}
+.markdown-table-frame th {
+	box-shadow: inset 0 -1px var(--md-rule, var(--husk-n200));
+}
+.answer-table {
+	position: relative;
+	min-width: 0;
+}
+.answer-table :is(th, td) {
+	font-size: 13.5px;
+	line-height: 21px;
+	padding: 8px 10px;
+	color: var(--md-ink);
+	letter-spacing: normal;
+	text-transform: none;
+	border: 0;
+}
+.answer-table :is(th, td):first-child {
+	padding-left: 0;
+}
+.answer-table th {
+	font-weight: 500;
+	color: var(--md-muted);
+}
+.answer-table th:last-child {
+	padding-right: 36px;
+}
+.answer-table thead {
+	background: var(--husk-bg);
+}
+.answer-table tr {
+	background: transparent;
+	border-bottom: 1px solid var(--md-rule);
+}
+.answer-table tbody tr:hover {
+	background: color-mix(in srgb, var(--md-ink) 3%, transparent);
+}
+.answer-copy-table {
+	position: absolute;
+	z-index: 1;
+	right: 0;
+	top: 5px;
+	width: 26px;
+	height: 26px;
+	display: grid;
+	place-items: center;
+	border-radius: 5px;
+	color: var(--md-muted);
+	background: var(--md-code-bg);
+	cursor: pointer;
+}
+@media (hover: hover) {
+	.answer-table:not(:hover, :focus-within)
+		.answer-copy-table:not([data-state='open']) {
+		opacity: 0;
+	}
+}
+.answer-copy-table:hover {
+	color: var(--md-ink);
+}
+.husk-chat-code [data-streamdown='code-block'] {
+	/* ChatStream already virtualizes the enclosing step. Streamdown sets
+	   content-visibility: auto and an intrinsic 200px fallback inline. A
+	   mounted fence must measure the same in the overscan and on screen. */
+	content-visibility: visible !important;
+	contain-intrinsic-size: none !important;
+	position: relative;
+	overflow: hidden;
+	width: 100%;
+	border: none;
+	box-shadow: none;
+	border-radius: 9px;
+	background: var(--md-code-bg);
+	color: var(--md-ink);
+	padding: 0;
+	gap: 0;
+}
+.husk-answer > * + :is([data-streamdown='code-block'], .chat-code-fence) {
+	margin-top: 14px;
+}
+.husk-chat-code [data-streamdown='code-block-header'] {
+	display: flex;
+	align-items: center;
+	padding: 0 48px 0 14px;
+	height: 36px;
+	background: none;
+	border: 0;
+	color: var(--md-muted);
+	font:
+		400 12px 'JetBrains Mono',
+		monospace;
+}
+.husk-chat-code [data-streamdown='code-block-header'] span {
+	color: inherit;
+	font-weight: inherit;
+	text-transform: lowercase;
+}
+.husk-chat-code
+	[data-streamdown='code-block']
+	> div:has(> [data-streamdown='code-block-actions']) {
+	position: absolute;
+	top: 0;
+	right: 8px;
+	height: 36px;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	align-items: center;
+}
+.husk-chat-code [data-streamdown='code-block-actions'] {
+	background: none;
+	border: none;
+	box-shadow: none;
+	backdrop-filter: none;
+	-webkit-backdrop-filter: none;
+	color: var(--md-muted);
+	padding: 0;
+}
+.husk-chat-code [data-streamdown='code-block-copy-button'] {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 26px;
+	height: 26px;
+	padding: 0;
+	border-radius: 6px;
+	color: var(--md-muted);
+	cursor: pointer;
+	transition:
+		background-color 150ms ease,
+		color 150ms ease;
+}
+.husk-chat-code [data-streamdown='code-block-copy-button']:hover {
+	background: var(--md-rule);
+	color: var(--md-ink);
+}
+.husk-chat-code [data-streamdown='code-block-copy-button']:focus-visible {
+	outline: 2px solid var(--husk-focus);
+	outline-offset: 1px;
+}
+.husk-chat-code [data-streamdown='code-block-body'] {
+	overflow-x: auto;
+	padding: 4px 14px 14px;
+	border: 0;
+	background: none;
+	color: var(--md-ink);
+	font:
+		13px/21px 'JetBrains Mono',
+		ui-monospace,
+		monospace;
+}
+.husk-chat-code [data-streamdown='code-block-body'] :is(pre, code) {
+	font: inherit;
+	padding: 0;
+	margin: 0;
+	background: none;
+	color: inherit;
+}
+.husk-chat-code [data-streamdown='code-block-body'] code > span::before {
+	color: var(--md-muted);
+}
+/* The shared .token classes have !important for HTML-based diff previews. */
+.husk-chat-code [data-streamdown='code-block-body'] span[style*='--sdm-c'] {
+	color: var(--sdm-c) !important;
+}
+.dark
+	.husk-chat-code
+	[data-streamdown='code-block-body']
+	span[style*='--sdm-c'] {
+	color: var(--shiki-dark, var(--sdm-c)) !important;
+}
+.chat-code-fence [data-streamdown='code-block'] {
+	margin: 0;
+}
+.chat-code-fence[data-collapsed='true'] pre {
+	max-height: calc(var(--visible-lines) * 1lh);
+	overflow-y: clip;
+}
+.chat-code-fence > button {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	margin: 5px auto 0;
+	font-size: 13px;
+	line-height: 22px;
+	color: var(--md-muted);
+	cursor: pointer;
+}
+.chat-code-fence > button:hover {
+	color: var(--md-ink);
+}
+.chat-code-fence > button[aria-expanded='true'] svg {
+	transform: rotate(180deg);
+}
+.husk-tool,
+.husk-thinking {
+	font-size: 13px;
+	line-height: 21px;
+}
+:is(.husk-tool, .husk-thinking) :is(p, ol, ul, li) {
+	font-size: 13px;
+	line-height: 21px;
+}
+.husk-tool :is(h1, h2, h3, h4) {
+	font-size: 14px;
+	font-weight: 600;
+	border: none;
+	padding: 0;
+	line-height: 22px;
+}
+:is(.husk-tool, .husk-thinking) > * {
+	margin-block: 0;
+}
+:is(.husk-tool, .husk-thinking) > * + * {
+	margin-top: 7px;
+}

@@ -17,6 +17,21 @@ export type ChildSegment =
 	| { kind: 'thinking'; text: string; attempt?: number }
 	| { kind: 'tool'; index: number };
 
+export function compactionStats(data: Record<string, unknown>) {
+	const count = (n: unknown) =>
+		typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+	const before = count(data.before_tokens);
+	const after = count(data.after_tokens);
+	if (before === undefined || after === undefined || before < after) return;
+	const capacity = count(data.context_window);
+	return {
+		before,
+		after,
+		removed: count(data.removed_messages),
+		remaining: capacity ? Math.max(0, capacity - after) : undefined,
+	};
+}
+
 export type StreamItem =
 	/** `hi` = global history index — stamped by `viewFromHistory` for
 	 * persisted messages; live items leave it undefined. It makes turn
@@ -96,6 +111,7 @@ export type StreamItem =
 			/** The provider's invocation id — what pairs a queued card with the call
 			 *  that starts it. */
 			callId?: string;
+			imagePaths?: string[];
 			/** Announced for this round but not dispatched yet. */
 			queued?: boolean;
 			/** Live Code Mode stages for this call. Absent on replay. */
@@ -105,6 +121,7 @@ export type StreamItem =
 				requestId: number;
 				diff?: string;
 				fuzzy?: boolean;
+				reason?: string;
 				/** Grant buttons this card offers (associate another directory). */
 				actions?: ApprovalActions;
 				resolved?: boolean;
@@ -116,11 +133,13 @@ export type StreamItem =
 	  }
 	| {
 			kind: 'approval';
+			callId?: string;
 			childId?: number;
 			requestId: number;
 			toolName: string;
 			diff: string;
 			fuzzy: boolean;
+			reason?: string;
 			actions?: ApprovalActions;
 			resolved?: boolean;
 			approved?: boolean;
@@ -141,6 +160,7 @@ export type StreamItem =
 	| {
 			kind: 'compaction';
 			manual: boolean;
+			stats?: ReturnType<typeof compactionStats>;
 			ts?: number;
 			hi?: number;
 	  }
@@ -177,6 +197,12 @@ export function toolRowId(
 	idx: number
 ): string {
 	if (item.hi == null) return `tool-${idx}`;
+	if (
+		item.childIndex != null &&
+		item.childId != null &&
+		item.parent !== 'delegate'
+	)
+		return `tool-${item.hi}-c${item.childId}-i${item.childIndex}`;
 	if (item.childIndex != null) {
 		return `tool-${item.hi}-${childIdentity(item.childId, item.childIndex)}`;
 	}
@@ -233,6 +259,9 @@ export interface Artifact {
 
 /** Prompt composition by category, in estimated tokens. */
 export interface ContextBreakdown {
+	/** Live estimates only. Historical snapshots have aggregate counts. */
+	sources?: Record<string, number>;
+	changed_sources?: string[];
 	system: number;
 	tools: number;
 	user: number;
@@ -330,7 +359,9 @@ export interface SessionView {
 	turnStartedAt?: number;
 	compactionStartedAt?: number;
 	orchModel?: string;
+	usageProvider?: string;
 	usage: {
+		provider?: string;
 		model?: string;
 		prompt: number;
 		completion: number;
@@ -366,6 +397,11 @@ export interface SessionView {
 	 *  `QueuedPrompts` events echo it back, `open` seeds it from
 	 *  `SessionMeta`). Lives on the view so a session switch preserves it. */
 	queuedPrompts: string[];
+	queueRevision?: number;
+	historyConflict?: boolean;
+	instance?: number;
+	historyRevision?: string;
+	interrupted?: { id: number; text: string } | null;
 	/** Steers the composer has sent that the host has not echoed back yet —
 	 *  the「等待插入」rows above the input. The host says nothing when it takes
 	 *  a steer, so an entry retires only when the engine reports it injected
@@ -432,6 +468,7 @@ export function pendingApprovalOf(
 	toolName: string;
 	args?: string;
 	diff: string;
+	reason?: string;
 	/** Grant buttons this card offers, if the host asked a question that can
 	 *  be answered by one (associating a directory). */
 	actions?: { id: string; label: string; description?: string }[];
@@ -453,6 +490,7 @@ export function pendingApprovalOf(
 				toolName: it.name,
 				args: it.args,
 				diff: it.approval.diff || '',
+				reason: it.approval.reason,
 				actions: it.approval.actions,
 			};
 		}
@@ -466,6 +504,7 @@ export function pendingApprovalOf(
 				requestId: it.requestId,
 				toolName: it.toolName,
 				diff: it.diff,
+				reason: it.reason,
 				actions: it.actions,
 			};
 		}

@@ -1,3 +1,4 @@
+import { mixedOperations } from './tool-activity';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ActivityChevron } from '../activity-chevron';
 import { Orb } from '@/features/chat/components/agent-orb/index';
@@ -187,6 +188,7 @@ export function CodeModeCard({
 	startedAt,
 	running,
 	failed,
+	partialCount,
 	tools,
 	approvals,
 	workspaceRoot,
@@ -198,6 +200,7 @@ export function CodeModeCard({
 	startedAt?: number;
 	running: boolean;
 	failed: boolean;
+	partialCount?: number;
 	tools?: ReactNode;
 	approvals?: ReactNode;
 	workspaceRoot?: string;
@@ -392,7 +395,16 @@ export function CodeModeCard({
 		(replay?.operations ?? []).map((op) => [op.id, op])
 	);
 	for (const op of trace.operations ?? []) operations.set(op.id, op);
-	const operationGroups = groupOperations([...operations.values()]);
+	const items = [...operations.values()];
+	const operationGroups = groupOperations(items);
+	const count = mixedOperations(items)?.failed ?? partialCount;
+	const partial =
+		count &&
+		!live &&
+		!draining &&
+		executionError?.kind !== 'timeout' &&
+		current.stage !== 'execution.timed_out' &&
+		current.stage !== 'execution.cancelled';
 	return (
 		<div
 			role="group"
@@ -420,7 +432,11 @@ export function CodeModeCard({
 						aria-hidden="true"
 						className={cn(
 							'h-1.5 w-1.5 shrink-0 rounded-full',
-							current.ok === false || failed ? 'bg-rose-500' : 'bg-emerald-500'
+							partial
+								? 'bg-amber-500'
+								: current.ok === false || failed
+									? 'bg-rose-500'
+									: 'bg-emerald-500'
 						)}
 					/>
 				)}
@@ -434,7 +450,7 @@ export function CodeModeCard({
 					data-code-mode-status
 					className="shrink-0 text-xs text-text-secondary"
 				>
-					{statusText}
+					{partial ? `${count} 个失败` : statusText}
 					{live && elapsed >= 1000 ? (
 						<span aria-hidden="true"> {clock(elapsed)}</span>
 					) : null}
@@ -456,10 +472,7 @@ export function CodeModeCard({
 			)}
 			{approvals}
 			<RowDetail open={open}>
-				<div
-					inert={!open}
-					className="flex min-w-0 flex-col gap-3 px-2.5 pb-2"
-				>
+				<div inert={!open} className="flex min-w-0 flex-col gap-3 px-2.5 pb-2">
 					<div className="min-w-0 space-y-0.5">
 						<p
 							className="break-words text-sm font-medium leading-5
@@ -611,10 +624,7 @@ export function CodeModeCard({
 							<ActivityChevron open={detailsOpen} />
 						</button>
 						<RowDetail open={detailsOpen}>
-							<div
-								inert={!detailsOpen}
-								className="flex min-w-0 flex-col gap-1"
-							>
+							<div inert={!detailsOpen} className="flex min-w-0 flex-col gap-1">
 								{operationGroups.map(({ key, operations: group }) =>
 									group.length > 1 && group[0]!.error_kind ? (
 										<OperationFailureGroup

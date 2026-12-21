@@ -164,8 +164,14 @@ test('live previews follow the latest line and batch item while expanded', () =>
 			checked,
 		])
 	);
-	expect(header).toHaveAccessibleName(/已思考并调用 3 次工具.*1 项未完成/);
-	expect(screen.queryByText('批量结果')).toBeNull();
+	expect(header).toHaveAccessibleName(/已思考并调用 3 次工具.*1 个失败/);
+	const batchRow = screen.getByRole('button', {
+		name: /批量结果.*2 项.*1 个失败/,
+	});
+	expect(batchRow).toHaveAttribute('aria-expanded', 'false');
+	fireEvent.click(batchRow);
+	expect(batchRow.parentElement).toHaveTextContent(report);
+	fireEvent.click(batchRow);
 	fireEvent.click(screen.getByRole('button', { name: /Cargo.toml.*已中断/ }));
 	expect(
 		screen.getByRole('button', { name: /Cargo.toml.*已中断/ }).parentElement
@@ -261,4 +267,45 @@ test('cancelling during reasoning unmounts both orbs and keeps the partial trace
 	]);
 	rerender(render());
 	expect(screen.getAllByRole('img')).toHaveLength(1);
+});
+
+test('interleaved batch events keep their own children and counts', () => {
+	const batch = (call_id: string) => ({
+		name: 'batch_execute',
+		call_id,
+		args_preview: '2 calls',
+	});
+	const child = (parent: string, path: string) => ({
+		name: 'smart_read',
+		call_id: path,
+		parent,
+		args_preview: path,
+	});
+	const view = applyEvents(emptyView(), [
+		{ UserPrompt: '读取文件' },
+		{ ToolCallStarted: batch('a') },
+		{ ToolCallStarted: batch('b') },
+		...['a', 'b', 'a', 'b'].flatMap((parent, i) => {
+			const call = child(parent, parent + i + '.ts');
+			return [
+				{ ToolCallQueued: call },
+				{ ToolCallStarted: call },
+				{ ToolCallFinished: { ...call, ok: true, content: 'ok' } },
+			];
+		}),
+		...['b', 'a'].map((id) => ({
+			ToolCallFinished: {
+				...batch(id),
+				ok: true,
+				content: '[batch_execute — 2 calls · 2 ok · 0 failed · 0.1s]',
+			},
+		})),
+	]);
+	renderWithProviders(renderTurn(view.items));
+	fireEvent.click(screen.getByRole('button', { name: /4 次工具调用/ }));
+	const batches = screen.getAllByRole('button', { name: /批量结果.*2 项/ });
+	expect(batches).toHaveLength(2);
+	expect(batches[0].parentElement).toHaveTextContent(/a0.ts.*a2.ts/);
+	expect(batches[0].parentElement).not.toHaveTextContent('b1.ts');
+	expect(batches[1].parentElement).toHaveTextContent(/b1.ts.*b3.ts/);
 });

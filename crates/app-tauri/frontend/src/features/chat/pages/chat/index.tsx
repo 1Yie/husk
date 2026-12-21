@@ -9,9 +9,15 @@ import {
 	useState,
 } from 'react';
 import { Plus } from '@keyline-icons/react';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { framedShell } from '@/lib/platform';
 import { cn } from '@/lib/utils';
+import { useLinkedRoots } from '@/lib/linked-roots';
+import {
+	onOfficePreview,
+	webAddress,
+	WorkspaceNavigationContext,
+} from '@/lib/workspace-navigation';
 import { LegacyChangeRecovery } from './legacy-change-recovery';
 import { TitleBar } from '@/components/title-bar';
 import { useLayoutStore } from '@/app/layout/layout-store';
@@ -64,6 +70,7 @@ const DOC_EXTS = new Set(['pptx', 'ppt', 'docx', 'doc', 'xlsx', 'xls', 'pdf']);
 
 interface ChatPageProps {
 	title: string;
+	workspaceCovered?: boolean;
 	workspaceRoot: string;
 	/** Active workspace is the office pseudo-workspace — the composer's
 	 *  mode dropdown only offers「工作」in this state. */
@@ -98,6 +105,7 @@ interface ChatPageProps {
 
 export function ChatPage({
 	title,
+	workspaceCovered,
 	workspaceRoot,
 	officeMode,
 	loading,
@@ -125,7 +133,7 @@ export function ChatPage({
 		gitInfo,
 		ctxWindow: contextWindowHint,
 		modelCost,
-	} = useAgentChips(view.usage.model);
+	} = useAgentChips(view.usage);
 	const hasMore = useHasMoreHistory();
 	// The composer floats over the stream bottom — measure its real height
 	// (card + pb-6 gap + the taller approval/todo banner variants) and feed
@@ -260,6 +268,11 @@ export function ChatPage({
 	const browserOpen = useDockStore((s) => s.browserOpen);
 	const setDockOpen = useDockStore((s) => s.setOpen);
 	const setDockTab = useDockStore((s) => s.setTab);
+	const { all: links } = useLinkedRoots(workspaceRoot);
+	const linked = useMemo(
+		() => links.filter((l) => l.access).map((l) => l.path),
+		[links]
+	);
 	const [fileRequest, setFileRequest] = useState<WorkspaceFileRequest>();
 	const fileActivation = useRef(0);
 	useEffect(() => {
@@ -267,7 +280,11 @@ export function ChatPage({
 	}, [workspaceRoot, sessionId, sessionKey]);
 	const handleOpenWorkspaceFile = useCallback(
 		(target: WorkspaceFileTarget) => {
-			if (!workspaceRoot) return;
+			if (
+				!workspaceRoot ||
+				(target.linkedRoot && !linked.includes(target.linkedRoot))
+			)
+				return;
 			setFileRequest({
 				...target,
 				workspaceRoot,
@@ -278,12 +295,30 @@ export function ChatPage({
 			setDockTab('files');
 			setDockOpen(true);
 		},
-		[workspaceRoot, sessionId, sessionKey, setDockTab, setDockOpen]
+		[workspaceRoot, sessionId, sessionKey, setDockTab, setDockOpen, linked]
 	);
+	const navigation = useMemo(
+		() => ({
+			root: workspaceRoot,
+			linked,
+			openFile: handleOpenWorkspaceFile,
+			openWeb: (href: string) => {
+				const url = webAddress(href);
+				if (url) useDockStore.getState().openWeb(workspaceRoot, sessionId, url);
+				else toast.error('网址无效或包含登录凭据');
+			},
+		}),
+		[workspaceRoot, linked, sessionId, handleOpenWorkspaceFile]
+	);
+	useEffect(() => {
+		if (officeMode)
+			return onOfficePreview((path) => handleOpenWorkspaceFile({ path }));
+	}, [officeMode, handleOpenWorkspaceFile]);
 	const activeFileRequest =
 		fileRequest?.workspaceRoot === workspaceRoot &&
 		fileRequest.sessionId === sessionId &&
-		fileRequest.sessionKey === sessionKey
+		fileRequest.sessionKey === sessionKey &&
+		(!fileRequest.linkedRoot || linked.includes(fileRequest.linkedRoot))
 			? fileRequest
 			: undefined;
 	const filesTab = useDockStore((s) => s.filesTab);
@@ -305,19 +340,25 @@ export function ChatPage({
 			jobs: view.bgJobs.length,
 			subagents: sessionChildren.length,
 		},
-		{ browserOpen, officeMode }
+		{ browserOpen, officeMode, webTab: dockTab === 'browser' }
 	);
-	// Start each session collapsed before paint. Only manual toggles slide.
+	// Restore the live browser only for its own conversation before paint.
 	const [dockSnap, setDockSnap] = useState(false);
 	const prevSessionKeyRef = useRef(sessionKey);
 	useLayoutEffect(() => {
 		if (prevSessionKeyRef.current === sessionKey) return;
 		prevSessionKeyRef.current = sessionKey;
-		setDockOpen(false);
+		const restore =
+			sessionStorage.getItem(
+				'husk.browser.' + JSON.stringify([workspaceRoot, sessionId])
+			) === 'open';
+		if (restore) setDockTab('browser');
+		else if (useDockStore.getState().tab === 'browser') setDockTab('tools');
+		setDockOpen(restore);
 		setDockSnap(true);
 		const frame = requestAnimationFrame(() => setDockSnap(false));
 		return () => cancelAnimationFrame(frame);
-	}, [sessionKey, setDockOpen]);
+	}, [sessionKey, setDockOpen, workspaceRoot, sessionId, setDockTab]);
 	// The jobs pill speaks for the 后台 view; the dock pill for the file views.
 	// Each reads as open only while the dock shows its own view, so the two
 	// never both claim the sidebar. With no files the dock falls back to 后台
@@ -434,8 +475,13 @@ export function ChatPage({
 				duration: 15000,
 				action: {
 					label: '打开',
-					onClick: () =>
-						void openPath(a.path).catch((e) => toast.error(`打开失败：${e}`)),
+					onClick: () => {
+						if (prevSessionKeyRef.current === sessionKey)
+							void openPath(a.path).catch((e) =>
+								toast.error(`打开失败：${e}`)
+							);
+						else toast.error('请先返回生成该文件的会话');
+					},
 				},
 				cancel: {
 					label: '另存为',
@@ -448,10 +494,10 @@ export function ChatPage({
 				},
 			});
 		}
-	}, [artifacts, view.turnOpen]);
+	}, [artifacts, view.turnOpen, handleOpenWorkspaceFile, sessionKey]);
 
 	return (
-		<>
+		<WorkspaceNavigationContext.Provider value={navigation}>
 			<TitleBar
 				title={title}
 				view={view}
@@ -476,9 +522,8 @@ export function ChatPage({
 						(!workspaceRoot || sessionsEmpty) && 'flex-col',
 						sidebarActivity && 'chat-workspace-card--activity',
 						framedShell &&
-							`chat-workspace-card--inset relative overflow-hidden rounded-lg
-							border border-hairline bg-workspace`,
-						sidebarActivity && workspaceRoot && !sessionsEmpty && 'bg-white'
+							`chat-workspace-card--inset border-hairline bg-workspace relative
+							overflow-hidden rounded-lg border`
 					)}
 					style={
 						framedShell
@@ -520,6 +565,7 @@ export function ChatPage({
 						// window controls. The dock's wrapper animates its width so the
 						// stream re-flows smoothly instead of jumping.
 						<div
+							data-chat-drop-surface=""
 							className="relative flex min-h-0 min-w-0 flex-1 flex-col
 								transition-[flex-basis,margin] duration-300 ease-out"
 						>
@@ -579,6 +625,7 @@ export function ChatPage({
 								/>
 								<ComposerBar
 									view={view}
+									hasChanges={changes.length > 0}
 									showTodos={!sidebarActivity}
 									workspaceRoot={workspaceRoot}
 									sessionKey={sessionKey}
@@ -590,6 +637,7 @@ export function ChatPage({
 					)}
 				</div>
 				<SessionDock
+					workspaceCovered={workspaceCovered}
 					changes={changes}
 					workspaceChanges={
 						officeMode || !workspaceRoot ? undefined : workspaceChanges
@@ -609,6 +657,6 @@ export function ChatPage({
 					officeMode={officeMode}
 				/>
 			</div>
-		</>
+		</WorkspaceNavigationContext.Provider>
 	);
 }

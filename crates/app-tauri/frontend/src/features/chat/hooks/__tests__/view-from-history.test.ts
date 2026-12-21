@@ -346,6 +346,45 @@ describe('changes feed', () => {
 			'q4/deck.pptx',
 		]);
 	});
+
+	test('office_merge registers output (not template) and office_exec extracts target path', () => {
+		const view = viewFromHistory([
+			{ role: 'user', content: '合并模板并导出' },
+			{
+				role: 'assistant',
+				content: '',
+				tool_calls: [
+					{
+						id: 'm1',
+						type: 'function',
+						function: {
+							name: 'office_merge',
+							arguments:
+								'{"template":"tpl/base.docx","output":"q1/report.docx","data":{"k":"v"}}',
+						},
+					},
+					{
+						id: 'e1',
+						type: 'function',
+						function: {
+							name: 'office_exec',
+							arguments:
+								'{"args":["view","q1/report.docx","pdf","-o","q1/report.pdf"]}',
+						},
+					},
+				],
+			},
+			{ role: 'tool', tool_call_id: 'm1', content: 'merged' },
+			{ role: 'tool', tool_call_id: 'e1', content: 'rendered' },
+		]);
+		expect(view.artifacts.map((a) => a.path)).toEqual(['q1/report.docx']);
+		const execRow = view.items.find(
+			(it) => it.kind === 'tool' && it.name === 'office_exec'
+		);
+		expect(execRow && execRow.kind === 'tool' ? execRow.args : '').toBe(
+			'q1/report.pdf'
+		);
+	});
 });
 
 test('the feed asks for every tool the summary parsers read', () => {

@@ -350,6 +350,57 @@ test('expansion stays with its step through streaming and virtual unmount, and r
 	expect(container.querySelectorAll('button[aria-expanded]')).toHaveLength(2);
 });
 
+test('identical code fences retain independent heights and expansion after virtual unmount', () => {
+	vi.useFakeTimers();
+	const fence = ['```js', ...Array(32).fill('x();'), '```'].join('\n');
+	const view = viewFromHistory(
+		[
+			{ role: 'user', content: 'Show both snippets' },
+			{ role: 'assistant', content: fence + '\n\nSecond example\n\n' + fence },
+		],
+		null,
+		0
+	);
+	const { container, rerender } = renderWithProviders(
+		<ChatStream key="a" view={view} sessionKey="/project:fences" />
+	);
+	const placeholder = () =>
+		container.querySelector<HTMLElement>('[data-step-placeholder]')!;
+	const mount = () => {
+		const step = placeholder();
+		act(() => {
+			for (const io of ManualIntersectionObserver.instances) io.show(step);
+		});
+		return step;
+	};
+	const toggles = () => [
+		...container.querySelectorAll('.chat-code-fence > button'),
+	];
+	// Two separate twenty-line previews already exceed the old 520px cap.
+	expect(parseFloat(placeholder().style.height)).toBeGreaterThan(840);
+	const step = mount();
+	fireEvent.click(toggles()[1]);
+	rects.set(step, { top: -5000, height: 1310.5 });
+	act(() => {
+		for (const io of ManualIntersectionObserver.instances) io.hide(step);
+		vi.advanceTimersByTime(1300);
+	});
+	expect(placeholder().style.height).toBe('1310.5px');
+	mount();
+	expect(toggles().map((el) => el.getAttribute('aria-expanded'))).toEqual([
+		'false',
+		'true',
+	]);
+	rerender(
+		<ChatStream key="b" view={view} sessionKey="/project:other-fences" />
+	);
+	mount();
+	expect(toggles().map((el) => el.getAttribute('aria-expanded'))).toEqual([
+		'false',
+		'false',
+	]);
+});
+
 test('a turn trimmed by later turns retains its expanded step when revealed', () => {
 	vi.useFakeTimers();
 	const history: ChatMessage[] = [];

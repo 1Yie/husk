@@ -1,5 +1,4 @@
 import { useSshProjects } from '@/features/terminal/ssh-projects';
-import { Terminal } from '@keyline-icons/react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ShortcutHint, TerminalToggle } from '@/components/layout-controls';
 import iconUrl from '@/assets/husk-icon.png';
@@ -8,12 +7,14 @@ import {
 	Code,
 	ChevronRight,
 	ChevronDown,
+	Download,
 	FileText,
 	Folder,
 	FolderOpen,
 	FolderPlus,
 	Folders,
 	Settings,
+	SquareArrowOutUpRight as ExternalLink,
 	Bell,
 	MoreHorizontal,
 	GitFork,
@@ -24,11 +25,12 @@ import {
 	Copy,
 	Archive,
 	Globe,
+	Terminal,
 } from '@keyline-icons/react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Download, ExternalLink } from 'lucide-react';
 import { useRegisterCommand } from '@/lib/command-registry';
-import { toast } from 'sonner';
+import { previewOfficeFile } from '@/lib/workspace-navigation';
+import { toast } from '@/lib/toast';
 import type {
 	ProjectOverview,
 	ProjectSessionRow,
@@ -88,7 +90,6 @@ import {
 	PopoverContent,
 	PopoverTrigger,
 } from '@/components/ui/popover';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { framedShell, isMac } from '@/lib/platform';
 import {
 	LinkedRootsDialog,
@@ -142,6 +143,12 @@ function notifyStamp(ts: number): string {
 	return `${d.getMonth() + 1}月${d.getDate()}日 ${time}`;
 }
 
+/** Binary office documents that cannot render inside the read-only text/image
+ *  dock preview — default clicks open them directly in the system app. */
+function isSystemOpenDoc(path: string): boolean {
+	return /\.(?:docx?|xlsx?|pptx?|pdf)$/i.test(path);
+}
+
 /** 产物 categories — the file tree's fixed buckets. `rep` is the ext used
  * for the group's icon; `asset` also matches anything under an
  * `assets/` directory (the mode prompt puts media there regardless of
@@ -154,9 +161,16 @@ const ART_GROUPS: { key: string; label: string; rep: string }[] = [
 	{ key: 'asset', label: '素材', rep: 'png' },
 	{ key: 'other', label: '其他', rep: '' },
 ];
+/** Extract lowercase extension from a filename; extensionless names (`pdf`,
+ *  `Makefile`) and dotfiles (`.env`) return `''`. */
+function fileExt(name: string): string {
+	const dot = name.lastIndexOf('.');
+	return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
 function artCategory(f: RecentArtifact): string {
 	if (/(^|\/)assets\//.test(f.path)) return 'asset';
-	switch ((f.name.split('.').pop() ?? '').toLowerCase()) {
+	switch (fileExt(f.name)) {
 		case 'pdf':
 			return 'pdf';
 		case 'docx':
@@ -241,8 +255,8 @@ export interface SessionActions {
 	pinGlobal?: (root: string, id: number, pinned: boolean) => void;
 	archive?: (root: string, row: SessionRow, archived: boolean) => void;
 	exportRecord?: (root: string, id: number) => void;
-	fork?: (id: number) => void;
-	delete?: (id: number) => void;
+	fork?: (root: string, row: SessionRow) => void;
+	delete?: (root: string, row: SessionRow) => void;
 }
 
 /** Placeholder rows shaped like a session row — drawn while the project list
@@ -292,6 +306,7 @@ export function SessionSidebar({
 }: Props) {
 	const sshProjects = useSshProjects((s) => s.projects);
 	const [linkTarget, setLinkTarget] = useState<LinkTarget | null>(null);
+	const [notifyOpen, setNotifyOpen] = useState(false);
 
 	const initialBusyShown = useDelayedFlag(!projectsLoaded);
 	const notifications = useNotifications();
@@ -317,6 +332,7 @@ export function SessionSidebar({
 	const titleFor = (n: AppNotification): string =>
 		notificationHeadline(n, sessionTitles);
 	const openNotification = (n: AppNotification) => {
+		setNotifyOpen(false);
 		if (n.root === undefined || n.session === undefined) {
 			markRead(n.id);
 			return;
@@ -386,32 +402,52 @@ export function SessionSidebar({
 		});
 	};
 
+	const officeLinksTrigger = useRef<HTMLButtonElement>(null);
+
 	// 产物 list — office mode's counterpart of the project tree: files the
 	// sessions produced, grouped by day (今天/昨天/date) like projects group
-	// conversations. Refetches whenever the active view registers a new
-	// artifact mid-turn, when a session's stamp bumps, or on tab entry.
-	const viewArtifactCount = useActiveViewSelector((view) =>
-		officeMode ? view.artifacts.length : 0
-	);
+	// conversations. Refetches whenever the active view updates an artifact,
+	// finishes streaming a turn, bumps a session stamp, or on tab entry.
+	const viewArtifactStamp = useActiveViewSelector((view) => {
+		if (!officeMode) return '';
+		const latest = view.artifacts.reduce(
+			(max, a) => (a.updatedAt > max ? a.updatedAt : max),
+			0
+		);
+		return `${view.artifacts.length}:${latest}:${view.streaming ? 1 : 0}`;
+	});
 	const sessionsStamp = officeMode
 		? (officeProject?.sessions
 				.map((s) => `${s.id}:${s.updated_at}`)
 				.join('|') ?? '')
 		: '';
 	const [officeFiles, setOfficeFiles] = useState<RecentArtifact[] | null>(null);
+	const [officeFilesError, setOfficeFilesError] = useState(false);
+	const [officeFilesRetry, setOfficeFilesRetry] = useState(0);
+	const officeFilesBusy = useDelayedFlag(
+		officeMode && officeFiles === null && !officeFilesError
+	);
 	useEffect(() => {
 		if (!officeMode) {
 			setOfficeFiles(null);
+			setOfficeFilesError(false);
 			return;
 		}
 		let alive = true;
+		setOfficeFilesError(false);
 		void recentArtifacts()
-			.then((r) => alive && setOfficeFiles(r))
-			.catch(() => {});
+			.then((r) => {
+				if (!alive) return;
+				setOfficeFiles(r);
+				setOfficeFilesError(false);
+			})
+			.catch(() => {
+				if (alive) setOfficeFilesError(true);
+			});
 		return () => {
 			alive = false;
 		};
-	}, [officeMode, viewArtifactCount, sessionsStamp]);
+	}, [officeMode, viewArtifactStamp, sessionsStamp, officeFilesRetry]);
 
 	interface ArtGroup {
 		key: string;
@@ -469,16 +505,28 @@ export function SessionSidebar({
 		}));
 	}, [officeFiles]);
 	// Only the newest day starts expanded — mirrors the current project
-	// opening by default while older days stay folded.
-	const [openArt, setOpenArt] = useState<Set<string> | null>(null);
+	// opening by default while older days stay folded. Re-opens the newest day
+	// when crossing midnight into a new day or re-entering office mode.
+	const [openArt, setOpenArt] = useState<Set<string>>(() => new Set());
+	const lastNewestDay = useRef<string | undefined>(undefined);
 	useEffect(() => {
-		if (openArt === null && artifactGroups.length > 0) {
-			setOpenArt(new Set([artifactGroups[0].key]));
+		if (!officeMode) {
+			lastNewestDay.current = undefined;
+			return;
 		}
-	}, [artifactGroups, openArt]);
+		const newest = artifactGroups[0]?.key;
+		if (!newest || newest === lastNewestDay.current) return;
+		lastNewestDay.current = newest;
+		setOpenArt((prev) => {
+			if (prev.has(newest)) return prev;
+			const next = new Set(prev);
+			next.add(newest);
+			return next;
+		});
+	}, [officeMode, artifactGroups]);
 	const toggleArtGroup = (key: string) =>
 		setOpenArt((prev) => {
-			const next = new Set(prev ?? []);
+			const next = new Set(prev);
 			if (next.has(key)) next.delete(key);
 			else next.add(key);
 			return next;
@@ -489,16 +537,16 @@ export function SessionSidebar({
 			<aside
 				data-tauri-drag-region="deep"
 				className={cn(
-					`session-navigation-panel flex h-full w-full flex-none select-none
-					flex-col border-hairline bg-panel text-neutral-800`,
+					`session-navigation-panel border-hairline bg-panel flex h-full w-full
+					flex-none flex-col text-neutral-800 select-none`,
 					!framedShell && 'border-r'
 				)}
 			>
 				<div
 					data-tauri-drag-region="deep"
 					className={cn(
-						`session-navigation-surface flex h-9 flex-none cursor-default
-						select-none items-center gap-2 border-hairline bg-panel px-3`,
+						`session-navigation-surface border-hairline bg-panel flex h-9
+						flex-none cursor-default items-center gap-2 px-3 select-none`,
 						!framedShell && 'border-b'
 					)}
 				>
@@ -521,107 +569,107 @@ export function SessionSidebar({
 						</>
 					)}
 
-					{/* Mode tabs — the 编程 ↔ 工作 switch lives in the sidebar header,
-              not the composer. 工作 targets the built-in office workspace
-              (~/.local/share/husk/office); 编程 returns to the most recent
-              real project (the folder picker covers the no-project case). */}
+					{/* Mode toggle — the 编程 ↔ 工作 switch lives in the sidebar header,
+              not the composer. Uses native pressed buttons instead of ARIA tabs
+              without tabpanels (no dangling aria-controls). */}
 					{onSwitchMode && (
-						<Tabs
-							value={officeMode ? 'office' : 'build'}
-							onValueChange={(v) => {
-								if (v === 'office') {
-									if (officeProject) onSwitchMode(officeProject.root);
-								} else {
-									const target = projectList[0]?.root;
-									if (target) onSwitchMode(target);
-									else onPickWorkspace?.();
-								}
-							}}
-							className="ml-auto"
+						<div
+							role="group"
+							aria-label="工作模式"
+							data-nodrag
+							data-tauri-drag-region="false"
+							className="relative ml-auto inline-flex h-auto items-center gap-0
+								rounded-md
+								bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)] p-0.5
+								dark:bg-[var(--husk-border)]"
 						>
-							<TabsList
-								data-nodrag
-								data-tauri-drag-region="false"
-								className="relative h-auto gap-0 rounded-md
-									bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)] p-0.5
-									dark:bg-[var(--husk-border)]"
+							{/* Sliding active pill — buttons are fixed-width so the translate
+                  is a constant. Theme overrides rounded-md to 10px, so 8px keeps
+                  nested radii concentric inside p-0.5. */}
+							<span
+								aria-hidden
+								className={cn(
+									`absolute inset-y-0.5 left-0.5 w-12 transform-gpu
+									rounded-[8px] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.08)]
+									transition-transform duration-200 ease-out
+									will-change-transform dark:bg-[var(--husk-hover)]
+									dark:shadow-[0_1px_2px_rgba(0,0,0,0.6)]`,
+									officeMode && 'translate-x-12'
+								)}
+							/>
+							<TooltipSimple
+								content={
+									<ShortcutHint action="mode-build">
+										编程 — 在项目中读写代码、运行命令
+									</ShortcutHint>
+								}
+								side="bottom"
 							>
-								{/* Sliding active pill — triggers are fixed-width so the
-                    translate is a constant. This theme overrides
-                    rounded-md to 10px — the pill's 8px (= 10 − the 2px
-                    p-0.5 ring) keeps the nested radii concentric. */}
-								<span
-									aria-hidden
-									className={cn(
-										`absolute inset-y-0.5 left-0.5 w-12 transform-gpu
-										rounded-[8px] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.08)]
-										transition-transform duration-200 ease-out
-										will-change-transform dark:bg-[var(--husk-hover)]
-										dark:shadow-[0_1px_2px_rgba(0,0,0,0.6)]`,
-										officeMode && 'translate-x-12'
-									)}
-								/>
-								{/* Tooltip's Slot writes its own `data-state` (closed/open) onto
-                    whatever it wraps. Wrapping the trigger directly overwrote the
-                    tab's `active` state, so the selected label fell back to grey.
-                    The hover wrapper keeps that attribute off the trigger. */}
-								<TooltipSimple
-									content={
-										<ShortcutHint action="mode-build">
-											编程 — 在项目中读写代码、运行命令
-										</ShortcutHint>
-									}
-									side="bottom"
-								>
-									<span className="inline-flex" data-nodrag>
-										<TabsTrigger
-											value="build"
-											data-nodrag
-											aria-label="切换到编程模式"
-											className="relative h-[22px] w-12 gap-1 rounded px-0 py-0
-												text-[11px] font-normal text-text-secondary
-												transition-none hover:text-neutral-700
-												data-[state=active]:bg-transparent
-												data-[state=active]:text-neutral-800
-												data-[state=active]:shadow-none"
-										>
-											<Code className="h-3 w-3" />
-											编程
-										</TabsTrigger>
-									</span>
-								</TooltipSimple>
-								{/* A disabled button swallows pointer events, so the hint hangs on a
-                    wrapper that stays hoverable while the tab itself is disabled. */}
-								<TooltipSimple
-									content={
-										<ShortcutHint action="mode-office">
-											{officeProject
-												? '工作 — 创建与编辑 Word / Excel / PPT'
-												: '尚无工作目录'}
-										</ShortcutHint>
-									}
-									side="bottom"
-								>
-									<span className="inline-flex" data-nodrag>
-										<TabsTrigger
-											value="office"
-											data-nodrag
-											aria-label="切换到工作模式"
-											disabled={!officeProject}
-											className="relative h-[22px] w-12 gap-1 rounded px-0 py-0
-												text-[11px] font-normal text-text-secondary
-												transition-none hover:text-neutral-700
-												disabled:opacity-100 data-[state=active]:bg-transparent
-												data-[state=active]:text-neutral-800
-												data-[state=active]:shadow-none"
-										>
-											<FileText className="h-3 w-3" />
-											工作
-										</TabsTrigger>
-									</span>
-								</TooltipSimple>
-							</TabsList>
-						</Tabs>
+								<span className="inline-flex" data-nodrag>
+									<button
+										type="button"
+										data-nodrag
+										aria-label="切换到编程模式"
+										aria-pressed={!officeMode}
+										onClick={() => {
+											if (!officeMode) return;
+											const target = projectList[0]?.root;
+											if (target) onSwitchMode(target);
+											else onPickWorkspace?.();
+										}}
+										className={cn(
+											`relative inline-flex h-[22px] w-12 cursor-pointer
+											items-center justify-center gap-1 rounded px-0 py-0
+											text-[11px] font-normal transition-none
+											focus-visible:outline-2 focus-visible:outline-offset-[-2px]`,
+											!officeMode
+												? 'text-neutral-800'
+												: 'text-text-secondary hover:text-neutral-700'
+										)}
+									>
+										<Code className="h-3 w-3" />
+										编程
+									</button>
+								</span>
+							</TooltipSimple>
+							<TooltipSimple
+								content={
+									<ShortcutHint action="mode-office">
+										{officeProject
+											? '工作 — 创建与编辑 Word / Excel / PPT'
+											: '尚无工作目录'}
+									</ShortcutHint>
+								}
+								side="bottom"
+							>
+								<span className="inline-flex" data-nodrag>
+									<button
+										type="button"
+										data-nodrag
+										aria-label="切换到工作模式"
+										aria-pressed={officeMode}
+										disabled={!officeProject}
+										onClick={() => {
+											if (officeMode || !officeProject) return;
+											onSwitchMode(officeProject.root);
+										}}
+										className={cn(
+											`relative inline-flex h-[22px] w-12 cursor-pointer
+											items-center justify-center gap-1 rounded px-0 py-0
+											text-[11px] font-normal transition-none
+											disabled:cursor-default disabled:opacity-100
+											focus-visible:outline-2 focus-visible:outline-offset-[-2px]`,
+											officeMode
+												? 'text-neutral-800'
+												: 'text-text-secondary hover:text-neutral-700'
+										)}
+									>
+										<FileText className="h-3 w-3" />
+										工作
+									</button>
+								</span>
+							</TooltipSimple>
+						</div>
 					)}
 				</div>
 
@@ -633,8 +681,8 @@ export function SessionSidebar({
 					{!officeMode && (
 						<>
 							<div
-								className="flex flex-none items-center justify-between px-4 pb-1
-									pt-3"
+								className="flex flex-none items-center justify-between px-4 pt-3
+									pb-1"
 							>
 								<span className="text-[13px] font-medium text-neutral-600">
 									会话
@@ -647,8 +695,8 @@ export function SessionSidebar({
 									) : null
 								) : recents.length === 0 ? (
 									<div
-										className="flex h-8 flex-none shrink-0 items-center pl-7
-											text-[13px] text-text-secondary"
+										className="text-text-secondary flex h-8 flex-none shrink-0
+											items-center pl-7 text-[13px]"
 									>
 										暂无会话
 									</div>
@@ -710,6 +758,34 @@ export function SessionSidebar({
 									</TooltipContent>
 								</Tooltip>
 							)}
+							{officeMode && officeProject && (
+								<Tooltip>
+									<TooltipTrigger asChild>
+										<button
+											ref={officeLinksTrigger}
+											type="button"
+											data-nodrag
+											data-tauri-drag-region="false"
+											onClick={() =>
+												setLinkTarget({
+													root: officeProject.root,
+													returnFocus: officeLinksTrigger.current,
+												})
+											}
+											aria-label="关联工作区"
+											className="flex h-5 w-5 items-center justify-center
+												rounded-full text-neutral-500 transition-colors
+												hover:bg-[color-mix(in_srgb,var(--husk-n200)_60%,transparent)]
+												hover:text-neutral-700"
+										>
+											<Folders className="h-3.5 w-3.5" />
+										</button>
+									</TooltipTrigger>
+									<TooltipContent side="right" className="text-xs">
+										关联工作区
+									</TooltipContent>
+								</Tooltip>
+							)}
 							{onPickWorkspace && !officeMode && (
 								<Tooltip>
 									<TooltipTrigger asChild>
@@ -744,6 +820,8 @@ export function SessionSidebar({
 								data-tauri-drag-region="false"
 								className="max-h-[45%] flex-none overflow-y-auto"
 								data-testid="sidebar-office-scroll"
+								role="region"
+								aria-label="工作会话列表"
 								tabIndex={0}
 								onScroll={(event) => loadReachedPage(event, paging)}
 								onWheel={(event) => loadOnDownwardWheel(event, paging)}
@@ -754,7 +832,7 @@ export function SessionSidebar({
 										<button
 											type="button"
 											onClick={onRetry}
-											className="pl-7 text-[12px] text-text-secondary"
+											className="text-text-secondary pl-7 text-[12px]"
 										>
 											会话列表加载失败，重试
 										</button>
@@ -767,8 +845,8 @@ export function SessionSidebar({
 									  officeProject &&
 									  officeProject.sessions.every((s) => s.archived) ? (
 										<div
-											className="flex h-8 items-center pl-7 text-[13px]
-												text-text-secondary"
+											className="text-text-secondary flex h-8 items-center pl-7
+												text-[13px]"
 										>
 											暂无会话
 										</div>
@@ -788,7 +866,7 @@ export function SessionSidebar({
 									)}
 								</div>
 							</SidebarScroll>
-							<div className="flex flex-none items-center px-4 pb-1 pt-2">
+							<div className="flex flex-none items-center justify-between gap-2 px-4 pt-2 pb-1">
 								<span className="text-[13px] font-medium text-neutral-600">
 									产物
 								</span>
@@ -803,10 +881,23 @@ export function SessionSidebar({
 									data-tauri-drag-region="deep"
 									className="flex min-h-full flex-col gap-0.5 px-2 pb-2"
 								>
-									{artifactGroups.length === 0 ? (
+									{officeFilesError && officeFiles === null ? (
+										<button
+											type="button"
+											onClick={() => setOfficeFilesRetry((n) => n + 1)}
+											className="text-text-secondary flex h-8 items-center pl-7
+												text-[12px] hover:text-neutral-700"
+										>
+											产物列表加载失败，重试
+										</button>
+									) : officeFiles === null ? (
+										officeFilesBusy ? (
+											<SidebarRowSkeleton rows={2} small />
+										) : null
+									) : artifactGroups.length === 0 ? (
 										<div
-											className="flex h-8 items-center pl-7 text-[13px]
-												text-text-secondary"
+											className="text-text-secondary flex h-8 items-center pl-7
+												text-[13px]"
 										>
 											暂无产物
 										</div>
@@ -816,7 +907,7 @@ export function SessionSidebar({
 												key={g.key}
 												label={g.label}
 												types={g.types}
-												open={openArt?.has(g.key) ?? false}
+												open={openArt.has(g.key)}
 												onToggle={() => toggleArtGroup(g.key)}
 											/>
 										))
@@ -834,6 +925,8 @@ export function SessionSidebar({
 							data-tauri-drag-region="false"
 							className="min-h-0 flex-1 transform-gpu overflow-y-auto"
 							data-testid="sidebar-project-scroll"
+							role="region"
+							aria-label="项目列表"
 							tabIndex={0}
 							onScroll={(event) => loadReachedPage(event, paging)}
 							onWheel={(event) => loadOnDownwardWheel(event, paging)}
@@ -847,7 +940,7 @@ export function SessionSidebar({
 									<button
 										type="button"
 										onClick={onRetry}
-										className="pl-7 text-[12px] text-text-secondary"
+										className="text-text-secondary pl-7 text-[12px]"
 									>
 										会话列表加载失败，重试
 									</button>
@@ -855,11 +948,12 @@ export function SessionSidebar({
 								{sshProjects.map((project) => (
 									<div
 										key={project.address}
-										className="group flex h-8 items-center gap-1 rounded-lg px-2
-											hover:bg-hover"
+										className="group hover:bg-hover flex h-8 items-center gap-1
+											rounded-lg px-2"
 										data-tauri-drag-region="false"
 									>
 										<button
+											type="button"
 											className="flex min-w-0 flex-1 items-center gap-2
 												text-[13px]"
 											title={project.address}
@@ -872,10 +966,13 @@ export function SessionSidebar({
 											</span>
 										</button>
 										<button
+											type="button"
 											aria-label={'移除 SSH 项目 ' + project.name}
 											title="移除项目"
 											className="p-1 text-neutral-500 opacity-0
-												focus-visible:opacity-100 group-hover:opacity-100"
+												group-hover:opacity-100 group-focus-within:opacity-100
+												focus-visible:opacity-100
+												[@media(hover:none)]:opacity-100"
 											onClick={() =>
 												useSshProjects.getState().remove(project.address)
 											}
@@ -892,8 +989,8 @@ export function SessionSidebar({
 									// Same inset as 暂无会话 — the two empty states are the same kind
 									// of thing, so they read at the same level.
 									<div
-										className="flex h-8 items-center pl-7 text-[13px]
-											text-text-secondary"
+										className="text-text-secondary flex h-8 items-center pl-7
+											text-[13px]"
 									>
 										暂无项目
 									</div>
@@ -921,8 +1018,8 @@ export function SessionSidebar({
 				</div>
 
 				<div
-					className="session-navigation-surface flex h-11 flex-none select-none
-						items-center bg-panel px-4"
+					className="session-navigation-surface bg-panel flex h-11 flex-none
+						items-center px-4 select-none"
 				>
 					<div
 						data-nodrag
@@ -947,7 +1044,7 @@ export function SessionSidebar({
 							</TooltipContent>
 						</Tooltip>
 
-						<Popover>
+						<Popover open={notifyOpen} onOpenChange={setNotifyOpen}>
 							<Tooltip>
 								<TooltipTrigger asChild>
 									<PopoverTrigger asChild>
@@ -962,10 +1059,10 @@ export function SessionSidebar({
 											<Bell className="h-4 w-4" />
 											{unreadCount > 0 && (
 												<span
-													className="absolute -right-0.5 -top-0.5 h-3.5
-														min-w-3.5 select-none rounded-full bg-red-500 px-0.5
-														text-center text-[9px] font-semibold leading-[14px]
-														text-zinc-50"
+													className="absolute -top-0.5 -right-0.5 h-3.5
+														min-w-3.5 rounded-full bg-red-500 px-0.5 text-center
+														text-[9px] leading-[14px] font-semibold text-zinc-50
+														select-none"
 												>
 													{unreadCount > 99 ? '99+' : unreadCount}
 												</span>
@@ -983,7 +1080,7 @@ export function SessionSidebar({
 								className="w-72 overflow-hidden p-0 text-xs"
 							>
 								<div
-									className="flex items-center justify-between px-3 pb-2 pt-2.5"
+									className="flex items-center justify-between px-3 pt-2.5 pb-2"
 								>
 									<div className={OVERLAY_HEADING}>通知</div>
 									<div className="flex items-center gap-2.5">
@@ -1167,11 +1264,14 @@ function SessionList({
 	return (
 		<>
 			{/* The active row can live outside the prefix, including in archives. */}
-			{!showArchived && archived.filter((s) => s.active).map(item)}
+			{!showArchived &&
+				archived
+					.filter((s) => live && (activeId ? s.id === activeId : s.active))
+					.map(item)}
 			{visible.map(item)}
 			{paging?.get(root).loaded && (total ?? visible.length) === 0 && (
 				<div
-					className="flex h-7 items-center pl-7 text-[12px] text-text-secondary"
+					className="text-text-secondary flex h-7 items-center pl-7 text-[12px]"
 				>
 					暂无对话记录
 				</div>
@@ -1184,7 +1284,7 @@ function SessionList({
 					data-tauri-drag-region="false"
 					onClick={() => setShowArchived((v) => !v)}
 					className={cn(
-						`flex flex-none items-center gap-1 pl-7 text-text-secondary
+						`text-text-secondary flex flex-none items-center gap-1 pl-7
 						hover:text-neutral-700`,
 						small ? 'h-7 text-[12px]' : 'h-8 text-[13px]'
 					)}
@@ -1266,10 +1366,7 @@ function SessionItem({
 					'cursor-pointer gap-2 text-xs',
 					danger && INK_OVERLAY_DESTRUCTIVE
 				)}
-				onClick={(e) => {
-					e.stopPropagation();
-					run();
-				}}
+				onSelect={run}
 			>
 				{icon}
 				{label}
@@ -1317,7 +1414,7 @@ function SessionItem({
 				{live &&
 					actions.fork &&
 					item(<GitFork className={icon} />, 'Fork 会话', () =>
-						actions.fork?.(row.id)
+						actions.fork?.(root, row)
 					)}
 				<M.Separator />
 				{item(<Copy className={icon} />, '复制会话 ID', copyId)}
@@ -1336,7 +1433,7 @@ function SessionItem({
 					item(
 						<Bin className={icon} />,
 						'删除会话',
-						() => actions.delete?.(row.id),
+						() => actions.delete?.(root, row),
 						true
 					)}
 			</>
@@ -1351,12 +1448,17 @@ function SessionItem({
 			data-tauri-drag-region="false"
 			onClick={onOpen}
 			onKeyDown={(e) => {
+				if (e.target !== e.currentTarget) return;
 				if (e.key === 'Enter') onOpen();
+				else if (e.key === ' ') e.preventDefault();
+			}}
+			onKeyUp={(e) => {
+				if (e.target === e.currentTarget && e.key === ' ') onOpen();
 			}}
 			className={cn(
 				`group relative flex h-8 min-h-8 w-full flex-none shrink-0
-				cursor-pointer select-none items-center gap-1.5 rounded-md pl-7 pr-2
-				text-[13px] transition-colors`,
+				cursor-pointer items-center gap-1.5 rounded-md pr-2 pl-7 text-[13px]
+				transition-colors select-none`,
 				isActive
 					? `bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)]
 						text-neutral-900`
@@ -1375,8 +1477,8 @@ function SessionItem({
 			)}
 			{hint && (
 				<span
-					className="max-w-[64px] flex-none truncate text-[11px]
-						text-text-secondary"
+					className="text-text-secondary max-w-[64px] flex-none truncate
+						text-[11px]"
 				>
 					{hint}
 				</span>
@@ -1392,8 +1494,8 @@ function SessionItem({
 							size={14}
 							label={subagentRunning ? '子代理运行中' : undefined}
 							className="absolute inset-0 flex items-center justify-center
-								text-neutral-800 group-hover:invisible
-								group-focus-visible:invisible"
+								text-neutral-800 group-focus-within:opacity-0
+								group-hover:opacity-0"
 						/>
 					)}
 				</span>
@@ -1407,26 +1509,29 @@ function SessionItem({
 						aria-label="会话操作"
 						onClick={(e) => e.stopPropagation()}
 						onKeyDown={(e) => e.stopPropagation()}
-						// right-2 lands it exactly on the orb's rest position
-						// (pr-2 + w-5); the button also backs itself with a panel
-						// blur so a long title doesn't bleed through.
-						className="invisible absolute right-2 top-1/2 flex h-5 w-5
+						// Keep in the tab order (`opacity-0` rather than `invisible`) so
+						// keyboard users can Tab to it and `group-focus-within` keeps it
+						// visible while focused.
+						className="pointer-events-none absolute top-1/2 right-2 flex h-5 w-5
 							-translate-y-1/2 items-center justify-center rounded-full
 							bg-[color-mix(in_srgb,var(--husk-panel)_85%,transparent)]
-							text-neutral-500 backdrop-blur-sm
+							text-neutral-500 opacity-0 backdrop-blur-sm transition-opacity
+							group-focus-within:pointer-events-auto
+							group-focus-within:opacity-100 group-hover:pointer-events-auto
+							group-hover:opacity-100 focus-visible:pointer-events-auto
+							focus-visible:opacity-100
 							hover:bg-[color-mix(in_srgb,var(--husk-n300)_60%,transparent)]
-							hover:text-neutral-700 group-hover:visible
-							group-focus-visible:visible data-[state=open]:visible"
+							hover:text-neutral-700 data-[state=open]:pointer-events-auto
+							data-[state=open]:opacity-100
+							[@media(hover:none)]:pointer-events-auto
+							[@media(hover:none)]:opacity-100"
 					>
 						<MoreHorizontal className="h-3.5 w-3.5" />
 					</button>
 				</DropdownMenuTrigger>
 				{/* The menu portals out of the DOM but stays inside this row in the
             React tree, so its clicks and keys bubble to the row's
-            onClick/onKeyDown and open the session. Items stopped that
-            themselves; the 置顶 sub-trigger, separators, padding and Enter on
-            an item did not — the "clicking 置顶 reloads the chat" bug. Stop
-            them all here, once. */}
+            onClick/onKeyDown and open the session. Stop them all here, once. */}
 				<DropdownMenuContent
 					side="right"
 					align="start"
@@ -1451,7 +1556,11 @@ function SessionItem({
 	return (
 		<ContextMenu>
 			<ContextMenuTrigger asChild>{rowEl}</ContextMenuTrigger>
-			<ContextMenuContent className="min-w-[150px]">
+			<ContextMenuContent
+				className="min-w-[150px]"
+				onClick={(e) => e.stopPropagation()}
+				onKeyDown={(e) => e.stopPropagation()}
+			>
 				{renderActionItems({
 					Item: ContextMenuItem as typeof DropdownMenuItem,
 					Separator: ContextMenuSeparator as typeof DropdownMenuSeparator,
@@ -1479,13 +1588,11 @@ function OfficeFileGroup({
 	onToggle: () => void;
 }) {
 	const count = types.reduce((n, t) => n + t.files.length, 0);
-	// Type sub-groups start COLLAPSED — expanding a day shouldn't flood the
-	// sidebar with every file at once; the user opens the bucket they need.
-	const [closedTypes, setClosedTypes] = useState<Set<string>>(
-		() => new Set(types.map((t) => t.key))
-	);
+	// Type sub-groups start COLLAPSED — positive `openTypes` set ensures newly
+	// arriving categories (e.g. a fresh pptx or asset) stay collapsed too.
+	const [openTypes, setOpenTypes] = useState<Set<string>>(() => new Set());
 	const toggleType = (key: string) =>
-		setClosedTypes((prev) => {
+		setOpenTypes((prev) => {
 			const next = new Set(prev);
 			if (next.has(key)) next.delete(key);
 			else next.add(key);
@@ -1498,7 +1605,7 @@ function OfficeFileGroup({
 				data-tauri-drag-region="false"
 				className={cn(
 					'session-navigation-surface',
-					open && 'sidebar-heading sticky top-0 z-10 bg-panel pb-0.5'
+					open && 'sidebar-heading bg-panel sticky top-0 z-10 pb-0.5'
 				)}
 			>
 				<div
@@ -1534,7 +1641,7 @@ function OfficeFileGroup({
 					</span>
 					<span className="min-w-0 flex-1 truncate font-medium">{label}</span>
 					<span
-						className="flex-none text-[11px] tabular-nums text-text-secondary"
+						className="text-text-secondary flex-none text-[11px] tabular-nums"
 					>
 						{count}
 					</span>
@@ -1543,7 +1650,7 @@ function OfficeFileGroup({
 			{open && (
 				<div className="flex flex-col gap-0.5">
 					{types.map((t) => {
-						const tOpen = !closedTypes.has(t.key);
+						const tOpen = openTypes.has(t.key);
 						return (
 							<div key={t.key} className="flex flex-col">
 								<div
@@ -1559,8 +1666,8 @@ function OfficeFileGroup({
 										}
 									}}
 									className="group relative flex h-8 min-h-8 w-full
-										cursor-pointer select-none items-center gap-1.5 rounded-md
-										pl-4 pr-2 text-[13px] text-neutral-600 transition-colors
+										cursor-pointer items-center gap-1.5 rounded-md pr-2 pl-4
+										text-[13px] text-neutral-600 transition-colors select-none
 										hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]
 										hover:text-neutral-900"
 								>
@@ -1576,8 +1683,8 @@ function OfficeFileGroup({
 										{t.label}
 									</span>
 									<span
-										className="flex-none text-[11px] tabular-nums
-											text-text-secondary"
+										className="text-text-secondary flex-none text-[11px]
+											tabular-nums"
 									>
 										{t.files.length}
 									</span>
@@ -1598,16 +1705,19 @@ function OfficeFileGroup({
 	);
 }
 
-/** One produced file row under an 产物 date group — click opens it in the
- * OS; the hover chip carries 位置/另存为 like the artifacts dock. */
+/** One produced file row under an 产物 date group — binary office docs open
+ *  in the system app while images/text preview in the dock; hover chips offer
+ *  external open / save-as / reveal matching the artifacts dock. */
 function OfficeFileRow({ file }: { file: RecentArtifact }) {
 	const dir = file.path.includes('/')
 		? file.path.slice(0, file.path.lastIndexOf('/'))
 		: '';
-	const open = () =>
+	const external = () =>
 		void openPath(file.path).catch((err) =>
 			toast.error(`打开失败：${err instanceof Error ? err.message : err}`)
 		);
+	const open = () =>
+		isSystemOpenDoc(file.path) ? external() : previewOfficeFile(file.path);
 	return (
 		<div
 			role="button"
@@ -1616,39 +1726,48 @@ function OfficeFileRow({ file }: { file: RecentArtifact }) {
 			data-tauri-drag-region="false"
 			onClick={open}
 			onKeyDown={(e) => {
+				if (e.target !== e.currentTarget) return;
 				if (e.key === 'Enter') open();
+				else if (e.key === ' ') e.preventDefault();
+			}}
+			onKeyUp={(e) => {
+				if (e.target === e.currentTarget && e.key === ' ') open();
 			}}
 			title={file.path}
 			className="group relative flex h-8 min-h-8 w-full cursor-pointer
-				select-none items-center gap-1.5 rounded-md pl-9 pr-2 text-[13px]
-				text-neutral-600 transition-colors
+				items-center gap-1.5 rounded-md pr-2 pl-9 text-[13px] text-neutral-600
+				transition-colors select-none
 				hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]
 				hover:text-neutral-900"
 		>
-			<ExtIcon ext={file.name.split('.').pop() ?? ''} />
+			<ExtIcon ext={fileExt(file.name)} />
 			<span className="min-w-0 flex-1 truncate">{file.name}</span>
 			{dir && (
 				<span
-					className="max-w-[72px] flex-none truncate text-[11px]
-						text-text-secondary"
+					className="text-text-secondary max-w-[72px] flex-none truncate
+						text-[11px]"
 				>
 					{dir}
 				</span>
 			)}
-			{/* Floating hover actions — same pattern as the dock: absolute over
-          the row's right edge, no reserved space. */}
+			{/* Floating hover/focus actions — stay in the tab order via opacity so
+          keyboard users can reach 打开 / 另存为 / 在文件夹中显示. */}
 			<span
-				className="absolute right-1 top-1/2 hidden -translate-y-1/2 items-center
-					gap-0.5 rounded-full
+				className="pointer-events-none absolute top-1/2 right-1 flex
+					-translate-y-1/2 items-center gap-0.5 rounded-full
 					bg-[color-mix(in_srgb,var(--husk-panel)_85%,transparent)] p-0.5
-					backdrop-blur-sm group-hover:flex group-focus-visible:flex"
+					opacity-0 backdrop-blur-sm transition-opacity
+					group-focus-within:pointer-events-auto group-focus-within:opacity-100
+					group-hover:pointer-events-auto group-hover:opacity-100
+					[@media(hover:none)]:pointer-events-auto
+					[@media(hover:none)]:opacity-100"
 			>
 				<button
 					type="button"
 					aria-label="打开"
 					onClick={(e) => {
 						e.stopPropagation();
-						open();
+						external();
 					}}
 					className="flex h-5 w-5 items-center justify-center rounded-full
 						text-neutral-500
@@ -1777,7 +1896,7 @@ function ProjectItem({
 				data-tauri-drag-region="false"
 				className={cn(
 					'session-navigation-surface',
-					open && 'sidebar-heading sticky top-0 z-10 bg-panel pb-0.5'
+					open && 'sidebar-heading bg-panel sticky top-0 z-10 pb-0.5'
 				)}
 			>
 				<ContextMenu onOpenChange={menuChanged}>
@@ -1843,11 +1962,17 @@ function ProjectItem({
                 `invisible`-in-flow used to reserve ~40px of dead space on
                 every row. */}
 										<span
-											className="absolute right-1 top-1/2 hidden
-												-translate-y-1/2 items-center gap-0.5 rounded-full
+											className="pointer-events-none absolute top-1/2 right-1
+												flex -translate-y-1/2 items-center gap-0.5 rounded-full
 												bg-[color-mix(in_srgb,var(--husk-panel)_85%,transparent)]
-												p-0.5 backdrop-blur-sm group-focus-within:flex
-												group-hover:flex has-[[data-state=open]]:flex"
+												p-0.5 opacity-0 backdrop-blur-sm transition-opacity
+												group-focus-within:pointer-events-auto
+												group-focus-within:opacity-100
+												group-hover:pointer-events-auto group-hover:opacity-100
+												has-[[data-state=open]]:pointer-events-auto
+												has-[[data-state=open]]:opacity-100
+												[@media(hover:none)]:pointer-events-auto
+												[@media(hover:none)]:opacity-100"
 										>
 											{!project.current && onSwitchWorkspace && (
 												<button
@@ -1896,8 +2021,8 @@ function ProjectItem({
 										{/* Archived sessions are out of sight, so out of the count too. */}
 										{count > 0 && (
 											<span
-												className="flex-none text-[11px] tabular-nums
-													text-text-secondary"
+												className="text-text-secondary flex-none text-[11px]
+													tabular-nums"
 											>
 												{count}
 											</span>
@@ -1930,8 +2055,8 @@ function ProjectItem({
 						<SidebarRowSkeleton rows={2} small />
 					) : !paging && project.sessions.length === 0 ? (
 						<div
-							className="flex h-7 items-center pl-7 text-[12px]
-								text-text-secondary"
+							className="text-text-secondary flex h-7 items-center pl-7
+								text-[12px]"
 						>
 							暂无对话记录
 						</div>

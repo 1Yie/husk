@@ -14,6 +14,7 @@ import {
 	useRef,
 	useState,
 } from 'react';
+import { useAnswerToggle } from '../chat-stream/history-state';
 import { cn } from '@/lib/utils';
 import { ScrollShadowsX } from '@/components/ui/scroll-edges';
 import {
@@ -64,7 +65,7 @@ export const DiffView = memo(function DiffView({
 	file,
 	variant = 'card',
 }: Props) {
-	const [expanded, setExpanded] = useState(false);
+	const [expanded, setExpanded] = useAnswerToggle('diff');
 	const sections = useMemo(() => parseDiff(diff), [diff]);
 	const totalRows = useMemo(
 		() => sections.reduce((n, section) => n + section.rows.length, 0),

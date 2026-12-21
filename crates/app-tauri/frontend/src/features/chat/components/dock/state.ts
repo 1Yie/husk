@@ -6,10 +6,16 @@ import { create } from 'zustand';
 /** The dock's views. New surfaces go here — everything the session produces
  *  hangs off this one sidebar, whatever the workspace mode. */
 export type DockTab =
-	'tools' | 'files' | 'changes' | 'artifacts' | 'jobs' | 'subagents';
+	| 'tools'
+	| 'browser'
+	| 'files'
+	| 'changes'
+	| 'artifacts'
+	| 'jobs'
+	| 'subagents';
 
 export const DOCK_MIN_WIDTH = 260;
-export const DOCK_MAX_WIDTH = 560;
+export const DOCK_MAX_WIDTH = 720;
 export const DOCK_DEFAULT_WIDTH = 300;
 
 const STORAGE_KEY = 'husk.dock.v1';
@@ -23,11 +29,15 @@ type DockCounts = {
 	jobs: number;
 	subagents: number;
 };
-type DockAvailability = { browserOpen: boolean; officeMode?: boolean };
+type DockAvailability = {
+	webTab?: boolean;
+	browserOpen: boolean;
+	officeMode?: boolean;
+};
 
 export function availableDockTabs(
 	counts: DockCounts,
-	{ browserOpen, officeMode = false }: DockAvailability
+	{ browserOpen, officeMode = false, webTab = false }: DockAvailability
 ): DockTab[] {
 	const tabs: DockTab[] = [];
 	if (browserOpen) tabs.push('files');
@@ -35,6 +45,7 @@ export function availableDockTabs(
 	if (counts.artifacts > 0) tabs.push('artifacts');
 	if (counts.jobs > 0) tabs.push('jobs');
 	if (counts.subagents > 0) tabs.push('subagents');
+	if (webTab) tabs.push('browser');
 	return tabs;
 }
 
@@ -48,7 +59,9 @@ export function resolveDockTab(
 ): DockTab {
 	if (tab === 'tools') return tab;
 	const tabs = availableDockTabs(counts, availability);
-	return tabs.includes(tab) ? tab : (tabs[0] ?? 'tools');
+	return tabs.includes(tab)
+		? tab
+		: (tabs.find((t) => t !== 'browser') ?? 'tools');
 }
 
 interface Persisted {
@@ -62,6 +75,9 @@ interface Persisted {
 }
 
 interface DockState extends Persisted {
+	// Only kept until the mounted browser claims the click. Never persist URLs.
+	webRequest?: { root: string; id: number; url: string };
+	openWeb: (root: string, id: number, url: string) => void;
 	open: boolean;
 	setOpen: (open: boolean) => void;
 	toggle: () => void;
@@ -134,14 +150,21 @@ function save(s: Persisted) {
 export const useDockStore = create<DockState>((set, get) => ({
 	...load(),
 	open: false,
-	setOpen: (open) => set({ open }),
-	toggle: () => set((state) => ({ open: !state.open })),
+	openWeb: (root, id, url) =>
+		set({ webRequest: { root, id, url }, tab: 'browser', open: true }),
+	setOpen: (open) => set(open ? { open } : { open, webRequest: undefined }),
+	toggle: () => get().setOpen(!get().open),
 	setTab: (tab) => {
 		// 后台 and 子代理 are detours, not file views: neither ever becomes the one
 		// the dock pill names or falls back to.
 		const filesTab =
 			tab === 'changes' || tab === 'artifacts' ? tab : get().filesTab;
-		set({ tab, filesTab, browserOpen: tab === 'files' || get().browserOpen });
+		set({
+			tab,
+			filesTab,
+			webRequest: tab === 'browser' ? get().webRequest : undefined,
+			browserOpen: tab === 'files' || get().browserOpen,
+		});
 		save(get());
 	},
 	closeBrowser: () => {

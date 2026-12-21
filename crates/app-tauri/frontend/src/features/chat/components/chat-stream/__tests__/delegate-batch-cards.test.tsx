@@ -17,7 +17,7 @@ import { renderWithProviders } from '@/test/render';
 vi.mock('@/features/chat/components/chat-stream/markdown-stream', () => ({
 	MemoStreamdown: ({ text }: { text: string }) => <div>{text}</div>,
 }));
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 /** A reopened session whose turn delegated two children in parallel — the
  *  persisted result carries one `── [i] ok · Ns ──` section per child. */
@@ -199,6 +199,31 @@ describe('a batch_execute restored from history', () => {
 		expect(extractChildren(viewFromHistory(batchExecuteHistory()))).toEqual([]);
 	});
 
+	test('alternative envelopes retain previews and empty results settle', () => {
+		const history = batchExecuteHistory();
+		const call = history[1].tool_calls![0];
+		call.function.arguments = JSON.stringify({
+			items: [
+				{ tool: 'smart_read', path: 'a.ts' },
+				{
+					function: {
+						name: 'smart_grep',
+						arguments: JSON.stringify({ pattern: 'TODO' }),
+					},
+				},
+			],
+		});
+		history[2].content =
+			'[batch_execute — 2 calls]\n── [0] smart_read (ok · 1ms) ──\n\n── [1] smart_grep (rejected) ──\ndenied';
+		const kids = batchItemCards(viewFromHistory(history));
+		expect(kids[0].card).toMatchObject({ args: 'a.ts', content: '', ok: true });
+		expect(kids[1].card).toMatchObject({
+			args: 'TODO',
+			uiType: 'rejected',
+			ok: false,
+		});
+	});
+
 	test('expanding one item opens that item alone', () => {
 		renderWithProviders(
 			<ChatStream
@@ -208,7 +233,10 @@ describe('a batch_execute restored from history', () => {
 		);
 		// The tools phase starts closed; the capsule's items live in its body.
 		fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
+		const batch = screen.getByRole('button', { name: /批量结果.*2 项/ });
+		expect(batch).toHaveAttribute('aria-expanded', 'false');
 		const first = screen.getByRole('button', { name: /读取文件/ });
+		expect(batch.parentElement).toContainElement(first);
 		const second = screen.getByRole('button', { name: /搜索代码/ });
 		expect(first).toHaveAttribute('aria-expanded', 'false');
 		expect(second).toHaveAttribute('aria-expanded', 'false');
@@ -224,4 +252,48 @@ describe('a batch_execute restored from history', () => {
 		expect(opened).toContain('鉴权走的是 JWT');
 		expect(closed).not.toContain('TODO 只剩两处');
 	});
+});
+
+test('legacy batch output containing section-like file text never adds a third item', () => {
+	const history = batchExecuteHistory();
+	history[2].content += '\n── [2] smart_read (ok) ──\nexample';
+	const kids = batchItemCards(viewFromHistory(history));
+	expect(kids).toHaveLength(2);
+	expect(kids[1].card.content).toContain('example');
+});
+
+test('structured replay keeps nested calls inside their own agent and batch', () => {
+	const history = batchHistory(namedReports);
+	const base = { ok: true, started_at: 1, ts: 2, ui_type: null, child_id: 21 };
+	history[2].script_replay = {
+		tool: 'delegate',
+		source: '',
+		calls: [
+			{
+				...base,
+				id: 'nested',
+				name: 'batch_execute',
+				args: '1 calls',
+				parent_id: 'subagent #1',
+				content: 'report',
+			},
+			{
+				...base,
+				id: 'read',
+				name: 'smart_read',
+				args: 'a.ts',
+				parent_id: 'nested',
+				content: 'result',
+			},
+		],
+	};
+	renderWithProviders(
+		<ChatStream view={viewFromHistory(history)} sessionKey="/project:12" />
+	);
+	fireEvent.click(screen.getByRole('button', { name: /委派子代理/ }));
+	fireEvent.click(screen.getByRole('button', { name: /subagent #1/ }));
+	const batch = screen.getByRole('button', { name: /批量结果.*1 项/ });
+	expect(batch.parentElement).toContainElement(
+		screen.getByRole('button', { name: /a.ts/ })
+	);
 });

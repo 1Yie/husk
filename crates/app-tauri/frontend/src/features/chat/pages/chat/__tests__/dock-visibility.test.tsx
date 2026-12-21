@@ -146,3 +146,32 @@ test('working mode shows read-only files without changes or fetching git', async
 	expect(screen.queryByText('工作区工具')).toBeNull();
 	expect(git).not.toHaveBeenCalled();
 });
+
+test('a changed filename opens its file while the chevron keeps the patch toggle', async () => {
+	mockCommand('workspace_list_files', () => ({
+		path: '',
+		entries: [],
+		truncated: false,
+	}));
+	const read = vi.fn(() => ({
+		kind: 'text',
+		path: 'src/main.ts',
+		name: 'main.ts',
+		text: 'test',
+		size: 4,
+	}));
+	mockCommand('workspace_preview_file', read);
+	renderWithProviders(chat(1));
+	await waitFor(() => expect(workspaceChangesNow('/project').repo).toBe(false));
+	fireEvent.click(screen.getByRole('button', { name: '展开工具侧栏' }));
+	fireEvent.click(screen.getByRole('button', { name: '收起差异' }));
+	expect(screen.getByRole('button', { name: '展开差异' })).toBeVisible();
+	fireEvent.click(screen.getByText('main.ts'));
+	await waitFor(() =>
+		expect(read).toHaveBeenCalledWith({ root: '/project', path: 'src/main.ts' })
+	);
+	expect(screen.getByRole('tab', { name: '文件' })).toHaveAttribute(
+		'aria-selected',
+		'true'
+	);
+});

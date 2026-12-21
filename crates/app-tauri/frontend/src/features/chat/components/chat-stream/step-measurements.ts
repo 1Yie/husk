@@ -1,8 +1,10 @@
+import { createScrollCompensation } from './scroll-compensation';
+
 /** A single owner for virtual-step geometry. Native scroll anchoring must be
  * disabled on the scroll root: it would otherwise apply the same delta twice.
  *
  * ResizeObserver delivers a batch after layout and before paint. Read the
- * whole batch first, reconstruct its old positions, then write scrollTop once.
+ * whole batch first, reconstruct its old positions, then compensate once.
  * Per-step layout effects used to interleave layout reads and scroll writes,
  * and positions of later steps already included earlier steps' size changes.
  */
@@ -11,6 +13,8 @@ export interface StepSizeChange {
 	top: number;
 	previous: number;
 	height: number;
+	/** Displacement within a step that straddled the viewport edge. */
+	inside?: (oldOffset: number) => number;
 }
 
 export function scrollAnchorDelta(
@@ -34,12 +38,18 @@ export function stepBatchScrollDelta(
 	let precedingDelta = 0;
 	let correction = 0;
 	for (const change of [...changes].sort((a, b) => a.top - b.top)) {
-		correction += scrollAnchorDelta(
-			change.top - precedingDelta,
-			change.previous,
-			change.height,
-			viewTop
-		);
+		const top = change.top - precedingDelta;
+		const offset = viewTop - top;
+		if (offset > 0 && offset + 0.5 < change.previous) {
+			correction += change.inside?.(offset) ?? 0;
+		} else {
+			correction += scrollAnchorDelta(
+				top,
+				change.previous,
+				change.height,
+				viewTop
+			);
+		}
 		precedingDelta += change.height - change.previous;
 	}
 	return correction;
@@ -56,19 +66,80 @@ function observedHeight(entry: ResizeObserverEntry): number {
 	return size ? size.blockSize : stepBoxHeight(entry.target);
 }
 
+interface BlockPosition {
+	node: Element;
+	top: number;
+	bottom: number;
+}
+
+// Only snapshot block boundaries on layout changes. Never walk syntax tokens,
+// table cells or the contents of nested scroll boxes on a scroll event.
+function readBlocks(step: Element, stepTop: number): BlockPosition[] {
+	const blocks: BlockPosition[] = [];
+	function collect(parent: Element) {
+		for (const node of parent.children) {
+			if (parent.tagName === 'LI' && !node.matches('ul, ol, p, blockquote'))
+				continue;
+			const { top, bottom } = node.getBoundingClientRect();
+			if (bottom <= top) continue;
+			blocks.push({ node, top: top - stepTop, bottom: bottom - stepTop });
+			if (node.matches('ul, ol, blockquote, li')) collect(node);
+		}
+	}
+	for (const group of step.querySelectorAll(
+		'.husk-chat-code.husk-answer, .husk-thinking, .husk-tool, [data-history-rows]'
+	)) {
+		// A tool row owns its descendants, which may scroll independently.
+		if (!group.parentElement?.closest('[data-history-rows]')) collect(group);
+	}
+	return blocks;
+}
+
+// Use the OLD reading position to choose a surviving block. Its displacement
+// relative to the step excludes all preceding step deltas. Changes below it
+// (including an appended streaming tail) must not move the viewport.
+function blockShift(
+	blocks: BlockPosition[],
+	offset: number,
+	step: Element,
+	top: number
+) {
+	let anchor: BlockPosition | undefined;
+	for (const block of blocks) {
+		if (block.bottom <= offset) continue;
+		// A replaced block at the reading edge (e.g. a loading skeleton)
+		// must not pull the following paragraph up to take its place.
+		if (!step.contains(block.node)) {
+			if (block.top <= offset) break;
+			continue;
+		}
+		if (block.top > offset) {
+			anchor ??= block;
+			break;
+		}
+		anchor = block;
+	}
+	return anchor
+		? anchor.node.getBoundingClientRect().top - top - anchor.top
+		: 0;
+}
+
+interface TrackedStep {
+	height: number;
+	onHeight: (height: number) => void;
+	blocks?: BlockPosition[];
+}
+
 export function createStepMeasurements(
 	root: HTMLElement,
-	shouldAnchor: () => boolean
+	shouldAnchor: () => boolean,
+	scroll = createScrollCompensation(root)
 ) {
-	const tracked = new Map<
-		Element,
-		{ height: number; onHeight: (height: number) => void }
-	>();
-	let carry = 0;
+	const tracked = new Map<Element, TrackedStep>();
 	const observer = new ResizeObserver((entries) => {
 		const changed: (StepSizeChange & {
 			target: Element;
-			tracked: { height: number; onHeight: (height: number) => void };
+			tracked: TrackedStep;
 		})[] = [];
 		const anchoring = shouldAnchor();
 		for (const entry of entries) {
@@ -76,12 +147,20 @@ export function createStepMeasurements(
 			if (!record) continue;
 			const height = observedHeight(entry);
 			if (height === record.height || !Number.isFinite(height)) continue;
+			const target = entry.target;
+			// Following the live tail needs only the new height. Don't rescan
+			// the whole growing reply for every token that wraps a line.
+			const trackBlocks = anchoring || !target.hasAttribute('data-step-live');
+			const top = trackBlocks ? target.getBoundingClientRect().top : 0;
+			const previousBlocks = record.blocks ?? [];
+			record.blocks = trackBlocks ? readBlocks(target, top) : undefined;
 			changed.push({
 				target: entry.target,
 				tracked: record,
 				previous: record.height,
 				height,
-				top: anchoring ? entry.target.getBoundingClientRect().top : 0,
+				top,
+				inside: (offset) => blockShift(previousBlocks, offset, target, top),
 			});
 		}
 
@@ -100,15 +179,7 @@ export function createStepMeasurements(
 				changed,
 				root.getBoundingClientRect().top
 			);
-			if (correction !== 0) {
-				const before = root.scrollTop;
-				root.scrollTop = before + correction + carry;
-				carry += correction - (root.scrollTop - before);
-				// A clamped edge is not sub-pixel rounding; never carry its debt.
-				if (Math.abs(carry) >= 1) carry = 0;
-			}
-		} else {
-			carry = 0;
+			scroll.adjust(correction);
 		}
 		for (const change of changed) {
 			change.tracked.height = change.height;
@@ -121,31 +192,44 @@ export function createStepMeasurements(
 			previousHeight: number,
 			onHeight: (height: number) => void
 		) {
-			tracked.set(el, { height: previousHeight, onHeight });
+			tracked.set(el, {
+				height: previousHeight,
+				onHeight,
+				blocks: readBlocks(el, el.getBoundingClientRect().top),
+			});
 			observer.observe(el);
 			return () => {
 				tracked.delete(el);
 				observer.unobserve(el);
 			};
 		},
-		/** Prepending/revealing history already restored scrollTop in a layout
-		 * effect. Consume the sizes it restored, before the observer can apply
+		// A live reply can finish without another resize. Take its baseline
+		// when the reader leaves bottom-follow, before the next layout shift.
+		resumeAnchoring() {
+			for (const [el, record] of tracked) {
+				record.blocks ??= readBlocks(el, el.getBoundingClientRect().top);
+			}
+		},
+		/** Restore the history anchor in the layout effect and consume the
+		 * sizes it included, before the observer can apply
 		 * those mount deltas again. Only currently mounted steps are scanned. */
-		settle() {
+		settle(delta = 0) {
+			scroll.restore(delta);
 			const sizes = [...tracked].map(([el, record]) => ({
 				record,
 				height: stepBoxHeight(el),
+				blocks: readBlocks(el, el.getBoundingClientRect().top),
 			}));
-			for (const { record, height } of sizes) {
+			for (const { record, height, blocks } of sizes) {
+				record.blocks = blocks;
 				record.height = height;
 				record.onHeight(height);
 			}
-			carry = 0;
 		},
 		disconnect() {
 			observer.disconnect();
 			tracked.clear();
-			carry = 0;
+			scroll.disconnect();
 		},
 	};
 }

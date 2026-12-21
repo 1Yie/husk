@@ -6,9 +6,9 @@ import { emptyView as sessionView } from '@/features/chat/hooks/stream-view';
 import { renderWithProviders as render } from '@/test/render';
 import { deferred, mockCommand, modelInfo, tauri } from '@/test/tauri';
 import { CONFIG_CHANGED_EVENT, type FastTier } from '@/lib/agent-ipc/sessions';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 beforeEach(() => {
 	mockCommand('agent_session', () => [], 'linked_roots');
 });
@@ -36,7 +36,6 @@ async function openPicker() {
 	expect(
 		screen.queryByRole('menuitemcheckbox', { name: 'Fast 模式' })
 	).not.toBeInTheDocument();
-	await user.click(screen.getByRole('menuitem', { name: '模型' }));
 	await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
 	return user;
 }
@@ -75,14 +74,19 @@ describe('Fast mode', () => {
 			/>
 		);
 		const user = await openPicker();
+		const slider = screen.getByRole('slider', { name: '思考等级' });
+		const effortRoot = slider.parentElement!;
+		expect(effortRoot).toHaveAttribute('data-accent', 'blue');
 		await user.click(
 			screen.getByRole('menuitem', { name: '加速模式，当前默认' })
 		);
-		for (const [tier, name] of [
-			['ultra_fast', 'Ultra Fast'],
-			['fast', 'Fast'],
-			['off', '默认'],
-		]) {
+		expect(screen.getByRole('menu', { name: /^加速模式/ })).toBeInTheDocument();
+		expect(screen.getByRole('slider', { name: '思考等级' })).toBe(slider);
+		for (const [tier, name, accent] of [
+			['fast', 'Fast', 'purple'],
+			['ultra_fast', 'Ultra Fast', 'ultra'],
+			['off', '默认', 'blue'],
+		] as const) {
 			const item = screen.getByRole('menuitemradio', { name });
 			await user.click(item);
 			await waitFor(() => expect(item).toHaveAttribute('aria-checked', 'true'));
@@ -92,12 +96,77 @@ describe('Fast mode', () => {
 				path: '/repo',
 				payload: { tier },
 			});
+			expect(screen.getByRole('slider', { name: '思考等级' })).toBe(slider);
+			expect(effortRoot).toHaveAttribute('data-accent', accent);
+			if (tier === 'fast') {
+				expect(
+					effortRoot.querySelector('[data-fast-fill] [data-fast-front]')
+				).toBeInTheDocument();
+			}
+			if (tier === 'ultra_fast') {
+				expect(
+					effortRoot.querySelector('[data-ultra-fill] [data-fast-front]')
+				).toBeInTheDocument();
+			}
 		}
-		await user.click(screen.getByRole('button', { name: '返回' }));
-		expect(screen.getByRole('slider', { name: '思考等级' })).toHaveAttribute(
-			'aria-valuenow',
-			'1'
+		await user.keyboard('{Escape}');
+		expect(
+			screen.queryByRole('menu', { name: /^加速模式/ })
+		).not.toBeInTheDocument();
+		expect(screen.getByRole('slider', { name: '思考等级' })).toBe(slider);
+		expect(slider).toHaveAttribute('aria-valuenow', '1');
+		expect(
+			screen.getByRole('menuitem', { name: '加速模式，当前默认' })
+		).toHaveFocus();
+	});
+
+	test('closing the secondary speed menu via ArrowLeft or slider interaction keeps thinking open', async () => {
+		mockCommand(
+			'agent_session',
+			() => {
+				const info = fastModelInfo();
+				return {
+					...info,
+					models: info.models.map((model) => ({
+						...model,
+						supports_ultra_fast_mode: true,
+					})),
+				};
+			},
+			'model_info'
 		);
+		render(
+			<ComposerBar
+				view={sessionView()}
+				workspaceRoot="/repo"
+				sessionKey="/repo::1"
+			/>
+		);
+		const user = await openPicker();
+		const speedTrigger = screen.getByRole('menuitem', {
+			name: '加速模式，当前默认',
+		});
+		speedTrigger.focus();
+		await user.keyboard('{ArrowRight}');
+		expect(screen.getByRole('menu', { name: /^加速模式/ })).toBeInTheDocument();
+		await user.keyboard('{ArrowLeft}');
+		expect(
+			screen.queryByRole('menu', { name: /^加速模式/ })
+		).not.toBeInTheDocument();
+		expect(speedTrigger).toHaveFocus();
+		expect(
+			screen.getByRole('slider', { name: '思考等级' })
+		).toBeInTheDocument();
+
+		await user.click(speedTrigger);
+		expect(screen.getByRole('menu', { name: /^加速模式/ })).toBeInTheDocument();
+		await user.click(screen.getByRole('slider', { name: '思考等级' }));
+		expect(
+			screen.queryByRole('menu', { name: /^加速模式/ })
+		).not.toBeInTheDocument();
+		expect(
+			screen.getByRole('slider', { name: '思考等级' })
+		).toBeInTheDocument();
 	});
 
 	test('restores Ultra Fast and returns to an unchecked Fast switch when the profile goes away', async () => {

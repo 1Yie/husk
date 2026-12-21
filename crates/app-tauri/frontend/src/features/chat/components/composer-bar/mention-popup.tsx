@@ -52,10 +52,12 @@ function RowIcon({ icon }: { icon: MentionRow['icon'] }) {
 }
 
 export function MentionPopup({
+	id,
 	rows,
 	active,
 	onPick,
 }: {
+	id: string;
 	rows: MentionRow[];
 	active: number;
 	onPick: (row: MentionRow) => void;
@@ -77,16 +79,18 @@ export function MentionPopup({
 		) {
 			list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
 		}
-	}, [active]);
+	}, [active, rows]);
 
 	if (rows.length === 0) {
 		return (
 			<div
 				className={cn(
-					'absolute bottom-full left-2 right-2 z-50 mb-2 overflow-hidden',
+					`@container absolute right-0 bottom-full left-0 z-50 mb-5
+					overflow-hidden`,
 					SURFACE_OVERLAY
 				)}
-				role="listbox"
+				id={id}
+				role="status"
 			>
 				<div className={cn('px-3 py-2.5 text-xs', INK_OVERLAY_SECONDARY)}>
 					无匹配项
@@ -97,21 +101,25 @@ export function MentionPopup({
 	return (
 		<div
 			className={cn(
-				'absolute bottom-full left-2 right-2 z-50 mb-2 overflow-hidden',
+				`@container absolute right-0 bottom-full left-0 z-50 mb-5
+				overflow-hidden`,
 				SURFACE_OVERLAY
 			)}
 			role="listbox"
+			id={id}
+			aria-label="输入建议"
 		>
 			<div
 				ref={listRef}
-				className="relative max-h-[18rem] overflow-y-auto py-1"
+				className="relative max-h-[min(20rem,48vh)] overflow-y-auto
+					overscroll-contain p-1"
 			>
 				{rows.map((r, i) => (
 					<Fragment key={r.key}>
 						{i === 0 || rows[i - 1].group !== r.group ? (
 							<div
 								className={cn(
-									'px-3 pb-1 text-[10.5px] tracking-wide',
+									'px-2.5 pb-1 text-xs',
 									OVERLAY_HEADING,
 									i === 0 ? 'pt-1' : 'pt-2'
 								)}
@@ -122,47 +130,59 @@ export function MentionPopup({
 						<button
 							type="button"
 							role="option"
+							id={`${id}-${i}`}
+							tabIndex={-1}
 							aria-selected={i === active}
 							data-mention-row
+							title={r.label + ' · ' + r.hint}
 							onMouseDown={(e) => {
 								e.preventDefault();
-								onPick(r);
+								if (e.button === 0) onPick(r);
 							}}
 							className={cn(
-								`flex w-full items-center gap-2 px-2.5 py-1.5 text-left
-								text-[12.5px] transition-colors`,
+								`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left
+								text-[13px] transition-colors`,
 								i === active ? SURFACE_OVERLAY_SELECTED : SURFACE_OVERLAY_HOVER
 							)}
 						>
 							<span
 								className={cn(
-									`flex h-6 w-6 shrink-0 items-center justify-center rounded-md
-									bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)]`,
+									'flex size-5 shrink-0 items-center justify-center',
 									INK_OVERLAY_SECONDARY
 								)}
 							>
 								<RowIcon icon={r.icon} />
 							</span>
-							<span className="shrink-0 font-mono font-medium text-neutral-800">
-								{r.label}
-							</span>
-							{r.args ? (
+							<span
+								className="flex min-w-0 flex-1 flex-col gap-0.5
+									@[22rem]:flex-row @[22rem]:items-center @[22rem]:gap-3"
+							>
 								<span
 									className={cn(
-										'shrink-0 font-mono text-[11px]',
+										`flex min-w-0 items-baseline gap-1.5 @[22rem]:max-w-[55%]
+										@[22rem]:shrink-0`,
+										r.group === 'command' && '@[22rem]:w-32'
+									)}
+								>
+									<span className="truncate font-medium text-neutral-800">
+										{r.label}
+									</span>
+									{r.args && (
+										<span
+											className={cn('shrink-0 text-xs', INK_OVERLAY_SECONDARY)}
+										>
+											{r.args}
+										</span>
+									)}
+								</span>
+								<span
+									className={cn(
+										'min-w-0 truncate text-xs',
 										INK_OVERLAY_SECONDARY
 									)}
 								>
-									{r.args}
+									{r.hint}
 								</span>
-							) : null}
-							<span
-								className={cn(
-									'min-w-0 flex-1 truncate text-[11px]',
-									INK_OVERLAY_SECONDARY
-								)}
-							>
-								{r.hint}
 							</span>
 							{r.local ? (
 								<span
@@ -177,7 +197,8 @@ export function MentionPopup({
 			</div>
 			<div
 				className={cn(
-					'flex items-center gap-1 border-t px-3 py-1.5 text-[11px]',
+					`hidden items-center gap-1 border-t px-3 py-2 text-[11px]
+					@[16rem]:flex`,
 					BORDER_OVERLAY_DIVIDER,
 					INK_OVERLAY_SECONDARY
 				)}

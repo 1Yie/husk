@@ -6,6 +6,7 @@
 
 import * as agent from '@/lib/agent-ipc/index';
 import {
+	compactionStats,
 	emptyView,
 	type ChildSegment,
 	type SessionView,
@@ -62,6 +63,7 @@ function extractArgsPreview(rawArgs?: string): string {
 		if (typeof parsed === 'object' && parsed !== null) {
 			const candidate =
 				parsed.path ||
+				parsed.output ||
 				parsed.file ||
 				parsed.file_path ||
 				parsed.command ||
@@ -73,6 +75,24 @@ function extractArgsPreview(rawArgs?: string): string {
 				parsed.url;
 			if (typeof candidate === 'string') return candidate;
 			if (typeof candidate === 'number') return String(candidate);
+			if (Array.isArray(parsed.args)) {
+				const tokens: string[] = parsed.args.filter(
+					(item: unknown): item is string => typeof item === 'string'
+				);
+				for (let i = 0; i < tokens.length; i++) {
+					const tok = tokens[i];
+					if (tok === '-o' || tok === '--output' || tok === '--out') {
+						if (tokens[i + 1]) return tokens[i + 1];
+					}
+					const attached = tok.match(/^(?:-o|--output|--out)=(.+)$/);
+					if (attached?.[1]) return attached[1];
+				}
+				const doc = tokens
+					.slice(1)
+					.find((tok) => /\.(?:docx?|xlsx?|pptx?|pdf)$/i.test(tok));
+				if (doc) return doc;
+				if (tokens.length > 0) return tokens.join(' ');
+			}
 			for (const val of Object.values(parsed)) {
 				if (typeof val === 'string' && val.trim()) return val;
 			}
@@ -83,21 +103,42 @@ function extractArgsPreview(rawArgs?: string): string {
 	return '';
 }
 
-/** `batch_execute` args → `N calls` chip text for the parent capsule. */
-function batchCallCount(rawArgs: string): string {
+// Mirror the kernel's accepted batch envelopes, keeping invalid slots so
+// report indices still address the original arguments.
+function batchCalls(raw: string): Record<string, unknown>[] {
 	try {
-		const parsed = JSON.parse(rawArgs);
-		const n = Array.isArray(parsed?.calls) ? parsed.calls.length : 0;
-		return n > 0 ? `${n} calls` : '';
+		const parsed = JSON.parse(raw);
+		const calls = Array.isArray(parsed)
+			? parsed
+			: (parsed.calls ??
+				parsed.items ??
+				parsed.tool_calls ??
+				parsed.batch ??
+				parsed.requests ??
+				parsed.operations ??
+				(parsed.tool || parsed.function ? [parsed] : []));
+		return Array.isArray(calls)
+			? calls.map((item) => (item && typeof item === 'object' ? item : {}))
+			: [];
 	} catch {
-		return '';
+		return [];
 	}
 }
 
-/** Rebuild a batch's nested tool items from its persisted args (`calls[]`)
- * and result text (`── [i] tool (status) ──` sections — written to be
- * machine-parseable for exactly this replay). Section names/status are
- * authoritative; `calls[i].args` only supplies the chip preview. */
+function batchCallCount(rawArgs: string): string {
+	const n = batchCalls(rawArgs).length;
+	return n > 0 ? `${n} calls` : '';
+}
+
+function batchPreview(call?: Record<string, unknown>): string {
+	if (!call) return '';
+	const fn = call.function as { arguments?: unknown } | undefined;
+	const args = call.args ?? call.arguments ?? fn?.arguments ?? call;
+	return extractArgsPreview(
+		typeof args === 'string' ? args : JSON.stringify(args)
+	);
+}
+
 /** Recover a call's tool name when the persisted section header says
  * `(unnamed)` — older sessions have the malformed item in `calls[]` (e.g.
  * `{"function": {"name": …}}`), so the real name is still recoverable. */
@@ -132,29 +173,39 @@ function batchToolName(call: Record<string, unknown>): string | undefined {
 }
 
 function batchChildren(rawArgs: string, content: string) {
-	let calls: Record<string, unknown>[] = [];
-	try {
-		const parsed = JSON.parse(rawArgs);
-		if (Array.isArray(parsed?.calls)) calls = parsed.calls;
-	} catch {
-		/* malformed args — sections below still carry names/status */
-	}
-	// Split on section headers; parts[0] is the `[batch_execute — …]` summary.
-	const parts = content.split(/\n── \[(\d+)\] /);
+	const calls = batchCalls(rawArgs);
+	// Legacy text only. Match the declared shape, not arbitrary separator
+	// lines in file content. Ambiguous reports remain available on the parent.
+	const count =
+		calls.length ||
+		Number(content.match(/^\[batch_execute — (\d+) calls?\b/)?.[1]);
 	const items = [];
-	for (let i = 1; i + 1 < parts.length; i += 2) {
-		const idx = Number(parts[i]);
-		const rest = parts[i + 1];
-		const m = rest.match(/^(\S+) \(([^)]*)\) ──[^\n]*\n?([\s\S]*)$/);
-		if (!m) continue;
-		const [, tool, status, bodyRaw] = m;
+	if (!count || count > 16) return [];
+	const headers = [
+		...content.matchAll(
+			/\n── \[(\d+)\] (\S+) \((ok(?: · \d+ms)?|error|timeout|rejected|cancelled)\) ──[^\n]*\n?/g
+		),
+	].filter(
+		(h) =>
+			Number(h[1]) < count &&
+			(!calls[Number(h[1])]?.tool ||
+				calls[Number(h[1])].tool === h[2] ||
+				h[2] === '(unnamed)')
+	);
+	if (headers.some((h, i) => Number(h[1]) !== i)) return [];
+	for (const [idx, header] of headers.entries()) {
+		const [, , tool, status] = header;
+		const bodyRaw = content.slice(
+			header.index! + header[0].length,
+			headers[idx + 1]?.index
+		);
 		// Drop the trailing cap-warning line — it belongs to the batch as a
 		// whole, not this item's body.
 		const body = bodyRaw
 			.replace(/\n?⚠ batch output cap reached[^\n]*$/s, '')
 			.trim();
 		const ok = status.startsWith('ok');
-		const callArgs = calls[idx]?.args;
+
 		// `(unnamed)` = the kernel couldn't recover a label — try the raw call
 		// shape once more before showing the placeholder to the user.
 		const recovered =
@@ -164,21 +215,8 @@ function batchChildren(rawArgs: string, content: string) {
 		items.push({
 			kind: 'tool' as const,
 			name: recovered ?? tool,
-			args:
-				callArgs === undefined
-					? // OpenAI wire shape carries `function.arguments`, not `args`.
-						(() => {
-							const f = calls[idx]?.function;
-							const fa =
-								f && typeof f === 'object'
-									? (f as { arguments?: unknown }).arguments
-									: undefined;
-							return fa === undefined
-								? ''
-								: extractArgsPreview(JSON.stringify(fa));
-						})()
-					: extractArgsPreview(JSON.stringify(callArgs)),
-			content: body || undefined,
+			args: batchPreview(calls[idx]),
+			content: body,
 			ok,
 			// The batch's own status word — "rejected" means it never ran; the
 			// chips render 已拒绝 instead of the misleading 已中断.
@@ -491,6 +529,7 @@ export function childTranscriptCard(
 	for (const m of history) indexToolCalls(idToTool, m);
 	const segments: ChildSegment[] = [];
 	const rows: StreamItem[] = [];
+	let directCalls = 0;
 	// Consecutive text folds into the run already open — the live stream
 	// appended each delta to it, so replay must not fan one run into several.
 	const pushText = (text: string, muted = false) => {
@@ -533,8 +572,9 @@ export function childTranscriptCard(
 			};
 			// One row per call, and the segment indexes ITS OWN rows — the card's
 			// `children` are appended in this same order.
-			const index = rows.length;
+			const index = directCalls++;
 			rows.push({
+				callId: m.tool_call_id ?? undefined,
 				kind: 'tool',
 				name: info.name,
 				args: info.args,
@@ -549,6 +589,11 @@ export function childTranscriptCard(
 						: undefined,
 			});
 			segments.push({ kind: 'tool', index });
+			if (info.name === 'batch_execute' && m.tool_call_id) {
+				for (const item of batchChildren(info.raw, m.content ?? '')) {
+					rows.push({ ...item, childId, parent: m.tool_call_id });
+				}
+			}
 			continue;
 		}
 		// The round's reasoning, drawn before the text and calls it produced —
@@ -602,6 +647,7 @@ export function viewFromHistory(
 			completion: usage.completion,
 			contextWindow: usage.context_window,
 			cachedTokens: usage.cached ?? 0,
+			provider: usage.provider,
 			model: usage.model,
 			cacheWriteTokens: usage.cache_write ?? 0,
 		};
@@ -645,6 +691,7 @@ export async function viewFromHistoryChunked(
 			completion: usage.completion,
 			contextWindow: usage.context_window,
 			cachedTokens: usage.cached ?? 0,
+			provider: usage.provider,
 			model: usage.model,
 			cacheWriteTokens: usage.cache_write ?? 0,
 		};
@@ -698,7 +745,11 @@ function compactionStatus(
 ): Extract<StreamItem, { kind: 'compaction' }> | null {
 	try {
 		const payload = JSON.parse(content);
-		return { kind: 'compaction', manual: payload.manual === true };
+		return {
+			kind: 'compaction',
+			manual: payload.manual === true,
+			stats: compactionStats(payload),
+		};
 	} catch {
 		return null;
 	}
@@ -842,15 +893,26 @@ function foldMessage(
 		// to the result itself, so a page boundary cannot detach its children.
 		const script = m.script_replay;
 		const toolInfo = (m.tool_call_id && idToTool.get(m.tool_call_id)) || {
-			name: script ? 'codemode' : 'tool',
+			name: script?.tool || (script ? 'codemode' : 'tool'),
 			args: '',
 			raw: '',
 		};
+		// Archived arguments were identical for every legacy call. Only the
+		// UI replay records what actually ran, including genuine store-only calls.
+		const archivedSource =
+			toolInfo.name === 'codemode' &&
+			script?.source.trim() === '/* archived program */';
+		const emptyReplay =
+			archivedSource &&
+			!m.images?.length &&
+			!script.calls.length &&
+			/^Script completed\nWall time: [\d.]+s\s*$/.test(m.content ?? '');
 		v.items.push({
 			kind: 'tool',
 			hi,
 			name: toolInfo.name,
 			callId: m.tool_call_id ?? undefined,
+			imagePaths: m.images?.map((image) => image.path),
 			codeMode:
 				toolInfo.name === 'code_mode'
 					? codeModeTraceFromResult(
@@ -859,12 +921,20 @@ function foldMessage(
 							m.tool_call_id ?? undefined
 						)
 					: undefined,
-			args: toolInfo.name === 'codemode' ? (script?.source ?? '') : toolInfo.args,
-			content: m.content ?? '',
+			args:
+				toolInfo.name === 'codemode'
+					? archivedSource
+						? ''
+						: (script?.source ?? '')
+					: toolInfo.args,
+			content: emptyReplay
+				? m.content.replace('Script completed', 'Script failed') +
+					'\n未执行有效脚本，运行记录中只有归档占位符。'
+				: (m.content ?? ''),
 			// `is_error` is persisted on failed results (veto/deny/dispatch
 			// error/cancelled dispatch) — replay the failed capsule the live
 			// `ToolCallFinished.ok` showed instead of a green one.
-			ok: m.is_error !== true,
+			ok: !emptyReplay && m.is_error !== true,
 			// The persisted span (`duration_ms` = dispatch→result) rewinds the
 			// row's start stamp so the step can re-derive its elapsed label —
 			// `ts` alone is only the END.
@@ -874,28 +944,6 @@ function foldMessage(
 					? m.ts - m.duration_ms
 					: undefined,
 		});
-		if (script && toolInfo.name === 'codemode' && m.tool_call_id) {
-			for (const [childIndex, call] of script.calls.entries()) {
-				v.items.push({
-					kind: 'tool',
-					hi,
-					childIndex,
-					parent: m.tool_call_id,
-					callId: call.id,
-					name: call.name,
-					args: call.args,
-					content: call.ts == null ? '执行结果未记录' : call.content,
-					ok: call.ts != null && call.ok,
-					uiType: call.ui_type ?? undefined,
-					startedAt: call.started_at,
-					ts: call.ts ?? undefined,
-				});
-				if (call.ok) {
-					recordFileChanges(v.changes, call.name, call.content, false);
-					recordArtifact(v.artifacts, call.name, call.args);
-				}
-			}
-		}
 		// Rebuild the changes panel from the persisted write-tool result.
 		if (m.is_error !== true && m.content) {
 			recordFileChanges(v.changes, toolInfo.name, m.content, false);
@@ -905,11 +953,8 @@ function foldMessage(
 		if (m.is_error !== true) {
 			recordArtifact(v.artifacts, toolInfo.name, toolInfo.args);
 		}
-		// A batch's inner items were live-only events — they're not in
-		// history. Rebuild them from the persisted call list + the
-		// `── [i] tool (status) ──` result sections so the nested capsule
-		// survives reload.
-		if (toolInfo.name === 'batch_execute') {
+		// Old transcripts lack the UI-only invocation tree.
+		if (toolInfo.name === 'batch_execute' && !script?.calls.length) {
 			for (const child of batchChildren(toolInfo.raw, m.content ?? '')) {
 				v.items.push({ ...child, hi });
 			}
@@ -922,6 +967,33 @@ function foldMessage(
 				m.is_error === true
 			)) {
 				v.items.push({ ...child, hi });
+			}
+		}
+		if (
+			script &&
+			m.tool_call_id &&
+			(script.tool || 'codemode') === toolInfo.name
+		) {
+			for (const [childIndex, call] of script.calls.entries()) {
+				v.items.push({
+					kind: 'tool',
+					hi,
+					childIndex,
+					parent: call.parent_id ?? m.tool_call_id,
+					childId: call.child_id ?? undefined,
+					callId: call.id,
+					name: call.name,
+					args: call.args,
+					content: call.ts == null ? '执行结果未记录' : call.content,
+					ok: call.ts != null && call.ok,
+					uiType: call.ui_type ?? undefined,
+					startedAt: call.started_at,
+					ts: call.ts ?? undefined,
+				});
+				if (call.ok && call.child_id == null) {
+					recordFileChanges(v.changes, call.name, call.content, false);
+					recordArtifact(v.artifacts, call.name, call.args);
+				}
 			}
 		}
 		// The parent answering a parked child is its own tool row — replay the

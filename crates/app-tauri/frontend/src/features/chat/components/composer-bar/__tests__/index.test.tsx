@@ -18,9 +18,11 @@ import {
 } from '@/lib/agent-ipc/sessions';
 import { useDockStore } from '@/features/chat/components/dock/state';
 import { onOpenSettings } from '@/lib/settings-bus';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({
+	toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
+}));
 beforeEach(() => useAgentStore.setState(useAgentStore.getInitialState(), true));
 const modelButton = () => screen.getByRole('button', { name: /^当前模型:/ });
 async function loaded() {
@@ -46,10 +48,21 @@ describe('composer model and thinking controls', () => {
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
-		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 		await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
 		await user.click(screen.getByRole('menuitem', { name: /Model B/ }));
-		expect(modelButton()).toHaveTextContent('Model B');
+		// Admission alone must not change the displayed deployment.
+		expect(modelButton()).toHaveTextContent('Model A');
+		mockCommand(
+			'agent_session',
+			() => ({
+				...modelInfo(),
+				active_model: 'model-b',
+				active_thinking_level: 'medium',
+			}),
+			'model_info'
+		);
+		window.dispatchEvent(new Event(CONFIG_CHANGED_EVENT));
+		await waitFor(() => expect(modelButton()).toHaveTextContent('Model B'));
 		expect(modelButton()).toHaveTextContent('Med');
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SetModel: { provider: 'test', model: 'model-b' } },
@@ -62,7 +75,6 @@ describe('composer model and thinking controls', () => {
 			)
 		).toHaveLength(0);
 		await user.click(modelButton());
-		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 		await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
 		const slider = screen.getByRole('slider', { name: '思考等级' });
 		// End is the highest tier this model declares.
@@ -73,17 +85,22 @@ describe('composer model and thinking controls', () => {
 		});
 	});
 
-	test('manual effort is under model selection and Back retraces both levels', async () => {
+	test('manual effort is under model selection and Back retraces both levels when orchestrator is configured', async () => {
 		const user = userEvent.setup();
+		mockCommand(
+			'agent_session',
+			() => ({ ...modelInfo(), orch_configured: true }),
+			'model_info'
+		);
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
 		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 		expect(screen.getByText('模型与思考')).toBeInTheDocument();
 		expect(screen.getAllByRole('menuitem')).toHaveLength(2);
-		expect(screen.getByRole('menuitem', { name: /^模型\s*\S/ })).toHaveTextContent(
-			'Model A'
-		);
+		expect(
+			screen.getByRole('menuitem', { name: /^模型\s*\S/ })
+		).toHaveTextContent('Model A');
 		const thinkingRow = screen.getByRole('menuitem', { name: /^思考/ });
 		expect(thinkingRow).toHaveTextContent('Low');
 
@@ -127,7 +144,6 @@ describe('composer model and thinking controls', () => {
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
-		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 		const row = screen.getByRole('menuitem', { name: /^思考/ });
 		expect(row).toHaveAttribute('data-disabled');
 		// Clicking it opens nothing: the session has no tiers to pick from.
@@ -338,6 +354,34 @@ describe('composer message lifecycle', () => {
 		expect(screen.getByRole('textbox')).toHaveValue('正在编辑的跟进');
 	});
 
+	test.each([
+		['launch', 'launch "TextEdit"'],
+		['type', 'type "hello"'],
+		['left_click', 'left_click (10, 12)'],
+	])('desktop approval shows the complete %s action', (action, diff) => {
+		const view = applyEvents(emptyView(), [
+			{ ToolCallStarted: { name: 'computer', args_preview: action } },
+			{
+				StateChanged: {
+					AwaitingToolConfirmation: {
+						tool_name: 'computer',
+						diff_summary: diff,
+					},
+				},
+			},
+			{
+				ApprovalRequested: {
+					request_id: 13,
+					tool_name: 'computer',
+					diff,
+					fuzzy: false,
+				},
+			},
+		]);
+		renderWithProviders(<ComposerBar view={view} sessionKey="/ws:1" />);
+		expect(screen.getByRole('dialog')).toHaveTextContent(diff);
+	});
+
 	test('a pending question dispatches the chosen answer', async () => {
 		const user = userEvent.setup();
 		const view = applyEvents(emptyView(), [
@@ -433,12 +477,84 @@ describe('composer message lifecycle', () => {
 			{
 				ApprovalRequested: {
 					request_id: 31,
+					reason: 'critical',
 					tool_name: 'bash',
 					diff: '',
 					fuzzy: false,
 				},
 			},
 		]);
+
+	test('mode menus show compact labels without subtitle descriptions', async () => {
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+
+		await user.click(screen.getByRole('button', { name: /权限模式/ }));
+		expect(screen.getByRole('menuitem', { name: '默认' })).toBeInTheDocument();
+		expect(
+			screen.getByRole('menuitem', { name: '接受编辑' })
+		).toBeInTheDocument();
+		expect(screen.getByRole('menuitem', { name: '自动' })).toBeInTheDocument();
+		expect(
+			screen.getByRole('menuitem', { name: '不询问' })
+		).toBeInTheDocument();
+		expect(
+			screen.getByRole('menuitem', { name: '完全访问' })
+		).toBeInTheDocument();
+		expect(screen.queryByText(/自动应用常规编辑/)).toBeNull();
+		expect(screen.queryByText(/自动执行常规操作/)).toBeNull();
+		expect(screen.queryByText(/自动批准授权范围内的工具调用/)).toBeNull();
+
+		await user.keyboard('{Escape}');
+		await user.click(screen.getByRole('button', { name: /代理模式/ }));
+		expect(screen.getByRole('menuitem', { name: '构建' })).toBeInTheDocument();
+		expect(screen.getByRole('menuitem', { name: '计划' })).toBeInTheDocument();
+		expect(screen.getByRole('menuitem', { name: '目标' })).toBeInTheDocument();
+		expect(screen.queryByText(/完整工具集/)).toBeNull();
+		expect(screen.queryByText(/只读分析/)).toBeNull();
+	});
+
+	test('read-only appears only when supported and sends its own mode', async () => {
+		const user = userEvent.setup();
+		mockCommand(
+			'agent_session',
+			() => ({ ...modelInfo(), permission_modes: ['default', 'readOnly'] }),
+			'model_info'
+		);
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		await user.click(screen.getByRole('button', { name: /权限模式/ }));
+		expect(screen.queryByRole('menuitem', { name: /^自动/ })).toBeNull();
+		await user.click(screen.getByRole('menuitem', { name: /^只读/ }));
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+			cmd: { SetPermissionMode: { mode: 'readOnly' } },
+			target: { root: '/ws', id: 1 },
+		});
+	});
+
+	test.each(['auto', 'bypassPermissions'])(
+		'switching to %s never submits a pending verdict',
+		async (mode) => {
+			const user = userEvent.setup();
+			renderWithProviders(
+				<ComposerBar view={awaitingBash()} sessionKey="/ws:1" />
+			);
+			await loaded();
+			expect(screen.getByText('高风险操作')).toBeInTheDocument();
+			await user.click(screen.getByRole('button', { name: /权限模式/ }));
+			await user.click(
+				screen.getByRole('menuitem', {
+					name: mode === 'auto' ? /^自动/ : /跳过权限|完全访问/,
+				})
+			);
+			const commands = tauri.invoke.mock.calls
+				.filter(([cmd]) => cmd === 'agent_cmd')
+				.map(([, args]) => args?.cmd);
+			expect(commands).toEqual([{ SetPermissionMode: { mode } }]);
+			expect(screen.getByRole('button', { name: '允许' })).toBeInTheDocument();
+		}
+	);
 
 	test('a delivered approval stays answered however long its events take', async () => {
 		// The reported bug: the shell delivered the verdict and the script ran,
@@ -666,7 +782,6 @@ describe('composer model picker sections', () => {
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
-		await user.click(screen.getByRole('menuitem', { name: '模型' }));
 		await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
 		const menu = (await screen.findAllByRole('menu')).at(-1)!;
 		// `getAllBy*` returns document order, which is exactly what is under test.
@@ -686,6 +801,231 @@ describe('composer model picker sections', () => {
 });
 
 describe('slash command panel', () => {
+	const sent = () =>
+		tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'agent_cmd');
+
+	test('late plugin results cannot displace a selected skill or reopen a switched session', async () => {
+		const user = userEvent.setup();
+		const plugins = deferred<unknown[]>();
+		mockCommand('agent_session', () => plugins.promise, 'plugin_commands');
+		mockCommand(
+			'agent_session',
+			() => [{ name: 'zeta', path: 'demo', description: 'custom skill' }],
+			'list_skills'
+		);
+		const { rerender } = renderWithProviders(
+			<ComposerBar view={emptyView()} sessionKey="/ws:1" />
+		);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '/');
+		await screen.findByText('$zeta');
+		for (let i = 0; i < 8; i++) await user.keyboard('{ArrowDown}');
+		expect(screen.getByRole('option', { selected: true })).toHaveTextContent(
+			'$zeta'
+		);
+		await act(async () =>
+			plugins.resolve([
+				{
+					pluginId: 'p',
+					name: 'demo',
+					qualified: 'p:demo',
+					action: 'prompt:test',
+					description: 'plugin',
+				},
+			])
+		);
+		expect(screen.getByRole('option', { selected: true })).toHaveTextContent(
+			'$zeta'
+		);
+		rerender(<ComposerBar view={emptyView()} sessionKey="/ws:2" />);
+		expect(screen.queryByRole('listbox')).toBeNull();
+	});
+
+	test('an empty diff leaves the current dock alone', async () => {
+		const user = userEvent.setup();
+		useDockStore.setState({ open: false, tab: 'artifacts' });
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		await user.type(screen.getByRole('textbox'), '/diff{Enter}');
+		expect(useDockStore.getState()).toMatchObject({
+			open: false,
+			tab: 'artifacts',
+		});
+		expect(toast.info).toHaveBeenCalledWith('当前没有可查看的改动');
+		expect(sent()).toHaveLength(0);
+	});
+
+	test.each(['/clear', '/undo'])(
+		'confirms %s once and preserves a cancelled draft',
+		async (command) => {
+			const user = userEvent.setup();
+			renderWithProviders(
+				<ComposerBar view={emptyView()} sessionKey="/ws:1" />
+			);
+			await loaded();
+			const input = screen.getByRole('textbox');
+			await user.type(input, `${command} {Enter}`);
+			expect(screen.getByRole('dialog')).toBeVisible();
+			expect(sent()).toHaveLength(0);
+			await user.keyboard('{Escape}');
+			expect(input).toHaveValue(`${command} `);
+			await user.click(screen.getByRole('button', { name: '发送' }));
+			await user.click(
+				screen.getByRole('button', {
+					name: command === '/clear' ? '清空' : '撤销',
+				})
+			);
+			expect(sent()).toHaveLength(1);
+			expect(sent()[0][1]).toMatchObject({
+				cmd: { Prompt: { text: command } },
+				target: { root: '/ws', id: 1 },
+			});
+		}
+	);
+
+	test('rejects extra text and malformed commands before clearing the draft', async () => {
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		for (const text of [
+			'/undo how',
+			'/clear example',
+			'/model missing',
+			'/diff HEAD',
+			'/remember ',
+		]) {
+			await user.clear(input);
+			await user.type(input, text + '{Enter}');
+			expect(input).toHaveValue(text);
+		}
+		expect(sent()).toHaveLength(0);
+		expect(toast.error).toHaveBeenCalledTimes(5);
+	});
+
+	test('retains skill and plugin identity even when names collide', async () => {
+		mockCommand(
+			'agent_session',
+			() => [{ name: 'clear', description: 'custom skill', path: 'demo' }],
+			'list_skills'
+		);
+		mockCommand(
+			'agent_session',
+			() => [
+				{
+					name: 'clear',
+					qualified: 'hidden:clear',
+					pluginId: 'hidden',
+					action: 'tool:run',
+					description: 'hidden',
+				},
+				{
+					name: 'clear',
+					qualified: 'demo:clear',
+					pluginId: 'demo',
+					action: 'prompt:review',
+					description: 'visible',
+				},
+			],
+			'plugin_commands'
+		);
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '/cl');
+		await user.click(
+			await screen.findByRole('option', { name: /custom skill/ })
+		);
+		expect(input).toHaveValue('$clear ');
+		await user.clear(input);
+		await user.type(input, '/cl');
+		await user.click(await screen.findByRole('option', { name: /visible/ }));
+		expect(input).toHaveValue('/demo:clear ');
+		await user.clear(input);
+		await user.type(input, '请使用 /cl');
+		expect(screen.queryByRole('option', { name: /^\/clear/ })).toBeNull();
+		await user.keyboard('{Tab}');
+		expect(input).toHaveValue('请使用 $clear ');
+	});
+
+	test('reads the catalogs once, replaces whole tokens and dismisses on blur', async () => {
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '/remember');
+		for (const op of ['list_skills', 'plugin_commands']) {
+			expect(
+				tauri.invoke.mock.calls.filter(([, args]) => args?.op === op)
+			).toHaveLength(1);
+		}
+		const row = screen.getByRole('option', { selected: true });
+		expect(input.getAttribute('aria-activedescendant')).toBe(row.id);
+		await user.pointer({ keys: '[MouseRight]', target: row });
+		expect(input).toHaveValue('/remember');
+		await user.keyboard('{ArrowLeft}{ArrowLeft}{Tab}');
+		expect(input).toHaveValue('/remember ');
+		await user.clear(input);
+		await user.type(input, '/');
+		await user.click(document.body);
+		expect(screen.queryByRole('listbox')).toBeNull();
+	});
+
+	test('keeps Shift Enter for newlines and submits unknown input unchanged', async () => {
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '/remember{Shift>}{Enter}{/Shift}中文{Enter}');
+		expect(sent()[0]?.[1]).toMatchObject({
+			cmd: { Prompt: { text: '/remember\n中文' } },
+		});
+		await user.type(input, '/quiut{Enter}');
+		expect(sent()[1]?.[1]).toMatchObject({
+			cmd: { Prompt: { text: '/quiut' } },
+		});
+		expect(screen.queryByRole('listbox')).toBeNull();
+	});
+
+	test('does not queue destructive commands or convert a command to steering', async () => {
+		const user = userEvent.setup();
+		renderWithProviders(
+			<ComposerBar
+				view={{
+					...emptyView(),
+					streaming: true,
+					queuedPrompts: ['/compact', '$review', 'ordinary'],
+				}}
+				sessionKey="/ws:1"
+			/>
+		);
+		await loaded();
+		const buttons = screen.getAllByRole('button', { name: '立即发送' });
+		expect(buttons[0]).toBeDisabled();
+		expect(buttons[1]).toBeDisabled();
+		expect(buttons[2]).toBeEnabled();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '/clear {Enter}');
+		expect(input).toHaveValue('/clear ');
+		expect(sent()).toHaveLength(0);
+	});
+
+	test('clears only history-derived state, including in a live event batch', () => {
+		const after = applyEvents(
+			{ ...emptyView(), historyStart: 12, queuedPrompts: ['next'] },
+			[
+				{ UserPrompt: 'old' },
+				{ Custom: { kind: 'husk:history_cleared', payload: {} } },
+				{ UserPrompt: 'fresh' },
+			]
+		);
+		expect(after.items).toMatchObject([{ kind: 'user', text: 'fresh' }]);
+		expect(after.historyStart ?? 0).toBe(0);
+		expect(after.queuedPrompts).toEqual(['next']);
+	});
+
 	test('typing / groups the catalog under a 命令 header', async () => {
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
@@ -703,7 +1043,9 @@ describe('slash command panel', () => {
 	test('picking /diff opens the dock on 改动 and never sends', async () => {
 		const user = userEvent.setup();
 		useDockStore.setState({ open: false, tab: 'artifacts' });
-		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		renderWithProviders(
+			<ComposerBar view={emptyView()} sessionKey="/ws:1" hasChanges />
+		);
 		await loaded();
 		const input = screen.getByRole('textbox');
 		await user.type(input, '/diff');
@@ -733,6 +1075,26 @@ describe('slash command panel', () => {
 			tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'agent_cmd')
 		).toHaveLength(0);
 	});
+
+	test.each(['/compact ', '/com{Tab}'])(
+		'does not offer a second control command after %s',
+		async (first) => {
+			const user = userEvent.setup();
+			renderWithProviders(
+				<ComposerBar view={emptyView()} sessionKey="/ws:1" />
+			);
+			await loaded();
+			const input = screen.getByRole('textbox');
+			await user.type(input, first);
+			expect(input).toHaveValue('/compact ');
+			await user.keyboard('/');
+			expect(screen.queryByRole('option', { name: /^\/remember/ })).toBeNull();
+			await user.keyboard('remember {Enter}');
+			expect(input).toHaveValue('/compact /remember ');
+			expect(sent()).toHaveLength(0);
+			expect(screen.queryByRole('listbox')).toBeNull();
+		}
+	);
 
 	test('picking /remember inserts the command and leaves room for its argument', async () => {
 		const user = userEvent.setup();
@@ -778,6 +1140,7 @@ describe('slash command panel', () => {
 });
 
 describe('queued prompt editing', () => {
+	type Replacement = { expected: string[]; items: string[] };
 	const queued = ['先看这个', '第二条', '第三条'];
 	// Mirrors the kernel echo: a SetQueued write lands in the store's view, the
 	// way `QueuedPrompts` does in production, so the strip re-renders from it.
@@ -786,7 +1149,7 @@ describe('queued prompt editing', () => {
 		useAgentStore.setState({ workspaceRoot: '/ws', activeId: 1 });
 		useAgentStore.getState().loadView('/ws', 1, seeded);
 		mockCommand('agent_cmd', (args) => {
-			const cmd = args?.cmd as { SetQueued?: { items: string[] } } | undefined;
+			const cmd = args?.cmd as { SetQueued?: Replacement } | undefined;
 			if (cmd?.SetQueued) {
 				const items = cmd.SetQueued.items;
 				useAgentStore.setState((s) => {
@@ -811,18 +1174,115 @@ describe('queued prompt editing', () => {
 			.filter(([cmd]) => cmd === 'agent_cmd')
 			.map(
 				([, args]) =>
-					(args as { cmd: { SetQueued?: { items: string[] } } }).cmd.SetQueued
+					(args as { cmd: { SetQueued?: Replacement } }).cmd.SetQueued
 			)
-			.filter((c): c is { items: string[] } => c !== undefined);
+			.filter((c): c is Replacement => c !== undefined);
 	const editButton = (n: number) =>
 		screen.getAllByRole('button', { name: '编辑' })[n];
+
+	test('remove and clear use each rendered list, including duplicates', async () => {
+		const user = userEvent.setup();
+		const items = ['同文', '第二条', '同文'];
+		liveComposer(items);
+		await loaded();
+		await user.click(screen.getAllByRole('button', { name: '移除' })[2]);
+		await user.click(screen.getByRole('button', { name: '全部清空' }));
+		expect(setQueuedCalls()).toEqual([
+			{ expected: items, items: items.slice(0, 2) },
+			{ expected: items.slice(0, 2), items: [] },
+		]);
+	});
+
+	test.each(['/ws:1', '/other:1'])(
+		'a drag keeps its starting queue and cannot move to %s',
+		async (key) => {
+			const view = { ...emptyView(), streaming: true, queuedPrompts: queued };
+			const { container, rerender } = renderWithProviders(
+				<ComposerBar view={view} sessionKey="/ws:1" />
+			);
+			await loaded();
+			fireEvent.pointerDown(container.querySelector('svg.cursor-grab')!);
+			fireEvent.pointerMove(window, { clientY: 500 });
+			rerender(
+				<ComposerBar
+					view={{ ...view, queuedPrompts: queued.slice(1) }}
+					sessionKey={key}
+				/>
+			);
+			fireEvent.pointerUp(window);
+			expect(setQueuedCalls()).toEqual(
+				key === '/ws:1'
+					? [{ expected: queued, items: [...queued.slice(1), queued[0]] }]
+					: []
+			);
+		}
+	);
+
+	test('steer rollback compares against the committed removal', async () => {
+		const user = userEvent.setup();
+		liveComposer(queued);
+		await loaded();
+		mockCommand('agent_cmd', (args) => {
+			if ('Steer' in (args?.cmd as object)) throw new Error('turn ended');
+		});
+		await user.click(screen.getAllByRole('button', { name: '立即发送' })[0]);
+		expect(setQueuedCalls()).toEqual([
+			{ expected: queued, items: queued.slice(1) },
+			{ expected: queued.slice(1), items: queued },
+		]);
+	});
+
+	test('late edit acceptance cannot replace another session draft', async () => {
+		const ack = deferred<void>();
+		const view = { ...emptyView(), streaming: true, queuedPrompts: queued };
+		const { rerender } = renderWithProviders(
+			<ComposerBar view={view} sessionKey="/ws:1" />
+		);
+		await loaded();
+		mockCommand('agent_cmd', () => ack.promise);
+		fireEvent.click(editButton(0));
+		rerender(<ComposerBar view={view} sessionKey="/other:1" />);
+		await act(async () => ack.resolve());
+		expect(tauri.invoke).toHaveBeenLastCalledWith('agent_cmd', {
+			cmd: { SetQueued: { expected: queued.slice(1), items: queued } },
+			target: { root: '/ws', id: 1 },
+		});
+		expect(screen.getByRole('textbox')).toHaveValue('');
+		expect(screen.queryByText(/正在编辑/)).not.toBeInTheDocument();
+	});
+
+	test('rejected queue edits and enqueues keep the draft and files', async () => {
+		const user = userEvent.setup();
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		liveComposer(queued);
+		await loaded();
+		const file = { path: '/ws/draft.png', name: 'draft.png', kind: 'image' };
+		mockCommand('agent_session', () => file, 'read_attachment');
+		mockCommand('agent_cmd', () => {
+			throw new Error('queue changed');
+		});
+		const input = screen.getByRole('textbox');
+		await user.type(input, '保留草稿');
+		await user.paste(file.path);
+		expect(await screen.findByText(file.name)).toBeInTheDocument();
+		await user.click(editButton(1));
+		expect(input).toHaveValue('保留草稿');
+		expect(screen.getByText(file.name)).toBeInTheDocument();
+		expect(screen.queryByText(/正在编辑/)).not.toBeInTheDocument();
+		await user.click(screen.getByRole('button', { name: '排队发送' }));
+		expect(input).toHaveValue('保留草稿');
+		expect(screen.getByText(file.name)).toBeInTheDocument();
+	});
 
 	test('编辑 pulls the row out of the queue into the composer', async () => {
 		const user = userEvent.setup();
 		liveComposer(queued);
 		await loaded();
 		await user.click(editButton(1));
-		expect(setQueuedCalls().at(-1)).toEqual({ items: ['先看这个', '第三条'] });
+		expect(setQueuedCalls().at(-1)).toEqual({
+			expected: queued,
+			items: ['先看这个', '第三条'],
+		});
 		expect(screen.getByRole('textbox')).toHaveValue('第二条');
 		expect(screen.getByText('正在编辑第 2 条排队消息')).toBeInTheDocument();
 	});
@@ -835,11 +1295,43 @@ describe('queued prompt editing', () => {
 			kind: 'image',
 		};
 		mockCommand('agent_session', () => shot, 'read_attachment');
-		liveComposer([buildPayload('看这张图', [shot])]);
+		const expected = [buildPayload('看这张图', [shot])];
+		liveComposer(expected);
 		await loaded();
 		await user.click(editButton(0));
 		expect(await screen.findByText('shot.png')).toBeInTheDocument();
-		expect(screen.getByRole('textbox')).toHaveValue('看这张图');
+		const input = screen.getByRole('textbox');
+		expect(input).toHaveValue('看这张图');
+		await user.clear(input);
+		await user.type(input, '/remember 用中文{Enter}');
+		expect(input).toHaveValue('/remember 用中文');
+		expect(screen.getByText('shot.png')).toBeInTheDocument();
+		expect(setQueuedCalls()).toEqual([{ expected, items: [] }]);
+	});
+
+	test('a conflicting cancel keeps the edit and its removal snapshot', async () => {
+		const user = userEvent.setup();
+		liveComposer(queued);
+		await loaded();
+		await user.click(editButton(1));
+		await user.type(screen.getByRole('textbox'), '已修改');
+		act(() => {
+			useAgentStore.getState().loadView('/ws', 1, {
+				...emptyView(),
+				streaming: true,
+				queuedPrompts: ['第三条'],
+			});
+		});
+		mockCommand('agent_cmd', () => {
+			throw new Error('queue changed');
+		});
+		await user.click(screen.getByRole('button', { name: '取消编辑' }));
+		expect(setQueuedCalls().at(-1)).toEqual({
+			expected: ['先看这个', '第三条'],
+			items: queued,
+		});
+		expect(screen.getByRole('textbox')).toHaveValue('第二条已修改');
+		expect(screen.getByText(/正在编辑/)).toBeInTheDocument();
 	});
 
 	test('取消编辑 puts the original payload back at its index', async () => {
@@ -848,7 +1340,10 @@ describe('queued prompt editing', () => {
 		await loaded();
 		await user.click(editButton(1));
 		await user.click(screen.getByRole('button', { name: '取消编辑' }));
-		expect(setQueuedCalls().at(-1)).toEqual({ items: queued });
+		expect(setQueuedCalls().at(-1)).toEqual({
+			expected: ['先看这个', '第三条'],
+			items: queued,
+		});
 		expect(screen.queryByText(/正在编辑/)).not.toBeInTheDocument();
 	});
 
@@ -861,6 +1356,7 @@ describe('queued prompt editing', () => {
 		await user.type(screen.getByRole('textbox'), '改过的第二条');
 		await user.click(screen.getByRole('button', { name: '排队发送' }));
 		expect(setQueuedCalls().at(-1)).toEqual({
+			expected: ['先看这个', '第三条'],
 			items: ['先看这个', '改过的第二条', '第三条'],
 		});
 		expect(

@@ -4,7 +4,7 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
-import { toast } from 'sonner';
+import { toast } from '@/lib/toast';
 import { SubagentsList } from '@/features/chat/components/subagents-panel';
 import { applyEvents } from '@/features/chat/hooks/apply-event';
 import { agentRowsByChild } from '@/features/chat/hooks/agent-rows';
@@ -21,7 +21,7 @@ import { mockCommand, tauri } from '@/test/tauri';
 import { WAITING_STEER_HINT } from '@/lib/subagents';
 import type { ChatMessage, UiEvent } from '@/types';
 
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock('@/lib/toast', () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 // Markdown is a separate surface; the transcript's own text is what these read.
 vi.mock('@/features/chat/components/chat-stream/markdown-stream', () => ({
 	MemoStreamdown: ({ text }: { text: string }) => <div>{text}</div>,

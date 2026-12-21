@@ -1,3 +1,4 @@
+import { renderWithProviders } from '@/test/render';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, test, vi } from 'vitest';
 import { MemoStreamdown } from '../markdown-stream';
@@ -69,4 +70,94 @@ describe('workspace links in chat Markdown', () => {
 		expect(screen.queryByRole('link', { name: 'source' })).toBeNull();
 		expect(screen.getByText(/source \[blocked\]/)).toBeInTheDocument();
 	});
+});
+
+test('only Markdown file links in answers and explicit user mentions open files', async () => {
+	const { WorkspaceNavigationContext } =
+		await import('@/lib/workspace-navigation');
+	const { SentMessage } = await import('../sent-message');
+	const navigation = {
+		root: '/repo',
+		linked: ['/other'],
+		openFile: vi.fn(),
+		openWeb: vi.fn(),
+	};
+	renderWithProviders(
+		<WorkspaceNavigationContext.Provider value={navigation}>
+			<MemoStreamdown
+				surface="answer"
+				text={
+					'Node.js 和 `Node.js`，Cargo.toml src/plain.ts `src/file.ts:4:3` `@docs/example.md` `obj.method`\n\n[web](https://example.org/page) [source](src/file.ts:4:3) [linked](file:///other/lib/a.rs#L7)\n\n```js\nsrc/ignore.ts\n```'
+				}
+			/>
+			<SentMessage text="@docs/guide.md" workspaceRoot="/repo" />
+		</WorkspaceNavigationContext.Provider>
+	);
+	fireEvent.click(screen.getByRole('link', { name: 'web' }));
+	expect(navigation.openWeb).toHaveBeenCalledWith('https://example.org/page');
+	expect(screen.getAllByRole('link').map((a) => a.textContent)).toEqual([
+		'web',
+		'source',
+		'linked',
+		'guide.md',
+	]);
+	expect(screen.getByText('Node.js', { selector: 'code' })).toBeVisible();
+	for (const name of ['source', 'linked', 'guide.md']) {
+		fireEvent.click(screen.getByRole('link', { name }));
+	}
+	expect(navigation.openFile.mock.calls).toEqual([
+		[{ path: 'src/file.ts', line: 4, column: 3 }],
+		[{ path: 'lib/a.rs', line: 7, linkedRoot: '/other' }],
+		[{ path: 'docs/guide.md' }],
+	]);
+	expect(screen.queryByRole('link', { name: /ignore|method/ })).toBeNull();
+});
+
+test('tool targets open in the dock without losing the detail toggle', async () => {
+	const { WorkspaceNavigationContext } =
+		await import('@/lib/workspace-navigation');
+	const { ToolChips } = await import('../../tool-chips');
+	const navigation = {
+		root: '/repo',
+		linked: [],
+		openWeb: vi.fn(),
+		openFile: vi.fn(),
+	};
+	renderWithProviders(
+		<WorkspaceNavigationContext.Provider value={navigation}>
+			<ToolChips
+				rows={[
+					{
+						id: '1',
+						label: 'edit_file',
+						chip: '{"path":"src/App.tsx"}',
+						detail: ['const x = 2'],
+						status: 'done',
+					},
+					{
+						id: '2',
+						label: 'web_fetch',
+						chip: 'https://example.org/abc',
+						status: 'done',
+					},
+				]}
+			/>
+		</WorkspaceNavigationContext.Provider>
+	);
+	const action = screen.getByText('已编辑');
+	fireEvent.click(action);
+	expect(navigation.openFile).not.toHaveBeenCalled();
+	const toggle = screen.getByRole('button', { name: '收起工具详情' });
+	expect(toggle).toHaveAttribute('aria-expanded', 'true');
+	const path = screen.getByRole('link', { name: 'src/App.tsx' });
+	expect(path.closest('[title]')).toBeNull();
+	fireEvent.click(path);
+	expect(navigation.openFile).toHaveBeenCalledExactlyOnceWith({
+		path: 'src/App.tsx',
+	});
+	expect(toggle).toHaveAttribute('aria-expanded', 'true');
+	fireEvent.click(action);
+	expect(toggle).toHaveAttribute('aria-expanded', 'false');
+	fireEvent.click(screen.getByText('https://example.org/abc'));
+	expect(navigation.openWeb).toHaveBeenCalledWith('https://example.org/abc');
 });

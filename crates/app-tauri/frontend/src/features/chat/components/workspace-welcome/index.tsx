@@ -11,6 +11,7 @@ import type { ComponentType } from 'react';
 import {
 	Bot,
 	Clock,
+	Cpu,
 	FileCode,
 	FolderOpen,
 	FolderPlus,
@@ -19,18 +20,23 @@ import {
 } from '@keyline-icons/react';
 import { useEffect, useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { ItemIcon } from '@/features/settings/components';
 import { timeGreeting } from '@/lib/greeting';
 import {
+	CONFIG_CHANGED_EVENT,
+	getModelInfo,
 	getUsageStats,
 	openPath,
 	recentArtifacts,
 	type RecentArtifact,
 	type UsageRecord,
 } from '@/lib/agent-ipc/sessions';
+import { openOnboarding, openSettings } from '@/lib/settings-bus';
+import { toast } from '@/lib/toast';
 import { aggregate, fmtTokens } from '@/features/settings/usage';
 import { ActivityHeatmap } from '@/features/settings/components/activity-heatmap';
 import { ExtIcon } from '@/features/chat/components/artifacts-panel';
-import { toast } from 'sonner';
+import { previewOfficeFile } from '@/lib/workspace-navigation';
 import { timeAgo } from '@/lib/time';
 
 export interface RecentWorkspace {
@@ -86,6 +92,26 @@ export function WorkspaceWelcome({
 }: Props) {
 	const { label, tail, Icon, tone } = timeGreeting();
 	const CtaIcon = cta?.Icon ?? FolderPlus;
+	// Surface a compact setup entry when no model provider is configured yet.
+	const [modelConfigured, setModelConfigured] = useState<boolean | null>(null);
+	useEffect(() => {
+		let alive = true;
+		const load = () => {
+			void getModelInfo()
+				.then((info) => {
+					if (alive && typeof info?.configured === 'boolean') {
+						setModelConfigured(info.configured);
+					}
+				})
+				.catch(() => {});
+		};
+		load();
+		window.addEventListener(CONFIG_CHANGED_EVENT, load);
+		return () => {
+			alive = false;
+			window.removeEventListener(CONFIG_CHANGED_EVENT, load);
+		};
+	}, []);
 	// Activity is read here too (not only in settings): the empty workspace is the
 	// one screen with room for it. Best-effort — a failure just hides the block.
 	const [records, setRecords] = useState<UsageRecord[] | null>(null);
@@ -123,8 +149,8 @@ export function WorkspaceWelcome({
 		// a shade off from the chat — give it the same `bg-white` the stream
 		// uses.
 		<div
-			className="flex min-h-0 flex-1 select-none flex-col items-center
-				justify-center overflow-y-auto bg-white px-6 py-10"
+			className="flex min-h-0 flex-1 flex-col items-center justify-center
+				overflow-y-auto bg-white px-6 py-10 select-none"
 		>
 			<div
 				className="workspace-welcome-content flex w-full max-w-[720px] flex-col
@@ -158,6 +184,45 @@ export function WorkspaceWelcome({
 					</div>
 				</div>
 
+				{modelConfigured === false && (
+					<div
+						className="border-hairline bg-card flex w-full flex-wrap
+							items-center gap-3 rounded-[14px] border px-4 py-3"
+					>
+						<ItemIcon className="mt-0">
+							<Cpu className="h-4 w-4" />
+						</ItemIcon>
+						<div className="flex min-w-0 flex-1 flex-col gap-0.5">
+							<span className="text-[13px] font-medium text-neutral-800">
+								尚未配置模型
+							</span>
+							<span className="text-[12px] text-neutral-500">
+								添加一个模型提供商并测试连通后即可开始对话
+							</span>
+						</div>
+						<div className="flex shrink-0 items-center gap-1.5">
+							<Button
+								type="button"
+								size="sm"
+								variant="outline"
+								className="h-7 text-xs"
+								onClick={() => openOnboarding(2)}
+							>
+								配置模型
+							</Button>
+							<Button
+								type="button"
+								size="sm"
+								variant="ghost"
+								className="h-7 text-xs text-neutral-500"
+								onClick={() => openSettings('model')}
+							>
+								完整设置
+							</Button>
+						</div>
+					</div>
+				)}
+
 				{/*「工作」: the recents/activity grids mean little here — the
             deliverables a session produced matter instead. */}
 				{office ? (
@@ -181,16 +246,18 @@ export function WorkspaceWelcome({
 											key={a.path}
 											type="button"
 											title={a.path}
-											onClick={() =>
-												void openPath(a.path).catch((err) =>
-													toast.error(
-														`打开失败：${err instanceof Error ? err.message : err}`
-													)
-												)
-											}
-											className="group flex cursor-pointer items-center gap-3
-												rounded-[14px] border border-hairline bg-card px-3
-												py-2.5 text-left transition-colors hover:bg-hover"
+											onClick={() => {
+												if (/\.(?:docx?|xlsx?|pptx?|pdf)$/i.test(a.path)) {
+													void openPath(a.path).catch((err) =>
+														toast.error(`打开失败：${err}`)
+													);
+												} else {
+													previewOfficeFile(a.path);
+												}
+											}}
+											className="group border-hairline bg-card hover:bg-hover
+												flex cursor-pointer items-center gap-3 rounded-[14px]
+												border px-3 py-2.5 text-left transition-colors"
 										>
 											<ExtIcon ext={a.name.split('.').pop() ?? ''} />
 											<span className="min-w-0 flex-1">
@@ -234,9 +301,9 @@ export function WorkspaceWelcome({
 											type="button"
 											title={r.path}
 											onClick={() => onOpenRecent(r.path)}
-											className="group flex cursor-pointer items-center gap-3
-												rounded-[14px] border border-hairline bg-card px-3
-												py-2.5 text-left transition-colors hover:bg-hover"
+											className="group border-hairline bg-card hover:bg-hover
+												flex cursor-pointer items-center gap-3 rounded-[14px]
+												border px-3 py-2.5 text-left transition-colors"
 										>
 											<FolderOpen
 												className="h-4 w-4 shrink-0 text-neutral-500
@@ -269,8 +336,8 @@ export function WorkspaceWelcome({
             when the welcome content has room for the activity card. */}
 						{stats && (
 							<div
-								className="workspace-welcome-activity w-full rounded-[14px]
-									border border-hairline bg-card px-4 py-3.5"
+								className="workspace-welcome-activity border-hairline bg-card
+									w-full rounded-[14px] border px-4 py-3.5"
 							>
 								<header className="mb-3 flex items-baseline justify-between">
 									<span className="text-[13px] font-medium text-neutral-800">
@@ -325,8 +392,8 @@ function Sigil({ k, label }: { k: string; label: string }) {
 	return (
 		<span className="flex items-center gap-1.5">
 			<kbd
-				className="flex h-5 min-w-5 items-center justify-center rounded-md
-					border border-hairline bg-card px-1 font-mono text-[11px]
+				className="border-hairline bg-card flex h-5 min-w-5 items-center
+					justify-center rounded-md border px-1 font-mono text-[11px]
 					text-neutral-600"
 			>
 				{k}

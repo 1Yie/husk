@@ -140,6 +140,21 @@ test('internal tools default to collapsed, while approvals remain visible outsid
 	expect(within(card).getByText('查看目录')).toBeVisible();
 });
 
+test('counts individual failures in a mixed group of repeated operations', () => {
+	const trace = reduceCodeMode(undefined, payload())!;
+	trace.operations = [1, 2, 3].map((id) => ({
+		id,
+		operation: 'fs.readDir',
+		name: null,
+		state: 'completed',
+		error_kind: id === 1 ? null : 'native',
+	}));
+	renderWithProviders(<ToolChips rows={[row({ codeMode: trace })]} />);
+	expect(screen.getByRole('button', { name: /Code Mode/ })).toHaveTextContent(
+		'2 个失败'
+	);
+});
+
 test('repeated failed operations collapse into a group and retain individual details', () => {
 	let trace: ReturnType<typeof reduceCodeMode>;
 	for (const id of [1, 2, 3]) {

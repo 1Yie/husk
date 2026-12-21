@@ -1,8 +1,15 @@
+import './markdown.css';
+import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
+import { ChatCodeFence } from './chat-code-fence';
+import { BlockIndex } from './history-state';
+import { answerMarkdownComponents } from './answer-markdown';
 import { OpenUIFence } from '../openui/fence';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { cjk } from '@streamdown/cjk';
 import { createMathPlugin } from '@streamdown/math';
 import {
+	Block,
+	type BlockProps,
 	Streamdown,
 	defaultRehypePlugins,
 	type CustomRenderer,
@@ -13,7 +20,7 @@ import {
 import { Check, Copy } from '@keyline-icons/react';
 import { chatMarkdownComponents } from '@/features/chat/components/chat-stream/markdown-components';
 import {
-	parseWorkspaceFileReference,
+	resolveWorkspaceLink,
 	workspaceFileLinks,
 	type WorkspaceFileTarget,
 } from '@/features/workspace-files/file-reference';
@@ -54,6 +61,7 @@ export const streamdownTranslations: Partial<StreamdownTranslations> = {
 	zoomOut: '缩小',
 };
 
+const codeThemes = codeHighlightPlugin.getThemes();
 /** Code blocks get no download button — expressed here so it never mounts. */
 const streamdownControls = { code: { download: false } } as const;
 
@@ -133,28 +141,35 @@ const streamdownMath = createMathPlugin({ singleDollarTextMath: true });
 
 /** Lazy: ~1 MB of diagram engine for fences most answers never contain (fetched on idle, first diagram-looking fence). */
 const MERMAID_FENCE = /^[ \t]*(?:```|~~~)[ \t]*mermaid\b/m;
+let loadedMermaid: DiagramPlugin | null = null;
 let mermaidPluginPromise: Promise<DiagramPlugin> | null = null;
 function loadMermaidPlugin(): Promise<DiagramPlugin> {
 	// Theme baked into the plugin: passing it as the `mermaid` prop re-runs mermaid's global `initialize` on every render.
-	mermaidPluginPromise ??= import('@streamdown/mermaid').then((m) =>
-		m.createMermaidPlugin({ config: { theme: 'neutral' } })
-	);
+	mermaidPluginPromise ??= import('@streamdown/mermaid').then((m) => {
+		loadedMermaid = m.createMermaidPlugin({ config: { theme: 'neutral' } });
+		return loadedMermaid;
+	});
 	return mermaidPluginPromise;
 }
 
-/**
- * Streaming fade (inert unless `isAnimating`): `blurIn`, 200 ms, word-level with
- * `maxBacklogMs: 120` — char-level measured 16.4 ms per commit against a 16.7 ms
- * frame budget. `streamFx` picks the surface: the answer opts in, a reasoning
- * trace stays static (18 ms/commit over 12k nodes when animated). No caret.
- */
+// Streamdown splits CJK into individual characters. Its backlog limit is
+// soft, so disable staggering to let the entire incoming chunk fade in at once.
 const streamdownAnimate = {
 	animation: 'blurIn',
-	duration: 200,
+	duration: 150,
 	easing: 'ease-out',
 	sep: 'word',
-	maxBacklogMs: 120,
+	stagger: 0,
+	maxBacklogMs: 0,
 } as const;
+
+function AnswerBlock(props: BlockProps) {
+	return (
+		<BlockIndex.Provider value={props.index}>
+			<Block {...props} />
+		</BlockIndex.Provider>
+	);
+}
 
 export type StreamFx = 'animate' | 'none';
 
@@ -169,23 +184,34 @@ export type StreamFx = 'animate' | 'none';
 export const MemoStreamdown = memo(function MemoStreamdown({
 	text,
 	animating,
-	components = chatMarkdownComponents,
+	surface = 'default',
+	components = surface === 'answer'
+		? answerMarkdownComponents
+		: chatMarkdownComponents,
 	streamFx = 'none',
 	visualAnswers = false,
+	userMentions = false,
 	workspaceRoot,
 	onOpenWorkspaceFile,
 }: {
 	text: string;
 	animating?: boolean;
-	/** Block styling map. Defaults to the answer's; the reasoning panel passes
+	/** Block styling map. The answer has its own table controls. The reasoning panel passes
 	 *  a muted variant so expanded thinking doesn't read as answer text. */
 	components?: typeof chatMarkdownComponents;
+	surface?: 'default' | 'chat' | 'answer' | 'tool' | 'thinking';
 	/** Streaming fade for this surface. Off by default; the answer opts in. */
 	streamFx?: StreamFx;
 	visualAnswers?: boolean;
+	userMentions?: boolean;
 	workspaceRoot?: string;
 	onOpenWorkspaceFile?: (target: WorkspaceFileTarget) => void;
 }) {
+	const navigation = useWorkspaceNavigation();
+	workspaceRoot ??= navigation?.root;
+	onOpenWorkspaceFile ??= navigation?.openFile;
+	const linked = navigation?.linked;
+	const chatCode = surface !== 'default';
 	const localLinks = Boolean(workspaceRoot && onOpenWorkspaceFile);
 	const rehypePlugins = useMemo<
 		React.ComponentProps<typeof Streamdown>['rehypePlugins']
@@ -194,22 +220,50 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 			localLinks
 				? [
 						defaultRehypePlugins.raw,
-						[workspaceFileLinks, { root: workspaceRoot! }],
+						[
+							workspaceFileLinks,
+							{ root: workspaceRoot!, linked, userMentions },
+						],
 						defaultRehypePlugins.sanitize,
 						defaultRehypePlugins.harden,
 					]
 				: undefined,
-		[localLinks, workspaceRoot]
+		[localLinks, workspaceRoot, linked, userMentions]
 	);
 	const scopedComponents = useMemo(() => {
-		if (!localLinks) return components;
+		const map = chatCode ? { ...components, pre: ChatCodeFence } : components;
+		if (!localLinks) return map;
 		const Link = components.a;
 		return {
-			...components,
+			...map,
 			a: ({ href, children, ...props }: React.ComponentProps<'a'>) => {
 				const target = href
-					? parseWorkspaceFileReference(href, workspaceRoot!)
+					? resolveWorkspaceLink(href, workspaceRoot!, linked)
 					: null;
+				if (href && /^https?:\/\//i.test(href) && navigation) {
+					return (
+						<Link
+							{...props}
+							href={href}
+							target={undefined}
+							onClick={(event) => {
+								event.preventDefault();
+								navigation.openWeb(href);
+							}}
+						>
+							{children}
+						</Link>
+					);
+				}
+				if (
+					!target &&
+					navigation &&
+					href &&
+					/^(?:[./\\]|file:|[a-z]:[\\/])/i.test(href)
+				)
+					return (
+						<span title="文件不在当前工作区或已关联目录内">{children}</span>
+					);
 				if (!target)
 					return (
 						<Link href={href} {...props}>
@@ -231,10 +285,18 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 				);
 			},
 		};
-	}, [components, localLinks, workspaceRoot, onOpenWorkspaceFile]);
+	}, [
+		chatCode,
+		components,
+		localLinks,
+		workspaceRoot,
+		onOpenWorkspaceFile,
+		navigation,
+		linked,
+	]);
 	const needsMermaid = useMemo(() => MERMAID_FENCE.test(text), [text]);
 	const [mermaidPlugin, setMermaidPlugin] = useState<DiagramPlugin | null>(
-		null
+		() => (needsMermaid ? loadedMermaid : null)
 	);
 	useEffect(() => {
 		if (!needsMermaid || mermaidPlugin) return;
@@ -265,9 +327,12 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 	);
 	return (
 		<Streamdown
+			BlockComponent={surface === 'answer' ? AnswerBlock : undefined}
+			className={chatCode ? `husk-chat-code husk-${surface}` : undefined}
 			isAnimating={animating}
 			plugins={plugins}
-			shikiTheme={['github-dark', 'github-dark']}
+			shikiTheme={codeThemes}
+			codeBlockMaxHeight={chatCode ? 0 : undefined}
 			components={scopedComponents}
 			rehypePlugins={rehypePlugins}
 			icons={streamdownIcons}

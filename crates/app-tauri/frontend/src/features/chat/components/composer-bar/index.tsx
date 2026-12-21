@@ -4,11 +4,15 @@ import {
 	memo,
 	useCallback,
 	useEffect,
+	useId,
 	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
 } from 'react';
+import { createPortal } from 'react-dom';
+import { listen } from '@tauri-apps/api/event';
+import { setCachedAttachmentImage } from '@/lib/attachment-cache';
 import {
 	Plus,
 	ChevronDown,
@@ -22,6 +26,7 @@ import {
 	ListCheck,
 	Wrench,
 	Image,
+	Image as ImageIcon,
 	Paperclip,
 	X,
 	Map as MapIcon,
@@ -30,6 +35,11 @@ import {
 	ListPlus,
 	MessagesSquare,
 	Monitor,
+	ClipboardPaste,
+	Copy,
+	CornerDownRight,
+	Scissors,
+	TextSelect,
 } from '@keyline-icons/react';
 import {
 	MentionPopup,
@@ -37,8 +47,11 @@ import {
 } from '@/features/chat/components/composer-bar/mention-popup';
 import {
 	BUILTIN_COMMANDS,
+	canSteer,
+	commandError,
 	localCommandOf,
 } from '@/features/chat/components/composer-bar/commands';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import {
 	effectiveFastTier,
 	ModelPicker,
@@ -53,10 +66,11 @@ import {
 	queuedPreview,
 	splitQueuedPayload,
 } from '@/features/chat/components/composer-bar/queued-payload';
+import { approvalReason } from '@/lib/permission-modes';
 import { useDockStore } from '@/features/chat/components/dock/state';
 import { openSettings } from '@/lib/settings-bus';
 import { AttachmentChips } from '@/features/chat/components/composer-bar/attachment-chips';
-import { TokenMirror } from '@/features/chat/components/composer-bar/token-mirror';
+import { isMentionQuery, TokenMirror } from './token-mirror';
 import {
 	ModePicker,
 	PERMISSION_MODES,
@@ -80,15 +94,7 @@ import { planToMarkdown } from '@/features/chat/components/chat-stream/plan-card
 import { onQuoteRequest } from '@/lib/selection-bus';
 import { isLinux } from '@/lib/platform';
 import { useAgentStore, refreshAgentChips } from '@/stores/agent-store';
-import { toast } from 'sonner';
-import {
-	ClipboardPaste,
-	Copy,
-	CornerDownRight,
-	Image as ImageIcon,
-	Scissors,
-	TextSelect,
-} from 'lucide-react';
+import { toast } from '@/lib/toast';
 import {
 	Dialog,
 	DialogContent,
@@ -105,6 +111,12 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuItem,
 } from '@/components/ui/dropdown-menu';
+import {
+	FOCUS_RING,
+	INK_MUTED,
+	SUBTLE_BORDER,
+	SURFACE_OVERLAY,
+} from '@/lib/theme';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -117,7 +129,6 @@ import {
 } from '@/components/ui/tooltip';
 import { TruncatedText } from '@/components/ui/truncated-text';
 import { cn } from '@/lib/utils';
-import { INK_MUTED } from '@/lib/theme';
 
 function isImeKeyDown(event: KeyboardEvent): boolean {
 	// WebKit may deliver compositionend before the final keydown, so checking
@@ -153,6 +164,7 @@ export const ComposerBar = memo(
 	(previous, next) =>
 		previous.workspaceRoot === next.workspaceRoot &&
 		previous.sessionKey === next.sessionKey &&
+		previous.hasChanges === next.hasChanges &&
 		previous.officeMode === next.officeMode &&
 		previous.showTodos === next.showTodos &&
 		sameComposerView(previous.view, next.view)
@@ -160,6 +172,7 @@ export const ComposerBar = memo(
 
 function ComposerBarContent({
 	view,
+	hasChanges = view.changes.length > 0,
 	showTodos = true,
 	workspaceRoot,
 	sessionKey,
@@ -167,6 +180,7 @@ function ComposerBarContent({
 	onMentionOpenChange,
 }: {
 	view: SessionView;
+	hasChanges?: boolean;
 	showTodos?: boolean;
 	workspaceRoot?: string;
 	/** `root:id` — queued drafts belong to a session; switching drops them. */
@@ -181,6 +195,7 @@ function ComposerBarContent({
 }) {
 	const [text, setText] = useState('');
 	const [mode, setMode] = useState<string>('default');
+	const [permissionModes, setPermissionModes] = useState<string[]>();
 	const sessionId = useMemo(() => {
 		const tail = sessionKey?.split(':').pop();
 		const id = tail ? Number(tail) : NaN;
@@ -200,7 +215,6 @@ function ComposerBarContent({
 	// (injected mid-turn) or a late `UserPrompt`, so the row is client-owned.
 	const pendingSteers = view.pendingSteers ?? [];
 	// Capture the rendered recipient: the active store pointer can change during IPC.
-	const storeRoot = useAgentStore((s) => s.workspaceRoot);
 	const steerSession = useMemo(
 		() => ({
 			root:
@@ -212,15 +226,15 @@ function ComposerBarContent({
 		[workspaceRoot, sessionKey, sessionId]
 	);
 	const pushQueued = useCallback(
-		(items: string[]) =>
+		(expected: string[], items: string[]) =>
 			agent
-				.setQueued(items, steerSession)
+				.setQueued(expected, items, steerSession, view.queueRevision)
 				.then(() => true)
 				.catch((e) => {
 					toast.error(`更新队列失败：${e}`);
 					return false;
 				}),
-		[steerSession]
+		[steerSession, view.queueRevision]
 	);
 	// Editing a queued row pulls it OUT of the kernel queue and into the composer
 	// (see `beginEditQueued`). `index` is where it sat, so a cancel or a steered
@@ -230,7 +244,8 @@ function ComposerBarContent({
 	const [editing, setEditing] = useState<{
 		index: number;
 		payload: string;
-		stash: Draft | null;
+		remaining: string[];
+		stash: Draft;
 	} | null>(null);
 	// Bumped whenever an edit ends, so attachment reads still in flight for it
 	// are dropped instead of landing in the composer afterwards.
@@ -240,6 +255,7 @@ function ComposerBarContent({
 		// composer as an ordinary draft rather than going back to a foreign queue.
 		editSeq.current++;
 		setEditing(null);
+		setDrag(null);
 	}, [sessionKey]);
 	// Hide the strip while the matching QuestionAnswered echo is in flight.
 	const [answeredId, setAnsweredId] = useState<number | null>(null);
@@ -253,6 +269,15 @@ function ComposerBarContent({
 	// content rides inside the prompt text as fenced blocks (same channel
 	// `@` mention expansion uses, so the kernel needs no new IPC).
 	const [attachments, setAttachments] = useState<Attachment[]>([]);
+	const [dragOverlay, setDragOverlay] = useState<DragOverlayState | null>(null);
+	const dragDepthRef = useRef(0);
+	const draftRef = useRef({ text, attachments });
+	draftRef.current = { text, attachments };
+	useEffect(() => {
+		setAttachments([]);
+		setDragOverlay(null);
+		dragDepthRef.current = 0;
+	}, [workspaceRoot, sessionKey]);
 
 	const [activeModel, setActiveModel] = useState<string>('');
 	// Unknown until the first `model_info` lands — assumed configured so a slow
@@ -315,7 +340,7 @@ function ComposerBarContent({
 			if (forSession !== undefined && forSession !== sessionKeyRef.current)
 				return;
 			if (info) {
-				setOrchMode(info.active_orch ?? 'off');
+				setOrchMode(info.orch_configured ? (info.active_orch ?? 'off') : 'off');
 				setOrchConfigured(!!info.orch_configured);
 				if (info.configured === false) setModelConfigured(false);
 				else setModelConfigured(true);
@@ -334,6 +359,7 @@ function ComposerBarContent({
 				);
 				setAnimateFastMode(false);
 				setActiveFastMode(effectiveFastTier(active, info.active_fast_mode));
+				setPermissionModes(info.permission_modes);
 				if (info.active_permission_mode) setMode(info.active_permission_mode);
 				if (info.active_agent_mode) setAgentMode(info.active_agent_mode);
 				if (info.models && Array.isArray(info.models)) {
@@ -405,8 +431,8 @@ function ComposerBarContent({
 		try {
 			const result = await agent.setOrch(
 				mode,
-				sessionId,
-				workspaceRoot || storeRoot
+				steerSession.id,
+				steerSession.root
 			);
 			if (key === sessionKeyRef.current && seq === orchSeq.current) {
 				++fetchSeq.current;
@@ -423,33 +449,9 @@ function ComposerBarContent({
 		}
 	};
 	const handleSelectModel = async (provider: string, model: string) => {
-		// A refresh already in flight describes the old route and cannot undo
-		// this selection. The backend switches model + normalized level together.
+		// The actor confirms the applied deployment via husk:model_changed.
+		// Keep the last confirmed chip while an earlier turn is running.
 		++fetchSeq.current;
-		++fastModeSeq.current;
-		setFastModePending(false);
-		++orchSeq.current;
-		setOrchPending(false);
-		setOrchMode('off');
-		setActiveModel(model);
-		setActiveProvider(provider);
-		const target = models.find(
-			(m) => m.model === model && m.provider === provider
-		);
-		setActiveThinkingLevel(
-			normalizeThinkingLevel(activeThinkingLevel, target?.available_levels)
-		);
-		setAnimateFastMode(false);
-		setActiveFastMode((tier) => effectiveFastTier(target, tier));
-		// SetModel is a fire-and-forget session command — getModelInfo can race
-		// it and hand back the OLD active model, so the chips are set straight
-		// from the list entry we already hold instead of re-reading the backend.
-		if (target) {
-			useAgentStore.setState((s) => ({
-				ctxWindow: target.context_window ?? s.ctxWindow,
-				modelCost: target.cost ?? s.modelCost,
-			}));
-		}
 		try {
 			await agent.setModel(steerSession, provider, model);
 		} catch (err) {
@@ -486,8 +488,8 @@ function ComposerBarContent({
 		try {
 			const result = await agent.setFastMode(
 				tier,
-				sessionId,
-				workspaceRoot || storeRoot
+				steerSession.id,
+				steerSession.root
 			);
 			if (seq !== fastModeSeq.current || forSession !== sessionKeyRef.current)
 				return;
@@ -511,9 +513,15 @@ function ComposerBarContent({
 	// under the caret (whitespace-bounded) and rewrites it on accept. `/@/$`
 	// are interchangeable triggers; what they search differs.
 
-	type Mention = { trigger: '@' | '/' | '$'; query: string; start: number };
+	type Mention = {
+		trigger: '@' | '/' | '$';
+		query: string;
+		start: number;
+		end: number;
+		leading: boolean;
+	};
 	const [mention, setMention] = useState<Mention | null>(null);
-	const [mentionIndex, setMentionIndex] = useState(0);
+	const [selectedKey, setSelectedKey] = useState<string>();
 	const [files, setFiles] = useState<FileItem[]>([]);
 	const [skills, setSkills] = useState<SkillItem[]>([]);
 	const [pluginCmds, setPluginCmds] = useState<agent.PluginCommand[]>([]);
@@ -534,25 +542,36 @@ function ComposerBarContent({
 		const trigger = m[1] as Mention['trigger'];
 		const query = m[2];
 		const start = caret - query.length - 1;
-		// `@` and `$` open their pickers anywhere in the text — the kernel
-		// inlines them mid-prompt (`expand_user_tokens`). `/` only opens at
-		// the very start: mid-sentence it's a path separator, and the kernel
-		// dispatches only a *leading* `/x`.
-		if (trigger === '/' && start !== 0) return null;
-		return { trigger, query, start };
+		if (!isMentionQuery(trigger, query)) return null;
+		const leading = !value.slice(0, start).trim();
+		if (trigger === '/' && !leading && value.trimStart().startsWith('/'))
+			return null;
+		const tail =
+			value.slice(caret).match(/^[^\s`，。！？、；：,;）)]*/)?.[0] ?? '';
+		if (!isMentionQuery(trigger, query + tail)) return null;
+		return { trigger, query, start, end: caret + tail.length, leading };
 	};
 
 	const refreshMention = (value: string, caret: number) => {
 		setMention(detectMention(value, caret));
-		setMentionIndex(0);
+		setSelectedKey(undefined);
 	};
 
-	const mentionQuery = mention?.query;
+	useEffect(() => {
+		setMention(null);
+		setFiles([]);
+		setSkills([]);
+		setPluginCmds([]);
+	}, [sessionKey, officeMode]);
+
 	const mentionTrigger = mention?.trigger;
+	const mentionQuery = mentionTrigger === '@' ? mention?.query : undefined;
+	const showCommands = mentionTrigger === '/' && !!mention?.leading;
 	useEffect(() => {
 		if (mentionTrigger === undefined) return;
 		let dead = false;
 		if (mentionTrigger === '@') {
+			setFiles([]);
 			agent
 				.listFiles(mentionQuery)
 				.then((r) => {
@@ -562,7 +581,7 @@ function ComposerBarContent({
 					if (!dead) setFiles([]);
 				});
 		} else {
-			// `/` and `$` both surface the skill list; `/` prepends built-ins.
+			setSkills([]);
 			agent
 				.listSkills()
 				.then((r) => {
@@ -573,7 +592,8 @@ function ComposerBarContent({
 				});
 			// `/` also surfaces plugin-declared commands (`capabilities.commands`
 			// in manifests) — `$` stays skill-only by contract.
-			if (mentionTrigger === '/') {
+			if (showCommands) {
+				setPluginCmds([]);
 				agent
 					.listPluginCommands()
 					.then((r) => {
@@ -587,7 +607,7 @@ function ComposerBarContent({
 		return () => {
 			dead = true;
 		};
-	}, [mentionTrigger, mentionQuery]);
+	}, [mentionTrigger, mentionQuery, showCommands, sessionKey]);
 
 	// The rendered rows — what arrow keys + Enter act on.
 	const mentionRows = useMemo((): MentionRow[] => {
@@ -604,7 +624,7 @@ function ComposerBarContent({
 			}));
 		}
 		const rows: MentionRow[] = [];
-		if (mention.trigger === '/') {
+		if (showCommands) {
 			// Builtin catalog — `send` rows reach the kernel as text, `local` rows
 			// drive the desktop UI and are never dispatched.
 			for (const c of BUILTIN_COMMANDS) {
@@ -621,8 +641,7 @@ function ComposerBarContent({
 					insert: c.kind === 'local' ? undefined : `/${c.name}`,
 				});
 			}
-			// Plugin-declared commands — bare `/name` when unique across the
-			// list, `/id:name` when two plugins collide on a name.
+			// A bare plugin name may also match a builtin or a hidden tool proxy.
 			// `tool:` actions are AI-call proxies — the kernel still dispatches
 			// a hand-typed `/name`, but advertising them next to real commands
 			// makes a model-tool masquerade as a user command. Only `prompt:`
@@ -630,13 +649,8 @@ function ComposerBarContent({
 			const userCmds = pluginCmds.filter(
 				(pc) => !pc.action.startsWith('tool:')
 			);
-			const counts = new Map<string, number>();
 			for (const pc of userCmds) {
-				counts.set(pc.name, (counts.get(pc.name) ?? 0) + 1);
-			}
-			for (const pc of userCmds) {
-				const collides = (counts.get(pc.name) ?? 0) > 1;
-				const spelling = collides ? pc.qualified : pc.name;
+				const spelling = pc.qualified;
 				if (
 					q &&
 					!spelling.toLowerCase().startsWith(q) &&
@@ -661,14 +675,17 @@ function ComposerBarContent({
 				hint: s.description || s.path,
 				icon: 'skill',
 				group: 'skill',
-				// `$`-triggered picks must insert the `$` token — a `/name` typed
-				// mid-text is just a literal (the kernel only dispatches a
-				// *leading* `/x`), while `$name` expands anywhere.
-				insert: mention.trigger === '$' ? `$${s.name}` : `/${s.name}`,
+				insert: `$${s.name}`,
 			});
 		}
 		return rows;
-	}, [mention, files, skills, pluginCmds]);
+	}, [mention, files, skills, pluginCmds, showCommands]);
+	const mentionIndex = Math.max(
+		0,
+		mentionRows.findIndex((row) => row.key === selectedKey)
+	);
+	const setMentionIndex = (index: number) =>
+		setSelectedKey(mentionRows[index]?.key);
 
 	// ---- local commands ---------------------------------------------------
 	// `model` / `diff` / `skills` / `memory` are UI actions: they open the
@@ -681,6 +698,10 @@ function ComposerBarContent({
 			return;
 		}
 		if (name === 'diff') {
+			if (!hasChanges || officeMode) {
+				toast.info('当前没有可查看的改动');
+				return;
+			}
 			const dock = useDockStore.getState();
 			dock.setTab('changes');
 			dock.setOpen(true);
@@ -689,24 +710,16 @@ function ComposerBarContent({
 		if (name === 'skills' || name === 'memory') openSettings(name);
 	};
 
-	/** Drop the `/xxx` token the panel was filtering — a local pick leaves no
-	 *  text behind. */
-	const dropMentionToken = () => {
-		if (!mention) return;
-		const el = document.querySelector<HTMLTextAreaElement>(
-			'textarea[data-composer]'
-		);
-		const caret = el?.selectionStart ?? text.length;
-		setText(text.slice(0, mention.start) + text.slice(caret));
-		setMention(null);
-	};
-
 	const acceptMention = (row: MentionRow) => {
 		if (!mention) return;
 		if (row.local) {
-			const command = row.command;
-			dropMentionToken();
-			if (command) runLocalCommand(command);
+			setMention(null);
+			if (attachments.length || text.slice(mention.end).trim()) {
+				toast.error('请单独使用本地命令');
+				return;
+			}
+			setText('');
+			if (row.command) runLocalCommand(row.command);
 			return;
 		}
 		const insert = row.insert;
@@ -714,14 +727,15 @@ function ComposerBarContent({
 		const el = document.querySelector<HTMLTextAreaElement>(
 			'textarea[data-composer]'
 		);
-		const caret = el?.selectionStart ?? text.length;
-		const next = `${text.slice(0, mention.start)}${insert} ${text.slice(caret)}`;
+		const rest = text.slice(mention.end);
+		const next = `${text.slice(0, mention.start)}${insert}${/^\s/.test(rest) ? '' : ' '}${rest}`;
 		setText(next);
 		setMention(null);
 		requestAnimationFrame(() => {
-			el?.focus();
+			// Fast typing after Tab can already have started the next command.
+			if (!el || el.value !== next || el !== document.activeElement) return;
 			const pos = mention.start + insert.length + 1;
-			el?.setSelectionRange(pos, pos);
+			el.setSelectionRange(pos, pos);
 		});
 	};
 
@@ -742,50 +756,101 @@ function ComposerBarContent({
 						.catch((e) => toast.error(String(e)))
 			: undefined;
 
-	const pick = async (kind: 'image' | 'text' | 'any') => {
-		try {
-			const paths = await agent.pickAttachments(kind);
+	const formatAttachmentError = (err: unknown) => {
+		const raw = err instanceof Error ? err.message : String(err ?? '未知错误');
+		const cleaned = raw.replace(/^Error:\s*/i, '').trim();
+		if (!cleaned) return '添加附件失败';
+		return /[\u4e00-\u9fff]/.test(cleaned)
+			? cleaned
+			: `添加附件失败：${cleaned}`;
+	};
+
+	const appendAttachment = useCallback(
+		(a: Attachment, forSession: string | undefined) => {
+			if (sessionKeyRef.current !== forSession) return;
+			if (a.kind === 'image' && a.data_url) {
+				setCachedAttachmentImage(a.path, a.data_url);
+			}
+			setAttachments((prev) =>
+				prev.some((x) => x.path === a.path) ? prev : [...prev, a]
+			);
+		},
+		[]
+	);
+
+	const attachPaths = useCallback(
+		async (paths: string[]) => {
+			const forSession = sessionKeyRef.current;
 			for (const p of paths) {
-				const a = await agent.readAttachment(p).catch(() => null);
-				if (a) {
-					setAttachments((prev) =>
-						prev.some((x) => x.path === a.path) ? prev : [...prev, a]
-					);
+				if (sessionKeyRef.current !== forSession) return;
+				try {
+					const a = await agent.readAttachment(p);
+					appendAttachment(a, forSession);
+				} catch (e) {
+					console.error('read attachment failed:', e);
+					if (sessionKeyRef.current === forSession) {
+						toast.error(formatAttachmentError(e));
+					}
 				}
 			}
+		},
+		[appendAttachment]
+	);
+
+	const pick = async (kind: 'image' | 'text' | 'any') => {
+		const forSession = sessionKeyRef.current;
+		try {
+			const paths = await agent.pickAttachments(kind);
+			if (sessionKeyRef.current !== forSession) return;
+			await attachPaths(paths);
 		} catch (e) {
 			console.error('pick attachment failed:', e);
+			if (sessionKeyRef.current === forSession) {
+				toast.error(formatAttachmentError(e));
+			}
 		}
 	};
 
-	/** Clipboard paste — a copied image/screenshot arrives as a `File` with no
-	 * path, so the bytes go to the kernel, which stages them next to picked
-	 * files. Same chip list, same `<attached-image>` marker at send time. */
-	const attachPastedFiles = (files: File[]) => {
-		for (const file of files) {
-			void fileToBase64(file)
-				.then((data) =>
-					agent.attachBytes(file.name || 'clipboard', file.type, data)
-				)
-				.then((a) => {
-					setAttachments((prev) =>
-						prev.some((x) => x.path === a.path) ? prev : [...prev, a]
-					);
-				})
-				.catch((e) => console.error('paste attachment failed:', e));
-		}
-	};
+	/** Clipboard paste / HTML5 drop — a copied image/screenshot arrives as a
+	 * `File` with no path, so the bytes go to the kernel, which stages them
+	 * next to picked files. Same chip list, same `<attached-image>` marker at
+	 * send time. */
+	const attachPastedFiles = useCallback(
+		(files: File[]) => {
+			const forSession = sessionKeyRef.current;
+			for (const file of files) {
+				if (file.size > MAX_ATTACHMENT_BYTES) {
+					const mb = Math.ceil(file.size / (1024 * 1024));
+					if (sessionKeyRef.current === forSession) {
+						toast.error(`文件过大（${mb} MB，上限 20 MB）`);
+					}
+					continue;
+				}
+				void fileToBase64(file)
+					.then((data) =>
+						agent.attachBytes(file.name || 'clipboard', file.type, data)
+					)
+					.then((a) => appendAttachment(a, forSession))
+					.catch((e) => {
+						console.error('paste attachment failed:', e);
+						if (sessionKeyRef.current === forSession) {
+							toast.error(formatAttachmentError(e));
+						}
+					});
+			}
+		},
+		[appendAttachment]
+	);
 
 	/** A pasted *path* to a real file (pi's `/tmp/pi-clipboard-*.png`, or a
 	 * `file://` URI from a file manager) attaches the file instead of typing
 	 * its path. Returns false when it isn't readable, so the caller can fall
 	 * back to a plain text paste. */
 	const attachPastedPath = async (path: string): Promise<boolean> => {
+		const forSession = sessionKeyRef.current;
 		try {
 			const a = await agent.readAttachment(path);
-			setAttachments((prev) =>
-				prev.some((x) => x.path === a.path) ? prev : [...prev, a]
-			);
+			appendAttachment(a, forSession);
 			return true;
 		} catch {
 			return false;
@@ -795,26 +860,254 @@ function ComposerBarContent({
 	/** Read a system-clipboard image for GTK shortcuts or explicit menu requests.
 	 * Empty or failed reads stay quiet unless the menu requested feedback. */
 	const attachClipboardImage = async (announce: boolean) => {
+		const forSession = sessionKeyRef.current;
 		try {
 			const a = await agent.pasteClipboardImage();
 			if (!a) {
 				if (import.meta.env.DEV)
 					console.debug('[paste] system clipboard has no image');
-				if (announce) toast.error('剪贴板里没有图片');
+				if (announce && sessionKeyRef.current === forSession)
+					toast.error('剪贴板里没有图片');
 				return;
 			}
-			setAttachments((prev) =>
-				prev.some((x) => x.path === a.path) ? prev : [...prev, a]
-			);
+			appendAttachment(a, forSession);
 		} catch (e) {
 			console.error('clipboard image paste failed:', e);
-			if (announce) toast.error('读取剪贴板图片失败');
+			if (announce && sessionKeyRef.current === forSession) {
+				toast.error(formatAttachmentError(e));
+			}
 		}
 	};
 
-	const submit = async () => {
+	// Native OS file/image drag-and-drop + window-wide HTML5 fallback.
+	// - macOS uses Husk's native AppKit NSDraggingDestination hook
+	//   (`husk://file-drag-*`) so `draggingUpdated:` stays O(1) with zero lag,
+	//   WebKit's `prepareForDragOperation:` never hangs on unentered drags, and
+	//   Finder files, Screenshot/Photos NSFilePromises, and raw image drags from
+	//   browsers/WeChat all work cleanly across the entire chat surface.
+	// - Linux/Windows use Tauri's `tauri://drag-*` on the Webview target
+	//   (Husk enables Tauri's `unstable` feature -> `WebviewKind::WindowChild`).
+	// - Window-level HTML5 listeners provide browser/dev fallback anywhere on
+	//   the main chat surface (not only on the composer bar).
+	useEffect(() => {
+		let active = true;
+		const unlisteners: Array<() => void> = [];
+		const currentLabel =
+			(
+				window as unknown as {
+					__TAURI_INTERNALS__?: {
+						metadata?: { currentWebview?: { label?: string } };
+					};
+				}
+			).__TAURI_INTERNALS__?.metadata?.currentWebview?.label ?? 'main';
+		const options = {
+			target: { kind: 'Webview' as const, label: currentLabel },
+		};
+		const focusComposer = () => {
+			document
+				.querySelector<HTMLTextAreaElement>('textarea[data-composer]')
+				?.focus();
+		};
+		const clearOverlay = () => {
+			dragDepthRef.current = 0;
+			setDragOverlay(null);
+		};
+		const overlayFromPaths = (paths: string[]): DragOverlayState => {
+			const names = paths
+				.map((p) => p.split(/[\\/]/).filter(Boolean).pop() || p)
+				.filter(Boolean);
+			return {
+				names,
+				count: paths.length,
+				allImages:
+					paths.length > 0 && paths.every((p) => DROP_IMAGE_EXT.test(p)),
+			};
+		};
+		const hasFiles = (dt: DataTransfer | null) =>
+			Array.from(dt?.types ?? []).includes('Files');
+		const overlayFromDataTransfer = (
+			dt: DataTransfer | null
+		): DragOverlayState => {
+			const fileItems = Array.from(dt?.items ?? []).filter(
+				(i) => i.kind === 'file'
+			);
+			const allImages =
+				fileItems.length > 0 &&
+				fileItems.every((i) => i.type.startsWith('image/'));
+			return {
+				names: [],
+				count: fileItems.length,
+				allImages,
+			};
+		};
+		const onKey = (e: KeyboardEvent) => {
+			if (e.key === 'Escape') clearOverlay();
+		};
+		const onDragEnter = (e: DragEvent) => {
+			if (!hasFiles(e.dataTransfer)) return;
+			e.preventDefault();
+			dragDepthRef.current += 1;
+			setDragOverlay((prev) => prev ?? overlayFromDataTransfer(e.dataTransfer));
+		};
+		const onDragOver = (e: DragEvent) => {
+			if (!hasFiles(e.dataTransfer)) return;
+			e.preventDefault();
+			if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+		};
+		const onDragLeave = (e: DragEvent) => {
+			if (!hasFiles(e.dataTransfer)) return;
+			e.preventDefault();
+			dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+			if (dragDepthRef.current === 0) setDragOverlay(null);
+		};
+		const onDrop = (e: DragEvent) => {
+			if (!hasFiles(e.dataTransfer)) return;
+			e.preventDefault();
+			clearOverlay();
+			const files = Array.from(e.dataTransfer?.files ?? []);
+			if (files.length > 0) {
+				attachPastedFiles(files);
+				focusComposer();
+			}
+		};
+		window.addEventListener('blur', clearOverlay);
+		window.addEventListener('keydown', onKey);
+		window.addEventListener('dragenter', onDragEnter);
+		window.addEventListener('dragover', onDragOver);
+		window.addEventListener('dragleave', onDragLeave);
+		window.addEventListener('drop', onDrop);
+		void Promise.all([
+			listen<{ count?: number; names?: string[]; allImages?: boolean }>(
+				'husk://file-drag-enter',
+				({ payload }) => {
+					if (!active) return;
+					const names = Array.isArray(payload?.names)
+						? payload.names.filter(
+								(n): n is string => typeof n === 'string' && n.length > 0
+							)
+						: [];
+					const count =
+						typeof payload?.count === 'number' && payload.count > 0
+							? payload.count
+							: Math.max(names.length, 1);
+					setDragOverlay({
+						names,
+						count,
+						allImages: Boolean(payload?.allImages),
+					});
+				}
+			),
+			listen('husk://file-drag-leave', () => {
+				if (!active) return;
+				clearOverlay();
+			}),
+			listen<{ paths?: string[] }>('husk://file-drag-drop', ({ payload }) => {
+				if (!active) return;
+				clearOverlay();
+				const paths = Array.isArray(payload?.paths) ? payload.paths : [];
+				if (paths.length > 0) {
+					void attachPaths(paths);
+					focusComposer();
+				}
+			}),
+			listen<{ attachment?: Attachment }>(
+				'husk://file-drag-attached',
+				({ payload }) => {
+					if (!active) return;
+					clearOverlay();
+					if (payload?.attachment) {
+						appendAttachment(payload.attachment, sessionKeyRef.current);
+						focusComposer();
+					}
+				}
+			),
+			listen<{ error?: string }>('husk://file-drag-error', ({ payload }) => {
+				if (!active) return;
+				clearOverlay();
+				if (payload?.error) toast.error(formatAttachmentError(payload.error));
+			}),
+			listen<{ paths?: string[] }>(
+				'tauri://drag-enter',
+				({ payload }) => {
+					if (!active) return;
+					const paths = Array.isArray(payload?.paths) ? payload.paths : [];
+					if (paths.length > 0) setDragOverlay(overlayFromPaths(paths));
+				},
+				options
+			),
+			listen<{ paths?: string[] }>(
+				'tauri://drag-drop',
+				({ payload }) => {
+					if (!active) return;
+					clearOverlay();
+					const paths = Array.isArray(payload?.paths) ? payload.paths : [];
+					if (paths.length > 0) {
+						void attachPaths(paths);
+						focusComposer();
+					}
+				},
+				options
+			),
+			listen(
+				'tauri://drag-leave',
+				() => {
+					if (!active) return;
+					clearOverlay();
+				},
+				options
+			),
+		])
+			.then((fns) => {
+				if (active) unlisteners.push(...fns);
+				else fns.forEach((fn) => fn());
+			})
+			.catch((err) => {
+				console.error('[drag-drop] listen failed:', err);
+			});
+		return () => {
+			active = false;
+			window.removeEventListener('blur', clearOverlay);
+			window.removeEventListener('keydown', onKey);
+			window.removeEventListener('dragenter', onDragEnter);
+			window.removeEventListener('dragover', onDragOver);
+			window.removeEventListener('dragleave', onDragLeave);
+			window.removeEventListener('drop', onDrop);
+			unlisteners.forEach((fn) => fn());
+		};
+	}, [appendAttachment, attachPaths, attachPastedFiles]);
+
+	const [confirmation, setConfirmation] = useState<'/clear' | '/undo' | null>(
+		null
+	);
+	useEffect(() => {
+		setConfirmation(null);
+	}, [sessionKey, streaming, officeMode]);
+
+	const submit = async (confirmed?: string) => {
 		const trimmed = text.trim();
+		setMention(null);
 		if (!trimmed && attachments.length === 0) return;
+		const problem = commandError(trimmed, attachments.length > 0);
+		if (problem) {
+			toast.error(problem);
+			return;
+		}
+		if (confirmed && confirmed !== trimmed) return;
+		if (trimmed === '/clear' || trimmed === '/undo') {
+			if (trimmed === '/undo' && officeMode) {
+				setText('');
+				toast.info('工作模式的文档修改暂不支持 /undo 撤销');
+				return;
+			}
+			if (streaming) {
+				toast.error('请在当前回合结束后再清空或撤销');
+				return;
+			}
+			if (!confirmed) {
+				setConfirmation(trimmed);
+				return;
+			}
+		}
 		// A bare local command is a UI action, not a prompt — Enter runs it
 		// instead of sending the word to the kernel.
 		const localCommand = localCommandOf(trimmed);
@@ -832,7 +1125,8 @@ function ComposerBarContent({
 		}
 		try {
 			if (streaming && edit) {
-				if (!(await pushQueued(insertAt(shown, edit.index, payload)))) return;
+				const items = insertAt(edit.remaining, edit.index, payload);
+				if (!(await pushQueued(edit.remaining, items))) return;
 			} else if (streaming) {
 				await agent.enqueue(payload, steerSession);
 			} else {
@@ -845,7 +1139,7 @@ function ComposerBarContent({
 					? '入队失败——会话已不可用'
 					: '发送失败——会话已不可用，请重启会话'
 			);
-			if (!edit) {
+			if (!edit && sessionKeyRef.current === sessionKey) {
 				setText((current) => (current ? `${text}\n${current}` : text));
 				setAttachments((current) => [...attachments, ...current]);
 			}
@@ -854,50 +1148,65 @@ function ComposerBarContent({
 		if (edit && sessionKeyRef.current === sessionKey) {
 			editSeq.current++;
 			setEditing(null);
-			setText(edit.stash?.text ?? '');
-			setAttachments(edit.stash?.attachments ?? []);
+			setText(edit.stash.text);
+			setAttachments(edit.stash.attachments);
 		}
 	};
 
 	/** Promote a queued draft to a live Steer — delivered mid-turn. */
 	const steerNow = async (i: number) => {
 		const item = shown[i];
+		if (!canSteer(item)) return;
 		const store = useAgentStore.getState();
-		if (!(await pushQueued(shown.filter((_, j) => j !== i)))) return;
+		const remaining = shown.filter((_, j) => j !== i);
+		if (!(await pushQueued(shown, remaining))) return;
 		store.addPendingSteer(steerSession.root, steerSession.id, item);
 		try {
 			await agent.steer(item, steerSession);
 		} catch (e) {
 			store.dropPendingSteer(steerSession.root, steerSession.id, item);
 			toast.error(`插话失败：${e}`);
-			if (!(await pushQueued(shown))) setText((current) => current || item);
+			if (
+				!(await pushQueued(remaining, shown)) &&
+				sessionKeyRef.current === sessionKey
+			) {
+				setText((current) => current || item);
+			}
 		}
 	};
 
 	const removeQueued = (i: number) =>
-		pushQueued(shown.filter((_, j) => j !== i));
+		pushQueued(
+			shown,
+			shown.filter((_, j) => j !== i)
+		);
 
-	const clearQueued = () => pushQueued([]);
+	const clearQueued = () => pushQueued(shown, []);
 
 	// Drag-to-reorder — pointer-based, NOT HTML5 DnD: WebKitGTK (Linux
 	// webview) never fires dragstart/drop reliably. pointerdown on the grip
 	// arms the drag; a window listener converts pointer Y into an insertion
 	// index via row midpoints and reorders LIVE — the list is its own preview.
-	const [dragIdx, setDragIdx] = useState<number | null>(null);
-	// The drag previews locally and commits ONE SetQueued on drop — a
-	// per-pointermove write would round-trip an echo mid-gesture and fight
-	// the very list it's reordering.
-	const [dragOrder, setDragOrder] = useState<string[] | null>(null);
-	const shown = dragOrder ?? queued;
+	const [drag, setDrag] = useState<{
+		index: number;
+		pointerId: number;
+		expected: string[];
+		order: string[];
+		target: typeof steerSession;
+	} | null>(null);
+	const activeDrag = drag?.target === steerSession ? drag : null;
+	const dragIdx = activeDrag?.index;
+	const shown = activeDrag?.order ?? queued;
 	const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
 	useEffect(() => {
-		if (dragIdx == null) return;
+		if (!activeDrag) return;
+		const { index: dragIdx, pointerId, expected, order: list } = activeDrag;
 		const onMove = (e: PointerEvent) => {
+			if (e.pointerId !== pointerId) return;
 			// Insertion index = number of row midpoints above the pointer; after
 			// removing the dragged row the index shifts down by one if it was
 			// below the drag origin.
-			const list = dragOrder ?? queued;
 			let target = list.length;
 			for (let idx = 0; idx < list.length; idx++) {
 				const el = rowRefs.current.get(idx);
@@ -913,40 +1222,51 @@ function ComposerBarContent({
 				const next = [...list];
 				const [m] = next.splice(dragIdx, 1);
 				next.splice(to, 0, m);
-				setDragOrder(next);
-				setDragIdx(to);
+				setDrag({ ...activeDrag, order: next, index: to });
 			}
 		};
-		const onUp = () => {
-			setDragIdx(null);
-			setDragOrder((order) => {
-				if (order) pushQueued(order);
-				return null;
-			});
+		const onEnd = (e: PointerEvent) => {
+			if (e.pointerId !== pointerId) return;
+			setDrag(null);
+			if (e.type === 'pointerup' && list.some((q, i) => q !== expected[i])) {
+				void pushQueued(expected, list);
+			}
 		};
 		window.addEventListener('pointermove', onMove);
-		window.addEventListener('pointerup', onUp);
+		window.addEventListener('pointerup', onEnd);
+		window.addEventListener('pointercancel', onEnd);
 		return () => {
 			window.removeEventListener('pointermove', onMove);
-			window.removeEventListener('pointerup', onUp);
+			window.removeEventListener('pointerup', onEnd);
+			window.removeEventListener('pointercancel', onEnd);
 		};
-	}, [dragIdx, dragOrder, queued, pushQueued]);
+	}, [activeDrag, pushQueued]);
 
 	/** 编辑 — the row leaves the kernel queue at once (a copy left behind would
 	 *  drain as its own turn while the user is still editing it), and its text
 	 *  and files load into the composer. Files are re-read so the chips show
 	 *  current content; one that can no longer be read drops out. */
-	const beginEditQueued = (i: number) => {
+	const beginEditQueued = async (i: number) => {
 		const payload = shown[i];
 		if (editing || payload === undefined) return;
-		const draft = text.trim() !== '' || attachments.length > 0;
+		const remaining = shown.filter((_, j) => j !== i);
+		const generation = editSeq.current;
+		if (!(await pushQueued(shown, remaining))) return;
+		if (
+			generation !== editSeq.current ||
+			sessionKeyRef.current !== sessionKey
+		) {
+			await pushQueued(remaining, shown);
+			return;
+		}
+		const draft = draftRef.current;
 		const seq = ++editSeq.current;
 		setEditing({
 			index: i,
 			payload,
-			stash: draft ? { text, attachments } : null,
+			remaining,
+			stash: draft,
 		});
-		pushQueued(shown.filter((_, j) => j !== i));
 		const parts = splitQueuedPayload(payload);
 		setText(parts.text);
 		setAttachments([]);
@@ -967,13 +1287,13 @@ function ComposerBarContent({
 	const cancelEdit = async () => {
 		if (!editing) return;
 		const seq = editSeq.current;
-		if (!(await pushQueued(insertAt(shown, editing.index, editing.payload))))
-			return;
+		const items = insertAt(editing.remaining, editing.index, editing.payload);
+		if (!(await pushQueued(editing.remaining, items))) return;
 		if (seq !== editSeq.current) return;
 		editSeq.current++;
 		setEditing(null);
-		setText(editing.stash?.text ?? '');
-		setAttachments(editing.stash?.attachments ?? []);
+		setText(editing.stash.text);
+		setAttachments(editing.stash.attachments);
 	};
 
 	/** Alt+↑ — the keyboard path for "edit what I just queued": the LAST parked
@@ -1074,7 +1394,7 @@ function ComposerBarContent({
 	};
 
 	// Computer-use approvals live in a modal — not the input strip — because
-	// the grant is scoped differently: "本会话允许" whitelists the tool for the
+	// the grant is scoped differently: "本轮允许" whitelists the tool for the
 	// rest of the current task (computer calls are inherently multi-action, so
 	// re-prompting on every click/type would defeat the flow), then resolves
 	// THIS pending call in one motion. The kernel ends the grant when the turn
@@ -1094,25 +1414,17 @@ function ComposerBarContent({
 		}
 	};
 
+	const modeSeq = useRef(0);
 	const switchMode = async (m: string) => {
-		setMode(m);
+		const key = sessionKeyRef.current;
+		const seq = ++modeSeq.current;
 		try {
 			await agent.setPermissionMode(steerSession, m);
-			if (pending && pending.childId == null && !pending.actions?.length) {
-				const isFileTool =
-					pending.toolName === 'fuzzy_patch' ||
-					pending.toolName === 'apply_patch' ||
-					pending.toolName === 'write_file' ||
-					pending.toolName === 'fs_patch';
-				if (
-					m === 'bypassPermissions' ||
-					m === 'auto' ||
-					(m === 'acceptEdits' && isFileTool)
-				) {
-					await decide(true);
-				}
-			}
+			if (key !== sessionKeyRef.current || seq !== modeSeq.current) return;
+			setMode(m);
+			void fetchModels(key);
 		} catch (e) {
+			if (key !== sessionKeyRef.current || seq !== modeSeq.current) return;
 			console.error('setPermissionMode failed:', e);
 			toast.error(String(e));
 			void fetchModels(sessionKeyRef.current);
@@ -1193,11 +1505,27 @@ function ComposerBarContent({
 
 	return (
 		<TooltipProvider delayDuration={300}>
+			<ConfirmDialog
+				open={confirmation !== null}
+				onOpenChange={(open) => !open && setConfirmation(null)}
+				title={
+					confirmation === '/clear'
+						? '清空当前会话？'
+						: '撤销上一轮的文件修改？'
+				}
+				description={
+					confirmation === '/clear'
+						? '这会删除当前会话的全部消息，无法恢复。'
+						: '将恢复上一轮修改前的文件，删除该轮新建的文件。已被外部修改的文件会跳过。'
+				}
+				confirmLabel={confirmation === '/clear' ? '清空' : '撤销'}
+				onConfirm={() => confirmation && void submit(confirmation)}
+			/>
 			{/* pl-11 mirrors the stream's rail lane once the rail exists;
           an empty session keeps symmetric padding. */}
 			<div
 				className={cn(
-					'pointer-events-none w-full select-none pb-6 pr-4',
+					'pointer-events-none w-full pr-4 pb-6 select-none',
 					view.items.length > 0 || view.streaming ? 'pl-11' : 'pl-4'
 				)}
 			>
@@ -1214,7 +1542,7 @@ function ComposerBarContent({
 					editing ? (
 						/* Keep session controls and queued messages attached to the prompt. */
 						<div
-							className="flex w-full flex-col gap-2 rounded-[24px] bg-panel
+							className="bg-panel flex w-full flex-col gap-2 rounded-[24px]
 								pt-2.5 shadow-[0_2px_12px_rgba(0,0,0,0.025)]"
 						>
 							{planReady ? (
@@ -1222,8 +1550,8 @@ function ComposerBarContent({
                    (icon · label · detail · primary action). It leads the
                    panel: it is the finished turn's only outstanding decision. */
 								<div
-									className="flex select-none items-center gap-2 px-3 pt-0.5
-										text-xs font-medium text-neutral-600"
+									className="flex items-center gap-2 px-3 pt-0.5 text-xs
+										font-medium text-neutral-600 select-none"
 								>
 									<MapIcon className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
 									<span className="shrink-0 font-medium text-neutral-800">
@@ -1278,8 +1606,8 @@ function ComposerBarContent({
 								/* ask_question card — option chips + free-text answer. */
 								<div className="flex flex-col gap-2 px-3.5 pt-0.5">
 									<div
-										className="flex select-none items-start gap-2 text-xs
-											font-medium text-neutral-600"
+										className="flex items-start gap-2 text-xs font-medium
+											text-neutral-600 select-none"
 									>
 										<MessagesSquare
 											className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neutral-500"
@@ -1344,8 +1672,8 @@ function ComposerBarContent({
                    approvals route to the modal dialog (different grant
                    semantics, doesn't belong in the input accessory row). */
 								<div
-									className="flex select-none items-center gap-2 px-3 pt-0.5
-										text-xs font-medium text-neutral-600"
+									className="flex items-center gap-2 px-3 pt-0.5 text-xs
+										font-medium text-neutral-600 select-none"
 								>
 									<span className="flex shrink-0 items-center text-neutral-500">
 										{toolIcon(pending.toolName)}
@@ -1354,21 +1682,22 @@ function ComposerBarContent({
 										{pending.childId != null
 											? '子代理 #' + pending.childId + ' · '
 											: null}
-										{pending.actions?.length ? '需要访问' : '允许执行'}
+										{approvalReason(pending.reason) ??
+											(pending.actions?.length ? '需要访问' : '允许执行')}
 									</span>
 									<TooltipSimple
 										content={
 											<div
-												className="max-h-64 max-w-xl select-text overflow-y-auto
-													whitespace-pre-wrap break-all font-mono text-xs
-													leading-relaxed"
+												className="max-h-64 max-w-xl overflow-y-auto font-mono
+													text-xs leading-relaxed break-all whitespace-pre-wrap
+													select-text"
 											>
-												{pending.args || pending.diff || pending.toolName}
+												{pending.diff || pending.args || pending.toolName}
 											</div>
 										}
 										side="top"
 										sideOffset={8}
-										className="max-w-xl select-text p-2.5 shadow-xl"
+										className="max-w-xl p-2.5 shadow-xl select-text"
 									>
 										<span
 											className="min-w-0 flex-1 cursor-pointer truncate rounded
@@ -1432,8 +1761,8 @@ function ComposerBarContent({
 								/* Attached Todo List Strip */
 								<div className="flex flex-col gap-1.5 px-3 pt-0.5">
 									<div
-										className="flex select-none items-center justify-between
-											text-xs font-medium text-neutral-600"
+										className="flex items-center justify-between text-xs
+											font-medium text-neutral-600 select-none"
 									>
 										<div className="flex min-w-0 items-center gap-2">
 											<ListCheck
@@ -1475,7 +1804,7 @@ function ComposerBarContent({
 											>
 												<ChevronDown
 													className={cn(
-														`duration-250 h-3.5 w-3.5 transition-transform
+														`h-3.5 w-3.5 transition-transform duration-250
 															ease-out`,
 														todoCollapsed ? '-rotate-90' : 'rotate-0'
 													)}
@@ -1485,8 +1814,9 @@ function ComposerBarContent({
 									</div>
 
 									<div
-										className="duration-250 grid w-full
-											transition-[grid-template-rows,opacity] ease-out"
+										className="grid w-full
+											transition-[grid-template-rows,opacity] duration-250
+											ease-out"
 										style={{
 											gridTemplateRows: todoCollapsed ? '0fr' : '1fr',
 											opacity: todoCollapsed ? 0 : 1,
@@ -1495,7 +1825,7 @@ function ComposerBarContent({
 										<div className="min-h-0 w-full overflow-hidden">
 											<div
 												className="flex max-h-[140px] flex-col gap-1
-													overflow-y-auto pb-1 pt-1"
+													overflow-y-auto pt-1 pb-1"
 											>
 												{latestTodos.items.map((item) => (
 													<div
@@ -1515,8 +1845,8 @@ function ComposerBarContent({
 															<TodoStatusMark status={item.status} />
 														</span>
 														<span
-															className="shrink-0 select-none font-mono
-																text-[10.5px] text-neutral-500"
+															className="shrink-0 font-mono text-[10.5px]
+																text-neutral-500 select-none"
 														>
 															#{item.label}
 														</span>
@@ -1558,15 +1888,15 @@ function ComposerBarContent({
                    a long queue cannot push the composer off screen. */
 								<div className="flex flex-col gap-1.5 px-3 pt-0.5">
 									{shown.length > 0 ? (
-										<div className="flex select-none items-center gap-2">
+										<div className="flex items-center gap-2 select-none">
 											<span className="text-xs font-medium text-neutral-800">
 												排队消息
 											</span>
 											<span
 												className="rounded-full
 													bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)]
-													px-1.5 font-mono text-[10.5px] tabular-nums leading-4
-													text-neutral-600"
+													px-1.5 font-mono text-[10.5px] leading-4
+													text-neutral-600 tabular-nums"
 											>
 												{shown.length}
 											</span>
@@ -1594,11 +1924,11 @@ function ComposerBarContent({
 										/* The edited prompt lives in the composer below; this row
                        names it and offers the way back to its old slot. */
 										<div
-											className="flex select-none items-center gap-2 rounded-lg
-												border border-dashed
+											className="flex items-center gap-2 rounded-lg border
+												border-dashed
 												border-[color-mix(in_srgb,var(--husk-black)_18%,transparent)]
 												bg-[color-mix(in_srgb,var(--husk-black)_3%,transparent)]
-												px-2.5 py-1 text-[12px] text-neutral-700"
+												px-2.5 py-1 text-[12px] text-neutral-700 select-none"
 										>
 											<CirclePen
 												className="h-3.5 w-3.5 shrink-0 text-neutral-500"
@@ -1623,11 +1953,10 @@ function ComposerBarContent({
                        row only: no edit, no drag, no send, no delete. */
 										<div
 											key={`pending-steer-${i}`}
-											className="flex select-none items-center gap-2.5
-												rounded-lg border
+											className="flex items-center gap-2.5 rounded-lg border
 												border-[color-mix(in_srgb,var(--husk-black)_6%,transparent)]
 												bg-[color-mix(in_srgb,var(--husk-black)_2%,transparent)]
-												px-2.5 py-1.5 text-[12px] text-neutral-500"
+												px-2.5 py-1.5 text-[12px] text-neutral-500 select-none"
 										>
 											<span
 												className="h-1.5 w-1.5 shrink-0 animate-pulse
@@ -1659,7 +1988,7 @@ function ComposerBarContent({
 																rounded-lg border
 																border-[color-mix(in_srgb,var(--husk-black)_7%,transparent)]
 																bg-[color-mix(in_srgb,var(--husk-black)_2%,transparent)]
-																py-1 pl-1.5 pr-1 text-[12px]
+																py-1 pr-1 pl-1.5 text-[12px]
 																transition-[opacity,border-color]
 																hover:border-[color-mix(in_srgb,var(--husk-black)_14%,transparent)]`,
 															dragIdx === i && 'opacity-40'
@@ -1673,8 +2002,8 @@ function ComposerBarContent({
 														>
 															<span
 																className={cn(
-																	`font-mono text-[10.5px] tabular-nums
-																		text-neutral-400 group-hover:hidden`,
+																	`font-mono text-[10.5px] text-neutral-400
+																		tabular-nums group-hover:hidden`,
 																	dragIdx === i && 'hidden'
 																)}
 															>
@@ -1682,14 +2011,21 @@ function ComposerBarContent({
 															</span>
 															<GripVertical
 																onPointerDown={(e) => {
+																	if (activeDrag || e.button !== 0) return;
 																	e.preventDefault();
-																	setDragIdx(i);
+																	setDrag({
+																		index: i,
+																		pointerId: e.pointerId,
+																		expected: queued,
+																		order: queued,
+																		target: steerSession,
+																	});
 																}}
 																className={cn(
 																	`absolute inset-0 m-auto hidden h-3.5 w-3.5
 																		cursor-grab touch-none text-neutral-400
-																		hover:text-neutral-600
-																		active:cursor-grabbing group-hover:block`,
+																		group-hover:block hover:text-neutral-600
+																		active:cursor-grabbing`,
 																	dragIdx === i && 'block'
 																)}
 															/>
@@ -1740,18 +2076,25 @@ function ComposerBarContent({
 															className="pointer-events-none absolute inset-y-0
 																right-0 flex items-center gap-0.5 rounded-r-lg
 																bg-[linear-gradient(to_right,transparent,color-mix(in_srgb,var(--husk-black)_2%,var(--husk-panel))_1.5rem)]
-																pl-6 pr-1 opacity-0 transition-opacity
-																focus-within:pointer-events-auto
-																focus-within:opacity-100
+																pr-1 pl-6 opacity-0 transition-opacity
 																group-hover:pointer-events-auto
-																group-hover:opacity-100"
+																group-hover:opacity-100
+																focus-within:pointer-events-auto
+																focus-within:opacity-100"
 														>
-															<TooltipSimple content="立即发送（插入当前回合）">
+															<TooltipSimple
+																content={
+																	canSteer(q)
+																		? '立即发送（插入当前回合）'
+																		: '指令将按队列顺序执行'
+																}
+															>
 																<Button
 																	type="button"
 																	variant="ghost"
 																	size="icon-sm"
 																	aria-label="立即发送"
+																	disabled={!canSteer(q)}
 																	className="h-7 w-7 cursor-pointer rounded-md
 																		text-neutral-500 hover:text-neutral-800"
 																	onClick={() => void steerNow(i)}
@@ -1804,8 +2147,8 @@ function ComposerBarContent({
 							) : null}
 
 							<div
-								className="flex flex-col gap-2 rounded-[18px] border
-									border-hairline bg-white p-3
+								className="border-hairline relative flex flex-col gap-2
+									rounded-[18px] border bg-white p-3
 									shadow-[0_2px_8px_rgba(0,0,0,0.02)]"
 							>
 								<AttachmentChips
@@ -1842,6 +2185,7 @@ function ComposerBarContent({
 									agentModeLabel={agentModeLabel}
 									switchAgentMode={switchAgentMode}
 									officeMode={officeMode}
+									permissionModes={permissionModes}
 									modeLabel={modeLabel}
 									mode={mode}
 									switchMode={switchMode}
@@ -1879,8 +2223,8 @@ function ComposerBarContent({
 						</div>
 					) : (
 						<div
-							className="flex w-full flex-col gap-2 rounded-[22px] border
-								border-hairline bg-white p-3
+							className="border-hairline relative flex w-full flex-col gap-2
+								rounded-[22px] border bg-white p-3
 								shadow-[0_2px_12px_rgba(0,0,0,0.025)] hover:border-neutral-300"
 						>
 							<AttachmentChips
@@ -1915,6 +2259,7 @@ function ComposerBarContent({
 								agentModeLabel={agentModeLabel}
 								switchAgentMode={switchAgentMode}
 								officeMode={officeMode}
+								permissionModes={permissionModes}
 								modeLabel={modeLabel}
 								mode={mode}
 								switchMode={switchMode}
@@ -1953,10 +2298,19 @@ function ComposerBarContent({
 				</div>
 			</div>
 
-			{/* Computer-use approval — a modal, not the input strip, because the
-          grant is session-scoped: approving once unblocks every `computer`
-          call for the rest of the session, so the choice deserves a real
-          dialog (and the strip's "允许 / 拒绝" pair can't express it). */}
+			{dragOverlay &&
+				typeof document !== 'undefined' &&
+				(() => {
+					const host = document.querySelector<HTMLElement>(
+						'[data-chat-drop-surface]'
+					);
+					return createPortal(
+						<FileDropGuide overlay={dragOverlay} contained={Boolean(host)} />,
+						host ?? document.body
+					);
+				})()}
+
+			{/* Desktop control offers one-call and current-turn grants. */}
 			<Dialog
 				open={isComputerApproval}
 				onOpenChange={(open) => {
@@ -1973,20 +2327,25 @@ function ComposerBarContent({
 						</DialogTitle>
 						<DialogDescription>
 							Agent 将在你的真实桌面上移动鼠标、点击、打字和截图。
-							选择“本会话允许”后,本轮任务内的点击与输入不再逐次询问,任务结束或点击“停止”即失效;
-							启动应用(launch)始终需要单独确认。
+							选择“本轮允许”后，点击与输入不再逐次询问。任务结束、切换权限或点击“停止”时授权失效。
+							启动应用仍需单独确认。
 						</DialogDescription>
 					</DialogHeader>
-					{pending?.args && (
+					{approvalReason(pending?.reason) && (
+						<p className="text-xs text-neutral-600">
+							{approvalReason(pending?.reason)}
+						</p>
+					)}
+					{(pending?.args || pending?.diff) && (
 						<div
 							className="rounded-lg border border-neutral-200 bg-neutral-50 px-3
 								py-2"
 						>
 							<div
-								className="max-h-32 overflow-y-auto whitespace-pre-wrap
-									break-all font-mono text-[11px] text-neutral-600"
+								className="max-h-32 overflow-y-auto font-mono text-[11px]
+									break-all whitespace-pre-wrap text-neutral-600"
 							>
-								{pending.args}
+								{pending.diff || pending.args}
 							</div>
 						</div>
 					)}
@@ -2010,12 +2369,98 @@ function ComposerBarContent({
 							onClick={() => void decideComputerSession()}
 							className="bg-emerald-600 text-zinc-50 hover:bg-emerald-700"
 						>
-							本会话允许
+							本轮允许
 						</Button>
 					</DialogFooter>
 				</DialogContent>
 			</Dialog>
 		</TooltipProvider>
+	);
+}
+
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const DROP_IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif)$/i;
+
+type DragOverlayState = {
+	names: string[];
+	count: number;
+	allImages: boolean;
+};
+
+function FileDropGuide({
+	overlay,
+	contained = false,
+}: {
+	overlay: DragOverlayState;
+	contained?: boolean;
+}) {
+	const { names, count, allImages } = overlay;
+	const itemCount = count || names.length;
+	const title = allImages
+		? itemCount > 1
+			? `松开以添加 ${itemCount} 张图片`
+			: '松开以添加图片'
+		: itemCount > 1
+			? `松开以添加 ${itemCount} 个附件`
+			: '松开以添加附件';
+	const subtitle =
+		names.length === 1
+			? names[0]
+			: names.length > 1
+				? `${names.slice(0, 2).join('、')}${names.length > 2 ? ` 等 ${names.length} 项` : ''}`
+				: null;
+	return (
+		<div
+			role="status"
+			aria-live="polite"
+			data-file-drop-guide=""
+			className={cn(
+				`animate-in fade-in-0 pointer-events-none z-50 flex items-center
+				justify-center bg-[color-mix(in_srgb,var(--husk-bg)_60%,transparent)]
+				duration-150 motion-reduce:animate-none`,
+				contained ? 'absolute inset-0 pb-14' : 'fixed inset-0'
+			)}
+		>
+			<div
+				aria-hidden="true"
+				className="pointer-events-none absolute inset-3 rounded-[20px] border
+					border-dashed
+					border-[color-mix(in_srgb,var(--husk-fg)_16%,transparent)]"
+			/>
+			<div
+				className={cn(
+					SURFACE_OVERLAY,
+					`shadow-popup animate-in zoom-in-95 relative flex max-w-xs
+					items-center gap-3 rounded-[18px] px-4 duration-150 ease-out
+					motion-reduce:animate-none`,
+					subtitle ? 'py-3' : 'py-2.5'
+				)}
+			>
+				<span
+					className={cn(
+						SUBTLE_BORDER,
+						`flex size-8 shrink-0 items-center justify-center rounded-[10px]
+						border bg-[var(--husk-subtle-surface-hover)] text-neutral-700`
+					)}
+				>
+					{allImages ? (
+						<ImageIcon className="size-4" aria-hidden="true" />
+					) : (
+						<Paperclip className="size-4" aria-hidden="true" />
+					)}
+				</span>
+				<div className="min-w-0">
+					<div className="text-[13px] leading-5 font-medium text-neutral-900">
+						{title}
+					</div>
+					{subtitle && (
+						<div className="text-text-muted truncate text-[11.5px] leading-4">
+							{subtitle}
+						</div>
+					)}
+				</div>
+			</div>
+		</div>
 	);
 }
 
@@ -2045,15 +2490,32 @@ const ATTACHABLE_EXT =
 	/\.(png|jpe?g|gif|webp|bmp|svg|pdf|txt|md|markdown|json|ya?ml|toml|csv|log|rs|ts|tsx|js|jsx|py|go|c|cc|cpp|h|hpp|css|html|sh|sql|ini|conf)$/i;
 
 /** A pasted string that is *only* a path to an attachable file — not prose
- * that happens to mention one, and not multi-line text. Absolute paths only:
- * the kernel cannot expand `~`. */
+ * that happens to mention one, and not multi-line text. Absolute POSIX and
+ * Windows paths (including `file://` URIs) only: the kernel cannot expand `~`. */
 function loneAttachablePath(raw: string): string | null {
 	const text = raw.trim();
-	if (!text || text.length > 512 || /\s/.test(text)) return null;
-	const path = text.startsWith('file://')
-		? decodeURIComponent(text.slice('file://'.length))
-		: text;
-	if (!path.startsWith('/')) return null;
+	if (!text || text.length > 512 || /[\r\n]/.test(text)) return null;
+	let path = text;
+	if (text.startsWith('file://')) {
+		let stripped = text.slice('file://'.length);
+		// Strip localhost host prefix if present (`file://localhost/...`).
+		if (stripped.startsWith('localhost/')) {
+			stripped = stripped.slice('localhost'.length);
+		}
+		try {
+			path = decodeURIComponent(stripped);
+		} catch {
+			return null;
+		}
+		// Windows file URI: `file:///C:/foo.png` → `C:/foo.png`
+		if (/^\/[A-Za-z]:[\\/]/.test(path)) {
+			path = path.slice(1);
+		}
+	} else if (/\s/.test(text)) {
+		return null;
+	}
+	const isAbsolute = path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path);
+	if (!isAbsolute) return null;
 	return ATTACHABLE_EXT.test(path) ? path : null;
 }
 
@@ -2151,6 +2613,17 @@ function ComposerTextarea({
 }) {
 	const mirrorRef = useRef<HTMLDivElement>(null);
 	const taRef = useRef<HTMLTextAreaElement | null>(null);
+	const valueRef = useRef(value);
+	valueRef.current = value;
+	const linuxPasteTimerRef = useRef<number | null>(null);
+	useEffect(
+		() => () => {
+			if (linuxPasteTimerRef.current !== null) {
+				window.clearTimeout(linuxPasteTimerRef.current);
+			}
+		},
+		[]
+	);
 	// Drives the menu's 剪切/复制 enabled state — the textarea has no other
 	// reason to re-render on a selection change.
 	const [hasSelection, setHasSelection] = useState(false);
@@ -2159,6 +2632,8 @@ function ComposerTextarea({
 		null
 	);
 	const open = mention !== null;
+	const listId = useId();
+	const hasOptions = open && mentionRows.length > 0;
 
 	/** Replace the current selection with `snippet` and put the caret after it —
 	 * the textarea is controlled, so this is the only way to insert. */
@@ -2230,6 +2705,7 @@ function ComposerTextarea({
 		<div className="relative">
 			{open && (
 				<MentionPopup
+					id={listId}
 					rows={mentionRows}
 					active={mentionIndex}
 					onPick={onAcceptMention}
@@ -2237,10 +2713,16 @@ function ComposerTextarea({
 			)}
 			{/* Mirror layer — see TokenMirror; its box metrics must track the
           Textarea's exactly or the chips drift off the glyphs. */}
-			<TokenMirror value={value} mirrorRef={mirrorRef} />
+			<TokenMirror value={value} mirrorRef={mirrorRef} plain={officeMode} />
 			<Textarea
 				ref={taRef}
 				data-composer
+				aria-autocomplete="list"
+				aria-controls={hasOptions ? listId : undefined}
+				aria-activedescendant={
+					hasOptions ? `${listId}-${mentionIndex}` : undefined
+				}
+				onBlur={onDismissMention}
 				value={value}
 				onContextMenu={(e) => {
 					// Owning the right-click here means suppressing the native menu
@@ -2263,15 +2745,24 @@ function ComposerTextarea({
 				}}
 				onSelect={(e) => {
 					const el = e.currentTarget;
-					onRefreshMention(el.value, el.selectionStart ?? el.value.length);
+					if (el.selectionStart !== el.selectionEnd) onDismissMention();
+					else if (el === document.activeElement)
+						onRefreshMention(el.value, el.selectionStart ?? el.value.length);
 					setHasSelection((el.selectionStart ?? 0) !== (el.selectionEnd ?? 0));
 				}}
 				onPaste={(e) => {
+					if (linuxPasteTimerRef.current !== null) {
+						window.clearTimeout(linuxPasteTimerRef.current);
+						linuxPasteTimerRef.current = null;
+					}
 					const dt = e.clipboardData;
 					if (import.meta.env.DEV) {
 						console.debug('[paste] types:', Array.from(dt?.types ?? []));
 					}
-					if (!dt) return;
+					if (!dt) {
+						if (isLinux) onAttachClipboardImage(false);
+						return;
+					}
 					const files = pastedFiles(dt);
 					if (files.length > 0) {
 						// The browser would otherwise drop the blob (or paste a stray
@@ -2281,14 +2772,20 @@ function ComposerTextarea({
 						return;
 					}
 					const text = dt.getData('text/plain');
+					const types = Array.from(dt.types ?? []);
 					// Some WebKit paths advertise `Files` yet expose nothing on the
 					// event (and no text either) — that paste would otherwise do
 					// nothing at all.
-					if (!text && Array.from(dt.types ?? []).includes('Files')) {
+					if (!text && types.includes('Files')) {
 						e.preventDefault();
 						void clipboardImages().then((imgs) => {
 							if (imgs.length > 0) onAttachFiles(imgs);
+							else if (isLinux) onAttachClipboardImage(false);
 						});
+						return;
+					}
+					if (!text && isLinux && types.length === 0) {
+						onAttachClipboardImage(false);
 						return;
 					}
 					const path = loneAttachablePath(text);
@@ -2297,11 +2794,19 @@ function ComposerTextarea({
 					// copied (screenshot tools, pi's `/tmp/pi-clipboard-*.png`). Attach
 					// it; if it turns out to be unreadable, type it as the user meant.
 					e.preventDefault();
-					const start = e.currentTarget.selectionStart ?? value.length;
+					const snapshot = valueRef.current;
+					const start = e.currentTarget.selectionStart ?? snapshot.length;
 					const end = e.currentTarget.selectionEnd ?? start;
 					void onAttachPath(path).then((attached) => {
-						if (!attached)
-							onChange(`${value.slice(0, start)}${text}${value.slice(end)}`);
+						if (attached) return;
+						const current = valueRef.current;
+						if (current === snapshot) {
+							onChange(
+								`${current.slice(0, start)}${text}${current.slice(end)}`
+							);
+						} else {
+							insertAtCaret(text);
+						}
 					});
 				}}
 				onKeyDown={(e) => {
@@ -2311,8 +2816,17 @@ function ComposerTextarea({
 						(e.ctrlKey || e.metaKey) &&
 						(e.key === 'v' || e.key === 'V')
 					) {
-						// WebKitGTK can omit image data from paste events.
-						onAttachClipboardImage(false);
+						// WebKitGTK can omit paste events or deliver empty clipboardData
+						// for images. Defer the native fallback by one short tick so a
+						// real `onPaste` with `files` cancels it instead of attaching the
+						// same screenshot twice.
+						if (linuxPasteTimerRef.current !== null) {
+							window.clearTimeout(linuxPasteTimerRef.current);
+						}
+						linuxPasteTimerRef.current = window.setTimeout(() => {
+							linuxPasteTimerRef.current = null;
+							onAttachClipboardImage(false);
+						}, 50);
 					}
 					if (e.altKey && e.key === 'ArrowUp' && !value.trim()) {
 						// Codex parity — Alt+↑ on an empty composer pops the newest
@@ -2323,7 +2837,18 @@ function ComposerTextarea({
 							return;
 						}
 					}
-					if (open) {
+					if (open && e.key === 'Escape') {
+						e.preventDefault();
+						onDismissMention();
+						return;
+					}
+					if (
+						hasOptions &&
+						!e.shiftKey &&
+						!e.altKey &&
+						!e.metaKey &&
+						!e.ctrlKey
+					) {
 						if (e.key === 'ArrowDown') {
 							e.preventDefault();
 							setMentionIndex(
@@ -2341,11 +2866,6 @@ function ComposerTextarea({
 							const row =
 								mentionRows[Math.min(mentionIndex, mentionRows.length - 1)];
 							if (row) onAcceptMention(row);
-							return;
-						}
-						if (e.key === 'Escape') {
-							e.preventDefault();
-							onDismissMention();
 							return;
 						}
 					}
@@ -2498,13 +3018,18 @@ function ComposerSendControl({
 						<TooltipTrigger asChild>
 							<button
 								type="button"
-								className="shadow-xs flex h-8 w-8 shrink-0 cursor-pointer
-									items-center justify-center rounded-full border
+								className={cn(
+									`flex h-8 w-8 shrink-0 cursor-pointer items-center
+									justify-center rounded-full border
 									border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
-									bg-neutral-100 text-neutral-700 transition-all
+									bg-neutral-100 text-neutral-700 shadow-xs
+									transition-[background-color,color,border-color,transform]
 									hover:bg-neutral-200 active:scale-95
-									dark:border-[var(--husk-n300)] dark:bg-[var(--husk-hover)]
-									dark:hover:bg-[var(--husk-border)]"
+									motion-reduce:transition-none dark:border-[var(--husk-n300)]
+									dark:bg-[var(--husk-hover)]
+									dark:hover:bg-[var(--husk-border)]`,
+									FOCUS_RING
+								)}
 								onClick={() => void submit()}
 								aria-label="排队发送"
 							>
@@ -2520,12 +3045,16 @@ function ComposerSendControl({
 					<TooltipTrigger asChild>
 						<button
 							type="button"
-							className="shadow-xs group relative flex h-8 w-8 shrink-0
-								cursor-pointer items-center justify-center rounded-full border
+							className={cn(
+								`group relative flex h-8 w-8 shrink-0 cursor-pointer
+								items-center justify-center rounded-full border
 								border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
-								bg-neutral-100 transition-all hover:bg-neutral-200
-								dark:border-[var(--husk-n300)] dark:bg-[var(--husk-hover)]
-								dark:hover:bg-[var(--husk-border)]"
+								bg-neutral-100 shadow-xs
+								transition-[background-color,border-color] hover:bg-neutral-200
+								motion-reduce:transition-none dark:border-[var(--husk-n300)]
+								dark:bg-[var(--husk-hover)] dark:hover:bg-[var(--husk-border)]`,
+								FOCUS_RING
+							)}
 							onClick={() => void cancel()}
 							aria-label="中断回复"
 						>
@@ -2553,9 +3082,13 @@ function ComposerSendControl({
 				<TooltipTrigger asChild>
 					<button
 						type="button"
-						className="shadow-xs flex h-8 w-8 shrink-0 cursor-pointer
-							items-center justify-center rounded-full bg-neutral-900 text-white
-							transition-all hover:bg-black active:scale-95"
+						className={cn(
+							`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center
+							rounded-full bg-neutral-900 text-white shadow-xs
+							transition-[background-color,transform] hover:bg-black
+							active:scale-95 motion-reduce:transition-none`,
+							FOCUS_RING
+						)}
 						onClick={() => void submit()}
 						aria-label="发送"
 					>
@@ -2570,10 +3103,10 @@ function ComposerSendControl({
 		<button
 			type="button"
 			disabled
-			className="flex h-8 w-8 shrink-0 cursor-not-allowed select-none
-				items-center justify-center rounded-full border
+			className="flex h-8 w-8 shrink-0 cursor-not-allowed items-center
+				justify-center rounded-full border
 				border-[color-mix(in_srgb,var(--husk-n200)_50%,transparent)]
-				bg-neutral-100 text-neutral-300 transition-all
+				bg-neutral-100 text-neutral-300 transition-colors select-none
 				dark:border-[var(--husk-border)] dark:bg-[var(--husk-active)]
 				dark:text-[var(--husk-focus)]"
 			aria-label="无法发送 (请输入内容)"
@@ -2588,6 +3121,7 @@ function ComposerToolbar({
 	agentModeLabel,
 	switchAgentMode,
 	officeMode,
+	permissionModes,
 	modeLabel,
 	mode,
 	switchMode,
@@ -2622,6 +3156,7 @@ function ComposerToolbar({
 	/** Office workspace —「工作」only appears in the mode dropdown there. */
 	officeMode?: boolean;
 	modeLabel: string;
+	permissionModes?: string[];
 	mode: string;
 	switchMode: (m: string) => Promise<void>;
 	activeModel: string;
@@ -2737,6 +3272,7 @@ function ComposerToolbar({
 					switchAgentMode={switchAgentMode}
 					officeMode={officeMode}
 					mode={mode}
+					permissionModes={permissionModes}
 					modeLabel={modeLabel}
 					switchMode={switchMode}
 					density={density}

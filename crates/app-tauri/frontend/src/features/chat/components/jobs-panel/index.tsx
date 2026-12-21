@@ -16,19 +16,18 @@ import {
 	Square,
 	SquareTerminal,
 	X,
-} from 'lucide-react';
-import { toast } from 'sonner';
+} from '@keyline-icons/react';
+import { toast } from '@/lib/toast';
 import { cn } from '@/lib/utils';
-import { TooltipSimple } from '@/components/ui/tooltip';
 import { Orb } from '@/features/chat/components/agent-orb';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
 	DOCK_CHEVRON_LANE,
 	DOCK_GLYPH_LANE,
-	DOCK_ICON_BUTTON,
 	DOCK_INSET,
 	DOCK_ROW,
 	DOCK_TEXT_ACTION,
+	DockActionButton,
 	DockChip,
 	DockEmpty,
 	DockSummary,
@@ -127,35 +126,6 @@ function useLogTail(root: string, session: number, job: BgJob, open: boolean) {
 	return { tail, error };
 }
 
-function ActionButton({
-	label,
-	onClick,
-	disabled,
-	children,
-}: {
-	label: string;
-	onClick: () => void;
-	disabled?: boolean;
-	children: React.ReactNode;
-}) {
-	return (
-		<TooltipSimple content={label} side="top">
-			<button
-				type="button"
-				aria-label={label}
-				disabled={disabled}
-				onClick={(e) => {
-					e.stopPropagation();
-					onClick();
-				}}
-				className={cn(DOCK_ICON_BUTTON, 'h-5 w-5')}
-			>
-				{children}
-			</button>
-		</TooltipSimple>
-	);
-}
-
 const CHIP_TONE: Record<JobTone, DockChipTone> = {
 	running: 'sky',
 	paused: 'neutral',
@@ -206,7 +176,10 @@ function JobRow({
 				aria-label={`${job.id} ${jobStateLabel(job)}`}
 				onClick={onToggle}
 				onKeyDown={(e) => {
-					if (e.key === 'Enter' || e.key === ' ') {
+					if (
+						e.currentTarget === e.target &&
+						(e.key === 'Enter' || e.key === ' ')
+					) {
 						e.preventDefault();
 						onToggle();
 					}
@@ -224,8 +197,8 @@ function JobRow({
 					<ToneIcon tone={tone} />
 				</span>
 				<span
-					className="min-w-0 flex-1 truncate font-mono text-[11px]
-						text-text-primary"
+					className="text-text-primary min-w-0 flex-1 truncate font-mono
+						text-[11px]"
 					title={job.command}
 				>
 					{job.command}
@@ -256,63 +229,63 @@ function JobRow({
 					{restored ? (
 						// The record has no process behind it — the only thing to do with
 						// it is drop it from the list.
-						<ActionButton
+						<DockActionButton
 							label="移除记录"
 							disabled={busy}
 							onClick={() => act('remove')}
 						>
-							<X className="h-3 w-3" />
-						</ActionButton>
+							<X className="h-3 w-3" aria-hidden="true" />
+						</DockActionButton>
 					) : (
 						<>
 							{job.state.kind === 'running' && (
-								<ActionButton
+								<DockActionButton
 									label="暂停"
 									disabled={busy}
 									onClick={() => act('pause')}
 								>
-									<Pause className="h-3 w-3" />
-								</ActionButton>
+									<Pause className="h-3 w-3" aria-hidden="true" />
+								</DockActionButton>
 							)}
 							{job.state.kind === 'paused' && (
-								<ActionButton
+								<DockActionButton
 									label="继续"
 									disabled={busy}
 									onClick={() => act('resume')}
 								>
-									<Play className="h-3 w-3" />
-								</ActionButton>
+									<Play className="h-3 w-3" aria-hidden="true" />
+								</DockActionButton>
 							)}
 							{live ? (
-								<ActionButton
+								<DockActionButton
 									label="终止"
 									disabled={busy}
 									onClick={() => act('kill')}
 								>
-									<Square className="h-3 w-3" />
-								</ActionButton>
+									<Square className="h-3 w-3" aria-hidden="true" />
+								</DockActionButton>
 							) : (
-								<ActionButton
+								<DockActionButton
 									label="移除"
 									disabled={busy}
 									onClick={() => act('remove')}
 								>
-									<X className="h-3 w-3" />
-								</ActionButton>
+									<X className="h-3 w-3" aria-hidden="true" />
+								</DockActionButton>
 							)}
 						</>
 					)}
 				</span>
 			</div>
 			{open && (
-				<div className="mb-2 ml-6 mr-0.5">
+				<div className="mr-0.5 mb-2 ml-6">
 					<div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-						<span className="font-mono text-[10.5px] text-text-muted">
+						<span className="text-text-muted font-mono text-[10.5px]">
 							{job.id}
 						</span>
 						<DockChip tone={CHIP_TONE[tone]}>{jobStateLabel(job)}</DockChip>
 						<span
-							className="font-mono text-[10.5px] tabular-nums text-text-muted"
+							className="text-text-muted font-mono text-[10.5px] tabular-nums"
 						>
 							{formatElapsed(jobElapsedMs(job, snapshotAt, now))}
 						</span>
@@ -337,8 +310,8 @@ function JobRow({
 						<pre
 							className={cn(
 								DOCK_INSET,
-								`max-h-64 select-text overflow-auto whitespace-pre-wrap
-									break-words px-2.5 py-2 font-mono text-[10.5px] leading-[1.5]`
+								`max-h-64 overflow-auto px-2.5 py-2 font-mono text-[10.5px]
+									leading-[1.5] break-words whitespace-pre-wrap select-text`
 							)}
 						>
 							{restored
@@ -418,9 +391,9 @@ export function JobsList({
 			</DockToolbar>
 			<div
 				data-dock-scroll=""
-				className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+				className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
 			>
-				<div className="flex w-full flex-col gap-0.5 px-2 pb-3 pt-1.5">
+				<div className="flex w-full flex-col gap-0.5 px-2 pt-1.5 pb-3">
 					{jobs.length === 0 ? (
 						<DockEmpty
 							icon={SquareTerminal}
