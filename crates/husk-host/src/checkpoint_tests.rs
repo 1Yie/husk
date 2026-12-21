@@ -36,11 +36,71 @@ fn call(id: &str, arguments: &str) -> ToolCall {
 }
 
 #[tokio::test]
+async fn recovery_only_stamps_new_compaction_markers() {
+    let (_dir, store, checkpoint, _output) = setup();
+    let old = ChatMessage::compaction(900, 100, 2, true);
+    let mut history = vec![ChatMessage::system("system"), old.clone()];
+    checkpoint.begin(&history, "task", meta(), 1, 16_000);
+    history.extend([
+        ChatMessage::user("task"),
+        ChatMessage::compaction(14000, 8000, 6, false),
+    ]);
+    checkpoint.record_canonical(&history);
+    checkpoint.flush().await;
+    let restored = store.load_history(1).unwrap();
+    assert_eq!(restored[1].content, old.content);
+    let data: serde_json::Value =
+        serde_json::from_str(restored[3].content.as_deref().unwrap()).unwrap();
+    assert_eq!(data["context_window"], 16_000);
+    assert_eq!(data["after_tokens"], 8000);
+}
+
+#[tokio::test]
+async fn tool_images_follow_the_current_result_once_including_turn_end() {
+    let (_dir, _store, checkpoint, mut output) = setup();
+    let system = ChatMessage::system("system");
+    checkpoint.begin(std::slice::from_ref(&system), "task", meta(), 0, 16000);
+    let mut history = vec![system, ChatMessage::user("task")];
+    let mut ask = ChatMessage::assistant("");
+    ask.tool_calls = Some(vec![call("same", "{}")]);
+    let image = |name: &str| {
+        ChatMessage::tool_result("same", "result").tool_result_with_images(vec![
+            agent_llm::types::ImageRef::for_path(name.into()).unwrap(),
+        ])
+    };
+    let first = image("one.png");
+    history.extend([ask.clone(), first.clone()]);
+    checkpoint.record_canonical(&history);
+    checkpoint.record_canonical(&history);
+    history.extend([ask.clone(), first]);
+    checkpoint.record_canonical(&history);
+    history.extend([ask, image("two.png")]);
+    checkpoint.end(&history).await;
+    checkpoint.drain().await;
+    let mut paths = Vec::new();
+    while let Some(event) = output.try_recv() {
+        if let agent_ipc::UiEvent::Custom { kind, payload } = event {
+            if kind == "tool.images" {
+                assert_eq!(payload["call_id"], "same");
+                paths.push(payload["images"][0]["path"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(paths, ["one.png", "one.png", "two.png"]);
+}
+
+#[tokio::test]
 async fn live_display_hides_recovery_only_rows_until_the_turn_commits() {
     let (_dir, store, checkpoint, _output) = setup();
     let mut assistant = ChatMessage::assistant("");
     assistant.tool_calls = Some(vec![call("pending", "{}")]);
-    checkpoint.begin(&[ChatMessage::system("system"), assistant], "task", meta());
+    checkpoint.begin(
+        &[ChatMessage::system("system"), assistant],
+        "task",
+        meta(),
+        0,
+        16000,
+    );
     checkpoint.drain().await;
 
     // The resumed engine needs a paired result and the interrupted notice.
@@ -105,7 +165,7 @@ async fn standalone_checkpoint_observes_actual_messages_and_tools_even_for_compa
     use futures::StreamExt;
     let (_dir, store, checkpoint, _output) = setup();
     let system = ChatMessage::system("session prompt");
-    checkpoint.begin(std::slice::from_ref(&system), "task", meta());
+    checkpoint.begin(std::slice::from_ref(&system), "task", meta(), 0, 16000);
     let scripted = Arc::new(agent_testkit::ScriptedProvider::new());
     let provider = checkpoint.wrap(scripted.clone());
     for messages in [
@@ -171,7 +231,7 @@ async fn a_busy_file_lock_does_not_block_the_async_thread() {
         release_flag.store(true, Ordering::Release);
         fs2::FileExt::unlock(&file).unwrap();
     });
-    checkpoint.begin(&[ChatMessage::system("system")], "task", meta());
+    checkpoint.begin(&[ChatMessage::system("system")], "task", meta(), 0, 16000);
     assert!(
         !released.load(Ordering::Acquire),
         "begin blocked on the file lock"
@@ -200,7 +260,7 @@ async fn a_transient_write_failure_retries_without_another_model_chunk() {
         .join(store.dir_name().unwrap())
         .join("1.recovery.json");
     std::fs::create_dir(&recovery).unwrap();
-    checkpoint.begin(&[ChatMessage::system("system")], "task", meta());
+    checkpoint.begin(&[ChatMessage::system("system")], "task", meta(), 0, 16000);
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(event) = output.recv().await {
             if matches!(event, agent_ipc::UiEvent::SystemMessage(ref text) if text.contains("保存运行中的会话失败")) {
@@ -226,6 +286,8 @@ async fn a_different_system_context_cannot_replace_user_history_even_with_the_sa
         &[ChatMessage::system("shared heading\nuser context")],
         "task",
         meta(),
+        0,
+        16000,
     );
     checkpoint.drain().await;
     let revision = checkpoint.revision();
@@ -298,7 +360,13 @@ async fn exact_dispatch_ids_cover_vetoes_and_shared_plugin_reload() {
     );
     let mut assistant = ChatMessage::assistant("");
     assistant.tool_calls = Some(vec![call("one", "{}"), call("two", "{}")]);
-    checkpoint.begin(&[ChatMessage::system("system"), assistant], "task", meta());
+    checkpoint.begin(
+        &[ChatMessage::system("system"), assistant],
+        "task",
+        meta(),
+        0,
+        16000,
+    );
     let shared = HookChain::new();
     shared.replace(vec![Arc::new(Veto)]);
     let hooks = checkpoint.hooks(shared.clone());
@@ -387,7 +455,13 @@ async fn slow_plugins_cannot_push_a_later_veto_past_a_shared_timeout() {
     );
     let mut assistant = ChatMessage::assistant("");
     assistant.tool_calls = Some(vec![call("one", "{}")]);
-    checkpoint.begin(&[ChatMessage::system("system"), assistant], "task", meta());
+    checkpoint.begin(
+        &[ChatMessage::system("system"), assistant],
+        "task",
+        meta(),
+        0,
+        16000,
+    );
     let shared = HookChain::new();
     shared.replace(vec![Arc::new(Slow), Arc::new(Slow), Arc::new(Veto)]);
     let hooks = checkpoint.hooks(shared);
@@ -408,7 +482,7 @@ async fn streamed_writes_keep_the_turn_start_stamp() {
     let (_dir, store, checkpoint, _output) = setup();
     let mut started = meta();
     started.updated_at = 42;
-    checkpoint.begin(&[ChatMessage::system("system")], "task", started);
+    checkpoint.begin(&[ChatMessage::system("system")], "task", started, 0, 16000);
     checkpoint.drain().await;
     assert_eq!(store.meta(1).unwrap().updated_at, 42);
 }
@@ -456,7 +530,7 @@ async fn a_completed_opaque_only_round_is_preserved_for_recovery() {
     let (_dir, store, checkpoint, _output) = setup();
     let system = ChatMessage::system("system");
     let request = vec![system.clone(), ChatMessage::user("task")];
-    checkpoint.begin(std::slice::from_ref(&system), "task", meta());
+    checkpoint.begin(std::slice::from_ref(&system), "task", meta(), 0, 16000);
     checkpoint.drain().await;
     let state = agent_llm::ProviderState {
         origin: "fixture-origin".into(),
@@ -499,7 +573,7 @@ async fn keepalive_is_forwarded_but_never_drafted() {
     let (_dir, store, checkpoint, _output) = setup();
     let system = ChatMessage::system("system");
     let request = vec![system.clone(), ChatMessage::user("task")];
-    checkpoint.begin(std::slice::from_ref(&system), "task", meta());
+    checkpoint.begin(std::slice::from_ref(&system), "task", meta(), 0, 16000);
     checkpoint.drain().await;
     let provider = checkpoint.wrap(Arc::new(SilentThenAnswer));
     let mut stream = provider
@@ -545,7 +619,7 @@ async fn script_replay_survives_reopen_without_changing_model_history() {
     use agent_ipc::UiEvent;
     let (dir, store, checkpoint, _output) = setup();
     let system = ChatMessage::system("system");
-    checkpoint.begin(std::slice::from_ref(&system), "task", meta());
+    checkpoint.begin(std::slice::from_ref(&system), "task", meta(), 0, 16000);
     let mut issuer = ChatMessage::assistant("");
     issuer.tool_calls = Some(vec![ToolCall {
         name: "codemode".into(),
@@ -625,4 +699,72 @@ async fn script_replay_survives_reopen_without_changing_model_history() {
         .contains("private"));
     reopened.remove(1).unwrap();
     assert!(reopened.script_replay(1, &page[0]).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn batch_display_record_matches_long_results_and_keeps_rejected_items() {
+    use agent_ipc::UiEvent;
+    let (_dir, store, checkpoint, _output) = setup();
+    let system = ChatMessage::system("system");
+    checkpoint.begin(std::slice::from_ref(&system), "task", meta(), 0, 16000);
+    let mut issuer = ChatMessage::assistant("");
+    issuer.tool_calls = Some(vec![ToolCall {
+        name: "batch_execute".into(),
+        id: "outer".into(),
+        arguments: "{}".into(),
+    }]);
+    let mut history = vec![system, ChatMessage::user("task"), issuer];
+    checkpoint.record_canonical(&history);
+    let send = |event| checkpoint.ui.send(event).unwrap();
+    send(UiEvent::ToolCallStarted {
+        name: "batch_execute".into(),
+        call_id: "outer".into(),
+        args_preview: "2 calls".into(),
+        parent: None,
+        child_id: None,
+    });
+    for id in ["one", "two"] {
+        send(UiEvent::ToolCallQueued {
+            name: "smart_read".into(),
+            call_id: id.into(),
+            args_preview: id.into(),
+            parent: Some("outer".into()),
+            child_id: None,
+        });
+    }
+    for id in ["two", "one"] {
+        send(UiEvent::ToolCallFinished {
+            name: "smart_read".into(),
+            call_id: id.into(),
+            ok: id == "one",
+            content: id.into(),
+            parent: Some("outer".into()),
+            child_id: None,
+            ui_type: (id == "two").then(|| "rejected".into()),
+        });
+    }
+    let prefix = "[batch_execute — 2 calls]\n";
+    send(UiEvent::ToolCallFinished {
+        name: "batch_execute".into(),
+        call_id: "outer".into(),
+        ok: true,
+        content: format!("{prefix}\n[output truncated]"),
+        parent: None,
+        child_id: None,
+        ui_type: None,
+    });
+    checkpoint.drain().await;
+    history.push(ChatMessage::tool_result(
+        "outer",
+        format!("{prefix}{}", "x".repeat(20000)),
+    ));
+    checkpoint.end(&history).await;
+    let replay = store
+        .display_replay(1, history.last().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.calls.len(), 2);
+    assert_eq!(replay.calls[0].content, "one");
+    assert_eq!(replay.calls[1].ui_type.as_deref(), Some("rejected"));
+    assert_eq!(replay.calls[1].parent_id.as_deref(), Some("outer"));
 }

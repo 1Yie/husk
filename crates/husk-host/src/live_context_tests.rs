@@ -562,7 +562,7 @@ fn budget_fitting_accepts_the_mandatory_set_at_the_budget_boundary() {
     let mut messages = vec![fixed, task, ChatMessage::assistant("old".repeat(2_000))];
     messages.extend(round);
     let wire = context
-        .request_messages(messages.clone(), None, None)
+        .request_messages(messages.clone(), None, None, &RequestMemory::default())
         .expect("fitter hysteresis must not reject a mandatory set that fits");
     // The host creates a new state row on each request; only its timestamp is
     // nondeterministic. Every caller-owned message must match byte-for-byte.
@@ -570,7 +570,9 @@ fn budget_fitting_accepts_the_mandatory_set_at_the_budget_boundary() {
     assert_eq!(wire, mandatory, "only disposable history should be removed");
     assert!(agent_kernel::compaction::estimate_tokens(&wire) <= window * 9 / 10);
     context.set_context_window(window - 2);
-    assert!(context.request_messages(messages, None, None).is_err());
+    assert!(context
+        .request_messages(messages, None, None, &RequestMemory::default())
+        .is_err());
 }
 
 #[tokio::test]
@@ -738,4 +740,35 @@ fn visual_reply_guidance_is_optional_and_keeps_mode_contracts() {
             mode == AgentMode::Office
         );
     }
+}
+
+#[test]
+fn optional_observations_never_displace_current_work_or_advertise_hidden_tools() {
+    let required = vec![
+        ChatMessage::system("required"),
+        ChatMessage::user("current objective"),
+    ];
+    let mut view = required.clone();
+    let overlay = RequestMemory {
+        observations: vec![
+            ("workspace", "workspace: \"app\"\n".into()),
+            ("skill", "skill: \"hidden\"\n".into()),
+            ("agent", "agent: \"hidden\"\n".into()),
+            ("module", "m".repeat(20_000)),
+        ],
+        ..Default::default()
+    };
+    overlay.add_observations(
+        &mut view,
+        agent_kernel::compaction::estimate_tokens(&required),
+        None,
+    );
+    assert_eq!(view, required);
+    overlay.add_observations(&mut view, 4000, None);
+    assert_eq!(view.first(), required.first());
+    assert_eq!(view.last(), required.last());
+    let hint = view[1].content.as_deref().unwrap();
+    assert!(hint.contains("workspace:") && hint.contains("[budget limited]"));
+    assert!(!hint.contains("hidden"));
+    assert!(agent_kernel::compaction::estimate_tokens(&view) <= 4000);
 }

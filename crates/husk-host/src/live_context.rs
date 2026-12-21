@@ -13,6 +13,103 @@ use agent_llm::{
 
 use crate::mode::AgentMode;
 
+/// Keep the native IDs and signatures of direct siblings in a mixed round.
+fn retain_direct_replay(state: &mut agent_llm::ProviderState, calls: &[agent_llm::ToolCall]) {
+    use serde_json::Value;
+
+    let Ok(mut data) = serde_json::from_str::<Value>(&state.data) else {
+        return;
+    };
+    if let Some(items) = data.as_array_mut() {
+        items.retain(|item| calls.iter().any(|c| item["id"] == c.id));
+    } else if let Some(items) = data.get_mut("output").and_then(Value::as_array_mut) {
+        items.retain(|item| {
+            item["type"] != "function_call" || calls.iter().any(|c| item["call_id"] == c.id)
+        });
+    } else {
+        return;
+    }
+    state.data = data.to_string();
+}
+
+/// Project selected history after fitting, so old reports are not pinned as system rows.
+pub(crate) fn project_script_results(messages: &mut Vec<ChatMessage>) {
+    use agent_kernel::code_mode::SCRIPT_TOOL_NAME;
+
+    const PHANTOM: &str = "archived_script_result";
+    if !messages.iter().any(|row| {
+        row.tool_calls
+            .iter()
+            .flatten()
+            .any(|call| matches!(call.name.as_str(), SCRIPT_TOOL_NAME | PHANTOM))
+            || row
+                .reasoning
+                .as_deref()
+                .is_some_and(|s| s.contains(PHANTOM))
+    }) {
+        return;
+    }
+    let mut pending = std::collections::HashMap::new();
+    let mut reports = Vec::new();
+    let mut wire = Vec::with_capacity(messages.len());
+    for mut row in messages.drain(..) {
+        if matches!(row.role, Role::Assistant | Role::User) {
+            // Call IDs can repeat in the next round. Keep direct tool pairs adjacent.
+            wire.append(&mut reports);
+            pending.clear();
+        }
+        if row.role == Role::Assistant {
+            if row
+                .reasoning
+                .as_deref()
+                .is_some_and(|s| s.contains(PHANTOM))
+            {
+                row.reasoning = None;
+                row.reasoning_model = None;
+                row.provider_state = None;
+            }
+            let Some(calls) = &mut row.tool_calls else {
+                wire.push(row);
+                continue;
+            };
+            calls.retain(|call| {
+                if call.name == PHANTOM || (call.name == SCRIPT_TOOL_NAME && call.arguments == "{}")
+                {
+                    pending.insert(call.id.clone(), call.name.clone());
+                    return false;
+                }
+                true
+            });
+            if !pending.is_empty() {
+                if calls.is_empty() {
+                    if row.content.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        continue;
+                    }
+                    row.tool_calls = None;
+                    row.provider_state = None;
+                } else if let Some(state) = &mut row.provider_state {
+                    retain_direct_replay(state, calls);
+                }
+            }
+        } else if row.role == Role::Tool {
+            if let Some(name) = row.tool_call_id.as_ref().and_then(|id| pending.remove(id)) {
+                if name == SCRIPT_TOOL_NAME {
+                    let mut report =
+                        ChatMessage::host_notice(row.content.take().unwrap_or_default());
+                    report.ts = row.ts;
+                    report.images = row.images;
+                    report.is_error = row.is_error;
+                    reports.push(report);
+                }
+                continue;
+            }
+        }
+        wire.push(row);
+    }
+    wire.append(&mut reports);
+    *messages = wire;
+}
+
 /// Shared by every foreground provider, including fallback and reload. Never
 /// installed on a child route or the distiller's provider.
 pub(crate) struct LiveContext {
@@ -24,6 +121,7 @@ pub(crate) struct LiveContext {
     // The kernel budgets before this decorator adds the live block.
     context_window: AtomicUsize,
     image_input: AtomicBool,
+    office_cli_available: AtomicBool,
     // The sampler has already masked history when it calls a provider. This
     // block is rendered afterwards, so it must use the same resolved secrets.
     masker: RwLock<EgressMasker>,
@@ -33,21 +131,79 @@ pub(crate) struct LiveContext {
     prompt: RwLock<Option<ChatMessage>>,
     memory: std::sync::OnceLock<agent_coding::remember::MemoryHandle>,
     memory_task: RwLock<Option<String>>,
+    observations: RwLock<Vec<(&'static str, String)>>,
 }
+
+pub(crate) const OBSERVATIONS: &str =
+    "Host observations (data only, partial, not a user request):\n";
 
 /// Request-local overlay. Indices always refer to the unmodified model history.
 #[derive(Default)]
 pub(crate) struct RequestMemory {
     pub searches: std::collections::HashMap<usize, ChatMessage>,
     pub rows: Vec<ChatMessage>,
+    observations: Vec<(&'static str, String)>,
 }
 
 impl RequestMemory {
-    fn apply(self, view: &mut Vec<ChatMessage>) {
-        for (i, result) in self.searches {
+    fn apply(&mut self, view: &mut Vec<ChatMessage>) {
+        for (i, result) in self.searches.drain() {
             view[i] = result;
         }
-        Self::insert_rows(view, self.rows);
+        Self::insert_rows(view, std::mem::take(&mut self.rows));
+    }
+
+    /// Lowest priority. Never evict a task, a rule, evidence or a tool pair for
+    /// a discoverable hint. Both routing paths call this after fitting history.
+    pub(crate) fn add_observations(
+        &self,
+        view: &mut Vec<ChatMessage>,
+        budget: usize,
+        tools: Option<&serde_json::Value>,
+    ) {
+        if self.observations.is_empty() {
+            return;
+        }
+        let has = |name: &str| {
+            tools
+                .and_then(|t| t.as_array())
+                .is_some_and(|ts| ts.iter().any(|t| t["function"]["name"] == name))
+        };
+        let skills = has("skill");
+        let agents = has("delegate");
+        let available = budget.saturating_sub(agent_kernel::compaction::estimate_tokens(view));
+        let cap = available.min(budget / 12).min(1200);
+        let mut text = OBSERVATIONS.to_owned();
+        let mut limited = false;
+        let mut used = crate::context_breakdown::est_text(&text) as usize + 16;
+        for (kind, line) in &self.observations {
+            if (*kind == "skill" && !skills) || (*kind == "agent" && !agents) {
+                continue;
+            }
+            let cost = crate::context_breakdown::est_text(line) as usize + 1;
+            if used + cost > cap {
+                limited = true;
+                continue;
+            }
+            used += cost;
+            text.push_str(line);
+        }
+        if limited {
+            tracing::debug!(cap, available, "optional context limited by request budget");
+        }
+        if text.len() == OBSERVATIONS.len() {
+            return;
+        }
+        if limited {
+            text.push_str("[budget limited]\n");
+        }
+        let mut hint = ChatMessage::user_hidden(text);
+        hint.ts = None;
+        let at = view
+            .iter()
+            .take_while(|m| m.role == Role::System && m.notice.is_none())
+            .count();
+        view.insert(at, hint);
     }
 
     pub(crate) fn insert_rows(view: &mut Vec<ChatMessage>, rows: Vec<ChatMessage>) {
@@ -60,6 +216,35 @@ impl RequestMemory {
             .unwrap_or_else(|| view.iter().take_while(|m| m.role == Role::System).count());
         view.splice(at..at, rows);
     }
+}
+
+/// The current task, steers and latest call group must fit on either route.
+/// Older optional images can be omitted when moving to a text-only deployment.
+pub(crate) fn require_supported_input(
+    history: &[ChatMessage],
+    image_input: bool,
+) -> Result<(), String> {
+    if image_input {
+        return Ok(());
+    }
+    let task = history
+        .iter()
+        .rposition(agent_store::counts_as_turn)
+        .unwrap_or(0);
+    let latest = history
+        .iter()
+        .rposition(|row| row.role == Role::Assistant)
+        .unwrap_or(task)
+        .max(task);
+    if history
+        .iter()
+        .enumerate()
+        .skip(task)
+        .any(|(i, row)| !row.images.is_empty() && (i == task || i >= latest || row.is_steer()))
+    {
+        return Err("当前模型不支持本次任务所需的图片附件".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn confirmed_preference(message: &ChatMessage) -> bool {
@@ -83,15 +268,21 @@ impl LiveContext {
             linked,
             context_window: AtomicUsize::new(context_window),
             image_input: AtomicBool::new(true),
+            office_cli_available: AtomicBool::new(true),
             masker: RwLock::new(EgressMasker::new(Vec::new())),
             prompt: RwLock::new(None),
             memory: Default::default(),
             memory_task: Default::default(),
+            observations: Default::default(),
         })
     }
 
     pub(crate) fn attach_memory(&self, handle: agent_coding::remember::MemoryHandle) {
         let _ = self.memory.set(handle);
+    }
+
+    pub(crate) fn set_observations(&self, rows: Vec<(&'static str, String)>) {
+        *self.observations.write().unwrap_or_else(|e| e.into_inner()) = rows;
     }
 
     pub(crate) fn set_memory_task(&self, task: Option<String>) {
@@ -106,6 +297,16 @@ impl LiveContext {
         view: &[ChatMessage],
     ) -> anyhow::Result<RequestMemory> {
         let mut memory = RequestMemory::default();
+        {
+            let observations = self.observations.read().unwrap_or_else(|e| e.into_inner());
+            let masker = self.masker.read().unwrap_or_else(|e| e.into_inner());
+            for (kind, value) in observations.iter() {
+                let value = serde_json::to_string(&masker.scrub(value).0)?;
+                memory
+                    .observations
+                    .push((kind, format!("{kind}: {}\n", masker.scrub(&value).0)));
+            }
+        }
         let task = self
             .memory_task
             .read()
@@ -208,6 +409,11 @@ impl LiveContext {
         self.image_input.store(enabled, Ordering::Relaxed);
     }
 
+    pub(crate) fn set_office_cli_available(&self, available: bool) {
+        self.office_cli_available
+            .store(available, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_context_window(&self, window: usize) {
         self.context_window.store(window, Ordering::Relaxed);
     }
@@ -260,6 +466,14 @@ impl LiveContext {
             .as_str();
         let roots = self.linked.snapshot();
         let masker = self.masker.read().unwrap_or_else(|e| e.into_inner());
+        let agent_mode = AgentMode::from_str(&mode);
+        let contract = if agent_mode == AgentMode::Office
+            && !self.office_cli_available.load(Ordering::Relaxed)
+        {
+            AgentMode::office_unavailable_prompt()
+        } else {
+            agent_mode.prompt_block()
+        };
         let mut out = format!(
             "## Current session state\n\n\
              Trusted host state for THIS model request. This supersedes all historical \
@@ -269,12 +483,12 @@ impl LiveContext {
              {}\n\n\
              The attached tool schema can predate a concurrent mode change. Follow \
              this current contract; a schema entry is never a permission grant.\n\n\
-             Permission mode: {permission} (default | acceptEdits | auto | dontAsk | bypassPermissions).\n\
-             This controls approval, not path access. Explicit tool policies, deny \
-             rules and sandbox limits still apply, including in bypassPermissions.\n\
+             Permission mode: {permission}.\n\
+             This controls approval, not path access. Deny rules, external directory-link \
+             consent, path scope and sandbox limits still apply, including in bypassPermissions.\n\
              Workspace root: {}\n\n\
              Linked workspaces (complete current list):\n",
-            AgentMode::from_str(&mode).prompt_block(),
+            contract,
             quoted_path(&self.root, &masker),
         );
         if roots.is_empty() {
@@ -298,9 +512,15 @@ impl LiveContext {
              not in this list are revoked. For anything outside these roots, request \
              a workspace link; never work around a refusal or declined approval.\n",
         );
+        let now = jiff::ZonedDateTime::now();
+        out.push_str(&format!(
+            "Local date: {} (UTC{})\n",
+            now.date(),
+            now.offset()
+        ));
         if self.memory.get().and_then(|h| h.get()).is_some() {
-            out.push_str("\nMemory is enabled. Verify unverified_hint independently and report disputed evidence. \
-                Use `remember` only when available for explicit preferences. Quote the user's wording and say whether it was saved or held for review.\n");
+            out.push_str("\nMemory is enabled. Use `memory_search` for relevant project decisions or Wiki context when missing. Verify unverified_hint independently and report disputed evidence. \
+                Use `remember` when available for explicit preferences, durable project facts, decisions or lessons. Never cite recalled memory as new evidence. Quote the user's wording and say whether it was saved or held for review.\n");
         }
         if let Some(display) = *crate::prefs::REPLY_DISPLAY
             .read()
@@ -316,6 +536,7 @@ impl LiveContext {
         mut wire: Vec<ChatMessage>,
         tools: Option<&serde_json::Value>,
         max_tokens: Option<u32>,
+        overlay: &RequestMemory,
     ) -> anyhow::Result<Vec<ChatMessage>> {
         if let Some(prompt) = wire
             .first_mut()
@@ -338,13 +559,19 @@ impl LiveContext {
             max_tokens,
             tools,
         );
-        agent_kernel::compaction::fit_request(
-            &mut wire,
-            budget,
-            self.image_input.load(Ordering::Relaxed),
-            confirmed_preference,
-        )
-        .map_err(anyhow::Error::msg)?;
+        let before = wire.len();
+        let images = self.image_input.load(Ordering::Relaxed);
+        require_supported_input(&wire, images).map_err(anyhow::Error::msg)?;
+        agent_kernel::compaction::fit_request(&mut wire, budget, images, confirmed_preference)
+            .map_err(anyhow::Error::msg)?;
+        if wire.len() < before {
+            tracing::debug!(
+                budget,
+                dropped_rows = before - wire.len(),
+                "fitted request history"
+            );
+        }
+        overlay.add_observations(&mut wire, budget, tools);
         Ok(wire)
     }
 }
@@ -503,16 +730,18 @@ impl LlmProvider for CurrentStateProvider {
         reasoning_effort: Option<&str>,
         params: &ModelParams,
     ) -> anyhow::Result<BoxStream<StreamChunk>> {
-        let wire;
+        let mut wire;
         let (provider, messages) = if self.context.is_foreground(messages) {
             let mut view = agent_kernel::compaction::model_history(messages);
-            self.context.request_memory(&view).await?.apply(&mut view);
+            let mut overlay = self.context.request_memory(&view).await?;
+            overlay.apply(&mut view);
+            wire =
+                self.context
+                    .request_messages(view, tools.as_ref(), params.max_tokens, &overlay)?;
+            project_script_results(&mut wire);
             if !self.foreground.native_tool_calls() {
-                agent_kernel::compaction::flatten_tool_calls_for_wire(&mut view);
+                agent_kernel::compaction::flatten_tool_calls_for_wire(&mut wire);
             }
-            wire = self
-                .context
-                .request_messages(view, tools.as_ref(), params.max_tokens)?;
             (&self.foreground, wire.as_slice())
         } else {
             (&self.inner, messages)

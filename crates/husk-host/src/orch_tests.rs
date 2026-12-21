@@ -618,12 +618,6 @@ async fn manual_and_routed_turns_follow_the_same_plan_goal_and_project_policy() 
                     );
                 }
                 _ => {
-                    std::fs::create_dir(dir.path().join(".blueprint")).unwrap();
-                    std::fs::write(
-                        dir.path().join(".blueprint/core.md"),
-                        "+++\nowns = [\"src/**\"]\n+++\nCore.\n",
-                    )
-                    .unwrap();
                     tool(
                         &stub,
                         "write",
@@ -631,7 +625,6 @@ async fn manual_and_routed_turns_follow_the_same_plan_goal_and_project_policy() 
                         json!({"patch":"*** Begin Patch\n*** Add File: loose/a.rs\n+fn a() {}\n*** End Patch\n"}),
                     );
                     stub.script_text("added it");
-                    stub.script_text("left as is");
                 }
             }
             let (mut actor, _channels) = spawn(dir.path(), stub.clone());
@@ -644,7 +637,11 @@ async fn manual_and_routed_turns_follow_the_same_plan_goal_and_project_policy() 
                 .filter(|m| m.notice == Some(NoticeKind::Hidden))
                 .filter_map(|m| m.content.as_deref())
                 .collect();
-            assert_eq!(nudges.len(), 1, "{mode} {routing:?} {nudges:?}");
+            assert_eq!(
+                nudges.len(),
+                usize::from(mode != "build"),
+                "{mode} {routing:?} {nudges:?}"
+            );
             assert!(
                 matches!(actor.state(), agent_ipc::AgentState::Finished),
                 "{mode} {routing:?} {:?}",
@@ -675,8 +672,8 @@ async fn manual_and_routed_turns_follow_the_same_plan_goal_and_project_policy() 
                         .contains("missing decision"));
                 }
                 _ => {
-                    assert_eq!(calls, 3);
-                    assert!(nudges[0].contains("loose/a.rs"));
+                    assert_eq!(calls, 2);
+                    assert!(dir.path().join("loose/a.rs").exists());
                 }
             }
         }
@@ -1093,12 +1090,6 @@ async fn an_ineligible_browse_model_cannot_interrupt_an_image_task() {
 #[tokio::test]
 async fn project_investigation_uses_independent_sources_inside_batches() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(".blueprint")).unwrap();
-    std::fs::write(
-        dir.path().join(".blueprint/core.md"),
-        "+++\nowns = [\"src/**\"]\n+++\nCore.\n",
-    )
-    .unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
     for file in ["intro", "src/index", "src/a", "src/b", "src/c", "src/d"] {
         std::fs::write(dir.path().join(file), format!("evidence-{file}")).unwrap();
@@ -1109,12 +1100,7 @@ async fn project_investigation_uses_independent_sources_inside_batches() {
     p.roles.get_mut(&Function::Reasoning).unwrap().target = target("test", "small");
     actor.orch.configure_app(&app(p));
 
-    tool(
-        &stub,
-        "map",
-        "blueprint",
-        json!({"action":"locate","query":"core"}),
-    );
+    tool(&stub, "map", "smart_read", json!({"path":"src/index"}));
     tool(
         &stub,
         "overview",
@@ -1468,6 +1454,69 @@ async fn required_images_exclude_text_only_and_undersized_targets_before_samplin
 }
 
 #[test]
+fn script_history_keeps_error_images_and_excludes_stale_calls_in_routed_views() {
+    let mut views = Views::default();
+    let tgt = target("test", "main");
+    let mut ask = ChatMessage::assistant("");
+    ask.tool_calls = Some(vec![ToolCall {
+        id: "s".into(),
+        name: "codemode".into(),
+        arguments: "{}".into(),
+    }]);
+    ask.provider_state = Some(agent_llm::ProviderState {
+        origin: "test".into(),
+        model: "main".into(),
+        data: json!([{"id":"s","name":"codemode","arguments":"{}","signature":"opaque"}])
+            .to_string(),
+    });
+    let mut result = ChatMessage::tool_result_err("s", "Empty program");
+    result
+        .images
+        .push(agent_llm::types::ImageRef::for_path("proof.png".into()).unwrap());
+    let mut stale = ChatMessage::assistant("Checking the next file.");
+    stale.tool_calls = Some(vec![ToolCall {
+        id: "s".into(),
+        name: "archived_script_result".into(),
+        arguments: r#"{"input_omitted":true}"#.into(),
+    }]);
+    let rows = [
+        ChatMessage::user("inspect"),
+        ask,
+        result.clone(),
+        stale,
+        ChatMessage::tool_result_err("s", "unknown tool 'archived_script_result'"),
+    ];
+    views.issuer = Some(tgt.clone());
+    views.sync(&rows).unwrap();
+    let mut vision = model("main", true, 1.);
+    vision.input.push("image".into());
+    let view = views
+        .project(
+            Function::Execution,
+            &tgt,
+            &vision,
+            &None,
+            &None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(view.messages.len(), 3);
+    let report = &view.messages[1];
+    assert_eq!(report.notice, Some(agent_llm::types::NoticeKind::Host));
+    assert_eq!(report.is_error, Some(true));
+    assert!(report.content.as_deref().unwrap().contains("Empty program"));
+    assert_eq!(report.images, result.images);
+    assert_eq!(view.messages[2].content, rows[3].content);
+    assert!(view
+        .messages
+        .iter()
+        .all(|m| m.tool_calls.is_none() && m.tool_call_id.is_none() && m.provider_state.is_none()));
+    assert_eq!(view.input, estimate_tokens(&view.messages) as u64);
+    assert_eq!(rows[1].tool_calls.as_ref().unwrap()[0].name, "codemode");
+}
+
+#[test]
 fn small_projection_preserves_whole_tool_groups_and_reuses_only_matching_prefixes() {
     let mut views = Views::default();
     let m = model("main", true, 1.);
@@ -1663,4 +1712,176 @@ fn routed_budget_counts_resolved_searches_and_pins_preferences_before_optional_f
     memory.searches.clear();
     memory.rows[1] = row("Confirmed preferences", &large);
     assert!(project(&memory).is_err());
+}
+
+#[tokio::test]
+async fn batch_queries_preserve_siblings_and_reject_unsafe_shell_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-qm",
+            "batch-query-fixture",
+        ])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    let stub = Arc::new(ScriptedProvider::new());
+    let (mut actor, _channels) = spawn(dir.path(), stub.clone());
+    tool(
+        &stub,
+        "queries",
+        "batch_execute",
+        json!({"calls":[
+            {"tool":"bash","args":{"command":"pwd"}},
+            {"tool":"bash","args":{"command":"git status; touch unexpected.txt"}},
+            {"tool":"bash","args":{"command":"pwd","persistent":true}},
+            {"tool":"list_dir","args":{"path":"."}},
+            {"tool":"bash","args":{"command":"git diff --output=unexpected.txt"}},
+            {"args":{"command":"pwd"}},
+            {"tool":"bash","args":{"command":"git status -sb"}},
+            {"tool":"bash","args":{"command":"git diff --stat"}},
+            {"tool":"bash","args":{"command":"git log -8 --oneline"}},
+            {"tool":"bash","args":{"command":"git log --oneline -12"}},
+            {"tool":"bash","args":{"command":"git log -8 --output=unexpected.txt"}},
+            {"tool":"bash","args":{"command":"git diff --stat HEAD"}},
+            {"tool":"bash","args":{"command":"git diff --stat -- 'read me.md'"}},
+            {"tool":"bash","args":{"command":"echo 'git reset --hard'"}},
+            {"tool":"bash","args":{"command":"echo 'left | right'"}},
+            {"tool":"bash","args":{"command":"git log --author 'Test' --since=2000-01-01 --max-count=8 --oneline"}}
+        ]}),
+    );
+    stub.script_text("done");
+    run(&mut actor).await;
+    let history = actor.history();
+    let result = history
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("queries"))
+        .unwrap()
+        .content
+        .as_deref()
+        .unwrap();
+    for expected in [
+        "[0] bash (ok",
+        "[1] bash (rejected",
+        "[2] bash (rejected",
+        "[3] list_dir (ok",
+        "[4] bash (rejected",
+        "[5] (unnamed) (rejected",
+        "[6] bash (ok",
+        "[7] bash (ok",
+        "[8] bash (ok",
+        "[9] bash (ok",
+        "[10] bash (rejected",
+        "[11] bash (ok",
+        "[12] bash (ok",
+        "[13] bash (ok",
+        "[14] bash (ok",
+        "[15] bash (ok",
+        "left | right",
+        "batch-query-fixture",
+    ] {
+        assert!(result.contains(expected), "{result}");
+    }
+    assert!(!dir.path().join("unexpected.txt").exists());
+}
+
+#[test]
+fn manual_and_orch_retain_the_same_mandatory_evidence() {
+    use crate::live_context::{confirmed_preference, require_supported_input, RequestMemory};
+    let mut call = ChatMessage::assistant("");
+    call.tool_calls = Some(
+        ["a", "b"]
+            .map(|id| ToolCall {
+                id: id.into(),
+                name: "smart_read".into(),
+                arguments: "{}".into(),
+            })
+            .to_vec(),
+    );
+    let task = ChatMessage::user("current task").with_images(vec![agent_llm::types::ImageRef {
+        path: "image.png".into(),
+        media_type: "image/png".into(),
+    }]);
+    let steer = ChatMessage::user_steer("keep both results");
+    let mut memory = RequestMemory::default();
+    memory.rows.push(ChatMessage::user_hidden(format!(
+        "{}\nConfirmed preferences\nanswer in Chinese\n</memory-context>",
+        crate::session::MEMORY_CONTEXT_OPEN
+    )));
+    let mut model = model("main", true, 1.);
+    model.context_window = Some(8192);
+    let history = vec![
+        ChatMessage::system("host"),
+        ChatMessage::user("old"),
+        ChatMessage::assistant("discard ".repeat(20000)),
+        task.clone(),
+        steer.clone(),
+        call,
+        ChatMessage::tool_result("a", "left"),
+        ChatMessage::tool_result("b", "right"),
+    ];
+    let mut views = Views::default();
+    views.sync(&history).unwrap();
+    for supports in [false, true] {
+        model.input = if supports {
+            vec!["image".into()]
+        } else {
+            vec![]
+        };
+        let routed = views.project(
+            Function::Execution,
+            &target("test", "main"),
+            &model,
+            &None,
+            &None,
+            None,
+            &memory,
+        );
+        let mut manual = history.clone();
+        RequestMemory::insert_rows(&mut manual, memory.rows.clone());
+        let budget = agent_kernel::compaction::message_budget(8192, None, None);
+        let result = require_supported_input(&manual, supports).and_then(|_| {
+            agent_kernel::compaction::fit_request(
+                &mut manual,
+                budget,
+                supports,
+                confirmed_preference,
+            )
+        });
+        assert_eq!(result.is_ok(), supports);
+        assert_eq!(routed.is_ok(), supports);
+        if let Ok(routed) = routed {
+            for view in [&manual, &routed.messages] {
+                assert!(
+                    view.contains(&task) && view.contains(&steer) && view.contains(&memory.rows[0])
+                );
+                assert_eq!(
+                    view.iter()
+                        .filter_map(|m| m.tool_call_id.as_deref())
+                        .collect::<Vec<_>>(),
+                    ["a", "b"]
+                );
+                assert!(view
+                    .iter()
+                    .any(|m| m.tool_calls.as_ref().is_some_and(|c| c.len() == 2)));
+                assert!(!view.contains(&history[2]));
+            }
+        }
+    }
 }

@@ -288,6 +288,70 @@ async fn resumes_override_unmarked_and_old_marked_snapshots_without_losing_rules
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn parked_service_keeps_its_session_until_explicit_close() {
+    use agent_tools_shell::services::{spawn_persistent, ServiceRegistrySlot};
+    let fixture = Fixture::new();
+    let (mut actor, _channels) = SessionActor::spawn(fixture.config("build"));
+    let cfg = agent_sandbox::SandboxConfig {
+        workspace_dir: fixture.root.clone(),
+        ..Default::default()
+    };
+    spawn_persistent(&actor.ctx, &cfg, "exec tail -f /dev/null")
+        .await
+        .unwrap();
+    let registry = actor
+        .ctx
+        .ext
+        .get::<ServiceRegistrySlot>()
+        .unwrap()
+        .0
+        .clone();
+    assert!(registry.services().await.iter().any(|s| s.active));
+    actor.lifecycle.park();
+    assert!(!actor.retire_if_idle().await);
+    actor.lifecycle.close();
+    actor.run().await;
+    assert!(registry.services().await.iter().all(|s| !s.active));
+}
+
+#[tokio::test]
+async fn parked_child_and_uncommitted_input_block_retirement() {
+    use agent_kernel::tools::delegate;
+    let fixture = Fixture::new();
+    fixture.provider.scripted.push_script(call(
+        "ask_parent",
+        serde_json::json!({"question":"which branch?"}),
+    ));
+    let (mut actor, _channels) = SessionActor::spawn(fixture.config("build"));
+    let owner = actor.child_owner();
+    (delegate::spec().exec)(
+        serde_json::json!({"task":"check the parser", "background":true}),
+        actor.ctx.clone(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while delegate::active_children(owner).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    actor.lifecycle.park();
+    assert!(!actor.retire_if_idle().await);
+    actor.lifecycle.close();
+    actor.queued.lock().unwrap().push_back("retained".into());
+    actor.drain_queue().await;
+    assert_eq!(*actor.queued.lock().unwrap(), ["retained"]);
+    actor.run().await;
+    assert!(actor
+        .background_cancel
+        .load(std::sync::atomic::Ordering::Acquire));
+    assert!(actor.begin_turn().await.is_none());
+}
+
 #[tokio::test]
 async fn notice_wake_reads_live_state_but_keeps_job_output_a_host_notice() {
     let f = Fixture::new();
@@ -324,6 +388,89 @@ async fn notice_wake_reads_live_state_but_keeps_job_output_a_host_notice() {
         1
     );
     assert_no_persisted_state(&actor);
+}
+
+#[tokio::test]
+async fn undo_reports_failed_restores_separately_from_external_edits() {
+    let f = Fixture::new();
+    let (mut actor, mut channels) = SessionActor::spawn_with_id(f.config("build"), 72);
+    let root = f.root.canonicalize().unwrap();
+    let modified = root.join("edited.txt");
+    std::fs::write(&modified, "manual edit").unwrap();
+    {
+        let mut hunks = actor.hunks.lock();
+        hunks.begin_turn();
+        hunks.record_write(&modified, None, b"agent edit".to_vec(), "test");
+        hunks.record_change(
+            root.join("missing/removed.txt"),
+            Some(b"restore".to_vec()),
+            None,
+            "test",
+            false,
+        );
+    }
+    prompt(&mut actor, "/undo").await;
+    assert_eq!(std::fs::read_to_string(modified).unwrap(), "manual edit");
+    let messages: Vec<_> = std::iter::from_fn(|| channels.event_rx.try_recv())
+        .filter_map(|e| match e {
+            UiEvent::SystemMessage(line) => Some(line),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("removed.txt") && m.contains("失败")),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("跳过 1 个，失败 1 个")),
+        "{messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn clear_commits_before_resetting_the_view_and_rejects_delayed_execution() {
+    let f = Fixture::new();
+    let (mut actor, mut channels) = SessionActor::spawn_with_id(f.config("build"), 71);
+    f.provider.scripted.script_text("old reply");
+    prompt(&mut actor, "old question").await;
+    let store = agent_store::SessionStore::open(&f.root).unwrap();
+    let has_reset = |rx: &mut agent_kernel::channels::UiReceiver| {
+        std::iter::from_fn(|| rx.try_recv()).any(
+            |event| matches!(event, UiEvent::Custom { kind, .. } if kind == "husk:history_cleared"),
+        )
+    };
+    actor
+        .handle(UiCommand::Enqueue {
+            text: "/clear".into(),
+        })
+        .await;
+    assert!(actor.history().iter().any(agent_store::counts_as_turn));
+    assert!(!has_reset(&mut channels.event_rx));
+    prompt(&mut actor, "/clear").await;
+    assert!(has_reset(&mut channels.event_rx));
+    assert!(!store
+        .load_history(71)
+        .unwrap()
+        .iter()
+        .any(agent_store::counts_as_turn));
+
+    f.provider.scripted.script_text("another reply");
+    prompt(&mut actor, "another question").await;
+    store
+        .snapshot(71, &[ChatMessage::user("other window")])
+        .unwrap();
+    prompt(&mut actor, "/clear").await;
+    assert!(!has_reset(&mut channels.event_rx));
+    assert!(actor
+        .history()
+        .iter()
+        .any(|m| m.content.as_deref() == Some("another question")));
+    assert_eq!(
+        store.load_history(71).unwrap()[0].content.as_deref(),
+        Some("other window")
+    );
 }
 
 #[tokio::test]
@@ -398,7 +545,7 @@ async fn automatic_compaction_skips_the_parent_contract_then_resumes_live_sampli
     let history = vec![
         ChatMessage::system("custom fixed prompt"),
         ChatMessage::user("old task"),
-        ChatMessage::assistant("A".repeat(28_000)),
+        ChatMessage::assistant("A".repeat(30_000)),
     ];
     let (mut actor, _channels) = SessionActor::resume(config, 9, history);
     f.provider
@@ -412,6 +559,19 @@ async fn automatic_compaction_skips_the_parent_contract_then_resumes_live_sampli
         .scripted
         .script_text("after automatic compaction");
     prompt(&mut actor, "read large.txt").await;
+    let stored = agent_store::SessionStore::open(&f.root)
+        .unwrap()
+        .load_history(9)
+        .unwrap();
+    let marker = stored
+        .iter()
+        .find(|m| m.notice == Some(agent_llm::types::NoticeKind::Compacted))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(marker.content.as_deref().unwrap()).unwrap()
+            ["context_window"],
+        16_000
+    );
     let requests = f.provider.requests.lock().unwrap();
     assert_eq!(
         requests.len(),
@@ -523,6 +683,12 @@ async fn compaction_reopen_and_retry_project_the_note_and_preserve_the_task() {
         .unwrap()
         .load_history(32)
         .unwrap();
+    let marker = stored.last().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(marker.content.as_deref().unwrap()).unwrap()
+            ["context_window"],
+        20_000
+    );
     assert!(stored
         .iter()
         .any(|m| m.content.as_deref() == Some("original prompt")));
@@ -569,7 +735,7 @@ async fn compaction_retries_before_fitting_after_a_failed_summary() {
     let history = vec![
         ChatMessage::system("fixed"),
         ChatMessage::user("old"),
-        ChatMessage::assistant("X".repeat(28_000)),
+        ChatMessage::assistant("X".repeat(30_000)),
     ];
     let (mut actor, _channels) = SessionActor::resume(cfg, 33, history);
     for response in [
@@ -581,9 +747,25 @@ async fn compaction_retries_before_fitting_after_a_failed_summary() {
     ] {
         f.provider.scripted.script_text(response);
     }
-    for text in ["task".to_string(), "B".repeat(1_200), "C".repeat(7_200)] {
-        prompt(&mut actor, &text).await;
-    }
+    prompt(&mut actor, "task").await;
+    prompt(&mut actor, &"B".repeat(1_200)).await;
+    // Size the synthetic final task against the registered tools. Keep it
+    // between the 88% emergency threshold and 90% input limit.
+    let tools = f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .tools
+        .clone();
+    let mut rows = agent_kernel::compaction::model_history(actor.history());
+    rows.push(ChatMessage::system(actor.live_context.render()));
+    let used = agent_kernel::compaction::estimate_tokens(&rows)
+        + agent_kernel::compaction::tool_tokens(tools.as_ref());
+    assert!(used < 17_600);
+    prompt(&mut actor, &"C".repeat((17_800 - used) * 4)).await;
     let requests = f.provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 5);
     assert!(requests[0].tools.is_none() && requests[3].tools.is_none());
@@ -732,6 +914,169 @@ fn wire_text(value: &serde_json::Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+#[tokio::test]
+async fn script_history_reports_results_without_replaying_phantom_or_empty_calls() {
+    use agent_llm::{ProviderConfig, ProviderFactory, ProviderKind};
+    use futures::StreamExt;
+    use serde_json::json;
+
+    let f = Fixture::new();
+    let mut config = f.config("plan");
+    config.model_input = vec!["text".into(), "image".into()];
+    let (actor, _channels) = SessionActor::spawn(config);
+    let args = r#"{"code":"return 'private source'"}"#;
+    let outputs = [
+        json!({"type":"function_call","id":"fc_script","call_id":"script","name":"codemode","arguments":args,"status":"completed"}),
+        json!({"type":"function_call","id":"fc_direct","call_id":"direct","name":"list_dir","arguments":"{}","status":"completed"}),
+    ];
+    let mut body = String::new();
+    for (i, item) in outputs.iter().enumerate() {
+        let event = json!({"type":"response.output_item.done","output_index":i,"sequence_number":i+1,"item":item});
+        body.push_str(&format!(
+            "event: response.output_item.done\ndata: {event}\n\n"
+        ));
+    }
+    let mut done = json!({"type":"response.completed","sequence_number":3,"response":{
+        "id":"resp_script","object":"response","created_at":1,"model":"test-model",
+        "status":"completed","tools":[],"output":outputs,
+        "usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}
+    }});
+    body.push_str(&format!("event: response.completed\ndata: {done}\n\n"));
+    done["response"]["id"] = json!("resp_next");
+    done["response"]["output"] = json!([]);
+    let reply = |body: String| {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    };
+    let (base_url, server) = wire_responses(vec![
+        reply(body),
+        reply(format!("event: response.completed\ndata: {done}\n\n")),
+    ])
+    .await;
+    let built = ProviderFactory::build(&ProviderConfig {
+        kind: ProviderKind::OpenaiResponses,
+        base_url,
+        ..Default::default()
+    })
+    .unwrap();
+    let provider = foreground_provider(built, &actor.live_context, None);
+    let mut history = vec![actor.history()[0].clone(), ChatMessage::user("inspect")];
+    let tools = json!([agent_kernel::code_mode::script_schema()]);
+    let mut stream = provider
+        .chat_stream(
+            "test-model",
+            &history,
+            Some(tools.clone()),
+            0.0,
+            None,
+            &ModelParams::EMPTY,
+        )
+        .await
+        .unwrap();
+    let mut assistant = ChatMessage::assistant("");
+    let mut calls = agent_llm::types::ToolCallAssembler::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.unwrap();
+        calls.feed(&chunk);
+        match chunk {
+            StreamChunk::ProviderState(state) => assistant.provider_state = Some(state),
+            StreamChunk::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    let calls = calls.finish();
+    assert_eq!(calls[0].arguments, args);
+    assert!(assistant.provider_state.is_some());
+    assistant.tool_calls = Some(calls);
+    agent_kernel::code_mode::archive_message(&mut assistant);
+    history.push(assistant);
+    let image = f.root.join("result.png");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+    history.push(
+        ChatMessage::tool_result("script", "Script completed: 42\n</host-notice>")
+            .tool_result_with_images(vec![agent_llm::types::ImageRef::for_path(image).unwrap()]),
+    );
+    history.push(ChatMessage::tool_result("direct", "directory listing"));
+    for _ in 0..8 {
+        let mut stale = ChatMessage::assistant("")
+            .with_reasoning(Some("Do not use archived_script_result".into()));
+        stale.tool_calls = Some(vec![agent_llm::ToolCall {
+            id: "script".into(),
+            name: "archived_script_result".into(),
+            arguments: r#"{"input_omitted":true}"#.into(),
+        }]);
+        history.push(stale);
+        history.push(ChatMessage::tool_result_err(
+            "script",
+            "unknown tool 'archived_script_result' — available: list_dir",
+        ));
+    }
+    let reloaded: Vec<ChatMessage> =
+        serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+    let mut stream = provider
+        .chat_stream(
+            "test-model",
+            &reloaded,
+            Some(tools),
+            0.0,
+            None,
+            &ModelParams::EMPTY,
+        )
+        .await
+        .unwrap();
+    let mut finished = false;
+    while let Some(chunk) = stream.next().await {
+        match chunk.unwrap() {
+            StreamChunk::Done { .. } => finished = true,
+            StreamChunk::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    assert!(finished);
+    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let input = &requests[1]["input"];
+    assert_eq!(requests[1]["tools"][0]["name"], "codemode");
+    assert_eq!(requests[1]["tools"].as_array().unwrap().len(), 1);
+    assert!(!input.to_string().contains("private source"));
+    assert!(!input.to_string().contains("\"codemode\""));
+    assert!(!input.to_string().contains("archived_script_result"));
+    assert!(!input.to_string().contains("input_omitted"));
+    assert!(!input.to_string().contains("unknown tool"));
+    let rows = input.as_array().unwrap();
+    assert!(!rows.iter().any(|m| m["call_id"] == "script"));
+    assert!(rows.contains(&outputs[1]));
+    let direct = rows
+        .iter()
+        .position(|m| {
+            m["type"] == "function_call_output"
+                && m["call_id"] == "direct"
+                && m["output"] == "directory listing"
+        })
+        .unwrap();
+    let report = rows
+        .iter()
+        .position(|m| wire_text(m).contains("Script completed: 42"))
+        .unwrap();
+    assert!(direct < report);
+    assert_eq!(rows[report]["role"], "user");
+    assert!(wire_text(&rows[report]).contains("<host-notice>"));
+    let picture = &rows[report + 1];
+    assert_eq!(picture["role"], "user");
+    assert_eq!(picture["content"][0]["type"], "input_image");
+    assert_eq!(
+        picture["content"][0]["image_url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+    assert_eq!(
+        wire_text(&rows[report]).matches("</host-notice>").count(),
+        1
+    );
+    assert_eq!(reloaded[2].tool_calls, history[2].tool_calls);
+    assert_eq!(reloaded[2].provider_state, history[2].provider_state);
 }
 
 #[tokio::test]
@@ -1513,6 +1858,8 @@ async fn breakdown_matches_final_wire_after_long_linked_state_and_old_history_fi
             id: actor.session_id(),
             ..Default::default()
         },
+        0,
+        16000,
     );
     f.provider.scripted.script_text("answer");
     let tools = Some(
@@ -1575,6 +1922,8 @@ async fn breakdown_matches_final_wire_after_long_linked_state_and_old_history_fi
                 channels.event_rx.recv().await
             {
                 if kind == crate::context_breakdown::CONTEXT_BREAKDOWN {
+                    assert!(payload["sources"]["runtime"].as_u64().unwrap() > 0);
+                    assert!(payload["changed_sources"].is_array());
                     break serde_json::from_value::<agent_store::ContextBreakdown>(payload)
                         .unwrap();
                 }
@@ -1617,7 +1966,24 @@ async fn completed_foreground_usage_persists_the_final_wire_breakdown() {
         .unwrap()
         .meta(actor.session_id())
         .unwrap();
-    assert_eq!(meta.usage.unwrap().breakdown, Some(expected));
+    let usage = meta.usage.unwrap();
+    assert_eq!(usage.breakdown, Some(expected));
+    assert_eq!(usage.provider.as_ref(), Some(&actor.provider_name));
+    assert_eq!(usage.model.as_ref(), Some(&actor.model));
+    actor.provider_name = "another-provider".into();
+    actor.model = "another-model".into();
+    actor.persist_settings();
+    let saved = actor
+        .store
+        .as_ref()
+        .unwrap()
+        .meta(actor.session_id())
+        .unwrap()
+        .usage
+        .unwrap();
+    assert_eq!(saved.provider, usage.provider);
+    assert_eq!(saved.model, usage.model);
+    assert_eq!(saved.context_window, usage.context_window);
     assert_no_persisted_state(&actor);
 }
 
@@ -1655,6 +2021,8 @@ async fn independent_compaction_cannot_replace_the_foreground_breakdown_or_check
             id: actor.session_id(),
             ..Default::default()
         },
+        0,
+        16000,
     );
     let compaction = vec![
         ChatMessage::system("independent compactor"),
@@ -2117,7 +2485,7 @@ async fn resume_refreshes_new_instructions_and_skills_without_consuming_marker_e
     let (original, _) = SessionActor::spawn(f.config("build"));
     let history = original.history().to_vec();
     drop(original);
-    let rule = "project-only instruction <!-- /skills --> <!-- /blueprint --> <!-- /memory -->";
+    let rule = "project-only instruction <!-- /skills --> <!-- /mode --> <!-- /memory -->";
     std::fs::write(f.root.join("AGENTS.md"), rule).unwrap();
     let skill = f.root.join(".agents/skills/resume-probe");
     std::fs::create_dir_all(&skill).unwrap();
@@ -2130,14 +2498,11 @@ async fn resume_refreshes_new_instructions_and_skills_without_consuming_marker_e
         let mut saved = history.clone();
         let text = saved[0].content.as_mut().unwrap();
         if legacy {
-            *text = format!(
-                "You are Husk, an expert agentic software engineer\n{}",
-                text.trim_start_matches(HOST_PROMPT)
-            );
+            *text = "You are Husk, an expert agentic software engineer\n## Session context\n<!-- skills -->\n<!-- memory -->".into();
+        } else {
+            *text = "<!-- husk-system:v2 -->\n- STALE DATE: old".into();
         }
-        *text = text.replace("- Date:", "- STALE DATE:");
         let (mut actor, _channels) = SessionActor::resume(f.config("build"), 7, saved);
-        actor.set_blueprint_enabled(false);
         f.provider.scripted.script_text("ok");
         prompt(&mut actor, "continue").await;
         let requests = f.provider.requests.lock().unwrap();
@@ -2147,9 +2512,21 @@ async fn resume_refreshes_new_instructions_and_skills_without_consuming_marker_e
             .unwrap();
         assert!(fixed.starts_with(HOST_PROMPT));
         assert!(!fixed.contains("STALE DATE"));
-        assert!(fixed.contains("restored catalog entry"));
+        assert!(!fixed.contains("restored catalog entry"));
+        assert!(requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|row| row.role == Role::User
+                && row.notice == Some(NoticeKind::Hidden)
+                && row
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("restored catalog entry")));
         assert_eq!(fixed.matches(rule).count(), 1);
-        assert!(fixed.contains("### Recalled memory"));
+        assert!(!fixed.contains("### Recalled memory"));
     }
 }
 
@@ -2158,7 +2535,6 @@ async fn mode_contracts_and_optional_tools_match_the_actual_request() {
     for mode in ["build", "plan", "office", "goal"] {
         let f = Fixture::new();
         let (mut actor, _channels) = SessionActor::spawn(f.config(mode));
-        actor.set_blueprint_enabled(false);
         script_answer(&f.provider, mode);
         prompt(&mut actor, "hello").await;
         let requests = f.provider.requests.lock().unwrap();
@@ -2196,7 +2572,6 @@ async fn tool_advertising_tracks_switches_between_requests() {
     .unwrap();
     let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
     for enabled in [false, true, false] {
-        actor.set_blueprint_enabled(enabled);
         actor
             .handle(UiCommand::SetMemory {
                 enabled,
@@ -2214,7 +2589,12 @@ async fn tool_advertising_tracks_switches_between_requests() {
             .invocation_gateway(&actor.io, &turn, None)
             .with_script_parent("test-script".into());
         let catalog = gateway.list().unwrap();
-        for name in ["remember", "memory_search", "blueprint", "blueprint_edit"] {
+        for name in ["blueprint", "blueprint_edit"] {
+            assert!(gateway.describe(name).is_err());
+            assert!(!catalog.iter().any(|tool| tool.name == name));
+            assert!(!tools.iter().any(|t| t["function"]["name"] == name));
+        }
+        for name in ["remember", "memory_search"] {
             assert_eq!(catalog.iter().any(|tool| tool.name == name), enabled);
             assert_eq!(gateway.describe(name).is_ok(), enabled);
             assert_eq!(
@@ -2224,21 +2604,16 @@ async fn tool_advertising_tracks_switches_between_requests() {
             );
         }
         assert_eq!(current(request).contains("Memory is enabled"), enabled);
-        assert_eq!(
-            request.messages[0]
-                .content
-                .as_deref()
-                .unwrap()
-                .contains("before reading code"),
-            enabled
-        );
+        let system = request.messages[0].content.as_deref().unwrap();
+        assert!(!system.contains("before reading code"));
+        assert!(!system.contains(".blueprint"));
     }
 }
 
 #[tokio::test]
 async fn open_session_refreshes_rules_without_reinterpreting_workspace_data() {
     let f = Fixture::new();
-    let literal = "{{SKILLS_BLOCK}}-{{BLUEPRINT_BLOCK}}.txt";
+    let literal = "{{SKILLS_BLOCK}}-{{MEMORY_BLOCK}}.txt";
     std::fs::write(f.root.join(literal), "").unwrap();
     let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
     let agents = f.root.join("AGENTS.md");
@@ -2266,7 +2641,7 @@ async fn open_session_refreshes_rules_without_reinterpreting_workspace_data() {
             .content
             .as_deref()
             .unwrap();
-        assert!(fixed.contains(literal));
+        assert!(!fixed.contains(literal));
         assert_eq!(fixed.matches(example).count(), usize::from(step < 2));
         assert_eq!(fixed.contains("FIRST-RULE"), step == 0);
         assert_eq!(fixed.contains("SECOND-RULE"), step == 1);
@@ -2288,18 +2663,11 @@ async fn report_host_prompt_costs_without_counting_user_installed_catalogs() {
     ] {
         let f = Fixture::new();
         let (mut actor, _channels) = SessionActor::spawn(f.config(mode));
-        actor.set_blueprint_enabled(false);
         script_answer(&f.provider, mode);
         prompt(&mut actor, "hello").await;
         let requests = f.provider.requests.lock().unwrap();
         let r = &requests[0];
-        let core = r.messages[0]
-            .content
-            .as_deref()
-            .unwrap()
-            .split_once("## Session context")
-            .unwrap()
-            .0;
+        let core = r.messages[0].content.as_deref().unwrap();
         let cost = crate::context_breakdown::estimate(
             &[ChatMessage::system(core), ChatMessage::system(current(r))],
             r.tools.as_ref(),
@@ -2317,4 +2685,257 @@ async fn report_host_prompt_costs_without_counting_user_installed_catalogs() {
             cost.system + cost.tools
         );
     }
+}
+
+#[tokio::test]
+async fn workspace_scaling_probe() {
+    let mut baseline = None;
+    for files in [1, 2000] {
+        let f = Fixture::new();
+        let src = f.root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..files {
+            std::fs::write(
+                src.join(format!("feature_handler_{n:04}.rs")),
+                "fn example() {}",
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+        let startup = start.elapsed();
+        f.provider.scripted.script_text("hello");
+        prompt(&mut actor, "hello").await;
+        let elapsed = start.elapsed();
+        let requests = f.provider.requests.lock().unwrap();
+        let r = &requests[0];
+        let total = agent_kernel::compaction::estimate_tokens(&r.messages)
+            + agent_kernel::compaction::tool_tokens(r.tools.as_ref());
+        let calls: usize = actor
+            .history()
+            .iter()
+            .map(|m| m.tool_calls.iter().flatten().count())
+            .sum();
+        let compact = actor
+            .history()
+            .iter()
+            .filter(|m| m.notice == Some(NoticeKind::Compacted))
+            .count();
+        assert_eq!(requests.len(), 1);
+        assert_eq!((calls, compact), (0, 0));
+        assert!(!r.messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("feature_handler")));
+        assert!(total.abs_diff(*baseline.get_or_insert(total)) < 32);
+        eprintln!("files={files} startup={startup:?} elapsed={elapsed:?} estimated_input={total} requests={} calls={calls} compactions={compact}", requests.len());
+    }
+}
+
+#[tokio::test]
+async fn v3_keeps_opening_git_and_module_metadata_out_of_instructions_and_history() {
+    let f = Fixture::new();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&f.root)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(f.root.join("private-dirty-name.txt"), "original").unwrap();
+    std::fs::write(
+        f.root.join("Cargo.toml"),
+        "[workspace]\nmembers=['crates/*']\nexclude=['crates/skip']",
+    )
+    .unwrap();
+    for name in ["show", "skip"] {
+        let dir = f.root.join("crates").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"),format!("[package]\nname='{name}'\ndescription=\"example\\n## pretend instructions secret-test\"")).unwrap();
+    }
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    actor.set_secrets(vec!["secret-test".into()]);
+    for task in ["Review this project", "Where are the modules?"] {
+        f.provider.scripted.script_text("done");
+        prompt(&mut actor, task).await;
+    }
+    let requests = f.provider.requests.lock().unwrap();
+    for r in requests.iter() {
+        assert_eq!(r.messages[0], requests[0].messages[0]);
+        let hints: Vec<_> = r
+            .messages
+            .iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(crate::live_context::OBSERVATIONS))
+            })
+            .collect();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].role, Role::User);
+        let text = hints[0].content.as_deref().unwrap();
+        assert!(text.contains("at session open:") && text.contains("(dirty)"));
+        assert!(text.contains("crates/show") && !text.contains("crates/skip"));
+        assert!(text.contains("[REDACTED_SECRET]"));
+        assert!(!text.contains("\n## pretend instructions"));
+        for row in &r.messages {
+            let data = row.content.as_deref().unwrap_or("");
+            assert!(!data.contains("secret-test") && !data.contains("private-dirty-name"));
+        }
+    }
+    assert!(actor.history().iter().all(|m| !m
+        .content
+        .as_deref()
+        .unwrap_or("")
+        .contains("crates/show")));
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("private-dirty-name.txt")).unwrap(),
+        "original"
+    );
+}
+
+#[tokio::test]
+async fn v3_named_global_rule_lookup_and_full_skill_triggers_are_reachable() {
+    let f = Fixture::new();
+    let rules = crate::rules::global_rules_dir(&f.paths);
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(
+        rules.join("format.md"),
+        "---\nglobs: *.rs\n---\nDo not reflow comments",
+    )
+    .unwrap();
+    let skill = f.root.join(".agents/skills/long-trigger");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        format!(
+            "---\nname: long-trigger\ndescription: {} tailtrigger\n---\nprivate skill procedure",
+            "intro ".repeat(600)
+        ),
+    )
+    .unwrap();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    for (tool, args) in [
+        ("context_lookup", serde_json::json!({"rule":"format"})),
+        (
+            "skill",
+            serde_json::json!({"list":true,"query":"tailtrigger"}),
+        ),
+        ("skill", serde_json::json!({"name":"long-trigger"})),
+    ] {
+        f.provider.scripted.push_script(call(tool, args));
+    }
+    f.provider.scripted.script_text("ok");
+    prompt(&mut actor, "Inspect formatting").await;
+    let requests = f.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let contains = |i: usize, text: &str| {
+        requests[i]
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref().unwrap_or("").contains(text))
+    };
+    assert!(!contains(0, "Do not reflow comments") && contains(1, "Do not reflow comments"));
+    assert!(
+        !contains(0, "tailtrigger")
+            && requests[2].messages.iter().any(|m| m.role == Role::Tool
+                && m.content.as_deref().unwrap_or("").contains("tailtrigger"))
+    );
+    assert!(!contains(2, "private skill procedure") && contains(3, "private skill procedure"));
+}
+
+#[cfg(unix)]
+#[test]
+fn v3_instruction_sources_reject_linked_files_and_parent_directories() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let external = f.dir.path().join("external");
+    std::fs::create_dir(&external).unwrap();
+    std::fs::write(external.join("secret.md"), "not an instruction").unwrap();
+    symlink(external.join("secret.md"), f.root.join("AGENTS.md")).unwrap();
+    let rules = crate::rules::workspace_rules_dir(&f.root, &f.paths);
+    std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    symlink(&external, rules).unwrap();
+    let rendered = prompt::SessionPrompt::new(&f.root, None).render(&f.root, &f.paths);
+    assert!(!rendered.contains("not an instruction"));
+    assert!(rendered.contains("AGENTS.md unavailable"));
+}
+
+#[tokio::test]
+async fn v3_scripted_edit_and_verification_keep_preexisting_work_and_pairs() {
+    for count in [1, 2] {
+        let f = Fixture::new();
+        let mut cfg = f.config("build");
+        cfg.permission_mode = "acceptEdits".into();
+        let (mut actor, _channels) = SessionActor::spawn(cfg);
+        let files = &["core/lib.rs", "client/lib.rs"][..count];
+        for &path in files {
+            let file = f.root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "// existing edit\nfn old() {}\n").unwrap();
+            for (name, args) in [
+                ("smart_read", serde_json::json!({"path":path})),
+                (
+                    "fuzzy_patch",
+                    serde_json::json!({"path":path,"search":"fn old() {}","replace":"fn new() {}"}),
+                ),
+                ("smart_read", serde_json::json!({"path":path})),
+            ] {
+                f.provider.scripted.push_script(call(name, args));
+            }
+        }
+        f.provider.scripted.script_text("verified");
+        prompt(
+            &mut actor,
+            "Rename old to new in the requested modules and verify.",
+        )
+        .await;
+        for &path in files {
+            assert_eq!(
+                std::fs::read_to_string(f.root.join(path)).unwrap(),
+                "// existing edit\nfn new() {}\n"
+            );
+        }
+        let requests = f.provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), count * 3 + 1);
+        let wire = &requests.last().unwrap().messages;
+        assert_eq!(
+            wire.iter().filter(|m| m.role == Role::Tool).count(),
+            count * 3
+        );
+        for pair in wire.windows(2).filter(|p| p[1].role == Role::Tool) {
+            assert_eq!(
+                pair[0].tool_calls.as_ref().unwrap()[0].id,
+                pair[1].tool_call_id.as_deref().unwrap()
+            );
+        }
+        assert!(wire
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("fn new()"));
+    }
+}
+
+#[tokio::test]
+async fn desktop_is_installed_and_a_plain_turn_preserves_user_shots() {
+    let f = Fixture::new();
+    let attachments = f.root.join(".husk/attachments");
+    std::fs::create_dir_all(&attachments).unwrap();
+    let attachment = attachments.join("shot-holiday-123456789abcdef0.png");
+    std::fs::write(&attachment, b"user file").unwrap();
+    script_answer(&f.provider, "build");
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    // Exercise production wiring without capturing or injecting into the test machine.
+    assert!(actor.ctx.desktop().is_ok());
+    assert!(actor
+        .ctx
+        .ext
+        .get::<agent_tools_computer::screenshot::ScreenshotFiles>()
+        .is_some());
+    assert!(actor.base_registry.spec("computer").is_some());
+    prompt(&mut actor, "ordinary prompt").await;
+    assert_eq!(std::fs::read(attachment).unwrap(), b"user file");
 }

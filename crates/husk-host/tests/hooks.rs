@@ -306,24 +306,24 @@ async fn user_input_hook_blocks_the_turn() {
     let (mut actor, mut channels) = actor_for(ws, Arc::new(stub));
     actor.set_hooks(chain);
 
-    actor
-        .handle(UiCommand::Prompt {
-            text: "do something forbidden".into(),
-        })
-        .await;
-
-    let events = drain(&mut channels.event_rx);
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            UiEvent::SystemMessage(m) if m.contains("input rejected by gate")
-        )),
-        "block reason missing from the transcript: {events:?}"
-    );
-    // No assistant output: the turn never reached the provider.
-    assert!(!events
-        .iter()
-        .any(|e| matches!(e, UiEvent::AssistantMessage(t) if t.contains("should never be sent"))));
+    for text in [
+        "do something forbidden",
+        "/quiut once",
+        "see @.husk/plugins/gate/manifest.json",
+    ] {
+        actor.handle(UiCommand::Prompt { text: text.into() }).await;
+        let events = drain(&mut channels.event_rx);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                UiEvent::SystemMessage(m) if m.contains("input rejected by gate")
+            )),
+            "block reason missing from the transcript: {events:?}"
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, UiEvent::UserPrompt(_) | UiEvent::AssistantMessage(_))));
+    }
 }
 
 /// Every state the kernel enters is reported to an `on_state_transition`

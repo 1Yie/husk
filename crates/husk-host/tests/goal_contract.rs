@@ -109,57 +109,6 @@ async fn undeclared_goal_is_nudged_up_to_the_cap_then_released() {
         .is_some_and(|t| t.contains("尚未声明完成或阻塞"))));
 }
 
-/// Order contract: the goal pushback runs before the blueprint check. A round
-/// that is pushed back for an undeclared goal must not also be checked against
-/// `.blueprint/`, so a blueprint violation is not reported during a goal nudge.
-///
-/// The violating file is written by a tool this turn, so the blueprint check
-/// has a touched file to report on. Without a write it would be a no-op and the
-/// assertion would hold for the wrong reason.
-#[tokio::test]
-async fn goal_pushback_runs_before_the_blueprint_check() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join(".blueprint")).unwrap();
-    std::fs::write(
-        dir.path().join(".blueprint/core.md"),
-        "+++\nowns = [\"src/**\"]\n+++\nCore engine.\n",
-    )
-    .unwrap();
-
-    let stub = Arc::new(ScriptedProvider::new());
-    // Round 1: write a file no node owns (a blueprint error for this turn).
-    stub.push_script(tool_call(
-        "apply_patch",
-        serde_json::json!({"patch": "*** Begin Patch\n*** Add File: loose/a.rs\n+fn a() {}\n*** End Patch\n"}),
-    ));
-    // Round 2 onward: go quiet without declaring the goal.
-    for _ in 0..3 {
-        stub.script_text("still thinking");
-    }
-    let (mut actor, _ch) = spawn(dir.path(), stub.clone(), "goal");
-
-    actor
-        .handle(UiCommand::Prompt {
-            text: "make progress".into(),
-        })
-        .await;
-
-    let hidden: Vec<String> = actor
-        .history()
-        .iter()
-        .filter(|m| m.notice == Some(NoticeKind::Hidden))
-        .filter_map(|m| m.content.clone())
-        .collect();
-    assert!(
-        hidden.iter().any(|h| h.contains("目标尚未宣告完成")),
-        "goal pushback fired: {hidden:?}"
-    );
-    assert!(
-        !hidden.iter().any(|h| h.contains("架构蓝图检查未通过")),
-        "blueprint check must not run during a goal pushback: {hidden:?}"
-    );
-}
-
 #[tokio::test]
 async fn first_declaration_ends_the_turn_and_pairs_later_calls() {
     let dir = tempfile::tempdir().unwrap();
@@ -193,4 +142,31 @@ async fn first_declaration_ends_the_turn_and_pairs_later_calls() {
         .as_deref()
         .unwrap()
         .contains("missing decision"));
+}
+
+#[tokio::test]
+async fn missing_or_blank_evidence_keeps_goal_open_for_correction() {
+    for args in [
+        serde_json::json!({"summary":"premature"}),
+        serde_json::json!({"summary":"premature","reported_evidence":"  "}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Arc::new(ScriptedProvider::new());
+        stub.push_script(tool_call("goal_complete", args));
+        let mut retry = tool_call(
+            "goal_complete",
+            serde_json::json!({"summary":"done","reported_evidence":"checked both files"}),
+        );
+        if let StreamChunk::ToolCallDelta { id, .. } = &mut retry[0] {
+            *id = Some("corrected".into());
+        }
+        stub.push_script(retry);
+        let (mut actor, _ch) = spawn(dir.path(), stub.clone(), "goal");
+        actor.handle(UiCommand::Prompt { text: "run".into() }).await;
+        assert_eq!(stub.calls.lock().unwrap().len(), 2);
+        let history = actor.history();
+        let report = history.last().unwrap().content.as_deref().unwrap();
+        assert!(report.contains("模型自报") && report.contains("checked both files"));
+        assert!(!report.contains("premature"));
+    }
 }

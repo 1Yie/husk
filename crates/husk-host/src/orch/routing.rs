@@ -187,11 +187,36 @@ impl RoundRouter for Router {
             return;
         }
         let path = || ctx.resolve_read(args["path"].as_str().unwrap_or("."));
+        let file_arg = || {
+            args["file"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| ctx.resolve_read(s).ok())
+        };
         match class {
             Some(ToolClass::Observation) => match name {
                 "smart_read" => {
                     if let Ok(file) = path() {
                         self.book.lock().unwrap().completed.files.insert(file);
+                    }
+                }
+                "office_get" | "office_view" | "office_validate" | "view_image" => {
+                    if let Some(file) = file_arg() {
+                        self.book.lock().unwrap().completed.files.insert(file);
+                    }
+                }
+                "office_query" => {
+                    if let Some(file) = file_arg() {
+                        let selector = args["selector"].as_str().unwrap_or_default();
+                        let query = (name.to_owned(), file, selector.to_owned());
+                        self.book.lock().unwrap().completed.lookups.insert(query);
+                    }
+                }
+                "image_search" => {
+                    if let Ok(root) = ctx.root() {
+                        let q = args["query"].as_str().unwrap_or_default();
+                        let query = (name.to_owned(), root.to_path_buf(), q.to_owned());
+                        self.book.lock().unwrap().completed.lookups.insert(query);
                     }
                 }
                 "smart_grep" | "smart_glob" | "list_dir" => {

@@ -117,7 +117,7 @@ fn pending_write(provider: &ScriptedProvider) {
 async fn interrupted_turn_preserves_prompt_reasoning_and_tool_progress() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     provider.script_text("previous answer");
     provider.push_script(vec![
@@ -200,7 +200,7 @@ async fn interrupted_turn_preserves_prompt_reasoning_and_tool_progress() {
 async fn idle_stream_saves_the_latest_draft_and_resumes_without_partial_tool_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let (chunks, rx) = tokio::sync::mpsc::unbounded_channel();
     let provider = Arc::new(LiveProvider(Mutex::new(Some(rx))));
     let (mut actor, _) = SessionActor::spawn_with_id(cfg(dir.path(), provider), id);
@@ -276,7 +276,7 @@ async fn idle_stream_saves_the_latest_draft_and_resumes_without_partial_tool_arg
 async fn reasoning_only_draft_survives_resume_and_the_next_save() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let (chunks, rx) = tokio::sync::mpsc::unbounded_channel();
     let provider = Arc::new(LiveProvider(Mutex::new(Some(rx))));
     let (mut actor, _) = SessionActor::spawn_with_id(cfg(dir.path(), provider), id);
@@ -328,7 +328,7 @@ async fn completed_same_named_tools_keep_their_own_results_before_the_next_model
     )
     .unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     provider.push_script(vec![
         StreamChunk::ToolCallDelta {
@@ -392,7 +392,7 @@ async fn completed_same_named_tools_keep_their_own_results_before_the_next_model
 async fn completed_turn_replaces_the_recovery_draft_and_interruption_notice() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     provider.script_text("complete answer");
     let (mut actor, _) = SessionActor::spawn_with_id(cfg(dir.path(), provider), id);
@@ -421,7 +421,7 @@ async fn completed_turn_replaces_the_recovery_draft_and_interruption_notice() {
 async fn repaired_legacy_history_keeps_the_persisted_revision_for_the_next_save() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let history = vec![
         ChatMessage::system("test system"),
         ChatMessage::user("old task"),
@@ -450,7 +450,7 @@ async fn repaired_legacy_history_keeps_the_persisted_revision_for_the_next_save(
 async fn another_window_commit_stops_saving_and_reports_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let (chunks, rx) = tokio::sync::mpsc::unbounded_channel();
     let provider = Arc::new(LiveProvider(Mutex::new(Some(rx))));
     let (mut actor, mut channels) = SessionActor::spawn_with_id(cfg(dir.path(), provider), id);

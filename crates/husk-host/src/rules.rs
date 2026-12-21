@@ -39,8 +39,7 @@ pub struct Rule {
 /// prompt here to re-render the rules from disk, so the literal has to stay put.
 pub const PROMPT_MARKER: &str = "\n\n## Rules\n";
 
-/// How much inlined rule text one prompt may carry. Bodies past the budget move
-/// to the index — a rule file is documentation, so the model can still read it.
+/// Legacy byte ceiling, alongside the estimated token allowance for rule bodies.
 pub const INLINE_BUDGET: usize = 16 * 1024;
 
 /// Where workspace-scoped rules live — the host's own workspace state dir, next
@@ -98,7 +97,21 @@ pub fn discover_rules(root: &Path, paths: &AppPaths) -> Vec<Rule> {
             if name.is_empty() || !seen.insert(name.clone()) {
                 continue;
             }
-            let content = std::fs::read_to_string(&p).unwrap_or_default();
+            let base = if global {
+                paths.config_dir.as_path()
+            } else {
+                root
+            };
+            let Ok(rel) = p.strip_prefix(base) else {
+                continue;
+            };
+            let content = agent_context::git::read_context_file(base, rel)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    "Rule unavailable (unsafe, unreadable or oversized). Report before editing."
+                        .to_owned()
+                });
             let (fm, body) = split_rule(&content);
             out.push(Rule {
                 name,
@@ -115,11 +128,8 @@ pub fn discover_rules(root: &Path, paths: &AppPaths) -> Vec<Rule> {
     out
 }
 
-/// The prompt's `## Rules` section. Always-on rules are inlined verbatim —
-/// they are constraints, and a constraint the model has to fetch is one it
-/// will forget. Pattern-scoped ones stay in an index with their own file path,
-/// so a rule about `*.rs` costs nothing in an unrelated conversation. Empty
-/// when nothing is installed.
+/// Inline complete standing rules and defer scoped or oversized bodies by name.
+/// Quoting keeps headings inside a file distinct from host section boundaries.
 pub fn prompt_block(rules: &[Rule]) -> String {
     if rules.is_empty() {
         return String::new();
@@ -127,11 +137,23 @@ pub fn prompt_block(rules: &[Rule]) -> String {
     let mut inline = String::new();
     let mut index: Vec<String> = Vec::new();
     let mut used = 0usize;
+    let mut remaining_tokens = 4096u32;
     for rule in rules {
         let body = rule.body.trim();
-        if rule.always && !body.is_empty() && used + body.len() <= INLINE_BUDGET {
+        let tokens = crate::context_breakdown::est_text(body);
+        if rule.always
+            && !body.is_empty()
+            && used + body.len() <= INLINE_BUDGET
+            && tokens <= remaining_tokens
+        {
+            remaining_tokens -= tokens;
             used += body.len();
-            inline.push_str(&format!("### {}\n{body}\n\n", rule.name));
+            let source = if rule.global { "user" } else { "project" };
+            inline.push_str(&format!(
+                "### {source} rule {}\n> {}\n\n",
+                serde_json::to_string(&rule.name).unwrap(),
+                body.replace('\n', "\n> ")
+            ));
             continue;
         }
         // Over the budget, or an `always` rule with no body to inline: the
@@ -139,12 +161,7 @@ pub fn prompt_block(rules: &[Rule]) -> String {
         index.push(index_line(rule, rule.always && !body.is_empty()));
     }
     let mut out = String::from(PROMPT_MARKER);
-    out.push_str(
-        "\nStanding constraints from this project's rule files. They hold for every turn — \
-         unlike skills, which are procedures loaded on demand. Where a rule conflicts with the \
-         general guidance elsewhere in this prompt (tool routing, delegation, editing \
-         defaults), the rule wins; that guidance is a baseline the project overrides.\n",
-    );
+    out.push_str("\nApply standing rules within the user's request and host restrictions. Scoped rules apply only to matching files.\n");
     if !inline.is_empty() {
         out.push('\n');
         out.push_str(inline.trim_end());
@@ -152,8 +169,8 @@ pub fn prompt_block(rules: &[Rule]) -> String {
     }
     if !index.is_empty() {
         out.push_str(
-            "\nPattern-scoped rules — before editing a file that matches one, read the rule file \
-             with `smart_read`:\n",
+            "\nRead each deferred standing rule before work and scoped rules before matching edits \
+             with `context_lookup` by rule name:\n",
         );
         out.push_str(&index.join("\n"));
         out.push('\n');
@@ -161,8 +178,7 @@ pub fn prompt_block(rules: &[Rule]) -> String {
     out
 }
 
-/// One index row: name, description, the patterns it scopes to, the file to
-/// read. `overflow` marks an always-on rule that did not fit the inline budget.
+/// One index row names the source and scope without granting filesystem access. `overflow` marks an always-on rule that did not fit the inline budget.
 fn index_line(rule: &Rule, overflow: bool) -> String {
     let description = match rule.description.trim() {
         "" => "(no description)",
@@ -174,13 +190,14 @@ fn index_line(rule: &Rule, overflow: bool) -> String {
         rule.globs.join(", ")
     };
     let note = if overflow {
-        " — too large to inline, read it with `smart_read`"
+        " — standing, too large to inline"
     } else {
         ""
     };
     format!(
         "- `{}` — {description} (applies to: {globs}) — {}{note}",
-        rule.name, rule.path
+        rule.name.replace('\n', "\\n").replace('\r', "\\r"),
+        if rule.global { "user" } else { "project" }
     )
 }
 
@@ -370,19 +387,22 @@ mod tests {
         let block = prompt_block(&discover_rules(dir.path(), &paths));
         assert!(block.starts_with(PROMPT_MARKER), "{block}");
         // The always-on body is in the prompt, with its name as the heading.
-        assert!(block.contains("### commit\nNEVER COMMIT"), "{block}");
+        assert!(
+            block.contains("### project rule \"commit\"\n> NEVER COMMIT"),
+            "{block}"
+        );
         assert!(!block.contains("USE EDITION 2021"), "not inlined: {block}");
         // The scoped rule is an index row naming its file.
         assert!(
             block.contains("`rust` — rust style (applies to: src/**/*.rs) — "),
             "{block}"
         );
-        assert!(block.contains("smart_read"), "{block}");
+        assert!(block.contains("context_lookup"), "{block}");
         let rust_file = workspace_rules_dir(dir.path(), &paths)
             .join("rust.md")
             .to_string_lossy()
             .into_owned();
-        assert!(block.contains(&rust_file), "{block}");
+        assert!(!block.contains(&rust_file), "{block}");
 
         assert!(prompt_block(&[]).is_empty(), "no rules, no block");
     }
@@ -407,7 +427,10 @@ mod tests {
 
         let block = prompt_block(&discover_rules(dir.path(), &paths));
         assert!(!block.contains(&body), "the body must not be inlined");
-        assert!(block.contains("### small\nSMALL"), "{block}");
+        assert!(
+            block.contains("### project rule \"small\"\n> SMALL"),
+            "{block}"
+        );
         assert!(block.contains("`huge` — huge"), "{block}");
         assert!(block.contains("too large to inline"), "{block}");
         assert!(

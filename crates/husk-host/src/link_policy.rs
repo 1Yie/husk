@@ -4,7 +4,7 @@
 //! A project can span repositories (a kernel, its extensions, the app that
 //! consumes them). The file tools reach exactly one root by construction, so
 //! the host grants more: a link widens *path reachability* and nothing else.
-//! Relative paths, `.blueprint/`, the memory partition and the git headline
+//! Relative paths, the memory partition and the git headline
 //! stay the workspace's, because a second meaning for "here" would make every
 //! tool answer depend on which root happened to match.
 //!

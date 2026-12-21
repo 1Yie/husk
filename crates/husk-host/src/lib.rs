@@ -3,12 +3,14 @@
 //! preferences. Kernel stays a pure engine; everything with product semantics
 //! lives here.
 
+pub mod browser;
 mod checkpoint;
 pub mod child_route;
 pub mod code_mode;
 pub mod command;
 pub mod commands;
 mod context_breakdown;
+pub mod desktop;
 pub mod execution_view;
 pub mod link_policy;
 pub mod links;

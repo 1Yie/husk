@@ -78,7 +78,7 @@ fn workspace_plugin_lifecycle() {
     };
     let base = Path::new(&dir);
     let paths = AppPaths::new(base.join("config"), base.join("data"), ".test");
-    let (mut mgr, _rx) = SessionManager::spawn_at(None, paths.clone());
+    let (mut mgr, _rx) = SessionManager::spawn_at(None, paths.clone()).unwrap();
     assert!(mgr.plugin_reload_parts().is_none());
     let a = base.join("a");
     let b = base.join("b");

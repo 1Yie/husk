@@ -159,9 +159,9 @@ async fn system_prompt_is_rendered_with_workspace_and_git() {
         provider_name: "test".into(),
     });
     actor.handle(UiCommand::Prompt { text: "hi".into() }).await;
-    // Spawn rendered the skeleton into the system message — history[0] must
-    // contain the scanned filename and a git status line.
-    // (history is private; assert indirectly via a second prompt succeeding)
+    let fixed = actor.history()[0].content.as_deref().unwrap();
+    assert!(!fixed.contains("marker.txt"));
+    assert!(fixed.starts_with("<!-- husk-system:v3 -->"));
     assert!(actor.history_len() >= 3);
 }
 
@@ -327,14 +327,15 @@ async fn subagent_catalog_is_in_the_prompt_and_refreshes() {
     };
     write_agent("helper", "project-local helper agent");
 
-    let stub = ScriptedProvider::new();
+    let stub = Arc::new(ScriptedProvider::new());
+    stub.script_text("ok");
     stub.script_text("ok");
     let (mut actor, _c) = SessionActor::spawn(SessionConfig {
         workspace_root: dir.path().to_path_buf(),
         // This test writes its manifest under `.husk/agents`, so the session
         // must resolve its workspace state dir to the same name.
         paths: agent_paths::AppPaths::new(dir.path().join("husk"), dir.path(), ".husk"),
-        provider: Arc::new(stub),
+        provider: stub.clone(),
         model: "m".into(),
         temperature: 0.0,
         permission_mode: "default".into(),
@@ -355,7 +356,12 @@ async fn subagent_catalog_is_in_the_prompt_and_refreshes() {
         provider_name: "test".into(),
     });
 
-    let system = actor.history()[0].content.clone().unwrap_or_default();
+    actor
+        .handle(UiCommand::Prompt {
+            text: "hello".into(),
+        })
+        .await;
+    let system = stub.seen_messages.lock().unwrap()[0].join(" ");
     assert!(
         system.contains("`helper`"),
         "catalog misses the manifest:\n{system}"
@@ -371,7 +377,7 @@ async fn subagent_catalog_is_in_the_prompt_and_refreshes() {
     // A manifest added mid-session shows up after the next turn.
     write_agent("later", "added while the session was open");
     actor.handle(UiCommand::Prompt { text: "hi".into() }).await;
-    let system = actor.history()[0].content.clone().unwrap_or_default();
+    let system = stub.seen_messages.lock().unwrap()[1].join(" ");
     assert!(
         system.contains("`later`"),
         "catalog did not refresh:\n{system}"
@@ -379,7 +385,7 @@ async fn subagent_catalog_is_in_the_prompt_and_refreshes() {
     assert!(system.contains("`helper`"), "{system}");
 }
 
-/// Skills reach the model by progressive disclosure: the system prompt carries
+/// Skills reach the model by progressive disclosure: the request carries
 /// a catalog (name + description) so it can *choose*, and the `skill` tool
 /// fetches the body on demand. Without this the model never learned that any
 /// skill existed — the feature was user-only (`$name` / `/name`).
@@ -397,12 +403,13 @@ async fn skill_catalog_is_in_the_prompt_and_refreshes() {
     };
     write_skill("demo-skill", "a demo skill for the stage-4 suite");
 
-    let stub = ScriptedProvider::new();
+    let stub = Arc::new(ScriptedProvider::new());
+    stub.script_text("ok");
     stub.script_text("ok");
     let (mut actor, _c) = SessionActor::spawn(SessionConfig {
         workspace_root: dir.path().to_path_buf(),
         paths: agent_paths::AppPaths::for_tests("kernel"),
-        provider: Arc::new(stub),
+        provider: stub.clone(),
         model: "m".into(),
         temperature: 0.0,
         permission_mode: "default".into(),
@@ -424,7 +431,13 @@ async fn skill_catalog_is_in_the_prompt_and_refreshes() {
     });
 
     let system = actor.history()[0].content.clone().unwrap_or_default();
-    assert!(system.contains("## Skills"), "no Skills section:\n{system}");
+    assert!(!system.contains("demo-skill"));
+    actor
+        .handle(UiCommand::Prompt {
+            text: "hello".into(),
+        })
+        .await;
+    let system = stub.seen_messages.lock().unwrap()[0].join(" ");
     assert!(
         system.contains("`demo-skill`"),
         "catalog misses the skill:\n{system}"
@@ -437,7 +450,7 @@ async fn skill_catalog_is_in_the_prompt_and_refreshes() {
     // re-rendered only when the skill dirs change (the stamp gate).
     write_skill("later-skill", "added after the session started");
     actor.handle(UiCommand::Prompt { text: "hi".into() }).await;
-    let system = actor.history()[0].content.clone().unwrap_or_default();
+    let system = stub.seen_messages.lock().unwrap()[1].join(" ");
     assert!(
         system.contains("`later-skill`"),
         "catalog did not refresh:\n{system}"
@@ -452,10 +465,11 @@ async fn skill_catalog_is_in_the_prompt_and_refreshes() {
 async fn queued_prompts_drain_one_per_turn() {
     let dir = tempfile::tempdir().unwrap();
     let stub = ScriptedProvider::new();
-    // Three turns run: the direct prompt plus both parked ones.
     stub.script_text("answer p0");
     stub.script_text("answer q1");
     stub.script_text("answer q2");
+    stub.script_text("first copy");
+    stub.script_text("second copy");
 
     let (mut actor, mut channels) = SessionActor::spawn(SessionConfig {
         workspace_root: dir.path().to_path_buf(),
@@ -483,12 +497,31 @@ async fn queued_prompts_drain_one_per_turn() {
 
     actor
         .handle(UiCommand::SetQueued {
+            expected: vec![],
             items: vec!["queued one".into(), "queued two".into()],
         })
         .await;
     actor
         .handle(UiCommand::Prompt {
             text: "direct prompt".into(),
+        })
+        .await;
+    actor
+        .handle(UiCommand::SetQueued {
+            expected: vec!["queued one".into(), "queued two".into()],
+            items: vec!["queued two".into()],
+        })
+        .await;
+    assert!(actor.queue_writer().lock().unwrap().is_empty());
+    actor
+        .handle(UiCommand::SetQueued {
+            expected: vec![],
+            items: vec!["same".into()],
+        })
+        .await;
+    actor
+        .handle(UiCommand::Enqueue {
+            text: "same".into(),
         })
         .await;
 
@@ -498,7 +531,7 @@ async fn queued_prompts_drain_one_per_turn() {
         events.push(ev);
     }
 
-    // Every parked prompt ran as its own turn — three user echoes total.
+    // Identical text still represents two independent turns.
     let prompts: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
@@ -506,7 +539,10 @@ async fn queued_prompts_drain_one_per_turn() {
             _ => None,
         })
         .collect();
-    assert_eq!(prompts, ["direct prompt", "queued one", "queued two"]);
+    assert_eq!(
+        prompts,
+        ["direct prompt", "queued one", "queued two", "same", "same"]
+    );
 
     // The queue emptied: echoes go [full list] → [one popped] → [empty].
     let queue_snapshots: Vec<&Vec<String>> = events
@@ -516,8 +552,12 @@ async fn queued_prompts_drain_one_per_turn() {
             _ => None,
         })
         .collect();
-    assert_eq!(queue_snapshots.len(), 3);
+    assert_eq!(queue_snapshots.len(), 7);
     assert_eq!(queue_snapshots[0].len(), 2);
     assert_eq!(queue_snapshots[1].len(), 1);
     assert!(queue_snapshots[2].is_empty());
+    assert_eq!(queue_snapshots[3].as_slice(), ["same"]);
+    assert_eq!(queue_snapshots[4].as_slice(), ["same", "same"]);
+    assert_eq!(queue_snapshots[5].as_slice(), ["same"]);
+    assert!(queue_snapshots[6].is_empty());
 }

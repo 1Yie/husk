@@ -1,5 +1,5 @@
 use super::*;
-use crate::live_context::{confirmed_preference, RequestMemory};
+use crate::live_context::{confirmed_preference, project_script_results, RequestMemory};
 use agent_capabilities::WorkspaceCtx;
 use std::path::Path;
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
@@ -134,6 +134,10 @@ impl Views {
         memory: &RequestMemory,
     ) -> Result<View, String> {
         let history = &self.original;
+        crate::live_context::require_supported_input(
+            history,
+            model.input.iter().any(|s| s.eq_ignore_ascii_case("image")),
+        )?;
         let ev = &self.evidence;
         let runtime = live.map(|text| {
             let mut state = ChatMessage::system(text);
@@ -302,6 +306,8 @@ impl Views {
             messages.insert(at, runtime);
         }
         RequestMemory::insert_rows(&mut messages, recall);
+        memory.add_observations(&mut messages, budget, tools.as_ref());
+        project_script_results(&mut messages);
         let mut hash = Xxh3::new();
         hash.update(
             &serde_json::to_vec(&(target, tools, effort, model.max_tokens, window)).unwrap(),
@@ -329,7 +335,8 @@ impl Views {
         };
         check_request_size(model, &messages, tools)?;
         Ok(View {
-            input: (budget - left + agent_kernel::compaction::tool_tokens(tools.as_ref())) as u64,
+            input: (estimate_tokens(&messages)
+                + agent_kernel::compaction::tool_tokens(tools.as_ref())) as u64,
             messages,
             hit,
             prefix,

@@ -82,6 +82,8 @@ struct LiveSettings {
 }
 
 struct ActiveTurn {
+    prior_compactions: usize,
+    context_window: u32,
     scripts: scripts::Scripts,
     history: Vec<ChatMessage>,
     request: Vec<ChatMessage>,
@@ -231,7 +233,7 @@ impl TurnCheckpoint {
                     }
                     if matches!(&event, agent_ipc::UiEvent::Usage { .. }) {
                         cache_write = checkpoint.usage_cache_write();
-                        breakdown = checkpoint.last_breakdown();
+                        breakdown = checkpoint.breakdown.live_payload();
                     }
                 }
                 let _ = forward.send(event);
@@ -248,7 +250,7 @@ impl TurnCheckpoint {
                 if let Some(breakdown) = breakdown {
                     let _ = forward.send(agent_ipc::UiEvent::Custom {
                         kind: CONTEXT_BREAKDOWN.into(),
-                        payload: serde_json::to_value(breakdown).unwrap_or_default(),
+                        payload: breakdown,
                     });
                 }
             }
@@ -301,7 +303,8 @@ impl TurnCheckpoint {
     fn observe(self: &Arc<Self>, event: &agent_ipc::UiEvent) {
         if !matches!(
             event,
-            agent_ipc::UiEvent::ToolCallStarted { .. }
+            agent_ipc::UiEvent::ToolCallQueued { .. }
+                | agent_ipc::UiEvent::ToolCallStarted { .. }
                 | agent_ipc::UiEvent::ToolCallFinished { .. }
         ) {
             return;
@@ -388,7 +391,14 @@ impl TurnCheckpoint {
             .revision = revision;
     }
 
-    pub(crate) fn begin(self: &Arc<Self>, history: &[ChatMessage], input: &str, meta: SessionMeta) {
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        history: &[ChatMessage],
+        input: &str,
+        meta: SessionMeta,
+        prior_compactions: usize,
+        context_window: u32,
+    ) {
         let mut history = history.to_vec();
         history.push(ChatMessage::user(input));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,12 +407,47 @@ impl TurnCheckpoint {
         state.notified = false;
         state.dispatched.clear();
         state.active = Some(ActiveTurn {
+            prior_compactions,
+            context_window,
             scripts: scripts::Scripts::default(),
             request: Vec::new(),
             history,
             meta,
         });
         self.save(state);
+    }
+
+    // ToolCallFinished carries text only. The canonical transcript owns image references.
+    fn publish_tool_images(&self, history: &[ChatMessage], previous: &[ChatMessage]) {
+        let Some(last) = history
+            .iter()
+            .rposition(|m| matches!(m.role, Role::Assistant | Role::User))
+        else {
+            return;
+        };
+        let Some(calls) = history[last].tool_calls.as_ref() else {
+            return;
+        };
+        for (index, row) in history.iter().enumerate().skip(last + 1) {
+            if row.role != Role::Tool || row.images.is_empty() {
+                continue;
+            }
+            let Some(call) = calls
+                .iter()
+                .find(|c| Some(&c.id) == row.tool_call_id.as_ref())
+            else {
+                continue;
+            };
+            if previous.get(index) == Some(row) {
+                continue;
+            }
+            let _ = self.ui.send(agent_ipc::UiEvent::Custom {
+                kind: "tool.images".into(),
+                payload: serde_json::json!({
+                    "call_id": call.id, "name": call.name, "images": row.images
+                }),
+            });
+        }
     }
 
     pub(crate) async fn end(&self, history: &[ChatMessage]) {
@@ -413,6 +458,7 @@ impl TurnCheckpoint {
             .active
             .take();
         if let Some(mut active) = active {
+            self.publish_tool_images(history, &active.request);
             let writes = active.scripts.pending(history);
             if !writes.is_empty() {
                 let store = self.store.clone();
@@ -499,6 +545,7 @@ impl TurnCheckpoint {
         // A retry resends the same context. Preserve the old partial until the
         // replacement attempt actually produces a chunk (establishment may fail).
         if active.request != request {
+            self.publish_tool_images(&request, &active.request);
             active.history = request.clone();
             active.request = request;
         }
@@ -584,7 +631,12 @@ impl TurnCheckpoint {
                     .ok()
                     .and_then(|level| level.clone());
             }
-            let (history, recovery_rows) = recovery_history(&active.history);
+            let (mut history, recovery_rows) = recovery_history(&active.history);
+            crate::session::stamp_compactions(
+                &mut history,
+                active.prior_compactions,
+                active.context_window,
+            );
             // The draft's run/task counters describe the history it is about to
             // write, not the one the turn started on: a crash mid-turn would
             // otherwise reopen the session on the pre-turn totals until the
@@ -853,7 +905,7 @@ impl Stream for CheckpointStream {
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(mut chunk))) => {
                 if let StreamChunk::ProviderState(state) = &mut chunk {
-                    archive_replay(state);
+                    agent_kernel::code_mode::archive_replay(state);
                 }
                 match &chunk {
                     StreamChunk::ContentDelta(text) => {
@@ -927,58 +979,7 @@ impl Drop for CheckpointStream {
 #[path = "checkpoint_tests.rs"]
 mod tests;
 
-// Responses keeps full output items and Gemini keeps signed calls in the
-// provider sidecar. Project the same arguments in both copies of a call so
-// replay matching still sees the same envelope, without persisting source.
-fn archive_replay(state: &mut agent_llm::ProviderState) {
-    if !state.data.contains("code_mode") && !state.data.contains("codemode") {
-        return;
-    }
-    let Ok(mut data) = serde_json::from_str::<serde_json::Value>(&state.data) else {
-        return;
-    };
-    let items = if data.is_array() {
-        data.as_array_mut()
-    } else {
-        data.get_mut("output").and_then(|v| v.as_array_mut())
-    };
-    let mut changed = false;
-    for item in items.into_iter().flatten() {
-        if matches!(
-            item["name"].as_str(),
-            Some(
-                agent_kernel::code_mode::CONTROL_TOOL_NAME
-                    | agent_kernel::code_mode::SCRIPT_TOOL_NAME
-            )
-        ) && item.get("arguments").is_some()
-        {
-            let call = agent_kernel::code_mode::history_call(agent_llm::ToolCall {
-                name: item["name"].as_str().unwrap().into(),
-                id: String::new(),
-                arguments: String::new(),
-            });
-            item["arguments"] = serde_json::Value::String(call.arguments);
-            changed = true;
-        }
-    }
-    if changed {
-        state.data = data.to_string();
-    }
-}
-
-pub(crate) fn archive_message(message: &mut ChatMessage) {
-    if let Some(calls) = message.tool_calls.take() {
-        message.tool_calls = Some(
-            calls
-                .into_iter()
-                .map(agent_kernel::code_mode::history_call)
-                .collect(),
-        );
-    }
-    if let Some(state) = message.provider_state.as_mut() {
-        archive_replay(state);
-    }
-}
+pub(crate) use agent_kernel::code_mode::archive_message;
 
 #[test]
 fn provider_replay_keeps_metadata_without_program_input() {
@@ -993,10 +994,11 @@ fn provider_replay_keeps_metadata_without_program_input() {
                 model: "test".into(),
                 data: data.to_string(),
             };
-            archive_replay(&mut state);
+            agent_kernel::code_mode::archive_replay(&mut state);
             assert!(!state.data.contains("AUDIT_PARAMETER"));
             assert!(state.data.contains("signed"));
-            assert!(state.data.contains("archived program"));
+            assert!(!state.data.contains("archived program"));
+            assert!(state.data.contains("{}"));
         }
     }
 }

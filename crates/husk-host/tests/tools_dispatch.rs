@@ -21,7 +21,6 @@ fn ctx_at(dir: &std::path::Path) -> Arc<ToolCtx> {
 #[tokio::test]
 async fn registry_lists_the_host_tools() {
     let r = registry();
-    assert_eq!(r.len(), 26);
     let schema = r.request_schema();
     let names: Vec<&str> = schema
         .as_array()
@@ -29,7 +28,7 @@ async fn registry_lists_the_host_tools() {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect();
-    for expected in [
+    let expected_tools = [
         "smart_read",
         "fuzzy_patch",
         "apply_patch",
@@ -49,15 +48,17 @@ async fn registry_lists_the_host_tools() {
         "wait_child",
         "ask_question",
         "batch_execute",
-        "blueprint",
         "remember",
         "memory_search",
         "skill",
+        "context_lookup",
         "serena",
         // Asking for another directory is a kernel tool; the host decides
         // what a grant means (and refuses when it installed nothing).
         "link_workspace",
-    ] {
+    ];
+    assert_eq!(r.len(), expected_tools.len());
+    for expected in expected_tools {
         assert!(names.contains(&expected), "missing {expected}");
     }
     // readonly flags per permission contract

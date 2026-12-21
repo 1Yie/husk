@@ -8,10 +8,8 @@
 //! has. That is a loop, and it is cheap to recognise exactly: the same tool,
 //! the same arguments, the same output.
 //!
-//! The streak is deliberately *consecutive only*. Any different call clears
-//! it, because a different call may well have changed the answer — an edit
-//! between two `cargo test` runs is progress, not a loop. So this hook never
-//! guesses; it only speaks when nothing at all has moved.
+//! Remember a bounded set of interleaved reads. A possible mutation
+//! invalidates other observations, since their answers may have changed.
 //!
 //! It is a host hook rather than a policy rule because only the hook seam sees
 //! a call's arguments *and* its result; `TurnPolicy::before_dispatch` gets the
@@ -31,14 +29,31 @@ const REPEAT_LIMIT: u32 = 3;
 
 #[derive(Default)]
 struct Inner {
-    /// The call being repeated — a name plus the exact arguments the model
-    /// sent, which is what makes "the same call" mean the same thing here as
-    /// it does on the wire.
-    key: Option<String>,
-    /// Digest of the output that key produced.
-    output: u64,
-    /// How many consecutive identical `(key, output)` results came back.
-    repeats: u32,
+    recent: std::collections::VecDeque<(String, u64, u32)>,
+}
+
+// Ignore timings on protocol headers, never timestamps or numbers in the body.
+fn digest(call: &ToolCall, output: &str) -> u64 {
+    if call.name != "batch_execute" {
+        return xxh3_64(output.as_bytes());
+    }
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    for line in output.split_inclusive('\n') {
+        let stable = if line.starts_with("[batch_execute — ") {
+            line.rsplit_once(" · ")
+                .map(|(prefix, _)| prefix)
+                .unwrap_or(line)
+        } else if line.starts_with("── [") && line.trim_end().ends_with("ms) ──") {
+            line.rsplit_once(" · ")
+                .map(|(prefix, _)| prefix)
+                .unwrap_or(line)
+        } else {
+            line
+        };
+        hash.update(stable.as_bytes());
+        hash.update(&[0]);
+    }
+    hash.digest()
 }
 
 /// One per session, shared with the engine's hook chain through an `Arc`.
@@ -52,7 +67,7 @@ impl RepeatGuard {
 
     /// The streak the guard is watching — for tests and diagnostics.
     pub fn repeats(&self) -> u32 {
-        self.lock().repeats
+        self.lock().recent.back().map_or(0, |r| r.2)
     }
 }
 
@@ -91,14 +106,18 @@ impl AgentHook for RepeatGuard {
     ) -> anyhow::Result<()> {
         let key = call_key(call);
         let inner = self.lock();
-        if inner.repeats >= REPEAT_LIMIT && inner.key.as_deref() == Some(key.as_str()) {
+        if let Some((_, _, repeats)) = inner
+            .recent
+            .iter()
+            .find(|(k, _, n)| *k == key && *n >= REPEAT_LIMIT)
+        {
             return Err(anyhow::anyhow!(
                 "已拒绝：`{} {}` 已经用同样的参数执行了 {} 次，每次返回完全相同的结果，再执行一次也不会有变化。\
                  换一个办法（改参数、先弄清失败原因，或用别的工具拿到同样的信息）；\
                  如果这条命令/读取就是卡住的原因，停在这里把阻塞告诉用户。",
                 call.name,
                 args_preview(call),
-                inner.repeats + 1
+                repeats + 1
             ));
         }
         Ok(())
@@ -111,17 +130,28 @@ impl AgentHook for RepeatGuard {
         output: &mut String,
     ) -> anyhow::Result<()> {
         let key = call_key(call);
-        let digest = xxh3_64(output.as_bytes());
+        let digest = digest(call, output);
         let mut inner = self.lock();
-        if inner.key.as_deref() == Some(key.as_str()) && inner.output == digest {
-            inner.repeats = inner.repeats.saturating_add(1);
-        } else {
-            // A different call, or a different answer to the same one: the
-            // workspace moved, so the streak starts over.
-            inner.key = Some(key);
-            inner.output = digest;
-            inner.repeats = 0;
+        let repeats = inner
+            .recent
+            .iter()
+            .position(|r| r.0 == key)
+            .and_then(|pos| inner.recent.remove(pos))
+            .filter(|r| r.1 == digest)
+            .map_or(0, |r| r.2.saturating_add(1));
+        if !matches!(
+            call.name.as_str(),
+            "smart_read" | "list_dir" | "smart_grep" | "web_fetch" | "batch_execute"
+        ) && !super::session::batch_query(
+            &call.name,
+            &serde_json::from_str(&call.arguments).unwrap_or_default(),
+        ) {
+            inner.recent.clear();
         }
+        if inner.recent.len() >= 32 {
+            inner.recent.pop_front();
+        }
+        inner.recent.push_back((key, digest, repeats));
         Ok(())
     }
 }
@@ -203,5 +233,29 @@ mod tests {
             .await
             .unwrap();
         assert!(guard.before_tool_execute(&ctx, &mut test).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn interleaved_reads_and_variable_batch_times_cannot_reset_the_guard() {
+        let ctx = agent_kernel::tools::registry::ToolCtx::new();
+        let guard = RepeatGuard::default();
+        let mut batch = call("batch_execute", "{}");
+        for i in 0..=REPEAT_LIMIT {
+            let mut out = format!("[batch_execute — 1 calls · 1 ok · 0 failed · {i}.0s]\n── [0] smart_read (ok · {i}ms) ──\nbody");
+            guard
+                .after_tool_execute(&ctx, &batch, &mut out)
+                .await
+                .unwrap();
+            guard
+                .after_tool_execute(&ctx, &call("smart_read", "{}"), &mut "x".into())
+                .await
+                .unwrap();
+        }
+        assert!(guard.before_tool_execute(&ctx, &mut batch).await.is_err());
+        guard
+            .after_tool_execute(&ctx, &batch, &mut "changed".into())
+            .await
+            .unwrap();
+        assert!(guard.before_tool_execute(&ctx, &mut batch).await.is_ok());
     }
 }

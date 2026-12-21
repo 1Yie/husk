@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use agent_capabilities::{LinkedRoots, SandboxCtx, WorkspaceCtx};
+use agent_capabilities::{LinkedRoots, WorkspaceCtx};
 use agent_kernel::{
     code_mode::EngineStrategy,
     engine::{Engine, EngineIo},
@@ -102,6 +102,16 @@ impl Harness {
     }
 
     fn with_child(child_provider: Option<Arc<ScriptedProvider>>) -> Self {
+        Self::with_child_gate(
+            child_provider,
+            PermissionGate::from_mode_str("bypassPermissions"),
+        )
+    }
+
+    fn with_child_gate(
+        child_provider: Option<Arc<ScriptedProvider>>,
+        gate: PermissionGate,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
@@ -123,7 +133,11 @@ impl Harness {
         let mut ctx = ToolCtx::new()
             .with_workspace(&root)
             .with_cancel(cancel.clone());
-        ctx.install_sandbox(Arc::new(agent_sandbox::MacSandboxExec));
+        husk_host::sandbox_prefs::install(
+            &mut ctx,
+            Arc::new(agent_sandbox::MacSandboxExec),
+            &agent_paths::AppPaths::new(root.join(".private"), &root, ".host"),
+        );
         let grants = Arc::new(LinkedRoots::default());
         ctx.install_linked_roots(grants.clone());
         agent_tools_shell::services::install_registry(&mut ctx);
@@ -137,7 +151,8 @@ impl Harness {
             schema: json!({"description":"Write the test file","parameters":{"type":"object",
                 "properties":{"text":{"type":"string"},"path":{"type":"string"}},"required":["text"],"additionalProperties":false}}),
             readonly: false, class: ToolClass::WorkspaceMutation, network: false, staged: false,
-            review: None, cancel_aware: false,
+            // This fixture models a reviewed edit to a private test file.
+            review: Some(Arc::new(|_, _| Default::default())), cancel_aware: false,
             exec: Arc::new(|args, ctx| Box::pin(async move {
                 let io = ctx.workspace_io()?;
                 io.stage_write(std::path::Path::new(args["path"].as_str().unwrap_or("file")))?
@@ -208,9 +223,7 @@ impl Harness {
                     Arc::new(registry.filtered(|s| s.readonly)),
                 )
                 .with_scoped_services(Arc::new(husk_host::code_mode::scoped_child_services))
-                .with_parent_gate(Arc::new(std::sync::RwLock::new(
-                    PermissionGate::from_mode_str("bypassPermissions"),
-                ))),
+                .with_parent_gate(Arc::new(std::sync::RwLock::new(gate))),
             );
             registry.register(agent_kernel::tools::delegate::spec());
         }
@@ -312,6 +325,58 @@ impl Harness {
         }
         result.expect("outer Code Mode result")
     }
+}
+
+// Answer only the expected cards, preserving the event stream for the harness.
+async fn approved<T>(
+    inbox: Arc<agent_kernel::approval::ApprovalInbox>,
+    tool: &str,
+    expected: usize,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    use agent_kernel::tools::registry::ToolVerdict;
+    let mut count = 0;
+    let respond = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Some(agent_ipc::UiEvent::ApprovalRequested {
+                request_id,
+                tool_name,
+                ..
+            }) = inbox.pending()
+            {
+                assert_eq!(tool_name, tool);
+                count += 1;
+                assert!(count <= expected);
+                let inbox = inbox.clone();
+                tokio::task::spawn_blocking(move || {
+                    inbox.deliver(
+                        request_id,
+                        ToolVerdict {
+                            approved: true,
+                            action: None,
+                        },
+                        None,
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = run => result,
+        _ = respond => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(25)) => panic!("timed out waiting for {tool}"),
+    };
+    if husk_host::prefs::permission_modes()
+        .iter()
+        .any(|m| m == "readOnly")
+    {
+        assert_eq!(count, expected);
+    }
+    result
 }
 
 fn child_program(code: &str) -> Arc<ScriptedProvider> {
@@ -435,10 +500,10 @@ async fn child_failure_survives_parent_success_until_host_user_decision() {
 #[tokio::test]
 async fn healthy_service_blocks_publication_until_explicit_stop_via_gateway() {
     let mut h = Harness::new();
-    let result = h.run(
+    let result = approved(h.engine.approvals(), "bash", 0, h.run(
         "return await tools.call('bash', {command:'printf healthy > file; while :; do :; done',persistent:true});",
         Value::Null,
-    ).await;
+    )).await;
     assert_eq!(result["invocation"], "completed", "{result}");
     assert_eq!(result["view"]["publication"], "pending", "{result}");
     let status = h.host.status(&h.ctx).await.unwrap();
@@ -474,7 +539,13 @@ async fn parent_cancel_drains_delegated_worker_and_keeps_both_terminal_audits() 
         "await tools.call('write_private', {text:'cancelled child bytes'}); \
          await tools.call('bash', {command:'sleep 30'});",
     );
-    let mut h = Harness::with_child(Some(child));
+    // This cancellation test needs the child's sleep process to actually start.
+    let mut gate = PermissionGate::from_mode_str("bypassPermissions");
+    gate.merge_rules(agent_kernel::permissions::PermissionRules {
+        allow: ["bash".into()].into(),
+        ..Default::default()
+    });
+    let mut h = Harness::with_child_gate(Some(child), gate);
     h.script(
         "await tools.call('delegate', {task:'run a cancellable child'});",
         Value::Null,
@@ -754,7 +825,7 @@ async fn native_files_and_process_use_private_view_without_basic_tool_registrati
 async fn native_failure_keeps_private_bytes_and_nonzero_exit_is_data() {
     let mut h = Harness::new();
     let result = h.run(
-        "await fs.writeText('file','unpublished'); const r=await process.run({program:'/usr/bin/false'}); if(r.exitCode!==1) throw Error('wrong exit'); throw Error('keep private');",
+        "await fs.writeText('file','unpublished'); const r=await process.run({program:'/bin/cat',args:['missing-file']}); if(r.exitCode!==1) throw Error('wrong exit'); throw Error('keep private');",
         Value::Null,
     ).await;
     assert_eq!(result["invocation"], "failed", "{result}");
@@ -979,10 +1050,10 @@ async fn partial_publication_report_survives_restart_and_keeps_recovery_material
 async fn linked_admission_failure_preserves_live_service_and_existing_private_bytes() {
     use agent_capabilities::{LinkedRoot, RootAccess};
     let mut h = Harness::new();
-    let result = h.run(
+    let result = approved(h.engine.approvals(), "bash", 0, h.run(
         "await tools.call('write_private',{text:'kept'}); return await tools.call('bash',{command:'while :; do :; done',persistent:true});",
         Value::Null,
-    ).await;
+    )).await;
     assert_eq!(result["invocation"], "completed", "{result}");
     let before = h.host.status(&h.ctx).await.unwrap();
     let linked = h.root.parent().unwrap().join("oversized");
@@ -1949,9 +2020,13 @@ async fn script_tool_tracks_the_live_mcp_connection() {
     let runtime = Arc::new(std::sync::RwLock::new(Some(Arc::new(manager))));
     h.engine
         .set_plugins(husk_host::plugins::router_handle(runtime.clone()));
-    let result = h
-        .run_script_tool("return (await tools.local__status({})).trim()")
-        .await;
+    let result = approved(
+        h.engine.approvals(),
+        "local__status",
+        0,
+        h.run_script_tool("return (await tools.local__status({})).trim()"),
+    )
+    .await;
     assert!(result.ends_with("\nconnected"), "{result}");
     *runtime.write().unwrap() = None;
     let result = h
@@ -1991,7 +2066,7 @@ async fn script_tool_preserves_single_images_and_can_select_or_emit_a_whole_gall
     h.engine.set_plugins(handle);
     h.engine
         .set_model_input(vec!["text".into(), "image".into()]);
-    let result = h.run_script_tool(r#"
+    let result = approved(h.engine.approvals(), "pictures__get", 0, h.run_script_tool(r#"
         text(ALL_TOOLS.map(t => t.name).sort());
         const spec = await describeTool("pictures__get");
         if (spec.input_schema.properties.count.description.length !== 70000) throw Error("incomplete schema");
@@ -2000,7 +2075,7 @@ async fn script_tool_preserves_single_images_and_can_select_or_emit_a_whole_gall
         image(pair.images[1]);
         image(await tools.pictures__get({count:1}));
         return pair.note;
-    "#).await;
+    "#)).await;
     assert!(result.ends_with("\ndescription"), "{result}");
     let mut direct = h.provider.tool_names.lock().unwrap()[0].clone();
     direct.retain(|name| name != "codemode");
@@ -2018,9 +2093,13 @@ async fn script_tool_preserves_single_images_and_can_select_or_emit_a_whole_gall
         .map(|img| img.path.to_str().unwrap())
         .collect();
     assert_eq!(paths, ["0.png", "1.png", "1.png", "0.png"]);
-    let result = h
-        .run_script_tool("image(await tools.pictures__get({count:17}))")
-        .await;
+    let result = approved(
+        h.engine.approvals(),
+        "pictures__get",
+        0,
+        h.run_script_tool("image(await tools.pictures__get({count:17}))"),
+    )
+    .await;
     assert!(result.contains("16 images"), "{result}");
     let result = h.run_script_tool("image({type:'image',index:0})").await;
     assert!(result.contains("Unknown tool image"), "{result}");
@@ -2360,4 +2439,28 @@ async fn script_tool_combines_empty_vm_and_rejected_input_in_one_turn() {
     assert!(names[1].iter().any(|name| name == "codemode"));
     assert!(!names[2].iter().any(|name| name == "codemode"));
     assert!(names[2].iter().any(|name| name == "read_private"));
+}
+
+#[tokio::test]
+#[ignore = "requires locally installed Node and Rust toolchains"]
+async fn native_process_resolves_local_toolchain_names() {
+    let mut h = Harness::new();
+    h.engine.set_permissions(PermissionGate::from_mode_str("default"));
+    let result = approved(h.engine.approvals(), "process.run", 3, h.run(
+        r#"
+        for (const [program, args, prefix] of [
+            ['node', ['-e', 'console.log(6*7)'], '42'],
+            ['rustc', ['-V'], 'rustc '],
+            ['cargo', ['-V'], 'cargo '],
+        ]) {
+            const run = await process.run({program, args});
+            if (run.exitCode !== 0 || !run.stdout.startsWith(prefix))
+                throw Error(program + ' ' + JSON.stringify(run));
+        }
+        return 'ok';
+        "#,
+        Value::Null,
+    )).await;
+    assert_eq!(result["invocation"], "completed", "{result}");
+    assert_eq!(result["attempted_calls"], 3);
 }

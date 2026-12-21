@@ -28,8 +28,13 @@ impl SandboxBackend for RecordingBackend {
     fn capabilities(&self) -> SandboxCapabilities {
         SandboxCapabilities {
             snapshots: self.snapshots,
-            ..Default::default()
+            filesystem: true,
+            network: true,
         }
+    }
+
+    fn supports_command_limits(&self) -> bool {
+        true
     }
 
     async fn run_command(
@@ -207,4 +212,62 @@ async fn host_wrapper_refuses_unleased_snapshots_without_forwarding() {
             assert!(backend.configs.lock().unwrap().is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn enabled_sandbox_rejects_an_unconfined_fallback_before_launch() {
+    let sandbox =
+        SwitchableSandbox::with_limits(Arc::new(agent_sandbox::NoneBackend), || SandboxLimits {
+            enabled: Some(true),
+            ..Default::default()
+        });
+    let cfg = SandboxConfig::default();
+    assert!(sandbox.validate_config(&cfg).is_err());
+    assert!(sandbox
+        .run_command("echo unexpected", &[], &cfg)
+        .await
+        .is_err());
+    assert!(sandbox.wrap_spawn(&cfg, "echo", &[]).is_none());
+    assert!(sandbox.wrap_spawn_sandboxed(&cfg, "echo", &[]).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_shell_rejects_unsupported_limits_before_launch() {
+    let sandbox =
+        SwitchableSandbox::with_limits(Arc::new(agent_sandbox::MacSandboxExec), || SandboxLimits {
+            enabled: Some(true),
+            ..Default::default()
+        });
+    let mut cfg = SandboxConfig::default();
+    assert!(sandbox.validate_config(&cfg).is_ok());
+    cfg.max_memory_mb = 512;
+    assert!(sandbox.validate_config(&cfg).is_err());
+    cfg.max_memory_mb = 0;
+    cfg.max_processes = 64;
+    assert!(sandbox.validate_config(&cfg).is_err());
+    assert!(sandbox.wrap_spawn(&cfg, "echo", &[]).is_none());
+}
+
+#[test]
+fn sandbox_patch_validates_without_publishing_or_resetting_other_fields() {
+    use husk_host::sandbox_prefs::parse_patch;
+    use serde_json::json;
+    for invalid in [
+        json!({"sandbox_network": "invalid"}),
+        json!({"sandbox_max_processes": 4294967296_u64}),
+        json!({"sandbox_max_memory_mb": 0}),
+        json!({"sandbox_enabled": "true"}),
+        json!({"sandbox_denied_domains": [false]}),
+    ] {
+        assert!(parse_patch(&invalid).is_err());
+    }
+    assert!(parse_patch(&json!({"thinking_level": "high"}))
+        .unwrap()
+        .is_none());
+    let patch = parse_patch(&json!({"sandbox_network": "deny", "sandbox_max_memory_mb": null}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(patch.network, Some(false));
+    assert_eq!(patch.max_memory_mb, None);
 }

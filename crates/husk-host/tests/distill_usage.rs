@@ -143,10 +143,7 @@ fn distillation_follows_the_session_model() {
     ]);
     provider.push_script(distill_script(90, 25));
 
-    // This fixture injects its provider rather than configuring an HTTP
-    // provider. Exercise the documented model-only path when configuration
-    // cannot load; a loadable config missing `test` correctly makes it
-    // unavailable instead of silently reusing another provider.
+    // A broken configuration must leave both requests on the injected provider.
     let mut session_config = config(dir.path(), provider.clone(), "m1");
     session_config.paths =
         agent_paths::AppPaths::new(dir.path().join("config"), dir.path().join("data"), ".husk");
@@ -170,7 +167,7 @@ fn distillation_follows_the_session_model() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // Switch models mid-session; the distill pass must follow.
+    // Reject the switch without changing the foreground or distillation model.
     rt.block_on(actor.handle(UiCommand::SetModel {
         provider: "test".into(),
         model: "m2".into(),
@@ -190,7 +187,7 @@ fn distillation_follows_the_session_model() {
         assert!(Instant::now() < deadline, "the second distill never landed");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Every request, in order: turn(m1), distill(m1), turn(m2), distill(m2).
+    // Every request, in order: turn(m1), distill(m1), turn(m1), distill(m1).
     let models: Vec<String> = provider
         .calls
         .lock()
@@ -200,7 +197,7 @@ fn distillation_follows_the_session_model() {
         .collect();
     assert_eq!(
         models,
-        vec!["m1", "m1", "m2", "m2"],
+        vec!["m1", "m1", "m1", "m1"],
         "the distill call must use the model the session now runs"
     );
 }

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use agent_llm::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::mode::AgentMode;
@@ -67,7 +68,7 @@ async fn office_schema_offers_document_tools_plus_full_set() {
         .first()
         .cloned()
         .expect("a request went out");
-    // The office document tools.
+    // The 16 active office document tools (resident-mode open/save/close omitted).
     for t in [
         "office_create",
         "office_get",
@@ -80,9 +81,6 @@ async fn office_schema_offers_document_tools_plus_full_set() {
         "office_merge",
         "office_import",
         "office_view",
-        "office_open",
-        "office_save",
-        "office_close",
         "office_validate",
         "office_help",
         "office_skill",
@@ -94,7 +92,7 @@ async fn office_schema_offers_document_tools_plus_full_set() {
     ] {
         assert!(names.contains(&t.to_string()), "missing {t}: {names:?}");
     }
-    // The full programming set is still there (office = build + docs).
+    // Core workspace/shell tools remain available for data prep and conversion.
     for t in [
         "smart_read",
         "apply_patch",
@@ -104,8 +102,18 @@ async fn office_schema_offers_document_tools_plus_full_set() {
     ] {
         assert!(names.contains(&t.to_string()), "missing {t}: {names:?}");
     }
-    // Office is not goal/plan — no contract tools.
-    for absent in ["submit_plan", "goal_complete", "goal_blocked"] {
+    // Dead resident lifecycle tools, pure code-repo tools, and goal/plan contracts are absent.
+    for absent in [
+        "office_open",
+        "office_save",
+        "office_close",
+        "serena",
+        "smart_test_runner",
+        "service",
+        "submit_plan",
+        "goal_complete",
+        "goal_blocked",
+    ] {
         assert!(
             !names.contains(&absent.to_string()),
             "{absent} leaked into office mode: {names:?}"
@@ -156,4 +164,145 @@ fn office_mode_str_roundtrip() {
     assert!(m.prompt_block().contains(".docx"));
     assert!(m.prompt_block().contains(".xlsx"));
     assert!(m.prompt_block().contains(".pptx"));
+    assert!(!m.prompt_block().contains("dashi-ppt"));
+    assert!(!m.prompt_block().contains("Gate 3"));
+}
+
+/// When `officecli` is unavailable on this host, office mode omits `office_*`
+/// document tools while keeping asset tools and warning the model explicitly.
+#[tokio::test]
+async fn office_degrades_cleanly_when_officecli_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Arc::new(ScriptedProvider::new());
+    stub.script_text("无法使用 officecli。");
+    let (mut actor, _ch) = spawn(dir.path(), "office", stub.clone());
+    actor.set_office_cli_available(false);
+
+    actor
+        .handle(UiCommand::Prompt {
+            text: "帮我做一份 PPT".into(),
+        })
+        .await;
+
+    let names = stub
+        .tool_names
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("a request went out");
+    assert!(
+        names.iter().all(|n| !n.starts_with("office_")),
+        "office_* tools must be omitted when officecli is unavailable: {names:?}"
+    );
+    for kept in ["image_search", "web_download", "view_image", "smart_read", "bash"] {
+        assert!(names.contains(&kept.to_string()), "missing {kept}: {names:?}");
+    }
+    let messages = stub
+        .seen_messages
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("messages recorded");
+    let live_state = messages
+        .iter()
+        .find(|c| c.contains("## Current session state"))
+        .expect("live context message");
+    assert!(
+        live_state.contains("`officecli` is not installed"),
+        "expected unavailable notice in live context: {live_state}"
+    );
+}
+
+/// Delegated subagents in office mode inherit office/asset tools (respecting
+/// readonly filtering), while build-mode children stay free of office tools.
+#[tokio::test]
+async fn office_subagent_inherits_office_and_asset_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Arc::new(ScriptedProvider::new());
+    // Parent calls delegate (readonly child), child replies, parent replies.
+    stub.push_script(vec![
+        StreamChunk::ToolCallDelta {
+            slot: 0,
+            id: Some("call_del".into()),
+            name: Some("delegate".into()),
+            args_delta: serde_json::json!({
+                "task": "Inspect workspace",
+                "readonly": true
+            })
+            .to_string(),
+        },
+        StreamChunk::Done {
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+        },
+    ]);
+    stub.script_text("child done");
+    stub.script_text("parent done");
+
+    let paths = agent_paths::AppPaths::new(
+        dir.path().join("config"),
+        dir.path().join("data"),
+        ".husk",
+    );
+    let (mut actor, _ch) = SessionActor::spawn(SessionConfig {
+        workspace_root: dir.path().to_path_buf(),
+        paths,
+        provider: stub.clone(),
+        model: "test-model".into(),
+        temperature: 0.0,
+        permission_mode: "bypassPermissions".into(),
+        agent_mode: "office".into(),
+        track_dirty: false,
+        thinking_level: None,
+        thinking_level_map: None,
+        context_window: None,
+        compact_at: None,
+        approval_timeout: None,
+        question_timeout: None,
+        model_input: Vec::new(),
+        model_params: None,
+        memory_enabled: false,
+        memory_distill: false,
+        queued_prompts: Vec::new(),
+        plugins: None,
+        provider_name: "test".into(),
+    });
+    actor.set_subagent_model(None);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        actor.handle(UiCommand::Prompt {
+            text: "请子代理检查文档".into(),
+        }),
+    )
+    .await
+    .expect("office subagent turn should complete promptly");
+
+    let calls = stub.tool_names.lock().unwrap();
+    assert!(
+        calls.len() >= 2,
+        "expected parent + child requests: {}",
+        calls.len()
+    );
+    let child_tools = &calls[1];
+    for expected_ro in [
+        "office_get",
+        "office_query",
+        "office_view",
+        "image_search",
+        "view_image",
+    ] {
+        assert!(
+            child_tools.contains(&expected_ro.to_string()),
+            "readonly office child missing {expected_ro}: {child_tools:?}"
+        );
+    }
+    for forbidden_mut in ["office_create", "office_batch", "web_download", "bash"] {
+        assert!(
+            !child_tools.contains(&forbidden_mut.to_string()),
+            "readonly office child must not have {forbidden_mut}: {child_tools:?}"
+        );
+    }
 }

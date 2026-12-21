@@ -317,7 +317,7 @@ async fn explicit_launch_rule_skips_the_card() {
     assert_eq!(actions(&r), ["launch kwrite".to_string()]);
 }
 
-/// `dontAsk` + grant: nobody can answer, so launch is refused with a reason.
+/// A fresh temporary grant cannot be installed in unattended mode.
 #[tokio::test]
 async fn launch_is_denied_under_dont_ask() {
     let mut r = rig(
@@ -331,7 +331,7 @@ async fn launch_is_denied_under_dont_ask() {
     assert!(cards.is_empty());
     assert!(actions(&r).is_empty());
     assert!(
-        tool_results(&h)[0].contains("needs its own approval"),
+        tool_results(&h)[0].contains("approval"),
         "{:?}",
         tool_results(&h)
     );

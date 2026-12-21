@@ -1058,7 +1058,7 @@ impl HostCodeModeHandler {
             None,
         );
         drop(state);
-        let (response, cause, close, timed_out) = {
+        let (response, cause, close, timed_out, ran_unreviewed_writer) = {
             let local_cancel = Arc::new(AtomicBool::new(false));
             let gateway_io = EngineIo {
                 ui_tx: ctx.io.ui_tx.clone(),
@@ -1112,6 +1112,7 @@ impl HostCodeModeHandler {
             tokio::pin!(runtime);
             let mut jobs = FuturesUnordered::new();
             let mut reserved = 0usize;
+            let mut ran_unreviewed_writer = false;
             let response = loop {
                 tokio::select! {
                     biased;
@@ -1144,6 +1145,22 @@ impl HostCodeModeHandler {
                         }
                         reserved += 1;
                         let native_parts = call.native.as_ref().map(native::spec);
+                        ran_unreviewed_writer |= native_parts.as_ref().is_some_and(|(spec, _, _)| {
+                            spec.class == agent_kernel::tools::registry::ToolClass::Process
+                        }) || (native_parts.is_none()
+                            && !matches!(
+                                call.request.call.name.as_str(),
+                                "fuzzy_patch"
+                                    | "apply_patch"
+                                    | "smart_read"
+                                    | "list_dir"
+                                    | "smart_grep"
+                                    | "glob"
+                                    | "outline"
+                                    | "todo"
+                                    | "remember"
+                                    | "recall"
+                            ));
                         let tracked = TrackedCall {
                             operation_id: call.operation_id,
                             operation: native_parts
@@ -1257,7 +1274,7 @@ impl HostCodeModeHandler {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let timed_out = response.is_err();
-            (response.ok(), cause, close, timed_out)
+            (response.ok(), cause, close, timed_out, ran_unreviewed_writer)
         };
         let mut state = self.state.lock().await;
         if timed_out {
@@ -1373,13 +1390,29 @@ impl HostCodeModeHandler {
                 ExecutionViewPhase::Publishing,
                 ExecutionViewAuthority::Execution,
             )?;
+            let permissions = ctx.engine.permissions_writer();
+            let live_mode = permissions
+                .read()
+                .map(|g| g.mode())
+                .unwrap_or(agent_kernel::permissions::PermissionMode::DontAsk);
             let view = state.view.as_mut().unwrap();
-            match view.publish(ctx.tool_ctx, PublicationApproval::ToolApprovals, || {
-                ctx.tool_ctx
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|c| c.load(Ordering::Acquire))
-            }) {
+            match view
+                .check_auto_publish(live_mode, ran_unreviewed_writer)
+                .and_then(|()| {
+                    view.publish(ctx.tool_ctx, PublicationApproval::ToolApprovals, || {
+                        ctx.tool_ctx
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|c| c.load(Ordering::Acquire))
+                            || permissions.read().map_or(true, |g| {
+                                matches!(
+                                    g.mode(),
+                                    agent_kernel::permissions::PermissionMode::ReadOnly
+                                        | agent_kernel::permissions::PermissionMode::DontAsk
+                                )
+                            })
+                    })
+                }) {
                 Ok(report) => {
                     if view.state() != SnapshotState::Published {
                         view.retain_for_user_decision();

@@ -10,6 +10,7 @@ use agent_capabilities::{WorkspaceCtx, WorkspacePaths};
 use agent_kernel::tools::delegate::{ChildRoute, SubagentSpawner};
 use agent_kernel::tools::{ToolCtx, ToolRegistry};
 use agent_testkit::ScriptedProvider;
+use husk_host::command::{SessionTarget, UiCommand};
 use husk_host::session_manager::SessionManager;
 
 fn spawner(provider: Arc<dyn agent_llm::LlmProvider>) -> SubagentSpawner {
@@ -39,7 +40,8 @@ async fn a_running_child_is_listed_for_the_session_that_owns_it() {
     let dir = tempfile::tempdir().unwrap();
     let paths =
         agent_paths::AppPaths::new(dir.path().join("config"), dir.path().join("data"), ".husk");
-    let (mut manager, _events) = SessionManager::spawn_at(Some(dir.path().to_path_buf()), paths);
+    let (mut manager, _events) =
+        SessionManager::spawn_at(Some(dir.path().to_path_buf()), paths).unwrap();
     let root = manager.workspace_root.to_string_lossy().into_owned();
     let id = manager.active_id;
     assert!(id > 0, "boot leaves one live session");
@@ -84,6 +86,22 @@ async fn a_running_child_is_listed_for_the_session_that_owns_it() {
 
     let other = tempfile::tempdir().unwrap();
     manager.pin_session(None, id, true).unwrap();
+    // This fixture's delegate runs on a separate ToolCtx. Keep the actual
+    // actor live across parking with input only its next turn can consume.
+    let state = std::sync::Mutex::new(manager);
+    SessionManager::submit(
+        &state,
+        &SessionTarget {
+            root: root.clone(),
+            id,
+        },
+        UiCommand::SetQueued {
+            expected: vec![],
+            items: vec!["pending".into()],
+        },
+    )
+    .unwrap();
+    let mut manager = state.into_inner().unwrap();
     manager.switch_workspace(other.path().to_owned()).unwrap();
     let second = manager.workspace_root.to_string_lossy().into_owned();
     assert_eq!(id, manager.active_id);

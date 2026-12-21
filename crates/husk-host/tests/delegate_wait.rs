@@ -141,7 +141,7 @@ impl LlmProvider for ReviewProvider {
                         call(
                             stage,
                             "goal_complete",
-                            serde_json::json!({"summary": SUMMARY}),
+                            serde_json::json!({"summary": SUMMARY, "reported_evidence": REPORT}),
                         )
                     } else if self.mode == "plan" {
                         call(

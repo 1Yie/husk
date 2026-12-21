@@ -145,7 +145,7 @@ fn plan_mode_keeps_the_eyes_and_drops_the_hands() {
 
 /// `screenshot` is an observation: it runs without a confirmation in every
 /// non-denying mode. `computer` is a process action: it confirms in `default`
-/// / `acceptEdits`, denies in `dontAsk`, and auto-runs only in `auto`/`bypass`.
+/// / `acceptEdits`, denies in `dontAsk`, and auto-runs in `bypass`.
 #[test]
 fn permission_matrix_for_desktop_tools() {
     let shot_readonly = registry().spec("screenshot").map(|s| s.readonly).unwrap();
@@ -169,10 +169,12 @@ fn permission_matrix_for_desktop_tools() {
         assert_eq!(shot, Decision::Allow, "screenshot must auto-run in {mode}");
     }
 
-    // default / acceptEdits / auto / bypass → confirm: `computer` is
-    // elevated above the mode default — synthetic input is the highest-risk
-    // class, so every interactive mode asks (the host installs this policy).
-    for mode in ["default", "acceptEdits", "auto", "bypassPermissions"] {
+    let full = desktop_gate(PermissionMode::Bypass, Default::default());
+    assert_eq!(
+        full.decide("computer", comp_class, false, CallRisk::Normal, "click"),
+        Decision::Allow
+    );
+    for mode in ["default", "acceptEdits", "auto"] {
         let g = desktop_gate(PermissionMode::from_str(mode), Default::default());
         assert!(
             matches!(
@@ -182,8 +184,7 @@ fn permission_matrix_for_desktop_tools() {
             "computer must confirm in {mode}"
         );
     }
-    // …and only the session whitelist (the UI's "本会话允许" button) unlocks
-    // it — `rules.allow` short-circuits the elevated gate.
+    // Explicit grants also allow the tool in automatic mode.
     let mut rules = agent_kernel::permissions::PermissionRules::default();
     rules.allow.insert("computer".to_string());
     let g = desktop_gate(PermissionMode::from_str("auto"), rules);
@@ -280,6 +281,34 @@ async fn screenshot_stages_a_png_and_returns_the_frame() {
         res.images[0].data_url().is_some(),
         "frame must be wire-encodable"
     );
+}
+
+#[tokio::test]
+async fn concurrent_screenshots_only_clean_up_their_own_session() {
+    use agent_tools_computer::screenshot::ScreenshotFiles;
+    let workspace = tempfile::tempdir().unwrap();
+    let session = || {
+        let mut ctx = ctx_at(workspace.path(), Arc::new(FakeDesktop::default()));
+        let files = Arc::new(ScreenshotFiles::default());
+        Arc::get_mut(&mut ctx)
+            .unwrap()
+            .ext
+            .insert_shared(files.clone());
+        (ctx, files)
+    };
+    let (a, first) = session();
+    let (b, second) = session();
+    let reg = registry();
+    let shot = |ctx| reg.dispatch("screenshot", serde_json::json!({}), ctx);
+    let (one, two) = tokio::join!(shot(a), shot(b));
+    let one = one.unwrap();
+    let two = two.unwrap();
+    assert_ne!(one.images[0].path, two.images[0].path);
+    first.clear();
+    assert!(!one.images[0].path.exists());
+    assert!(two.images[0].data_url().is_some());
+    second.clear();
+    assert!(!two.images[0].path.exists());
 }
 
 /// `computer` forwards the action, in screenshot coordinates, to the backend —

@@ -77,6 +77,10 @@ fn descriptions_split_observing_from_running() {
         "{bash}"
     );
     // The schema still advertises every argument the tool accepts.
+    for description in [&bash, &grep, &read] {
+        assert!(!description.contains("bash's job"));
+        assert!(!description.contains("paths outside the workspace"));
+    }
     let params = &reg.spec("bash").unwrap().schema["parameters"]["properties"];
     for arg in ["command", "timeout_secs", "persistent"] {
         assert!(params.get(arg).is_some(), "bash lost `{arg}`");
@@ -110,25 +114,15 @@ fn the_prompt_separates_observation_from_execution_and_asks_for_reuse() {
 fn the_prompt_prefers_semantic_navigation_without_changing_tool_boundaries() {
     let p = SYSTEM_PROMPT_TEMPLATE;
     for guidance in [
-        "main-root source navigation",
-        "when `serena` is available and permitted",
-        "`get_symbols_overview` for files",
-        "`find_symbol` for symbols",
-        "`find_referencing_symbols` before behavior changes or renames",
+        "Serena for main-root symbols and references",
         "`serena_list_tools`",
-        "Call Serena separately even for reads",
-        "For linked roots or unavailable, unsupported or failed navigation",
-        "outlines or narrow ranges",
+        "call it separately",
         "absolute paths",
     ] {
         assert!(p.contains(guidance), "missing {guidance}");
     }
     assert!(!p.contains("`code_mode`"));
     assert!(!p.contains("fs.writeText"));
-    assert!(
-        !p.contains("before reading code"),
-        "locate belongs to the active blueprint block"
-    );
     assert!(
         !p.contains("`fuzzy_patch`"),
         "edit guidance belongs to writable coding modes"

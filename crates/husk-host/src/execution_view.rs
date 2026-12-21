@@ -8,10 +8,11 @@ use std::sync::{
 };
 
 use agent_capabilities::{PathScope, RootAccess, WorkspaceCtx};
+use agent_kernel::permissions::PermissionMode;
 use agent_kernel::tools::registry::{ToolContext, ToolCtx};
 use agent_sandbox::snapshot::{
-    PublishReport, RetainedSnapshot, RootId, SnapshotBudget, SnapshotChange, SnapshotPreference,
-    SnapshotState, WorkspaceSnapshot,
+    ChangeKind, PublishReport, RetainedSnapshot, RootId, SnapshotBudget, SnapshotChange,
+    SnapshotPreference, SnapshotState, WorkspaceSnapshot,
 };
 use anyhow::{bail, Context, Result};
 
@@ -228,6 +229,55 @@ impl SessionExecutionView {
         Ok(blockers)
     }
 
+    /// Re-check current permission mode and unreviewed process side effects
+    /// before automatic publication (`PublicationApproval::ToolApprovals`).
+    pub fn check_auto_publish(
+        &self,
+        mode: PermissionMode,
+        ran_unreviewed_writer: bool,
+    ) -> Result<()> {
+        let changes = self.snapshot.diff()?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if matches!(mode, PermissionMode::ReadOnly | PermissionMode::DontAsk) {
+            bail!(
+                "workspace publication blocked by current permission mode ({})",
+                mode.as_str()
+            );
+        }
+        if ran_unreviewed_writer && mode != PermissionMode::Bypass {
+            for change in changes {
+                let root = self
+                    .roots
+                    .get(&change.root)
+                    .ok_or_else(|| anyhow::anyhow!("execution view has an unknown root"))?;
+                let full = root.join(&change.path);
+                if agent_tools_fs::is_sensitive_path(&change.path.to_string_lossy())
+                    || agent_tools_fs::is_sensitive_path(&full.to_string_lossy())
+                {
+                    bail!(
+                        "sandboxed execution modified sensitive path {}",
+                        change.path.display()
+                    );
+                }
+                if matches!(
+                    change.kind,
+                    ChangeKind::DeleteFile | ChangeKind::DeleteDirectory
+                ) {
+                    bail!("sandboxed execution deleted {}", change.path.display());
+                }
+            }
+            if changes.len() >= 10 {
+                bail!(
+                    "sandboxed execution modified {} paths — requires explicit user publication",
+                    changes.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Publish reviewed changes after rechecking current workspace authorization.
     pub fn publish(
         &mut self,
@@ -324,5 +374,62 @@ impl SessionExecutionView {
             bail!("execution view belongs to a different workspace");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn check_auto_publish_blocks_narrowed_modes_and_unreviewed_sensitive_or_delete_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        let storage = base.join("storage");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(ws.join("keep.txt"), "hello").unwrap();
+
+        let ctx = ToolCtx::new().with_workspace(&ws);
+        let budget = SnapshotBudget {
+            max_bytes: 1024 * 1024,
+            max_entries: 64,
+            max_depth: 8,
+        };
+
+        // 1. Ordinary edit is blocked if permission mode tightened to ReadOnly/DontAsk.
+        let mut view =
+            SessionExecutionView::prepare(&ctx, &storage, budget.clone(), SnapshotPreference::PrivateCopy)
+                .unwrap();
+        {
+            let lease = view.snapshot.lease().unwrap();
+            let (root_id, _) = lease.map_source(&ws).unwrap();
+            std::fs::write(lease.working_root(root_id).unwrap().join("note.txt"), "ok").unwrap();
+        }
+        assert!(view.try_seal().unwrap().is_some());
+        assert!(view.check_auto_publish(PermissionMode::ReadOnly, false).is_err());
+        assert!(view.check_auto_publish(PermissionMode::DontAsk, false).is_err());
+        assert!(view.check_auto_publish(PermissionMode::Auto, false).is_ok());
+        assert!(view.check_auto_publish(PermissionMode::Auto, true).is_ok());
+        view.rollback().unwrap();
+
+        // 2. Unreviewed process touching a sensitive file or deleting a file is blocked outside Bypass.
+        let mut view =
+            SessionExecutionView::prepare(&ctx, &storage, budget, SnapshotPreference::PrivateCopy)
+                .unwrap();
+        {
+            let lease = view.snapshot.lease().unwrap();
+            let (root_id, _) = lease.map_source(&ws).unwrap();
+            std::fs::write(lease.working_root(root_id).unwrap().join(".env"), "SECRET=1").unwrap();
+            std::fs::remove_file(lease.working_root(root_id).unwrap().join("keep.txt")).unwrap();
+        }
+        assert!(view.try_seal().unwrap().is_some());
+        assert!(view.check_auto_publish(PermissionMode::Auto, true).is_err());
+        assert!(view.check_auto_publish(PermissionMode::Default, true).is_err());
+        assert!(view.check_auto_publish(PermissionMode::Bypass, true).is_ok());
+        view.rollback().unwrap();
     }
 }

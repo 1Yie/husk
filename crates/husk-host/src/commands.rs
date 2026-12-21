@@ -64,9 +64,6 @@ pub struct CommandCtx<'a> {
     /// Emit a UI event (status/system message) — the shared sink keeps the
     /// ctx `Send` so `handle` futures can `tokio::spawn`.
     pub ui_tx: &'a agent_kernel::channels::UiSink,
-    /// The session's `.blueprint/` switch — `/blueprint` answers "off" when
-    /// it is false.
-    pub blueprint_enabled: bool,
     /// The session's linked workspaces. `@path` reaches them too (by absolute
     /// path only — a relative token always names the workspace).
     pub linked_roots: &'a [agent_capabilities::LinkedRoot],
@@ -77,6 +74,20 @@ pub struct CommandCtx<'a> {
 pub struct CommandRegistry;
 
 impl CommandRegistry {
+    pub fn requires_confirmation(text: &str) -> bool {
+        matches!(text.trim(), "/clear" | "/undo")
+    }
+
+    pub fn can_steer(text: &str) -> bool {
+        let token = text.split_whitespace().next().unwrap_or_default();
+        !token.strip_prefix(['/', '$']).is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_.-:".contains(c))
+        })
+    }
+
     /// Intercept a `/x` or `$x` input. Returns `Some(result)` when it was a
     /// command, `None` when the text should fall through to the LLM
     /// (unknown `/x`/`$x` gets a hint but still feeds through as a prompt —
@@ -85,11 +96,11 @@ impl CommandRegistry {
     pub async fn try_run(text: &str, ctx: &mut CommandCtx<'_>) -> Option<CommandResult> {
         let t = text.trim();
         let (name, args) = t
-            .split_once(' ')
+            .split_once(char::is_whitespace)
             .map(|(n, a)| (n, a.trim()))
             .unwrap_or((t, ""));
         if let Some(cmd) = name.strip_prefix('/') {
-            return Some(Self::dispatch(cmd, args, ctx));
+            return Some(Self::dispatch(cmd, args, t, ctx));
         }
         // `$skill` — dollar trigger resolves ONLY against the skill dirs.
         if let Some(skill_name) = name.strip_prefix('$') {
@@ -118,8 +129,24 @@ impl CommandRegistry {
         None
     }
 
-    /// `/x` dispatch — built-ins first, then workspace-skill fallback.
-    fn dispatch(name: &str, args: &str, ctx: &mut CommandCtx<'_>) -> CommandResult {
+    /// `/x` dispatch — built-ins, plugin commands, then workspace skills.
+    fn dispatch(name: &str, args: &str, original: &str, ctx: &mut CommandCtx<'_>) -> CommandResult {
+        if matches!(
+            name,
+            "clear" | "compact" | "undo" | "skills" | "memory" | "diff"
+        ) && !args.is_empty()
+        {
+            return CommandResult::Reply(format!("用法：/{name}，请移除多余内容或附件"));
+        }
+        if matches!(name, "remember" | "forget" | "model")
+            && args.lines().any(|l| {
+                l.starts_with("<attached-file ")
+                    || l.starts_with("<attached-image ")
+                    || l.starts_with("[attached binary:")
+            })
+        {
+            return CommandResult::Reply(format!("/{name} 不支持附件"));
+        }
         match name {
             "clear" => CommandResult::Control(ControlOp::ClearHistory),
             "compact" => CommandResult::Control(ControlOp::Compact),
@@ -159,7 +186,7 @@ impl CommandRegistry {
                     return CommandResult::Reply("memory store unavailable".into());
                 };
                 let key = args.trim();
-                if key.is_empty() {
+                if key.is_empty() || key.contains(char::is_whitespace) {
                     return CommandResult::Reply(
                         "usage: /forget <key> — `/memory` lists keys".into(),
                     );
@@ -201,33 +228,22 @@ impl CommandRegistry {
                     CommandResult::Reply(skills.catalog_listing())
                 }
             }
-            // Architecture blueprint — index/check/graph answer locally;
-            // `init` hands the model a bootstrap prompt.
-            "blueprint" => match agent_coding::blueprint::command(
-                ctx.workspace_root,
-                ctx.blueprint_enabled,
-                args,
-            ) {
-                Ok(reply) => CommandResult::Reply(reply),
-                Err(prompt) => CommandResult::FeedToAgent(prompt),
-            },
             "model" => {
-                // `/model provider/model` or bare `/model provider model`
-                let parts: Vec<&str> = args.splitn(2, ['/', ' ']).collect();
-                let (provider, model) = match parts.as_slice() {
-                    [p, m] => ((*p).to_string(), (*m).to_string()),
-                    [m] => ("".to_string(), (*m).to_string()),
-                    _ => return CommandResult::Reply("usage: /model <provider>/<model>".into()),
+                let target = match args.split_once(char::is_whitespace) {
+                    Some((p, m)) if !p.contains('/') => Some((p, m.trim_start())),
+                    _ => args.split_once('/'),
                 };
-                CommandResult::Control(ControlOp::SetModel { provider, model })
+                let Some((provider, model)) = target.filter(|(p, m)| {
+                    !p.is_empty() && !m.is_empty() && !m.contains(char::is_whitespace)
+                }) else {
+                    return CommandResult::Reply("usage: /model <provider>/<model>".into());
+                };
+                CommandResult::Control(ControlOp::SetModel {
+                    provider: provider.into(),
+                    model: model.into(),
+                })
             }
-            "diff" => {
-                // `/diff` — report the turn's changed files via hunk tracker.
-                // The session owns the tracker; command returns a reply
-                // asking the session to emit the file list (ControlOp could
-                // carry it, but Reply keeps the boundary simple).
-                CommandResult::Reply("[/diff] file-change report is emitted by the session".into())
-            }
+            "diff" => CommandResult::Reply("请在桌面输入框打开「改动」".into()),
             _ => {
                 // Plugin-declared commands — a manifest's `capabilities.commands`
                 // resolves before the skill fallback: an explicit declaration
@@ -237,7 +253,8 @@ impl CommandRegistry {
                 if let Some(pc) = ctx
                     .plugin_commands
                     .iter()
-                    .find(|c| c.name == name || c.qualified() == name)
+                    .find(|c| c.qualified() == name)
+                    .or_else(|| ctx.plugin_commands.iter().find(|c| c.name == name))
                 {
                     if let Some(tool) = pc.action.strip_prefix("tool:") {
                         return CommandResult::PluginTool {
@@ -270,11 +287,11 @@ impl CommandRegistry {
                     ))
                 } else {
                     // Unknown /x → hint + fall through as a normal prompt.
-                    let line = format!("`/{name}` 不是命令或技能 — 已作为普通消息发送");
+                    let line = format!("`/{name}` 不是命令或技能，将按普通消息处理");
                     let _ = ctx.ui_tx.send(UiEvent::SystemMessage(line.clone()));
                     ctx.history.push(ChatMessage::notice(line));
                     CommandResult::FeedToAgent(expand_user_tokens(
-                        &t_fallback(name, args),
+                        original,
                         ctx.workspace_root,
                         ctx.linked_roots,
                     ))
@@ -284,13 +301,23 @@ impl CommandRegistry {
     }
 }
 
-/// Reassemble the original `/x args` text for the unknown-command fallthrough.
-fn t_fallback<'a>(name: &'a str, args: &'a str) -> String {
-    if args.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("/{name} {args}")
+/// Return a backtick fence strictly longer than any backtick run in `text`
+/// (minimum 3), so files containing Markdown code fences cannot prematurely
+/// close `<workspace-file>` blocks.
+fn backtick_fence(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            run += 1;
+            if run > longest {
+                longest = run;
+            }
+        } else {
+            run = 0;
+        }
     }
+    "`".repeat((longest + 1).max(3))
 }
 
 /// Inline `@path` mentions — each `@rel/path` token is replaced by a fenced
@@ -357,21 +384,37 @@ fn expand_mentions(text: &str, root: &Path, linked: &[agent_capabilities::Linked
             rest = &after[end..];
             continue;
         }
-        match std::fs::read(&canon) {
-            Ok(bytes) if !bytes.contains(&0) => {
-                let capped = if bytes.len() > MAX_MENTION_BYTES {
-                    &bytes[..MAX_MENTION_BYTES]
+        let read_bounded = || -> std::io::Result<(Vec<u8>, u64)> {
+            use std::io::Read as _;
+            let file = std::fs::File::open(&canon)?;
+            let total = file.metadata()?.len();
+            let mut buf = Vec::with_capacity((total as usize).min(MAX_MENTION_BYTES + 1));
+            file.take((MAX_MENTION_BYTES + 1) as u64).read_to_end(&mut buf)?;
+            Ok((buf, total))
+        };
+        match read_bounded() {
+            Ok((bytes, total)) if !bytes.contains(&0) => {
+                let truncated = bytes.len() > MAX_MENTION_BYTES || total as usize > MAX_MENTION_BYTES;
+                let cut = if bytes.len() > MAX_MENTION_BYTES {
+                    let mut n = MAX_MENTION_BYTES;
+                    // Back off at most 3 bytes to avoid splitting a multi-byte UTF-8 sequence.
+                    while n > 0 && (bytes[n] & 0b1100_0000) == 0b1000_0000 {
+                        n -= 1;
+                    }
+                    &bytes[..n]
                 } else {
                     &bytes[..]
                 };
-                let body = String::from_utf8_lossy(capped);
-                let trunc = if bytes.len() > MAX_MENTION_BYTES {
-                    format!("\n… ({} bytes truncated)", bytes.len() - MAX_MENTION_BYTES)
+                let body = String::from_utf8_lossy(cut);
+                let trunc = if truncated {
+                    let dropped = total.saturating_sub(cut.len() as u64);
+                    format!("\n… ({dropped} bytes truncated)")
                 } else {
                     String::new()
                 };
+                let fence = backtick_fence(&body);
                 out.push_str(&format!(
-                    "\n\n`<workspace-file path=\"{token}\">`\n```\n{body}{trunc}\n```\n"
+                    "\n\n`<workspace-file path=\"{token}\">`\n{fence}\n{body}{trunc}\n{fence}\n"
                 ));
             }
             Ok(_) => {
@@ -514,7 +557,6 @@ mod tests {
             memory: None,
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         let res = CommandRegistry::try_run("/review", &mut ctx).await.unwrap();
         match res {
@@ -539,7 +581,6 @@ mod tests {
             memory: None,
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         let res = CommandRegistry::try_run("/review src/", &mut ctx)
             .await
@@ -563,7 +604,6 @@ mod tests {
             memory: None,
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         let res = CommandRegistry::try_run("/nonexistent", &mut ctx)
             .await
@@ -587,7 +627,6 @@ mod tests {
             memory: None,
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         let res = CommandRegistry::try_run("check @main.rs please", &mut ctx)
             .await
@@ -663,7 +702,6 @@ mod tests {
             memory: None,
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         let res = CommandRegistry::try_run("read @../outside.txt", &mut ctx)
             .await
@@ -689,7 +727,6 @@ mod tests {
             memory: None,
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         // `a@b` — the `@` isn't at a token boundary, so no expansion and the
         // text falls through unchanged (None → normal prompt path).
@@ -731,7 +768,6 @@ mod tests {
             memory: None,
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         // `$review` resolves the workspace skill…
         let res = CommandRegistry::try_run("$review src/", &mut ctx)
@@ -772,7 +808,6 @@ mod tests {
             memory: Some(&store),
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
 
         let res = CommandRegistry::try_run(
@@ -807,10 +842,28 @@ mod tests {
             memory: Some(&store),
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
 
-        let res = CommandRegistry::try_run("/remember 用中文回答", &mut ctx)
+        for input in [
+            "/clear example",
+            "/undo\t说明",
+            "/compact /remember yes",
+            "/model test",
+            "/model test/",
+            "/remember note\n\n<attached-file path=\"example\">\n```\ntext\n```",
+            "/remember\n\n<attached-image path=\"example\"/>",
+            "/remember note\n\n[attached binary: example — binary file, not inlined]",
+        ] {
+            assert!(
+                matches!(
+                    CommandRegistry::try_run(input, &mut ctx).await,
+                    Some(CommandResult::Reply(_))
+                ),
+                "{input}"
+            );
+        }
+        assert!(store.all_persona().unwrap().is_empty());
+        let res = CommandRegistry::try_run("/remember\n用中文回答", &mut ctx)
             .await
             .unwrap();
         match res {
@@ -872,7 +925,6 @@ mod tests {
             memory: Some(&store),
             plugin_commands: &[],
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         let res = CommandRegistry::try_run("/remember", &mut ctx)
             .await
@@ -887,6 +939,21 @@ mod tests {
         match res {
             CommandResult::Reply(r) => assert!(r.contains("no memory"), "{r}"),
             _ => panic!("expected Reply"),
+        }
+    }
+
+    #[test]
+    fn steering_does_not_turn_a_queued_command_into_plain_text() {
+        for text in [
+            "/clear",
+            " /remember\none",
+            "/some:plugin args",
+            "$review plan",
+        ] {
+            assert!(!CommandRegistry::can_steer(text), "{text}");
+        }
+        for text in ["ordinary", "/usr/bin/true", "explain /clear"] {
+            assert!(CommandRegistry::can_steer(text), "{text}");
         }
     }
 
@@ -921,7 +988,6 @@ mod tests {
             memory: None,
             plugin_commands: &cmds,
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         match CommandRegistry::try_run("/slugify hello world", &mut ctx)
             .await
@@ -951,7 +1017,6 @@ mod tests {
             memory: None,
             plugin_commands: &cmds,
             ui_tx: &tx,
-            blueprint_enabled: true,
         };
         // `/id:name` — the collision-safe spelling.
         match CommandRegistry::try_run("/wasm-textutils:slugify hi", &mut ctx)

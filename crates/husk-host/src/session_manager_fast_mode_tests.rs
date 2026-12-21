@@ -32,7 +32,7 @@ params = { gateway = "fast" }
 "#,
     )
     .unwrap();
-    let (manager, _events) = SessionManager::spawn_at(Some(root), paths);
+    let (manager, _events) = SessionManager::spawn_at(Some(root), paths).unwrap();
     (temp, manager)
 }
 
@@ -165,7 +165,7 @@ fn fast_toggle_reopens_forks_and_stays_session_and_workspace_scoped() {
         crate::session::read_fast_mode(&manager.store, fork),
         FastTier::UltraFast
     );
-    manager.new_session();
+    manager.new_session().unwrap();
     let fresh = manager.active_id;
     assert_eq!(manager.model_info().active_fast_mode, FastTier::Off);
     assert!(manager
@@ -175,11 +175,11 @@ fn fast_toggle_reopens_forks_and_stays_session_and_workspace_scoped() {
         crate::session::read_fast_mode(&manager.store, fresh),
         FastTier::Off
     );
-    manager.open_session(source);
+    manager.open_session(source).unwrap();
     if let Some(handle) = manager.handles.remove(&source) {
         handle.shutdown.notify_one();
     }
-    manager.open_session(source);
+    manager.open_session(source).unwrap();
     assert_eq!(
         manager.model_info().active_fast_mode,
         FastTier::UltraFast,
@@ -200,7 +200,7 @@ fn fast_toggle_reopens_forks_and_stays_session_and_workspace_scoped() {
     manager
         .switch_workspace(std::path::PathBuf::from(root))
         .unwrap();
-    manager.open_session(source);
+    manager.open_session(source).unwrap();
     assert_eq!(manager.model_info().active_fast_mode, FastTier::UltraFast);
 }
 
@@ -212,10 +212,10 @@ fn enabled_fast_mode_keeps_an_empty_session_reopenable() {
         manager.set_fast_mode(Some(source), None, FastTier::Fast),
         Ok(FastTier::Fast)
     );
-    manager.new_session();
+    manager.new_session().unwrap();
     assert_eq!(manager.model_info().active_fast_mode, FastTier::Off);
     assert!(manager.store.meta(source).is_some());
-    manager.open_session(source);
+    manager.open_session(source).unwrap();
     assert_eq!(manager.model_info().active_fast_mode, FastTier::Fast);
 }
 

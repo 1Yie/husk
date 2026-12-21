@@ -20,12 +20,62 @@ pub(crate) const CONTEXT_BREAKDOWN: &str = "husk:context_breakdown";
 /// it so they cannot overwrite the latest foreground sample's composition.
 #[derive(Default)]
 pub(crate) struct RequestObserver {
-    latest: Mutex<Option<ContextBreakdown>>,
+    latest: Mutex<Option<Sample>>,
+}
+
+struct Sample {
+    breakdown: ContextBreakdown,
+    tokens: Sources<u32>,
+    // Compare locally, never serialize values or hashes.
+    signatures: Sources<u64>,
+    changed: Vec<&'static str>,
 }
 
 impl RequestObserver {
     pub(crate) fn latest(&self) -> Option<ContextBreakdown> {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner())
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.breakdown)
+    }
+
+    /// Extend only the live event. Older checkpoints retain the aggregate card.
+    pub(crate) fn live_payload(&self) -> Option<serde_json::Value> {
+        let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let sample = guard.as_ref()?;
+        let mut row = serde_json::to_value(sample.breakdown).ok()?;
+        row["sources"] = serde_json::json!(sample.tokens);
+        row["changed_sources"] = serde_json::json!(sample.changed);
+        Some(row)
+    }
+
+    fn observe(&self, messages: &[ChatMessage], tools: Option<&serde_json::Value>) {
+        let (tokens, signatures) = sources(messages, tools);
+        let mut breakdown = estimate(messages, None, crate::session::is_memory_context);
+        breakdown.tools = tokens.get("schemas").copied().unwrap_or_default();
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = Vec::new();
+        if let Some(previous) = latest.as_ref() {
+            changed.extend(
+                previous
+                    .signatures
+                    .keys()
+                    .chain(signatures.keys())
+                    .filter(|k| previous.signatures.get(*k) != signatures.get(*k))
+                    .copied(),
+            );
+            changed.sort_unstable();
+            changed.dedup();
+        }
+        tracing::debug!(estimated_input=agent_kernel::compaction::estimate_tokens(messages)
+                + agent_kernel::compaction::tool_tokens(tools), estimated_tokens=?tokens, changed_sources=?changed, "request context estimates");
+        *latest = Some(Sample {
+            breakdown,
+            tokens,
+            signatures,
+            changed,
+        });
     }
 
     pub(crate) fn wrap(self: &Arc<Self>, inner: Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
@@ -64,13 +114,10 @@ impl LlmProvider for ObservedProvider {
         reasoning_effort: Option<&str>,
         params: &ModelParams,
     ) -> anyhow::Result<BoxStream<StreamChunk>> {
-        let breakdown = estimate(messages, tools.as_ref(), crate::session::is_memory_context);
-        *self
-            .observer
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(breakdown);
-        self.inner
+        self.observer.observe(messages, tools.as_ref());
+        let trace = tracing::enabled!(tracing::Level::DEBUG);
+        let stream = self
+            .inner
             .chat_stream(
                 model,
                 messages,
@@ -79,8 +126,93 @@ impl LlmProvider for ObservedProvider {
                 reasoning_effort,
                 params,
             )
-            .await
+            .await?;
+        if !trace {
+            return Ok(stream);
+        }
+        use futures::StreamExt;
+        Ok(Box::pin(stream.inspect(|chunk| {
+            if let Ok(StreamChunk::Done {prompt_tokens:Some(input),cached_tokens,..}) = chunk {
+                tracing::debug!(provider_input=*input, cached=?cached_tokens,
+                    uncached=?cached_tokens.map(|hit| input.saturating_sub(hit)), "provider token usage");
+            }
+        })))
     }
+}
+
+/// Attribution is diagnostic only. Labels in user text never feed back into
+/// policy, rendering or fitting. Only fixed category names leave this module.
+type Sources<T> = std::collections::BTreeMap<&'static str, T>;
+fn sources(
+    messages: &[ChatMessage],
+    tools: Option<&serde_json::Value>,
+) -> (Sources<u32>, Sources<u64>) {
+    let mut tokens = Sources::new();
+    let mut hashes = Sources::new();
+    let mut record = |key: &'static str, text: &str, cost: u32| {
+        *tokens.entry(key).or_default() += cost;
+        let hash = hashes.entry(key).or_default();
+        *hash = xxhash_rust::xxh3::xxh3_64_with_seed(text.as_bytes(), *hash);
+    };
+    if let Some(tools) = tools {
+        let text = tools.to_string();
+        record("schemas", &text, est_text(&text));
+    }
+    for m in messages {
+        let text = m.content.as_deref().unwrap_or_default();
+        if m.role == Role::System && text.starts_with(crate::session::HOST_PROMPT) {
+            let mut source = "contract";
+            for line in text.split_inclusive('\n') {
+                if line.starts_with("## User instructions — user ") {
+                    source = "user_instructions";
+                }
+                if line.starts_with("## User instructions — project ") {
+                    source = "project_instructions";
+                }
+                if line.trim_end() == "## Rules" {
+                    source = "rules";
+                }
+                record(source, line, est_text(line));
+            }
+        } else if m.notice == Some(NoticeKind::Hidden)
+            && text.starts_with(crate::live_context::OBSERVATIONS)
+        {
+            for line in text.lines() {
+                let label = match line.split_once(": ").map(|p| p.0) {
+                    _ if line.contains("Partial index (") => "deferred",
+                    Some("git") => "git",
+                    Some("skill") => "skills",
+                    Some("agent") => "subagents",
+                    _ if line == "[budget limited]" => "budget_limited",
+                    _ => "workspace",
+                };
+                record(label, line, est_text(line));
+            }
+        } else {
+            let key = match (&m.role, &m.notice) {
+                (_, Some(NoticeKind::CompactedMemory)) => "compaction",
+                (_, Some(NoticeKind::Host)) => "events",
+                (Role::System, _) if text.starts_with("## Current session state") => "runtime",
+                (Role::System, _) => "system",
+                (Role::Tool, _) => "tool_results",
+                _ if crate::session::is_memory_context(m) => "memory",
+                _ => "conversation",
+            };
+            record(
+                key,
+                text,
+                est_text(text) + MESSAGE_OVERHEAD + IMAGE_TOKENS * m.images.len() as u32,
+            );
+            if let Some(reasoning) = &m.reasoning {
+                record("reasoning", reasoning, est_text(reasoning));
+            }
+            for call in m.tool_calls.iter().flatten() {
+                record("calls", &call.name, est_text(&call.name));
+                record("calls", &call.arguments, est_text(&call.arguments));
+            }
+        }
+    }
+    (tokens, hashes)
 }
 
 /// Flat vision cost per attached image — same figure the kernel budgets.
@@ -124,7 +256,7 @@ pub(crate) fn estimate(
 }
 
 /// ASCII chars count 1/4 token each; every non-ASCII char counts 1.
-fn est_text(s: &str) -> u32 {
+pub(crate) fn est_text(s: &str) -> u32 {
     let quarters: usize = s.chars().map(|c| if c.is_ascii() { 1 } else { 4 }).sum();
     u32::try_from(quarters / 4).unwrap_or(u32::MAX)
 }
@@ -133,6 +265,63 @@ fn est_text(s: &str) -> u32 {
 mod tests {
     use super::*;
     use agent_llm::types::ToolCall;
+
+    #[test]
+    fn live_details_track_removed_sources_without_disclosing_payloads() {
+        let observer = RequestObserver::default();
+        let message = ChatMessage::user_hidden(format!(
+            "{}git: secret-branch",
+            crate::live_context::OBSERVATIONS
+        ));
+        observer.observe(&[message], None);
+        let first = observer.live_payload().unwrap();
+        assert!(first["sources"]["git"].as_u64().unwrap() > 0);
+        assert_eq!(first["changed_sources"], serde_json::json!([]));
+        assert!(!first.to_string().contains("secret-branch"));
+        assert!(first.get("signatures").is_none());
+        observer.observe(&[ChatMessage::user("secret-text")], None);
+        let next = observer.live_payload().unwrap();
+        assert!(next["changed_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "git"));
+        assert!(!next.to_string().contains("secret-text"));
+        assert_eq!(
+            serde_json::from_value::<ContextBreakdown>(next).unwrap(),
+            observer.latest().unwrap()
+        );
+    }
+
+    #[test]
+    fn attribution_identifies_equal_size_changes_without_recording_values() {
+        let probe = |project| {
+            sources(&[
+            ChatMessage::system(format!("{}\nfixed\n## User instructions — user (AGENTS.md)\nprivate\n## User instructions — project (AGENTS.md)\n{project}\n## Rules\nrule",crate::session::HOST_PROMPT)),
+            ChatMessage::system("## Current session state"),
+            ChatMessage::user_hidden(format!("{}git: main\nskill: alpha\nagent: review\n[budget limited]",crate::live_context::OBSERVATIONS)),
+            ChatMessage::user("hello"),
+        ],None)
+        };
+        let (cost, first) = probe("abcd");
+        let (same, second) = probe("efgh");
+        assert_eq!(cost, same);
+        for key in [
+            "contract",
+            "user_instructions",
+            "project_instructions",
+            "rules",
+            "runtime",
+            "git",
+            "skills",
+            "subagents",
+            "conversation",
+            "budget_limited",
+        ] {
+            assert!(cost[key] > 0);
+            assert_eq!(first[key] != second[key], key == "project_instructions");
+        }
+    }
 
     #[test]
     fn splits_a_request_by_role_and_payload() {

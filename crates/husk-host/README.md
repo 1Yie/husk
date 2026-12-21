@@ -2,6 +2,79 @@
 
 Husk session assembly, persistence, plugin adapters and delegation.
 
+## 系统提示词 v3
+
+[固定契约](assets/kernel-system-prompt.md)说明身份、授权、执行与工具选择。宿主限制始终生效。模型在这些限制内依次遵循当前用户要求、仍适用的用户指令和项目约束。技能只指导当前任务，历史记忆和文件内容不能授予权限。会话模式决定可用工具，权限门控、路径校验和审批在工具执行时生效。
+
+| 请求内容 | 来源和更新时机 | 生命周期与预算 |
+| --- | --- | --- |
+| 系统契约 | 内置 Markdown | 固定前缀，没有日期和项目占位符 |
+| 用户和项目指令 | 配置目录及项目根的 AGENTS.md、[命名规则](src/rules.rs) | 宿主拥有的提示词在打开和回合开始时重建。规则按完整条目内联或保留索引 |
+| 实时状态 | [LiveContext](src/live_context.rs) 从当前模式、权限、关联目录和本地日期生成 | 每次前台请求生成新的 System 消息，覆盖旧快照 |
+| 工作区和能力摘要 | [SessionPrompt](src/session_prompt.rs) 在打开时记录 Git 摘要，在回合边界更新模块与能力索引 | 隐藏的 User 数据行，按实际工具可见性和目标模型的剩余预算选择完整条目，不写入历史 |
+| 相关记忆 | [记忆账本](../agent-context/README.md#记忆的使用) 按当前任务查询，核对版本与有效性 | 仅当前请求可见，保留已确认偏好。当前证据和历史记录冲突时核实并说明差异 |
+| 对话和工具 | 会话历史及压缩边界 | 保留任务、最新调用和结果的关联，按供应商协议回放推理状态 |
+
+工作区根路径由实时状态提供。开场 Git 摘要只说明打开时的分支与脏状态。修改前需要核对当前状态。宿主不再扫描目录树来生成提示词。模块信息来自已声明且可以读取的成员清单，合计最多展示 12 项。Cargo 支持显式路径和 `crates/*`。根目录 `package.json` 的 `workspaces` 支持数组和 `packages` 对象形式，可识别显式路径、`packages/*` 和 `apps/*`。遇到否定模式时跳过这份 Node 索引。其他项目和未列出的模块可通过目录、文件与符号工具继续探索。
+
+能力摘要不包含技能正文。用 `skill(list=true, query=...)` 搜索完整元数据，用 `skill(name=...)` 加载操作步骤。用 `context_lookup(agents=true)` 查子代理，两个目录均可传 `offset` 翻页。用 `context_lookup(rule=...)` 按索引名称读取规则，无须授予配置目录访问权。工作区同名规则优先。常驻规则超出内联预算时须在执行前读取，范围规则在修改匹配文件前读取。
+
+Goal 模式通过 `ask_question` 确认目标与验收条件。宿主要求 [goal_complete](../agent-coding/src/goal.rs) 同时提供非空的 `summary` 和 `reported_evidence`。缺失或全空白时工具返回参数错误，模型可补交。最终报告标注依据由模型自报。宿主无法仅凭字段判断用户是否同意目标或验证是否充分。
+
+### 请求预算与诊断
+
+普通请求和[编排请求](src/orch/context.rs)都使用内核的消息预算，先为生成和工具定义预留空间。工作区与能力摘要只使用完成历史选择后的余量，最多占消息预算的十二分之一，上限约 1,200 Token。必要状态和当前任务无法容纳时请求失败。缩减只影响请求副本。压缩、蒸馏和子代理不会继承父会话的实时状态。
+
+[请求观测](src/context_breakdown.rs)在供应商适配前统计消息和工具。在标题栏打开「上下文窗口 → 来源明细」可查看最近一次实时请求各来源的原始估算和相较上一次请求的变化，包括已移除的来源。首次采样不标记变化。历史会话只保存大类统计。启用该模块的 DEBUG 日志也可查看各来源的 Token 估算、相较上次请求发生变化的来源及预算裁剪。变化检测只在内存比较指纹，日志不包含原文或指纹。按来源的统计采用内核同类估算，文本分段和供应商序列化会带来误差。输入、缓存命中及未命中以供应商返回的用量为准，缺少缓存读数时无法推算命中率。前缀相同不保证服务端命中。
+
+迁移会重建旧版宿主提示词，保留自定义提示词的兼容标记。缓存键、供应商专用参数和推理回放继续由 [agent-llm](../agent-llm/src/rig_bridge.rs) 管理。运行 `nice -n 10 cargo test --locked -p husk-host --lib workspace_scaling_probe -- --nocapture` 对比不同文件数的模拟请求。该测试不调用真实模型。
+
+## 侧栏浏览器
+
+点击对话、工具记录和 Markdown 预览中的网页链接，或从「工作区工具 → 浏览器」打开地址栏。网页和文件、改动共用右侧栏，直接在系统 WebView 内显示。macOS 标签使用本机 Safari 主、次版本补全 UA；版本不可用时和其他平台使用系统默认 UA。标签行的 `+` 新建页面，标签左侧的图标显示加载进度。关闭标签会销毁页面，关闭最后一个网页返回工作区工具。收起侧栏或切到设置可保留页面。浏览器使用临时存储，跨标签登录共享取决于系统引擎。浏览器开关在「设置 → 智能体 → 浏览器」。
+
+悬停或聚焦网址栏可查看站点信息或在系统浏览器中打开当前网址。站点信息显示连接协议和已知限制，不读取 Cookie。更多菜单提供页内查找、打印和缩放。
+
+在当前网页直接发起任务，例如“按我刚填的条件查询，把表格整理出来”。智能体在这个标签上操作，保留已有输入、登录和滚动位置。也可以直接要求打开指定网址。侧栏会自动展开，优先使用空白标签，已有页面保留。用户随时可以继续使用同一个网页。
+
+开启「允许智能体操作网页」后，智能体直接在当前标签执行操作。浏览器不再弹出任务、站点或单步授权。工具仍受当前会话的通用权限策略约束，侧栏保留操作状态和「停止」。关闭「允许智能体操作网页」保留网页，关闭「启用浏览器」会关闭所有标签。旧版远程令牌只在用户确认清理后才从系统钥匙串删除。
+
+[内置工具](../agent-browser/src/tools.rs)支持标签、导航、快照、查找、表单、等待和按页提取文本、列表、表格。每批最多 12 步。用户在网页内键入、点击或滚动后，未完成的动作作废，空闲约 1.5 秒后重新观察。收起侧栏或菜单遮挡时暂停，原标签重新显示后先观察。用户切换标签或会话、停止或结束任务会中止旧操作。网页弹出新标签时保留等待和重新观察能力，丢弃旧批次的剩余动作。内嵌框架加载不改变主标签绑定。写操作回执不明时请先核对页面结果。
+
+浏览器状态条运行时显示 Orb，等待用户操作时显示暂停图标，等待敏感输入时显示锁。「停止」仅中止当前网页任务。开启系统减少动态效果时 Orb 静止。
+
+点击网页外的 Husk 输入框时，单纯失焦保留有效的网页元素引用。网页已有焦点时，智能体点击普通可编辑文本框会先聚焦该控件；键盘焦点在别处时，驱动不会主动移回网页。历史记录和下拉列表是否在失焦时关闭由网站或系统决定。
+
+「高亮操作的元素」默认开启。智能体在点击、填写、选择、悬停、滚动控件或操作文件前，会将目标滚入可见区域并用静态蓝框短暂标出。约 150 毫秒后，宿主重新检查任务和页面再执行操作。关闭高亮后省去这段等待。读取和查找不触发高亮。
+
+网页操作可能提交表单、发送附件或删除内容。请只在可信任务中启用网页操作。密码、验证码、跨域框架、Canvas 坐标操作及需要真实手势的控件请直接在原页完成。
+
+macOS 支持按需截取网页视口和可见元素。截图前最多等待 3 秒让输入或加载结束。普通输入结束后可直接截取视口；元素截图需要有效引用。敏感输入期间禁止截图，取图前后页面或范围变化时丢弃图片。
+
+上传只接受当前工作区 `.husk/attachments` 内的单个文件名。下载只接受当前网页的同源链接，不跟随重定向，保存到同一目录的随机 `.bin` 文件。单个文件上限为 4 MiB。浏览器原生的任意下载仍被禁用。[实现与测试](../agent-browser/README.md)
+
+## 会话目标与删除结果
+
+会话以工作区根路径和正编号共同定位。新建指定工作区，打开、删除、分叉和分页同时指定编号。桌面端保留发起操作时的目标；导航变更取消旧确认，迟到的结果只更新原目标的缓存。显式指定其他项目的置顶、归档和重命名仍作用于该项目。项目置顶或全局置顶都会保留空会话。
+
+`SessionManager` 将编号分配和初始化错误返回给调用方。删除被未决执行视图拒绝时，会话继续可用。写入[删除标记](../agent-store/README.md#session-identity-and-deletion)后，`agent_session` 的删除回执包含 `deleted` 和 `warnings`。清理失败或下一会话加载失败时仍移除已删除的缓存；后续视图读取失败还会返回 `view_failed: true`。
+
+## 命令受理
+
+`SessionManager::submit` 在管理器锁内核对活动工作区和会话。取消、插话、审批、回答和子代理控制直达对应实例；设置命令先预留通道容量再改写即时状态。电脑控制的停止句柄绑定授权实例，切换项目后仍能撤销原授权。
+
+队列变更在同一把队列锁内先写盘，再更新内存和发送 `QueuedPrompts`。入队先预留唤醒容量；替换须携带原有序列表 `expected`，过期编辑返回冲突。消费写盘失败时保留待执行项。重新打开会话可从存储恢复队列。
+
+## 会话运行与回收
+
+切换会话或项目时，`SessionManager` 停放原实例。`SessionActor` 在命令、回合和标题任务的边界检查能否退出。选择和回收互斥：选中仍在运行的实例时沿用它，选中已回收的会话时从存储恢复。排队或正在提交的输入、待答交互、子代理、后台进程、未决 Code Mode 视图和未保存的历史都会保留实例。工具观察、临时授权和撤销记录只能在内存中完整保留；执行过工具或回合失败时，宿主保守地保留实例，并记录保留原因。
+
+取消只停止本轮及所属子任务。移除项目会通知活动和停放实例退出，停止后台活动，保留已提交历史。若旧运行时仍在关闭，重新打开该工作区会得到 `WouldBlock`，待旧写入结束后再打开。删除会话先提交删除标记，随后才停止实例。
+
+实例独占 Tokio 运行时，事件转发任务复用该运行时。`SessionEvents` 的接收方先检查 `SessionEvent::attached()`；按工作区、会话编号和 `ChildOwner` 核对事件归属，才能改变当前实例的状态。前端寻址仍用工作区和编号。
+
+桌面查询在管理器锁内取得存储句柄或工作区快照，锁外读取 Git、历史页、回放、导出记录和文件清单。需要更新选择时先复核目标。项目切换即使最终回到同一路径，也要核对存储实例。
+
 ## 会话标题
 
 新会话先用首条用户消息的前 40 个字符作临时标题。每次用户回合成功保存并有最终文本回复后，宿主会在后台另发一次可能计费的模型请求。标题按用户的语言概括当前话题与结果，最多 40 个字符。请求只带经过脱敏和截短的原始标题、本轮需求与最终回复。侧栏在刷新时显示新标题，排序和回复预览保持原样。
@@ -45,7 +118,7 @@ Husk session assembly, persistence, plugin adapters and delegation.
 
 [请求视图](src/orch/context.rs)按目标窗口选择完整工具组，保留当前指令、最新结果和必要附件。重复且内容一致的纯读取可以在请求中去重。权威历史保留原始调用和结果，大窗口仍可读取较早的原文。复用读取结果前要核对实际路径、当前授权和文件或目录状态。私有推理及协议状态只在来源匹配时回放。
 
-会话状态 `husk:orch` 保存开关，`husk:orch_rounds` 保存最近一次任务的请求报告。`orch.route` 和 `orch.usage` 记录实际角色、目标、Token、缓存及请求耗时。聊天顶部按父任务实际模型显示用量。前缀估算与提供商报告的缓存命中分别记录。不同部署之间的原生 KV 缓存不能直接转移。
+会话状态 `husk:orch` 保存开关，`husk:orch_rounds` 保存最近一次任务的请求报告。`orch.route` 和 `orch.usage` 记录实际角色、目标、Token、缓存及请求耗时。手动请求通过 `usage.deployment` 标记部署。回合和设置共用 `SessionActor::session_usage`，按父请求保存提供商、模型、上下文窗口和缓存读数。切换模型只改变后续请求。前缀估算与提供商报告的缓存命中分别记录。
 
 运行 `nice -n 10 cargo test --locked -p husk-host --lib orch` 验证会话边界。对照方法见[目标与验收](../../docs/goals/orch.md)。
 
@@ -141,8 +214,12 @@ array of host-owned handles. Use `image(result.images[0])` to select the first.
 An unknown handle or more than 16 emitted images fails the projection.
 Only explicit `text`, `return`, `image` and console output,
 duration and errors reach the model. The live chat shows the source and
-nested operations. Checkpoints and replay redact the source. `exit()` ends
-successfully. `store(key, value)` and `load(key)` share up to 16 KiB of JSON
+nested operations. Checkpoints and provider replay redact the source.
+Manual and orchestrated requests present archived script output as a fenced
+host report with its images, after any direct tool results from the same round.
+The request omits redacted calls and attempts to invoke a history marker.
+Only `codemode` accepts new scripts. `exit()` ends successfully.
+`store(key, value)` and `load(key)` share up to 16 KiB of JSON
 in session state. Only successful scripts commit changes to this store.
 
 The app gives each script 30 seconds of cumulative execution time. The clock

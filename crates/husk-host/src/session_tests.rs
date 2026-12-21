@@ -3,26 +3,60 @@
 
 use super::*;
 
-/// The prompt size describes the history; the cache half describes the cache
-/// of one model. A switch keeps the former and drops the latter.
-#[test]
-fn a_model_switch_drops_the_cache_half_of_the_reading() {
-    let reading = Some((12_000, 400, 9_600, 2_400));
-    assert_eq!(
-        cache_reading_after_switch(reading, false),
-        reading,
-        "same model: the reading still describes it"
+#[tokio::test]
+async fn a_failed_queue_pop_neither_executes_nor_loses_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sessions");
+    let store = Arc::new(agent_store::SessionStore::open_at(dir.path(), &db).unwrap());
+    let id = store.next_id().unwrap();
+    let provider = Arc::new(agent_testkit::ScriptedProvider::new());
+    provider.script_text("must not run");
+    let (mut actor, mut channels) = SessionActor::spawn_with_id(
+        SessionConfig {
+            workspace_root: dir.path().into(),
+            paths: agent_paths::AppPaths::for_tests("kernel"),
+            provider,
+            provider_name: "test".into(),
+            model: "test".into(),
+            temperature: 0.0,
+            permission_mode: "default".into(),
+            agent_mode: "build".into(),
+            track_dirty: false,
+            thinking_level: None,
+            thinking_level_map: None,
+            context_window: None,
+            compact_at: None,
+            approval_timeout: None,
+            question_timeout: None,
+            model_input: vec![],
+            model_params: None,
+            plugins: None,
+            queued_prompts: vec!["parked".into()],
+            memory_enabled: false,
+            memory_distill: false,
+        },
+        id,
     );
-    assert_eq!(
-        cache_reading_after_switch(reading, true),
-        Some((12_000, 400, 0, 0)),
-        "another model has another cache — nothing is known about it yet"
-    );
-    assert_eq!(
-        cache_reading_after_switch(None, true),
-        None,
-        "nothing to trim"
-    );
+    actor.store = Some(store.clone());
+    store.update_queue(id, vec!["parked".into()]).unwrap();
+    let lock = db
+        .join(store.dir_name().unwrap())
+        .join(format!("{id}.lock"));
+    std::fs::rename(&lock, lock.with_extension("saved")).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    actor.handle(UiCommand::DrainQueue).await;
+    assert_eq!(*actor.queued.lock().unwrap(), ["parked"]);
+    assert_eq!(store.meta(id).unwrap().queued_prompts, ["parked"]);
+    let mut reported = false;
+    while let Some(event) = channels.event_rx.try_recv() {
+        assert!(!matches!(
+            event,
+            UiEvent::QueuedPrompts { .. } | UiEvent::UserPrompt(_)
+        ));
+        reported |=
+            matches!(event, UiEvent::SystemMessage(msg) if msg.contains("保存待执行任务失败"));
+    }
+    assert!(reported);
 }
 
 /// The `<!-- linked -->` region: the model has to know a linked file is
@@ -40,8 +74,8 @@ fn the_linked_block_names_each_grant_and_its_access() {
             access: agent_capabilities::RootAccess::Read,
         },
     ]);
-    assert!(block.contains("/w/kernel  (read-write)"), "{block}");
-    assert!(block.contains("/w/docs  (read-only)"), "{block}");
+    assert!(block.contains("/w/kernel\"  (read-write)"), "{block}");
+    assert!(block.contains("/w/docs\"  (read-only)"), "{block}");
     assert!(block.contains("absolute path"), "{block}");
 
     assert!(linked_roots_block(&[]).is_empty(), "no grants, no block");
@@ -113,4 +147,38 @@ fn a_resume_re_renders_the_rules_tail() {
     let gone = resume(&both, dir.path(), &paths);
     assert!(!gone.contains("## Rules"), "{gone}");
     assert!(gone.contains("PROJECT RULES"), "{gone}");
+}
+
+#[test]
+fn batch_bash_uses_argument_review_only_for_one_shot_queries() {
+    use serde_json::json;
+    for command in [
+        "git log -8 --oneline",
+        "git log --oneline -42",
+        "git diff --name-status",
+        "git branch --show-current",
+        "git status --short && git branch --show-current",
+        "git status && pwd",
+    ] {
+        assert!(
+            batch_query(
+                "bash",
+                &json!({"command": command, "persistent": false, "timeout_secs": 5})
+            ),
+            "{command}"
+        );
+    }
+    for args in [
+        json!({"command":"git log -8 --oneline", "persistent":true}),
+        json!({"command":"pwd", "unknown":true}),
+        json!({"command":"git log -8 --output=report"}),
+        json!({"command":"cd src && git status"}),
+        json!({"command":"git status; pwd"}),
+        json!({"command":"git status && git branch new"}),
+        json!({"command":"git log -8 --oneline > report"}),
+        json!({"command":"git branch new"}),
+    ] {
+        assert!(!batch_query("bash", &args), "{args}");
+    }
+    assert!(!batch_query("other", &json!({"command":"pwd"})));
 }

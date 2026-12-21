@@ -60,19 +60,26 @@ impl AgentMode {
             Self::Goal => concat!(
                 "Mode: goal — first confirm the objective and verifiable success criteria via `ask_question`. \
                  After confirmation work autonomously. Verify before calling `goal_complete` with evidence, \
-                 or call `goal_blocked` with the specific blocker. The declaration is the final report. \
-                 If a blueprint check reopens the goal, repair and verify before declaring again. ",
+                 or call `goal_blocked` with the specific blocker. The declaration is the final report. ",
                 coding_contract!()
             ),
             Self::Office => "Mode: office — produce real Word (.docx), Excel (.xlsx) or PowerPoint (.pptx) files. \
-                Before document work load the `officecli` skill with `skill`, then the format rules via `office_skill` (word/pptx/excel). \
-                PPT means .pptx. Use dashi-ppt only for explicitly requested HTML/web presentations. \
-                Use typed `office_*` tools directly, `office_help` for properties and `office_exec` for other officecli verbs. \
+                Before document work load format rules via `office_skill` (word/pptx/excel), and load any installed `officecli` skill if listed. \
+                PPT means .pptx unless HTML/web slides are explicitly requested. \
+                Use typed `office_*` tools (`officecli`) directly, `office_help` for properties and `office_exec` only for verbs without a dedicated tool. \
                 Reserve shell tools for supporting work such as data prep or conversion. \
-                Place the document in <slug>/ and resources in <slug>/assets/, never loose at the workspace root. \
-                Inspect images before embedding. Group each slide, card row or table block in one atomic `office_batch`. \
-                Writes persist directly. Check once with `office_validate` and `office_view` issues, fix blocking issues, \
-                and run the Gate 3 screenshot audit only for requested visual polish. Report actual saved paths.",
+                Place each deliverable in <slug>/ and resources in <slug>/assets/, never loose at the workspace root. \
+                Inspect images with `view_image` before embedding. Group each slide, card row or table block in one atomic `office_batch`. \
+                Writes persist directly. Validate once with `office_validate` and `office_view` (`mode: \"issues\"`), fix blocking issues, and report actual saved paths.",
         }
+    }
+
+    /// Contract used in office mode when the external `officecli` binary is not
+    /// installed on this machine and `office_*` tools are omitted from the schema.
+    pub fn office_unavailable_prompt() -> &'static str {
+        "Mode: office — `officecli` is not installed on this machine, so `office_*` document tools are unavailable. \
+         Do not attempt to call `office_*` tools. Inform the user clearly if native .docx/.xlsx/.pptx editing via `officecli` is needed, \
+         or complete tasks that only require available workspace, browser, shell or asset tools (`image_search`, `web_download`, `view_image`). \
+         Place any generated deliverables in <slug>/ and assets in <slug>/assets/, and report actual saved paths."
     }
 }

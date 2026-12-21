@@ -40,7 +40,7 @@ fn cfg(root: &std::path::Path, provider: Arc<ScriptedProvider>) -> SessionConfig
 async fn deleted_running_actor_exits_without_persistence_or_queued_turns() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     provider.push_script(vec![StreamChunk::ToolCallDelta {slot:0,id:Some("write".into()),name:Some("apply_patch".into()),args_delta:serde_json::json!({"patch":"*** Begin Patch\n*** Add File: out.txt\n+no\n*** End Patch\n"}).to_string()},StreamChunk::Done {prompt_tokens:None,completion_tokens:None,cached_tokens:None}]);
     let (mut actor, mut channels) = SessionActor::spawn_with_id(cfg(dir.path(), provider), id);
@@ -85,7 +85,7 @@ async fn deleted_running_actor_exits_without_persistence_or_queued_turns() {
 async fn clear_history_is_committed_before_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     provider.script_text("old answer");
     let (mut actor, _) = SessionActor::spawn_with_id(cfg(dir.path(), provider), id);
@@ -133,7 +133,7 @@ fn write_script(provider: &ScriptedProvider, patch: &str) {
 /// approve. Returns once the turn is idle again.
 async fn approve_after<F: FnOnce()>(root: &std::path::Path, patch: &str, between: F) {
     let store = SessionStore::open(root).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     write_script(&provider, patch);
     let (mut actor, mut channels) = SessionActor::spawn_with_id(cfg(root, provider), id);
@@ -222,7 +222,7 @@ async fn approval_still_applies_when_file_is_unchanged() {
 async fn a_settings_change_keeps_the_session_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     provider.script_text("answer");
     let (mut actor, _) = SessionActor::spawn_with_id(cfg(dir.path(), provider), id);

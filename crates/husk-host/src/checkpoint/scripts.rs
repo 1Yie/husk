@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct Scripts {
     running: Option<(String, ScriptReplay)>,
+    children: std::collections::HashSet<u64>,
     completed: Vec<Completed>,
 }
 
@@ -28,10 +29,16 @@ impl Scripts {
                 args_preview,
                 parent: None,
                 child_id: None,
-            } if name == SCRIPT_TOOL_NAME => {
+            } if matches!(
+                name.as_str(),
+                SCRIPT_TOOL_NAME | "batch_execute" | "delegate"
+            ) =>
+            {
+                self.children.clear();
                 self.running = Some((
                     call_id.clone(),
                     ScriptReplay {
+                        tool: name.clone(),
                         source: args_preview.clone(),
                         calls: vec![],
                     },
@@ -42,20 +49,57 @@ impl Scripts {
                 call_id,
                 args_preview,
                 parent: Some(parent),
-                child_id: None,
+                child_id,
+            }
+            | UiEvent::ToolCallQueued {
+                name,
+                call_id,
+                args_preview,
+                parent: Some(parent),
+                child_id,
             } => {
                 let Some((id, replay)) = &mut self.running else {
                     return;
                 };
-                if id == parent {
-                    replay.calls.push(ScriptCall {
-                        id: call_id.clone(),
-                        name: name.clone(),
-                        args: args_preview.clone(),
-                        started_at: now_ms(),
-                        ..Default::default()
-                    });
+                if let Some(child) = child_id {
+                    if replay.tool != "delegate" {
+                        return;
+                    }
+                    if parent == "delegate" {
+                        self.children.insert(*child);
+                        return;
+                    }
+                    if !self.children.contains(child) {
+                        return;
+                    }
                 }
+                let belongs = id == parent
+                    || replay
+                        .calls
+                        .iter()
+                        .any(|c| c.id == *parent && c.child_id == *child_id);
+                if !belongs && !(replay.tool == "delegate" && child_id.is_some()) {
+                    return;
+                }
+                if let Some(existing) = replay
+                    .calls
+                    .iter_mut()
+                    .rev()
+                    .find(|c| c.id == *call_id && c.child_id == *child_id && c.ts.is_none())
+                {
+                    existing.args = args_preview.clone();
+                    existing.started_at = now_ms();
+                    return;
+                }
+                replay.calls.push(ScriptCall {
+                    id: call_id.clone(),
+                    parent_id: Some(parent.clone()),
+                    child_id: *child_id,
+                    name: name.clone(),
+                    args: args_preview.clone(),
+                    started_at: now_ms(),
+                    ..Default::default()
+                });
             }
             UiEvent::ToolCallFinished {
                 call_id,
@@ -64,19 +108,18 @@ impl Scripts {
                 ok,
                 ui_type,
                 parent: Some(parent),
-                child_id: None,
+                child_id,
             } => {
-                let Some((id, replay)) = &mut self.running else {
+                let Some((_, replay)) = &mut self.running else {
                     return;
                 };
-                if id != parent {
-                    return;
-                }
-                if let Some(call) = replay
-                    .calls
-                    .iter_mut()
-                    .find(|c| c.id == *call_id && c.name == *name && c.ts.is_none())
-                {
+                if let Some(call) = replay.calls.iter_mut().rev().find(|c| {
+                    c.id == *call_id
+                        && c.name == *name
+                        && c.child_id == *child_id
+                        && c.parent_id.as_ref() == Some(parent)
+                        && c.ts.is_none()
+                }) {
                     call.ts = Some(now_ms());
                     call.ok = *ok;
                     call.ui_type = ui_type.clone();
@@ -90,21 +133,27 @@ impl Scripts {
                 parent: None,
                 child_id: None,
                 ..
-            } if name == SCRIPT_TOOL_NAME => {
-                let Some((id, replay)) = self.running.take() else {
+            } => {
+                if !self
+                    .running
+                    .as_ref()
+                    .is_some_and(|(id, r)| id == call_id && r.tool == *name)
+                {
                     return;
-                };
-                if id == *call_id
-                    && (content.starts_with("Script completed\nWall time:")
+                }
+                let (id, replay) = self.running.take().unwrap();
+                if name == SCRIPT_TOOL_NAME
+                    && !(content.starts_with("Script completed\nWall time:")
                         || content.starts_with("Script failed\nWall time:"))
                 {
-                    self.completed.push(Completed {
-                        id,
-                        result: content.clone(),
-                        replay: Arc::new(replay),
-                        saved: None,
-                    });
+                    return;
                 }
+                self.completed.push(Completed {
+                    id,
+                    result: content.clone(),
+                    replay: Arc::new(replay),
+                    saved: None,
+                });
             }
             _ => {}
         }
@@ -125,7 +174,13 @@ impl Scripts {
         for script in self.completed.iter_mut().rev() {
             let Some(row) = rows.find(|m| {
                 m.tool_call_id.as_ref() == Some(&script.id)
-                    && m.content.as_ref() == Some(&script.result)
+                    && (m.content.as_ref() == Some(&script.result)
+                        || script
+                            .result
+                            .strip_suffix("\n[output truncated]")
+                            .is_some_and(|prefix| {
+                                m.content.as_ref().is_some_and(|s| s.starts_with(prefix))
+                            }))
             }) else {
                 break;
             };
@@ -141,7 +196,7 @@ impl Scripts {
 pub(super) fn save(store: &SessionStore, id: i64, writes: Vec<(ChatMessage, Arc<ScriptReplay>)>) {
     for (row, replay) in writes {
         if let Err(error) = store.save_script_replay(id, &row, &replay) {
-            tracing::warn!(%error, id, "could not save Code Mode display record");
+            tracing::warn!(%error, id, "could not save tool display record");
         }
     }
 }

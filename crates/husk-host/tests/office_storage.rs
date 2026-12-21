@@ -14,7 +14,7 @@ fn office_sessions_keep_their_namespace_and_reopen() {
 
     let store = SessionStore::open(&office).unwrap();
     assert_eq!(store.dir_name().as_deref(), Some("office"));
-    let id = store.next_id();
+    let id = store.next_id().unwrap();
     store
         .snapshot(id, &[ChatMessage::user("existing office conversation")])
         .unwrap();

@@ -122,7 +122,7 @@ fn storage_boot_probe() {
     if mode == "allocate" {
         let store = SessionStore::open(&root).unwrap();
         for _ in 0..40 {
-            let id = store.next_id();
+            let id = store.next_id().unwrap();
             let meta = serde_json::from_value(
                 serde_json::json!({"id":id,"title":"parallel","preview":"","updated_at":1}),
             )
@@ -162,7 +162,8 @@ fn storage_boot_probe() {
             std::env::temp_dir().join("husk-boot-test/data"),
             ".husk",
         ),
-    );
+    )
+    .unwrap();
     let warning = agent_store::session_storage_warning();
     if mode != "invalid" {
         assert!(warning.is_none());

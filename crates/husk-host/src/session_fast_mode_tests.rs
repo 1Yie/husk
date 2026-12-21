@@ -66,6 +66,25 @@ models = [
 }
 
 #[tokio::test]
+async fn slash_model_validates_the_target_before_disabling_routing() {
+    let (_dir, _paths, mut actor) = fixture();
+    *actor.orch.mode.write().unwrap() = crate::orch::Mode::On;
+    for text in ["/model missing/b", "/model test/missing", "/model test"] {
+        actor.handle(UiCommand::Prompt { text: text.into() }).await;
+        assert_eq!(actor.model, "a");
+        assert_eq!(actor.provider_name, "test");
+        assert!(actor.orch.active());
+    }
+    actor
+        .handle(UiCommand::Prompt {
+            text: "/model test/b".into(),
+        })
+        .await;
+    assert_eq!(actor.model, "b");
+    assert!(!actor.orch.active());
+}
+
+#[tokio::test]
 async fn legacy_restore_defaults_off_and_supported_model_switch_preserves_preference() {
     let (_temp, _paths, mut actor) = fixture();
     assert_eq!(*actor.fast_mode_writer().read().unwrap(), FastTier::Off);

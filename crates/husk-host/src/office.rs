@@ -18,6 +18,11 @@ pub fn office_root() -> Option<PathBuf> {
     agent_store::app_data_dir().map(|d| d.join("office"))
 }
 
+/// Whether the external `officecli` binary is available on `PATH`.
+pub fn officecli_available() -> bool {
+    agent_tools_office::office::is_available()
+}
+
 /// Whether `root` is the office pseudo-workspace. Compared both raw and
 /// canonicalized — the dir may not exist yet on a first switch, which
 /// makes `canonicalize` fail on one or both sides.

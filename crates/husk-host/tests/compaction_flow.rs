@@ -274,7 +274,7 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
     let dir = tempfile::tempdir().unwrap();
     // Reading this file pushes the estimate past the 80% trigger.
     let body: String = (0..200)
-        .map(|i| format!("line {i}: {}\n", "x".repeat(9)))
+        .map(|i| format!("line {i}: {}\n", "x".repeat(23)))
         .collect();
     std::fs::write(dir.path().join("big.txt"), body).unwrap();
 
@@ -337,7 +337,7 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
         vec![
             ChatMessage::system("kernel"),
             ChatMessage::user("q1"),
-            ChatMessage::assistant("A".repeat(24_000)),
+            ChatMessage::assistant("A".repeat(27_000)),
         ],
     );
 
@@ -416,7 +416,7 @@ async fn compact_ratio_change_applies_to_a_live_session() {
         vec![
             ChatMessage::system("kernel"),
             ChatMessage::user("q1"),
-            ChatMessage::assistant("A".repeat(22_500)),
+            ChatMessage::assistant("A".repeat(26_000)),
         ]
     };
     let config = |root: &std::path::Path, stub: Arc<ScriptedProvider>| SessionConfig {

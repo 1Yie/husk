@@ -3,7 +3,7 @@
 //! Stored in the session repository's database (`agent-store` global rows), but
 //! they are the host's concern, not the kernel's: the repository persists
 //! conversations, this module persists the choices that shape them (model,
-//! thinking level, permission mode, sandbox / memory / blueprint switches,
+//! thinking level, permission mode, sandbox / memory switches,
 //! appearance, recent workspaces). The kernel engine reads none of it.
 
 use std::path::{Path, PathBuf};
@@ -107,10 +107,6 @@ pub struct DefaultPreferences {
     /// by default, and only a build carrying the `semantic` feature honours it.
     #[serde(default)]
     pub semantic_recall: bool,
-    /// `.blueprint/` architecture layer — `false` ignores the directory
-    /// everywhere (prompt index, `blueprint` tool, turn-end check).
-    #[serde(default = "default_pref_bool_true")]
-    pub blueprint_enabled: bool,
     /// Desktop (OS) notifications — `false` keeps the notification center
     /// in-app (bell + badge) and pushes nothing to the system shell. An
     /// app-level switch, not session-shaping: no session reads it.
@@ -143,8 +139,43 @@ pub const DEFAULT_PREFERENCES_VERSION: u32 = 1;
 
 /// Permission mode when neither the workspace nor the stored defaults name
 /// one — the single fallback every resolver and the settings echo share.
-/// The strictest mode: an untouched install asks before every edit/command.
+/// An untouched install asks before edits and non-read-only commands.
 pub const DEFAULT_PERMISSION_MODE: &str = "default";
+
+/// Reject unsupported modes at IPC admission. Older kernels decode unknown
+/// strings as default, which would silently weaken a read-only selection.
+pub fn parse_permission_mode(
+    value: &str,
+) -> Result<agent_kernel::permissions::PermissionMode, String> {
+    let mode = agent_kernel::permissions::PermissionMode::from_str(value);
+    if mode.as_str() != value
+        && !matches!(
+            (value, mode.as_str()),
+            ("accept-edits", "acceptEdits")
+                | ("dont-ask", "dontAsk")
+                | ("read-only", "readOnly")
+                | ("bypass", "bypassPermissions")
+        )
+    {
+        return Err("当前内核不支持此权限模式".into());
+    }
+    Ok(mode)
+}
+
+pub fn permission_modes() -> Vec<String> {
+    [
+        "default",
+        "readOnly",
+        "acceptEdits",
+        "auto",
+        "dontAsk",
+        "bypassPermissions",
+    ]
+    .into_iter()
+    .filter(|v| parse_permission_mode(v).is_ok())
+    .map(str::to_owned)
+    .collect()
+}
 
 /// Seconds an unanswered approval card waits before the kernel auto-denies it
 /// — the same 300 s the kernel falls back to.
@@ -232,7 +263,6 @@ impl Default for DefaultPreferences {
             memory_enabled: true,
             memory_distill: true,
             semantic_recall: false,
-            blueprint_enabled: true,
             desktop_notifications: true,
             notification_sound: true,
             schema_version: DEFAULT_PREFERENCES_VERSION,
@@ -389,10 +419,10 @@ pub fn load_recent_workspaces() -> Vec<RecentWorkspace> {
 
 /// Display name for a workspace — a saved label, its final path component, or the full
 /// path when there is none (filesystem root). The office pseudo-workspace
-/// gets a fixed「办公」label instead of the directory name.
+/// gets a fixed「工作」label instead of the directory name.
 pub fn project_name(root: &Path, name: Option<String>) -> String {
     if is_office_root(root) {
-        return "办公".into();
+        return "工作".into();
     }
     if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
         return name;
@@ -403,10 +433,12 @@ pub fn project_name(root: &Path, name: Option<String>) -> String {
         .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn record_recent_workspace(workspace_root: &Path, label: Option<String>) {
-    let canon = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canon = canonical_or_owned(workspace_root);
     let name = project_name(&canon, label);
 
     let now = std::time::SystemTime::now()
@@ -416,7 +448,7 @@ pub fn record_recent_workspace(workspace_root: &Path, label: Option<String>) {
 
     {
         let _ = global_update("recent_workspaces", |list: &mut Vec<RecentWorkspace>| {
-            list.retain(|w| w.path != canon && w.path.is_dir());
+            list.retain(|w| w.path.is_dir() && canonical_or_owned(&w.path) != canon);
             list.insert(
                 0,
                 RecentWorkspace {
@@ -425,19 +457,30 @@ pub fn record_recent_workspace(workspace_root: &Path, label: Option<String>) {
                     last_opened: now,
                 },
             );
-            list.truncate(15);
+            // Keep up to 15 regular projects plus the built-in office MRU slot
+            // (used by `default_workspace_mode == "last"`), so office never
+            // evicts a user's 15th project.
+            let mut projects = 0usize;
+            list.retain(|w| {
+                if is_office_root(&w.path) {
+                    true
+                } else if projects < 15 {
+                    projects += 1;
+                    true
+                } else {
+                    false
+                }
+            });
         });
     }
 }
 
 /// Drop a workspace from recents; session rows are left in the db.
 pub fn remove_recent_workspace(workspace_root: &Path) {
-    let canon = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canon = canonical_or_owned(workspace_root);
     {
         let _ = global_update("recent_workspaces", |list: &mut Vec<RecentWorkspace>| {
-            list.retain(|w| w.path != canon)
+            list.retain(|w| w.path != workspace_root && canonical_or_owned(&w.path) != canon)
         });
     }
 }
@@ -452,7 +495,7 @@ pub fn known_workspaces() -> Vec<RecentWorkspace> {
         let Some(path) = store.recorded_root() else {
             continue;
         };
-        if !path.is_dir() {
+        if !path.is_dir() || is_office_root(&path) {
             continue;
         }
         let name = project_name(&path, store.load_prefs().project_name);
@@ -469,6 +512,14 @@ pub fn known_workspaces() -> Vec<RecentWorkspace> {
     out
 }
 
+/// Settings must distinguish a missing row from a failed read.
+pub fn checked_defaults() -> std::io::Result<DefaultPreferences> {
+    let mut prefs = agent_store::try_global_get::<DefaultPreferences>("default_preferences")?
+        .unwrap_or_default();
+    migrate_default_preferences(&mut prefs);
+    Ok(prefs)
+}
+
 pub fn load_default_preferences() -> DefaultPreferences {
     try_load_default_preferences().unwrap_or_default()
 }
@@ -479,9 +530,17 @@ pub fn load_default_preferences() -> DefaultPreferences {
 pub fn try_load_default_preferences() -> Option<DefaultPreferences> {
     let mut p: DefaultPreferences = global_get("default_preferences")?;
     if migrate_default_preferences(&mut p) {
-        let _ = save_default_preferences(&p);
+        let _ = update_defaults(|_| {});
     }
     Some(p)
+}
+
+/// Read, migrate and apply just the supplied fields under one global row lock.
+pub fn update_defaults(patch: impl FnOnce(&mut DefaultPreferences)) -> std::io::Result<()> {
+    global_update::<DefaultPreferences>("default_preferences", |prefs| {
+        migrate_default_preferences(prefs);
+        patch(prefs);
+    })
 }
 
 pub fn save_default_preferences(prefs: &DefaultPreferences) -> std::io::Result<()> {
@@ -519,7 +578,7 @@ pub fn set_memory_preferences(
     distill: Option<bool>,
 ) -> std::io::Result<MemoryPreferences> {
     let mut saved = None;
-    global_update::<DefaultPreferences>("default_preferences", |prefs| {
+    update_defaults(|prefs| {
         if let Some(enabled) = enabled {
             prefs.memory_enabled = enabled;
         }
@@ -543,7 +602,7 @@ pub fn desktop_notifications_enabled() -> std::io::Result<bool> {
 
 /// Update only the notification choice under the store's global-row lock.
 pub fn set_desktop_notifications_enabled(enabled: bool) -> std::io::Result<()> {
-    global_update::<DefaultPreferences>("default_preferences", |prefs| {
+    update_defaults(|prefs| {
         prefs.desktop_notifications = enabled;
     })
 }
@@ -601,6 +660,62 @@ pub fn load_appearance_settings() -> AppearanceSettings {
 
 pub fn save_appearance_settings(s: &AppearanceSettings) -> std::io::Result<()> {
     global_put("appearance", s)
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding state — desktop first-run wizard completion / skip tracking.
+// Stored in its own global row so touching it never creates or mutates a
+// `default_preferences` row (whose presence changes migration/fallback rules).
+// ---------------------------------------------------------------------------
+
+pub const CURRENT_ONBOARDING_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingStatus {
+    #[default]
+    Pending,
+    Completed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingState {
+    #[serde(default)]
+    pub status: OnboardingStatus,
+    #[serde(default)]
+    pub version: u32,
+}
+
+pub fn load_onboarding_state() -> OnboardingState {
+    global_get("onboarding").unwrap_or_default()
+}
+
+pub fn save_onboarding_state(state: &OnboardingState) -> std::io::Result<()> {
+    global_put("onboarding", state)
+}
+
+/// Whether `config_dir` already holds a user model config file (`config.toml`
+/// or `config.json`), even if that file currently fails to parse.
+pub fn config_file_exists(config_dir: &Path) -> bool {
+    config_dir.join("config.toml").exists() || config_dir.join("config.json").exists()
+}
+
+/// Decide whether the desktop shell should auto-open initial onboarding.
+///
+/// Only genuinely fresh installs auto-open: an existing user upgrading (with a
+/// config file, any configured model, or any recent/known workspace) is never
+/// interrupted even when no `"onboarding"` global row exists yet.
+pub fn should_auto_show_onboarding(
+    state: &OnboardingState,
+    has_config_file: bool,
+    model_configured: bool,
+    has_workspaces: bool,
+) -> bool {
+    state.status == OnboardingStatus::Pending
+        && !has_config_file
+        && !model_configured
+        && !has_workspaces
 }
 
 #[cfg(test)]
@@ -729,5 +844,46 @@ mod tests {
         let d = DefaultPreferences::default();
         assert_eq!(d.permission_mode, DEFAULT_PERMISSION_MODE);
         assert_eq!(d.thinking_level, None);
+    }
+
+    #[test]
+    fn onboarding_auto_shows_only_for_fresh_pending_installs() {
+        let pending = OnboardingState::default();
+        assert_eq!(pending.status, OnboardingStatus::Pending);
+        assert!(should_auto_show_onboarding(&pending, false, false, false));
+
+        // Existing installs upgrading never auto-open onboarding.
+        assert!(!should_auto_show_onboarding(&pending, true, false, false));
+        assert!(!should_auto_show_onboarding(&pending, false, true, false));
+        assert!(!should_auto_show_onboarding(&pending, false, false, true));
+
+        // Completed or skipped installs never auto-open even if cleared later.
+        let skipped = OnboardingState {
+            status: OnboardingStatus::Skipped,
+            version: CURRENT_ONBOARDING_VERSION,
+        };
+        assert!(!should_auto_show_onboarding(&skipped, false, false, false));
+
+        let completed = OnboardingState {
+            status: OnboardingStatus::Completed,
+            version: CURRENT_ONBOARDING_VERSION,
+        };
+        assert!(!should_auto_show_onboarding(
+            &completed, false, false, false
+        ));
+    }
+
+    #[test]
+    fn onboarding_state_round_trips_json() {
+        let raw: OnboardingState = serde_json::from_str("{}").unwrap();
+        assert_eq!(raw, OnboardingState::default());
+
+        let saved = OnboardingState {
+            status: OnboardingStatus::Skipped,
+            version: CURRENT_ONBOARDING_VERSION,
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: OnboardingState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, saved);
     }
 }

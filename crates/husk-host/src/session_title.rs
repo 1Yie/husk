@@ -13,7 +13,7 @@ const TITLE_PROMPT: &str = "Write a short, specific conversation title in the us
 
 impl SessionActor {
     pub(super) fn queue_title(
-        &self,
+        &mut self,
         source: agent_store::TitleSource,
         task: &str,
         reply: &str,
@@ -40,7 +40,7 @@ impl SessionActor {
         };
         let (task, reply) = (excerpt(task), excerpt(reply));
         let previous: String = context.scrub(&source.title).chars().take(40).collect();
-        tokio::spawn(async move {
+        self.titles.spawn(async move {
             let Some(config) = app.providers.get(&provider) else {
                 return;
             };

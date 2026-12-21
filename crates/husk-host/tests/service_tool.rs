@@ -141,19 +141,9 @@ fn private_server_with_network_is_refused() {
     assert!(out.contains("does not grant network"), "{out}");
 }
 
-/// The service registry preserves an explicitly granted host network.
-async fn start_test_server(ctx: &Arc<ToolCtx>, command: &str) -> String {
-    let cfg = agent_sandbox::SandboxConfig {
-        workspace_dir: ctx.root().unwrap().to_owned(),
-        allow_network: true,
-        ..Default::default()
-    };
-    agent_tools_shell::services::spawn_persistent(ctx, &cfg, command)
-        .await
-        .unwrap()
-        .content
-}
-
+/// A listener launched `persistent` via `bash` must be reachable FROM THE HOST —
+/// ordinary High-risk commands (like `python3 -m http.server`) must not demand
+/// a `SnapshotLease`, while Critical commands remain refused before execution.
 #[test]
 fn persistent_server_reachable_from_host() {
     let dir = tempfile::tempdir().unwrap();
@@ -176,21 +166,11 @@ fn persistent_server_reachable_from_host() {
         .unwrap();
 
     let command = format!("python3 -m http.server {} --bind 127.0.0.1", addr.port());
-    // The tool policy requires a live lease for this command. Test the
-    // refusal separately from the registry's explicit network contract.
-    #[cfg(target_os = "macos")]
-    {
-        let rejected = call(
-            "bash",
-            serde_json::json!({"command":command,"persistent":true}),
-            ctx.clone(),
-        );
-        assert!(
-            rejected.contains("requires a live SnapshotLease"),
-            "{rejected}"
-        );
-    }
-    let out = runtime().block_on(start_test_server(&ctx, &command));
+    let out = call(
+        "bash",
+        serde_json::json!({"command": command, "persistent": true}),
+        ctx.clone(),
+    );
     assert!(out.contains("svc-"), "spawn failed: {out}");
     let id = out
         .split_whitespace()
@@ -225,6 +205,64 @@ fn persistent_server_reachable_from_host() {
         ctx,
     );
     assert!(out.contains("stopped"), "{out}");
+}
+
+/// Ordinary unleased sessions must allow `RiskLevel::High` commands through
+/// `bash` (after approval), while `RiskLevel::Critical` commands still require
+/// a live `SnapshotLease` and refuse before execution.
+#[test]
+fn high_risk_bash_runs_without_snapshot_lease_while_critical_stays_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Unconfined `none` backend (ordinary macOS default when sandbox is off).
+    let none_ctx = {
+        let mut ctx = ToolCtx::new().with_workspace(dir.path());
+        ctx.install_sandbox(Arc::new(agent_sandbox::NoneBackend));
+        Arc::new(ctx)
+    };
+    let out = call(
+        "bash",
+        serde_json::json!({"command": "python3 -c 'print(\"high-risk-ok\")'"}),
+        none_ctx,
+    );
+    assert!(
+        !out.contains("requires a live SnapshotLease"),
+        "High-risk command must not require a SnapshotLease: {out}"
+    );
+    assert!(out.contains("high-risk-ok"), "{out}");
+
+    // Detected/confined backend without a live `SnapshotLease`:
+    // High-risk script execution runs, while Critical (`rm -rf /`) is refused
+    // before execution by `validate_config`.
+    let sandbox_ctx = Arc::new(ctx_with_sandbox(dir.path()));
+    let high_out = call(
+        "bash",
+        serde_json::json!({"command": "sh -c 'echo confined-high-ok'"}),
+        sandbox_ctx.clone(),
+    );
+    assert!(
+        !high_out.contains("requires a live SnapshotLease"),
+        "High-risk command must not require a SnapshotLease: {high_out}"
+    );
+    assert!(high_out.contains("confined-high-ok"), "{high_out}");
+
+    let critical_out = call(
+        "bash",
+        serde_json::json!({"command": "rm -rf /"}),
+        sandbox_ctx.clone(),
+    );
+    if sandbox_ctx.sandbox().unwrap().capabilities().filesystem {
+        assert!(
+            critical_out.contains("requires a live SnapshotLease"),
+            "Critical command on confined backend must require SnapshotLease: {critical_out}"
+        );
+    } else {
+        assert!(
+            critical_out.contains("refused")
+                || critical_out.contains("requires a live SnapshotLease"),
+            "Critical command must be refused before execution: {critical_out}"
+        );
+    }
 }
 
 /// The master switch: `enabled:false` routes process tools to the loud

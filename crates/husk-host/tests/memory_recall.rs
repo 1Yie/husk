@@ -187,3 +187,88 @@ async fn verbatim_user_preference_reaches_next_request_without_review() {
         .iter()
         .any(|s| s.contains("Confirmed preferences") && s.contains("用中文回答")));
 }
+
+#[tokio::test]
+async fn wiki_sources_are_rechecked_between_samples_and_never_copied_to_history() {
+    use agent_context::memory::{PageDraft, PageKind};
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("routes.txt");
+    std::fs::write(&source, "v1").unwrap();
+    let store = store_for(root.path());
+    let page = store
+        .save_page(PageDraft {
+            id: 0,
+            version: 0,
+            title: "路由约定".into(),
+            kind: PageKind::Wiki,
+            markdown: "原始规则 zroute-v1".into(),
+            sources: vec!["routes.txt".into()],
+            review_days: 90,
+        })
+        .unwrap();
+    let stub = Arc::new(ScriptedProvider::new());
+    for _ in 0..4 {
+        stub.script_text("ok");
+    }
+    let mut actor = session(root.path(), stub.clone());
+    prompt(&mut actor, "解释路由约定").await;
+    std::fs::write(&source, "v2").unwrap();
+    prompt(&mut actor, "解释路由约定").await;
+    let mut draft = page.draft;
+    draft.markdown = "更新规则 zroute-v2".into();
+    store.save_page(draft).unwrap();
+    prompt(&mut actor, "解释路由约定").await;
+    actor
+        .handle(UiCommand::SetMemory {
+            enabled: false,
+            distill: false,
+        })
+        .await;
+    prompt(&mut actor, "解释路由约定").await;
+    let requests = stub.seen_messages.lock().unwrap();
+    assert!(requests[0].join(" ").contains("zroute-v1"));
+    assert!(!requests[1].join(" ").contains("zroute-"));
+    assert!(requests[2].join(" ").contains("zroute-v2"));
+    assert!(!requests[2].join(" ").contains("zroute-v1"));
+    assert!(!requests[3].join(" ").contains("zroute-"));
+    assert!(actor.history().iter().all(|m| !m
+        .content
+        .as_deref()
+        .unwrap_or_default()
+        .contains("zroute-")));
+}
+
+#[tokio::test]
+async fn foreground_decision_and_direct_note_build_a_wiki_without_distillation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = remember_call("release", "部署前先跑冒烟测试");
+    if let StreamChunk::ToolCallDelta { args_delta, .. } = &mut script[0] {
+        *args_delta =
+            serde_json::json!({"kind":"decision","key":"release","value":"部署前先跑冒烟测试"})
+                .to_string();
+    }
+    let stub = Arc::new(ScriptedProvider::new().with_script(script));
+    stub.script_text("ok");
+    stub.script_text("ok");
+    let mut actor = session(dir.path(), stub.clone());
+    prompt(&mut actor, "记住：部署前先跑冒烟测试").await;
+    prompt(&mut actor, "记住：部署后监控错误率").await;
+    let store = store_for(dir.path());
+    let pages = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let pages = store.memory_pages().unwrap();
+            if pages.len() >= 3 {
+                break pages;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(pages.len(), 3);
+    assert!(pages.iter().any(|p| p.generated.contains("**决策**")));
+    assert!(pages
+        .iter()
+        .any(|p| p.generated.matches("[[").count() == 2 && p.generated.contains("监控错误率")));
+    assert_eq!(stub.seen_messages.lock().unwrap().len(), 3);
+}

@@ -45,17 +45,38 @@ pub(super) fn spec(request: &NativeRequest) -> (ToolSpec, &'static str, Value) {
         class,
         network: false,
         staged: matches!(&request, NativeRequest::WriteText { .. }),
-        review: None,
+        review: match &request {
+            NativeRequest::WriteText { path, content } => {
+                let path = path.clone();
+                let content = content.clone();
+                Some(Arc::new(move |_, ctx: &Arc<ToolCtx>| {
+                    agent_tools_fs::review_write_text(ctx, &path, &content)
+                }))
+            }
+            NativeRequest::Run { options } => {
+                let options = options.clone();
+                Some(Arc::new(move |_, ctx: &Arc<ToolCtx>| {
+                    use agent_kernel::permissions::CallRisk;
+                    let mut review =
+                        agent_tools_shell::risk::review_argv(&options.program, &options.args);
+                    if review.risk == CallRisk::Normal
+                        && !ctx.sandbox().is_ok_and(|backend| {
+                            let caps = backend.capabilities();
+                            caps.filesystem && caps.network
+                        })
+                    {
+                        review.risk = CallRisk::RequiresApproval;
+                    }
+                    review
+                }))
+            }
+            _ => None,
+        },
         cancel_aware: true,
         exec: Arc::new(move |_args, ctx| {
             let request = request.clone();
             async move { execute(request, ctx).await }.boxed()
         }),
-    };
-    let spec = if name == "fs.writeText" {
-        agent_coding::blueprint::guard_patch(spec)
-    } else {
-        spec
     };
     (spec, policy, args)
 }
@@ -113,13 +134,12 @@ async fn execute(request: NativeRequest, ctx: Arc<ToolCtx>) -> Result<ToolResult
         }
         NativeRequest::Run { options } => {
             let timeout = Duration::from_millis(options.timeout_ms.unwrap_or(120_000));
-            let audit_command = std::iter::once(&options.program)
-                .chain(options.args.iter())
-                .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let (_, mut config) =
-                agent_tools_shell::sandbox_cfg::prepare(&*ctx, &audit_command, timeout)?;
+            let (_, mut config) = agent_tools_shell::sandbox_cfg::prepare_argv(
+                &*ctx,
+                &options.program,
+                &options.args,
+                timeout,
+            )?;
             if let Some(cwd) = &options.cwd {
                 config.workspace_dir = io.resolve(Path::new(cwd), false)?;
             }
