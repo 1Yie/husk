@@ -1,0 +1,566 @@
+// Installed before page scripts. No IPC, credentials or event contents leave the page.
+// Only the host requests a step, and checks the task again between steps.
+(() => {
+  if (window !== window.top) return;
+  let lastInput = -Infinity;
+  let composing = false;
+  let dragging = false;
+  let interrupted = false;
+  let task;
+  let next = 0;
+  const generation = crypto.getRandomValues(new Uint32Array(1))[0] + 1;
+  const refs = new Map();
+  let revision = 0,
+    cursor,
+    transfer;
+  const changed = () => {
+    revision++;
+    cursor = undefined;
+  };
+  new MutationObserver(changed).observe(document, {
+    subtree: true,
+    attributes: true,
+    childList: true,
+    characterData: true,
+  });
+  const bytes = (s) => new TextEncoder().encode(s).length;
+  const sensitiveEditor = () =>
+    Array.from(document.querySelectorAll("textarea,[contenteditable]")).some(
+      privateField,
+    );
+  const viewport = () =>
+    [
+      generation,
+      revision,
+      scrollX,
+      scrollY,
+      innerWidth,
+      innerHeight,
+      devicePixelRatio,
+    ].join("-");
+  function pageStart(args) {
+    const name = JSON.stringify([
+      args.action,
+      args.mode,
+      args.kind,
+      args.target,
+    ]);
+    if (
+      args.cursor &&
+      (cursor?.token !== args.cursor ||
+        cursor.name !== name ||
+        cursor.view !== viewport())
+    )
+      return;
+
+    cursor = undefined;
+    return (data, more) => {
+      const token = more ? generation + "-" + ++next : null;
+      if (more) cursor = { name, token, offset: more, view: viewport() };
+      return {
+        result: JSON.stringify({
+          document: generation,
+          revision,
+          ...data,
+          truncated: !!more,
+          nextCursor: token,
+        }),
+      };
+    };
+  }
+  // Download once. Later calls only inspect this transfer. Never follow redirects
+  // or hand an arbitrary path to the OS download manager.
+  async function download(url, job) {
+    try {
+      const res = await fetch(url, {
+        mode: "same-origin",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+      });
+      const limit = 4194304;
+      if (!res.ok || Number(res.headers.get("content-length")) > limit)
+        throw Error();
+      const reader = res.body.getReader();
+      let raw = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (raw.length + value.length > limit) {
+          void reader.cancel();
+          throw Error();
+        }
+        for (let i = 0; i < value.length; i += 8192)
+          raw += String.fromCharCode(...value.subarray(i, i + 8192));
+      }
+      job.reply = { download: btoa(raw) };
+    } catch {
+      job.reply = { error: "Download failed. Use a same-origin link to a file up to 4 MiB." };
+    }
+  }
+  const fields = "input,textarea,select,[contenteditable=true]";
+  const controls =
+    "a[href],button,[role=button],[role=link],[role=checkbox],[role=combobox],[role=option],[role=tab],summary," +
+    fields;
+  const ordinary = new Set([
+    "file",
+    "text",
+    "search",
+    "email",
+    "url",
+    "tel",
+    "number",
+    "checkbox",
+    "radio",
+    "button",
+    "submit",
+    "reset",
+    "image",
+  ]);
+  const privateField = (el) =>
+    el &&
+    (el.matches("iframe,object,embed") ||
+      (el.localName === "input" && !ordinary.has(el.type)) ||
+      /password|passcode|cc-|one-time|otp|secret|token|api.?key|credit.?card|cvv|cvc|密码|验证码|银行卡|安全码|密钥|身份证/i.test(
+        [
+          el.autocomplete,
+          el.name,
+          el.id,
+          el.placeholder,
+          el.getAttribute("aria-label"),
+          el.labels?.[0]?.innerText,
+        ].join(" "),
+      ));
+  const human = (e) => {
+    if (!e.isTrusted) return;
+    if (e.type === "compositionstart") composing = true;
+    if (e.type === "compositionend") composing = false;
+    if (e.type === "pointerdown") dragging = true;
+    if (["pointerup", "pointercancel", "dragend"].includes(e.type))
+      dragging = false;
+    lastInput = performance.now();
+    changed();
+    interrupted = true;
+    refs.clear();
+  };
+  for (const event of [
+    "pointerdown",
+    "pointerup",
+    "pointercancel",
+    "dragend",
+    "wheel",
+    "keydown",
+    "input",
+    "paste",
+    "compositionstart",
+    "compositionend",
+  ])
+    window.addEventListener(event, human, { capture: true, passive: true });
+  window.addEventListener("blur", (e) => {
+    if (!e.isTrusted) return;
+    // Losing the window can swallow pointerup or compositionend, but is not input.
+    composing = false;
+    dragging = false;
+  });
+  const label = (el) =>
+    (
+      el.getAttribute("aria-label") ||
+      el.placeholder ||
+      el.title ||
+      el.labels?.[0]?.innerText ||
+      (el.matches(fields) ? "" : el.innerText) ||
+      ""
+    )
+      .trim()
+      .slice(0, 160);
+  const isSearch = (el) =>
+    el.matches('input[type="search"],[role="searchbox"]') ||
+    (el.matches("input,textarea") &&
+      (el.name === "q" || !!el.closest('[role="search"],search')));
+  const role = (el) =>
+    (el.matches("input[type=file]") ? "file" : el.getAttribute("role")) ||
+    (isSearch(el) && "searchbox") ||
+    (el.matches("a")
+      ? "link"
+      : el.matches("input,textarea")
+        ? ["checkbox", "radio", "button"].includes(el.type)
+          ? el.type
+          : "textbox"
+        : el.matches("select")
+          ? "combobox"
+          : el.localName);
+  const usable = (el) =>
+    !!el?.isConnected &&
+    !!el.getClientRects().length &&
+    !privateField(el) &&
+    !el.matches(":disabled,[aria-disabled=true]") &&
+    !el.closest("[inert],[aria-hidden=true]") &&
+    getComputedStyle(el).visibility === "visible";
+  const matches = (el, target) => {
+    const name = label(el).toLowerCase();
+    if (target.role)
+      return (
+        (role(el) === target.role ||
+          (target.role === "searchbox" && isSearch(el))) &&
+        (!target.name || name.includes(target.name.toLowerCase()))
+      );
+    return name.includes((target.text || target.label || "").toLowerCase());
+  };
+  function run(origin, id, args) {
+    if (location.origin !== origin) return { error: "Page origin changed" };
+    const firstStep = task !== id;
+    if (firstStep) {
+      task = id;
+      changed();
+      transfer = undefined;
+      refs.clear();
+      interrupted = false;
+    }
+    if (!document.body || !document.activeElement) return { wait: "load" };
+    let focused = document.activeElement;
+    while (focused.shadowRoot?.activeElement)
+      focused = focused.shadowRoot.activeElement;
+    if (privateField(focused) || focused.matches("input[type=file]"))
+      return { wait: "private" };
+    if (composing || dragging || performance.now() - lastInput < 1500)
+      return { wait: "user" };
+    const action = args.action;
+    const target = args.target || {};
+    const ref = typeof target === "string" ? target : target.ref;
+    const entry = refs.get(ref);
+    if (
+      entry &&
+      ((target.role != null && target.role !== role(entry.el)) ||
+        (target.name != null && target.name !== label(entry.el)))
+    )
+      return { interrupted: true };
+    if (
+      firstStep &&
+      ![
+        "read",
+        "find",
+        "navigate",
+        "wait_for",
+        "wait_for_load",
+        "extract",
+        "capture_check",
+      ].includes(action)
+    )
+      return { interrupted: true };
+    if (
+      interrupted &&
+      !args.waitForPage &&
+      action !== "read" &&
+      action !== "find" &&
+      action !== "capture_check"
+    )
+      return { interrupted: true };
+    if (action === "capture_check") {
+      if (
+        sensitiveEditor() ||
+        [...document.querySelectorAll("input")].some(
+          (e) => privateField(e) && e.value,
+        )
+      )
+        return { error: "Cannot capture sensitive input" };
+      if (ref) {
+        if (!entry || !usable(entry.el) || label(entry.el) !== entry.name)
+          return { error: "Stale screenshot reference. Take a fresh snapshot." };
+        const { left, top, right, bottom } = entry.el.getBoundingClientRect();
+        const rect = [
+          Math.max(0, left / innerWidth),
+          Math.max(0, top / innerHeight),
+          Math.min(1, right / innerWidth),
+          Math.min(1, bottom / innerHeight),
+        ];
+        if (rect[0] >= rect[2] || rect[1] >= rect[3])
+          return { error: "Scroll the target into view first." };
+        return { stamp: viewport(), rect };
+      }
+      return { stamp: viewport() };
+    }
+    if (action === "read" || action === "find" || action === "extract") {
+      const [start, offset] = args.cursor && cursor ? cursor.offset : [0, 0];
+      const finish = pageStart(args);
+      if (!finish) return { error: "Page or cursor changed. Take a fresh snapshot." };
+      if (
+        ref &&
+        (!entry || !usable(entry.el) || label(entry.el) !== entry.name)
+      )
+        return { interrupted: true };
+      if (action === "extract") {
+        if (sensitiveEditor()) return { error: "Cannot extract sensitive editor content" };
+        const root = entry?.el ?? document.body;
+        const kind = args.kind;
+        const selector = kind === "table" ? "tr" : "li";
+        const source =
+          kind === "text"
+            ? root.innerText.split("\n")
+            : root.matches(selector)
+              ? [root]
+              : root.querySelectorAll(selector);
+        const items = [];
+        let size = 0,
+          i = start;
+        for (; i < source.length; i++) {
+          const node = source[i];
+          if (kind !== "text" && !usable(node)) continue;
+          const item =
+            kind === "text"
+              ? node
+              : kind === "table"
+                ? Array.from(node.cells, (c) => c.innerText)
+                : node.innerText;
+          const n = bytes(JSON.stringify(item)) + 1;
+          if (n > 28000) return { error: "Item too large. Narrow the extraction scope." };
+          if (size + n > 28000 || items.length >= 120) break;
+          size += n;
+          items.push(item);
+        }
+        return finish(
+          {
+            kind,
+            items,
+            source: location.origin + location.pathname.slice(0, 1024),
+          },
+          i < source.length ? [i, 0] : null,
+        );
+      }
+      const query = (
+        target.text ||
+        target.label ||
+        target.name ||
+        ""
+      ).toLowerCase();
+      const elements = [];
+      const candidates = ref
+        ? [entry?.el]
+        : document.querySelectorAll(controls + ",table,ul,ol");
+      refs.clear();
+      interrupted = false;
+      let i = start,
+        size = 0;
+      for (; i < candidates.length; i++) {
+        const el = candidates[i];
+        if (!usable(el) || !matches(el, target)) continue;
+        const key = "@r" + generation + ++next;
+        const name = label(el);
+        const item = {
+          ref: key,
+          role: role(el),
+          name,
+        };
+        // Include ordinary form state so a task can resume a partially filled
+        // search. Do not expose file paths or the values of protected controls.
+        if (el.matches("select")) {
+          item.value = el.value.slice(0, 160);
+          item.options = Array.from(el.options)
+            .slice(0, 12)
+            .map((o) => ({
+              name: o.label.slice(0, 72),
+              value: o.value.slice(0, 72),
+              disabled: o.disabled,
+            }));
+          if (el.options.length > 12) item.moreOptions = true;
+        } else if (el.matches("input[type=checkbox],input[type=radio]")) {
+          item.checked = el.checked;
+        } else if (
+          el.matches("input:not([type]),input[type=search],input[type=text]") &&
+          !el.matches("[autocomplete]:not([autocomplete=off])")
+        ) {
+          item.value = el.value.slice(0, 256);
+        }
+        const n = bytes(JSON.stringify(item)) + 1;
+        if (elements.length >= 120 || size + n > 20000) break;
+        size += n;
+        refs.set(key, { el, name, href: el.href });
+        elements.push(item);
+      }
+      const body =
+        args.mode === "interactive" || sensitiveEditor()
+          ? ""
+          : document.body.innerText
+              .split("\n")
+              .filter((line) => !query || line.toLowerCase().includes(query))
+              .join("\n");
+      let text = body.slice(offset, offset + 12000);
+      while (bytes(JSON.stringify(text)) + size > 28000)
+        text = text.slice(0, Math.floor(text.length * 0.85));
+      if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+      const end = offset + text.length;
+      return finish(
+        {
+          title: document.title.slice(0, 250),
+          scroll: { x: scrollX, y: scrollY },
+          elements,
+          text,
+        },
+        i < candidates.length || end < body.length ? [i, end] : null,
+      );
+    }
+    if (action === "navigate") return { result: "ready" };
+    if (action === "wait_for_load")
+      return document.readyState === "complete"
+        ? { result: "Loaded" }
+        : { wait: "load" };
+    if (action === "scroll" && !ref) {
+      scrollBy(0, Math.max(-5000, Math.min(5000, args.deltaY)));
+      return { result: "Scrolled" };
+    }
+    if (ref && !entry) return { interrupted: true };
+    const el = ref
+      ? entry.el
+      : Array.from(document.querySelectorAll(controls)).find(
+          (e) => usable(e) && matches(e, target),
+        );
+    if (action === "wait_for") {
+      if (target.text && sensitiveEditor())
+        return { error: "Cannot search sensitive editor content" };
+      const present = target.text
+        ? document.body.innerText
+            .toLowerCase()
+            .includes(target.text.toLowerCase())
+        : usable(el);
+      return present === (args.state !== "hidden")
+        ? { result: "Matched" }
+        : { wait: "element" };
+    }
+    if (
+      !entry ||
+      !usable(el) ||
+      entry.name !== label(el) ||
+      entry.href !== el.href
+    )
+      return { interrupted: true };
+    if (action === "highlight") {
+      if (args.kind === "download" && transfer?.ref === ref)
+        return { highlighted: false };
+      el.scrollIntoView({
+        block: "nearest",
+        inline: "nearest",
+        behavior: "instant",
+      });
+      // WebKit suppresses box-shadow on native form controls.
+      const style = getComputedStyle(el);
+      const native = style.appearance !== "none" && style.filter === "none";
+      const ring = {
+        outline: "3px solid #478aff",
+        outlineOffset: "2px",
+        boxShadow: "inset 0 0 0 3px #478aff, 0 0 0 2px white",
+        ...(native && {
+          filter: "drop-shadow(0 0 2px #478aff) drop-shadow(0 0 1px #478aff)",
+        }),
+      };
+      // A fixed effect leaves page styles and mutation-based cursors untouched.
+      el.animate([ring, ring], 650);
+      return { highlighted: true };
+    }
+    if (action === "upload_check") {
+      if (!el.matches("input[type=file]"))
+        return { error: "Expected a file input" };
+      return { stamp: viewport(), name: entry.name };
+    }
+    if (action === "upload") {
+      if (args.stamp !== viewport()) return { interrupted: true };
+      if (
+        !el.matches("input[type=file]") ||
+        typeof args.data !== "string" ||
+        !args.filename
+      )
+        return { error: "Expected a file input and a workspace attachment" };
+      const data = new DataTransfer();
+      data.items.add(
+        new File(
+          [Uint8Array.from(atob(args.data), (c) => c.charCodeAt(0))],
+          args.filename,
+        ),
+      );
+      el.files = data.files;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { result: "File attached. Verify before submitting." };
+    }
+    if (action === "download") {
+      if (
+        !el.matches("a[href]") ||
+        el.origin !== origin ||
+        el.username ||
+        el.password
+      )
+        return { error: "Only same-origin downloads are allowed" };
+      if (transfer?.ref !== ref) {
+        transfer = { ref };
+        void download(el.href, transfer);
+      }
+      return transfer.reply ?? { wait: "download" };
+    }
+    if (action === "assert_text")
+      return el.innerText.includes(args.text)
+        ? { result: "Verified" }
+        : { wait: "element" };
+    if (action === "scroll") {
+      el.scrollBy(0, Math.max(-5000, Math.min(5000, args.deltaY)));
+      return { result: "Scrolled" };
+    }
+    if (action === "hover") {
+      for (const name of ["mouseover", "mouseenter"])
+        el.dispatchEvent(
+          new MouseEvent(name, { bubbles: name === "mouseover" }),
+        );
+      return { result: "Hover dispatched. Verify the effect." };
+    }
+    if (action === "click") {
+      if (el.matches("input[type=file],a[download]"))
+        return { error: "Use browser_upload or browser_download instead." };
+      if (el.matches("a[href]") && !/^https?:$/.test(el.protocol))
+        return { error: "Unsupported link" };
+      if (
+        document.hasFocus() &&
+        document.activeElement !== el &&
+        !el.readOnly &&
+        (el.localName === "textarea" ||
+          (el.localName === "input" &&
+            ["text", "search", "email", "url", "tel", "number"].includes(el.type)))
+      ) {
+        el.focus({ preventScroll: true });
+        // Synchronous focus handlers can replace the control before click.
+        if (
+          refs.get(ref) !== entry ||
+          document.activeElement !== el ||
+          !usable(el) ||
+          entry.name !== label(el) ||
+          (target.role != null && target.role !== role(el))
+        )
+          return { interrupted: true };
+      }
+      el.click();
+      return {
+        clickDispatched: true,
+        result: "Click dispatched. Verify before proceeding.",
+      };
+    }
+    if (action === "select" && el.matches("select:not([multiple])")) {
+      if (![...el.options].some((o) => o.value === args.options && !o.disabled))
+        return { error: "Option unavailable" };
+      Object.getOwnPropertyDescriptor(
+        HTMLSelectElement.prototype,
+        "value",
+      ).set.call(el, args.options);
+    } else if (
+      action === "fill" &&
+      el.matches(
+        "textarea,input:not([type]),input[type=text],input[type=search],input[type=email],input[type=url],input[type=tel],input[type=number]",
+      ) &&
+      !el.readOnly
+    ) {
+      const proto =
+        el.localName === "input"
+          ? HTMLInputElement.prototype
+          : HTMLTextAreaElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, "value").set.call(el, args.value);
+    } else return { error: "Ask the user to operate this control." };
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { result: "Updated" };
+  }
+  Object.defineProperty(window, "__huskPageStep", { value: run });
+})();
