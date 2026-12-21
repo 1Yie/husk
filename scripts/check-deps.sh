@@ -22,7 +22,8 @@ allowed_dependencies() {
   # the coding product's semantics — depends on the kernel, never the reverse
     agent-coding) echo "agent-capabilities agent-context agent-ipc agent-kernel agent-llm-core agent-skills agent-tools-fs" ;;
   # host layer over the kernel — session assembly, commands, modes, sandbox prefs
-    husk-host) echo "agent-code-mode agent-capabilities agent-coding agent-skills agent-store agent-context agent-ipc agent-kernel agent-llm agent-llm-core agent-paths agent-plugin agent-sandbox agent-tools-computer agent-tools-fs agent-tools-office agent-tools-serena agent-tools-shell agent-tools-web" ;;
+    agent-browser) echo "" ;;
+    husk-host) echo "agent-browser agent-computer agent-code-mode agent-capabilities agent-coding agent-skills agent-store agent-context agent-ipc agent-kernel agent-llm agent-llm-core agent-paths agent-plugin agent-sandbox agent-tools-computer agent-tools-fs agent-tools-office agent-tools-serena agent-tools-shell agent-tools-web" ;;
     husk-terminal) echo "" ;;
   # products / frontends — nothing may depend on these
     app-tauri) echo "agent-ipc agent-kernel agent-llm agent-paths agent-sandbox agent-store husk-host agent-plugin agent-skills agent-context agent-llm-core" ;;

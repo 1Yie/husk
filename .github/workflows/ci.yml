@@ -55,4 +55,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: TMPDIR=/private/tmp nice -n 10 cargo test --locked -p agent-coding -p agent-context -p agent-llm -p agent-store -p husk-host --no-fail-fast
+      - run: TMPDIR=/private/tmp nice -n 10 cargo test --locked -p agent-browser -p husk-terminal -p agent-coding -p agent-context -p agent-llm -p agent-store -p husk-host --no-fail-fast
