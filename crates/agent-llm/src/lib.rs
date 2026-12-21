@@ -9,6 +9,7 @@ mod codex_transport;
 pub mod config;
 pub mod factory;
 mod fast_mode;
+pub mod probe;
 mod responses_state;
 mod rig_bridge;
 pub mod usage;

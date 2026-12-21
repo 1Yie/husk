@@ -2094,7 +2094,7 @@ fn to_rig_messages_with_plan(
             continue;
         }
         match m.role {
-            Role::System => {
+            Role::System if m.notice != Some(NoticeKind::Host) => {
                 let text = m.content.clone().unwrap_or_default();
                 if m.notice == Some(NoticeKind::CompactedMemory) {
                     // Historical context, not a live instruction — user
@@ -2103,30 +2103,21 @@ fn to_rig_messages_with_plan(
                     out.push(RigMessage::User {
                         content: vec![UserContent::Text(RigText::new(text))],
                     });
-                } else if m.notice == Some(NoticeKind::Host) {
-                    // A host notice can carry untrusted job output: user
-                    // privilege, fenced so the model reads it as a report and
-                    // never as the user's words. A system row here would be
-                    // folded into the system prompt by wires without
-                    // mid-conversation system turns (and churn its cache).
-                    flush_tool_images!();
-                    out.push(RigMessage::User {
-                        content: vec![UserContent::Text(RigText::new(format!(
-                            "<host-notice>\n{}\n</host-notice>",
-                            defuse_fence_close(&text)
-                        )))],
-                    });
                 } else {
                     out.push(RigMessage::System { content: text });
                 }
             }
-            Role::User => {
+            Role::User | Role::System => {
                 flush_tool_images!();
                 let mut parts: Vec<UserContent> = Vec::new();
-                if let Some(t) = &m.content {
-                    if !t.is_empty() {
-                        parts.push(UserContent::Text(RigText::new(t.clone())));
-                    }
+                // Host reports carry untrusted text and images at user privilege.
+                if m.notice == Some(NoticeKind::Host) {
+                    parts.push(UserContent::Text(RigText::new(format!(
+                        "<host-notice>\n{}\n</host-notice>",
+                        defuse_fence_close(m.content.as_deref().unwrap_or_default())
+                    ))));
+                } else if let Some(t) = m.content.as_ref().filter(|t| !t.is_empty()) {
+                    parts.push(UserContent::Text(RigText::new(t.clone())));
                 }
                 for img in &m.images {
                     match to_rig_image(img, kind) {
@@ -2379,30 +2370,101 @@ fn merge_consecutive(messages: Vec<RigMessage>) -> Vec<RigMessage> {
     out
 }
 
+/// Bounded cache of encoded [`RigImage`] parts so multi-round tool loops do not
+/// re-read and re-encode every historical image from disk on each round.
+/// Keyed by `(path, byte_len, mtime, wire_bucket)` so any file edit invalidates
+/// automatically and provider-specific limits stay isolated.
+type RigImageCacheKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>, u8);
+const RIG_IMAGE_CACHE_CAP: usize = 32;
+
+fn rig_image_cache(
+) -> &'static std::sync::Mutex<std::collections::VecDeque<(RigImageCacheKey, Option<RigImage>)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(RigImageCacheKey, Option<RigImage>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+            RIG_IMAGE_CACHE_CAP,
+        ))
+    })
+}
+
 /// ChatMessage image → rig image part. For Anthropic/Gemini-style wires the
 /// `data:` URL is split into base64 + media type; compat/responses wires take
 /// the URL as-is.
+///
+/// Uses magic-byte-sniffed MIME from [`ImageRef::data_url`], enforces
+/// Anthropic's MIME whitelist and 5 MiB base64 bound so oversized/BMP images
+/// degrade cleanly instead of causing upstream HTTP 400 errors, and caches the
+/// encoded result across rounds.
 fn to_rig_image(img: &ImageRef, kind: WireKind) -> Option<RigImage> {
     use rig_core::message::MimeType;
-    let url = img.data_url()?;
-    let media_type = ImageMediaType::from_mime_type(&img.media_type);
-    match kind {
-        WireKind::Compat | WireKind::Responses => Some(RigImage {
-            data: DocumentSourceKind::url(&url),
-            media_type,
-            detail: None,
-            native: None,
-        }),
-        WireKind::Anthropic | WireKind::Gemini => {
-            let (_, data) = url.split_once(";base64,")?;
-            Some(RigImage {
+    const ANTHROPIC_MAX_BASE64_BYTES: usize = 5 * 1024 * 1024;
+
+    let wire_bucket = match kind {
+        WireKind::Compat | WireKind::Responses => 0,
+        WireKind::Gemini => 1,
+        WireKind::Anthropic => 2,
+    };
+    let cache_key = std::fs::metadata(&img.path).ok().map(|meta| {
+        (
+            img.path.clone(),
+            meta.len(),
+            meta.modified().ok(),
+            wire_bucket,
+        )
+    });
+    if let Some(ref key) = cache_key {
+        if let Ok(mut guard) = rig_image_cache().lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == key) {
+                let (_, val) = guard.remove(pos).unwrap();
+                guard.push_back((key.clone(), val.clone()));
+                return val;
+            }
+        }
+    }
+
+    let built = (|| -> Option<RigImage> {
+        let url = img.data_url()?;
+        let rest = url.strip_prefix("data:")?;
+        let (mime, data) = rest.split_once(";base64,")?;
+        if kind == WireKind::Anthropic {
+            if !matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                return None;
+            }
+            if data.len() > ANTHROPIC_MAX_BASE64_BYTES {
+                return None;
+            }
+        }
+        let media_type = ImageMediaType::from_mime_type(mime);
+        match kind {
+            WireKind::Compat | WireKind::Responses => Some(RigImage {
+                data: DocumentSourceKind::url(&url),
+                media_type,
+                detail: None,
+                native: None,
+            }),
+            WireKind::Anthropic | WireKind::Gemini => Some(RigImage {
                 data: DocumentSourceKind::base64(data),
                 media_type,
                 detail: None,
                 native: None,
-            })
+            }),
+        }
+    })();
+
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = rig_image_cache().lock() {
+            if guard.len() >= RIG_IMAGE_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((key, built.clone()));
         }
     }
+    built
 }
 
 // ================================================================
@@ -4385,5 +4447,33 @@ mod tests {
         let json: Value = serde_json::from_str(text.split_once("data: ").unwrap().1).unwrap();
         assert_eq!(json["item"]["arguments"], "");
         assert!(patched.next().await.is_none());
+    }
+
+    #[test]
+    fn to_rig_image_sniffs_mime_and_enforces_anthropic_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        // PNG bytes disguised with a `.jpg` extension: sniffed MIME must win.
+        let fake_jpg = dir.path().join("misnamed.jpg");
+        std::fs::write(&fake_jpg, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let img = ImageRef::for_path(fake_jpg).unwrap();
+        let anthropic = to_rig_image(&img, WireKind::Anthropic).expect("PNG passes Anthropic");
+        assert_eq!(anthropic.media_type, Some(ImageMediaType::PNG));
+
+        // BMP is rejected on Anthropic so it never triggers an upstream HTTP 400,
+        // while OpenAI compat still encodes it.
+        let bmp = dir.path().join("photo.bmp");
+        std::fs::write(&bmp, b"BM\x36\x00\x00\x00\x00\x00").unwrap();
+        let bmp_ref = ImageRef::for_path(bmp).unwrap();
+        assert!(to_rig_image(&bmp_ref, WireKind::Anthropic).is_none());
+        assert!(to_rig_image(&bmp_ref, WireKind::Compat).is_some());
+
+        // Oversized (> 5 MiB base64) PNG is refused on Anthropic, accepted on Compat.
+        let huge = dir.path().join("huge.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(4 * 1024 * 1024, 0x42); // 4 MiB raw → 5.33 MiB base64 > 5 MiB
+        std::fs::write(&huge, &bytes).unwrap();
+        let huge_ref = ImageRef::for_path(huge).unwrap();
+        assert!(to_rig_image(&huge_ref, WireKind::Anthropic).is_none());
+        assert!(to_rig_image(&huge_ref, WireKind::Compat).is_some());
     }
 }
