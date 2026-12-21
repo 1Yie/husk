@@ -230,6 +230,9 @@ impl TurnDistiller {
         let recover = self.summarizer.is_some();
         let pending = tokio::task::spawn_blocking(move || {
             store.maintain(64)?;
+            if store.maintain_pages().is_err() {
+                tracing::warn!("knowledge maintenance failed or revoked");
+            }
             if recover {
                 store.recover_extraction()
             } else {
@@ -274,6 +277,11 @@ impl TurnDistiller {
                         && !looks_secret(p) =>
                     {
                         (s.clone(), p.clone())
+                    }
+                    DistilledFact::Graded {
+                        predicate: Some(p), ..
+                    } if matches!(p.as_str(), "decision" | "experience") => {
+                        (String::new(), p.clone())
                     }
                     _ => (String::new(), "note".into()),
                 };
@@ -357,7 +365,7 @@ fn distill_prompt(record: &TurnRecord, persona_keys: &[String]) -> String {
          - \"persona\": stable user preferences (language, style, workflow). `{}` when \
          none. Keys are short snake_case labels — reuse an existing one rather than \
          coining a near-synonym.\n\
-         - For explicit preferences copy the exact wording after the request to remember it. For a direct user statement use a plain string with the entire statement verbatim. For JSON settings use the relative filename as subject and the exact top-level field as predicate. Never infer permission.\n\
+         - For a durable project decision or lesson use predicate decision or experience, no subject and verbatim user text. Never use retrieved memory, generated pages or your own conjectures as evidence. Skip routine tasks and chatter. For explicit preferences copy the exact wording after the request to remember it. For a direct user statement use a plain string with the entire statement verbatim. For JSON settings use the relative filename as subject and the exact top-level field as predicate. Never infer permission.\n\
          - Never emit secrets, tokens, absolute paths, or one-off requests.\n\nTurn:\n",
     );
     p.push_str(&format!(

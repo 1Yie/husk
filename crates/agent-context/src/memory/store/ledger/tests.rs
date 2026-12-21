@@ -524,7 +524,14 @@ fn json_fields_require_an_exact_observation_and_follow_edits() {
     db.capture(Some("two"), turn, "updated".into(), vec![], 0, true)
         .unwrap();
     assert_eq!(values(&db, now(), None), ["just"]);
+    assert_eq!(db.maintain_pages().unwrap(), 1);
+    std::fs::write(&path, r#"{"command":"just","theme":"dark"}"#).unwrap();
+    assert!(db.memory_pages().unwrap()[0].review_reason.is_some());
+    assert_eq!(db.maintain_pages().unwrap(), 1);
+    assert!(db.memory_pages().unwrap()[0].review_reason.is_none());
     std::fs::write(path, "{}").unwrap();
+    assert_eq!(db.maintain_pages().unwrap(), 0);
+    assert!(db.memory_pages().unwrap()[0].review_reason.is_some());
     assert!(db.request_memory("just").unwrap().is_empty());
 }
 #[test]
@@ -586,6 +593,7 @@ fn explicit_notes_work_without_model_extraction_and_respect_deletion() {
         .request_memory("pnpm")
         .unwrap()
         .contains("本项目使用 pnpm"));
+    assert_eq!(db.maintain_pages().unwrap(), 1);
     db.remove_fact(row.id).unwrap();
     assert!(db.request_memory("pnpm").unwrap().is_empty());
     let mut risky = example_turn();

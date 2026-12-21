@@ -64,10 +64,9 @@ impl MemoryStore {
         if query.trim().is_empty() {
             return Ok((prefs, out));
         }
-        Ok((
-            prefs,
-            self.render_hits(&s, query, FACTS_TOP_K, FACTS_BLOCK_BUDGET)?,
-        ))
+        let (mut hits, used) = self.render_hits(&s, query, FACTS_TOP_K, FACTS_BLOCK_BUDGET)?;
+        hits.push_str(&self.page_hits_in(&s, query, 2, 720, &used)?);
+        Ok((prefs, hits))
     }
     pub(in crate::memory::store) fn render_hits(
         &self,
@@ -75,7 +74,7 @@ impl MemoryStore {
         query: &str,
         limit: usize,
         budget: usize,
-    ) -> Res<String> {
+    ) -> Res<(String, Vec<u64>)> {
         let mut out = String::new();
         let ranked = self.rank(s, query, limit)?;
         let mut used = vec![];
@@ -148,6 +147,6 @@ impl MemoryStore {
             }
         }
         self.touch_facts(&used);
-        Ok(out)
+        Ok((out, used))
     }
 }

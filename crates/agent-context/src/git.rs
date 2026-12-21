@@ -104,6 +104,8 @@ pub struct FileDiff {
 /// `XY <path>` line per entry); `diff_stat` mirrors `git diff --stat`.
 #[derive(Debug, Clone, Default)]
 pub struct GitSnapshot {
+    /// Number of porcelain entries before the prompt budget is applied.
+    pub total_status: usize,
     /// Repository workdir root (canonicalized when available).
     pub repo_root: PathBuf,
     /// Current branch name, or `detached:<short-id>` when detached.
@@ -121,7 +123,7 @@ pub struct GitSnapshot {
 impl GitSnapshot {
     /// Total dirty entry count across the porcelain section.
     pub fn dirty_count(&self) -> usize {
-        self.status.len()
+        self.total_status
     }
 
     /// Render as the `{{GIT_STATUS}}` prompt block. Always ≤ ~4 KB.
@@ -136,7 +138,7 @@ impl GitSnapshot {
             }
         }
 
-        if self.status.is_empty() {
+        if self.total_status == 0 {
             let _ = writeln!(out, "status: clean");
         } else {
             let _ = writeln!(out, "status:");
@@ -170,6 +172,22 @@ pub fn git_snapshot(path: impl AsRef<Path>) -> Result<GitSnapshot, GitError> {
     snapshot_repo(&repo)
 }
 
+pub fn git_info(path: &Path) -> Result<(Option<String>, usize), GitError> {
+    opening_status(path, None)
+}
+
+/// One session-opening scan. Optional tracker entries never go through the
+/// display snapshot's 4 KiB truncation or enter the model context.
+pub fn opening_status(
+    path: &Path,
+    tracker: Option<&mut Vec<String>>,
+) -> Result<(Option<String>, usize), GitError> {
+    let repo = discover_repository(path)?;
+    let mut stat = Vec::new();
+    let count = scan_status(&repo, tracker.map(|lines| (lines, &mut stat)))?;
+    Ok((current_branch(&repo), count))
+}
+
 fn snapshot_repo(repo: &gix::Repository) -> Result<GitSnapshot, GitError> {
     let repo_root = repo
         .workdir()
@@ -177,9 +195,14 @@ fn snapshot_repo(repo: &gix::Repository) -> Result<GitSnapshot, GitError> {
         .unwrap_or_else(|| repo.path().to_path_buf());
 
     let branch = current_branch(repo);
-    let (status, diff_stat) = collect_status_and_stat(repo)?;
+    let (mut status, mut diff_stat) = (Vec::new(), Vec::new());
+    let total_status = scan_status(repo, Some((&mut status, &mut diff_stat)))?;
+    status.sort();
+    diff_stat.sort();
+    diff_stat.dedup();
 
     let mut snap = GitSnapshot {
+        total_status,
         repo_root,
         branch,
         status,
@@ -208,14 +231,15 @@ fn current_branch(repo: &gix::Repository) -> Option<String> {
 /// One pass over `repo.status()` producing both the porcelain lines and the
 /// per-file change counts used for the `--stat` section. Untracked files
 /// have no content diff, so they contribute to `status` only.
-fn collect_status_and_stat(repo: &gix::Repository) -> Result<(Vec<String>, Vec<String>), GitError> {
+fn scan_status(
+    repo: &gix::Repository,
+    mut projection: Option<(&mut Vec<String>, &mut Vec<String>)>,
+) -> Result<usize, GitError> {
     use gix::status::index_worktree;
     use gix::status::plumbing::index_as_worktree::{Change as WtChange, EntryStatus};
     use gix::status::Item;
 
-    let mut status_lines: Vec<String> = Vec::new();
-    // Paths aggregated for the --stat section.
-    let mut stat: Vec<String> = Vec::new();
+    let mut total = 0;
 
     let platform = repo
         .status(gix::progress::Discard)
@@ -227,12 +251,21 @@ fn collect_status_and_stat(repo: &gix::Repository) -> Result<(Vec<String>, Vec<S
     let iter = platform.into_iter(Vec::<gix::bstr::BString>::new())?;
 
     for item in iter {
-        let item = match item {
-            Ok(i) => i,
-            Err(e) => {
-                tracing::warn!(%e, "status iter error, skipping entry");
-                continue;
+        let item = item.map_err(|e| GitError::Op(e.to_string()))?;
+        match &item {
+            Item::IndexWorktree(index_worktree::Item::Modification {
+                status: EntryStatus::NeedsUpdate(_),
+                ..
+            }) => continue,
+            Item::IndexWorktree(index_worktree::Item::DirectoryContents { entry, .. })
+                if !matches!(entry.status, gix::dir::entry::Status::Untracked) =>
+            {
+                continue
             }
+            _ => total += 1,
+        }
+        let Some((status_lines, stat)) = projection.as_mut() else {
+            continue;
         };
 
         match item {
@@ -316,10 +349,7 @@ fn collect_status_and_stat(repo: &gix::Repository) -> Result<(Vec<String>, Vec<S
         }
     }
 
-    status_lines.sort();
-    stat.sort();
-    stat.dedup();
-    Ok((status_lines, stat))
+    Ok(total)
 }
 
 /// The worktree root of the repository containing `path` — the base every
@@ -1055,7 +1085,46 @@ mod safe_worktree {
     }
 }
 
-/// Only the legacy preview stage: status/config/object reads happen elsewhere.
+/// Bounded, regular-file-only input for the host's named instruction files
+/// and package manifests. The caller chooses the trusted base, never a child
+/// directory supplied by a repository. Reuse the descriptor walk used by Git.
+pub fn read_context_file(root: &Path, relative: &Path) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
+    if !safe_relative(relative) {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid context path"));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let mut current = root.to_path_buf();
+        for part in relative.components() {
+            current.push(part);
+            match current.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Error::other("linked context file"))
+                }
+                Ok(_) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let base = match legacy_worktree::Root::open(root) {
+        Ok(base) => base,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match base.read(relative) {
+        DiskContent::Bytes(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid context encoding")),
+        DiskContent::Missing => Ok(None),
+        DiskContent::Unavailable => {
+            Err(Error::other("unsafe, oversized or unreadable context file"))
+        }
+    }
+}
+
+/// Status/config/object reads happen elsewhere.
 /// This is deliberately independent of the scoped API and its smaller limits.
 mod legacy_worktree {
     use super::{safe_relative, DiskContent, MAX_DIFF_BYTES};
@@ -1337,17 +1406,14 @@ fn scoped_file_diff(rel: &str, old: DiskContent, new: DiskContent) -> Option<Fil
 /// Trim sections until the rendered block fits [`GIT_SNAPSHOT_BUDGET`].
 fn enforce_budget(snap: &mut GitSnapshot) {
     while snap.to_prompt_block().len() > GIT_SNAPSHOT_BUDGET {
-        if snap.diff_stat.len() > 1 {
+        if !snap.diff_stat.is_empty() {
             snap.diff_stat.pop();
-        } else if snap.status.len() > 1 {
+        } else if !snap.status.is_empty() {
             snap.status.pop();
         } else {
             break;
         }
         snap.truncated = true;
-    }
-    if snap.truncated {
-        // Marker fits too — to_prompt_block() includes it once set.
     }
 }
 
@@ -1388,6 +1454,7 @@ mod tests {
     #[test]
     fn not_a_repo() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(git_info(dir.path()), Err(GitError::NotARepo(_))));
         match git_snapshot(dir.path()) {
             Err(GitError::NotARepo(_)) => {}
             other => panic!("expected NotARepo, got {other:?}"),
@@ -1398,6 +1465,7 @@ mod tests {
     fn discovery_failures_are_not_reported_as_plain_folders() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
+        assert!(matches!(git_info(&missing), Err(GitError::Op(_))));
         assert!(matches!(worktree_root(&missing), Err(GitError::Op(_))));
         assert!(matches!(worktree_changes(&missing), Err(GitError::Op(_))));
 
@@ -1416,6 +1484,7 @@ mod tests {
         let snap = git_snapshot(dir.path()).unwrap();
         assert!(snap.status.is_empty(), "status: {:?}", snap.status);
         assert!(snap.branch.is_some());
+        assert_eq!(git_info(dir.path()).unwrap(), (snap.branch, 0));
     }
 
     #[test]
@@ -1461,6 +1530,8 @@ mod tests {
             "status: {:?}",
             snap.status
         );
+        fs::write(dir.path().join("a.txt"), "changed again\n").unwrap();
+        assert_eq!(git_info(dir.path()).unwrap().1, 2);
     }
 
     #[test]
@@ -1477,11 +1548,20 @@ mod tests {
         }
         let snap = git_snapshot(dir.path()).unwrap();
         assert!(
-            snap.to_prompt_block().len() <= GIT_SNAPSHOT_BUDGET + 64,
+            snap.to_prompt_block().len() <= GIT_SNAPSHOT_BUDGET,
             "len = {}",
             snap.to_prompt_block().len()
         );
         assert!(snap.truncated);
+        assert_eq!(snap.dirty_count(), 500);
+        assert_eq!(git_info(dir.path()).unwrap(), (snap.branch, 500));
+        let mut dirty = Vec::new();
+        assert_eq!(opening_status(dir.path(), Some(&mut dirty)).unwrap().1, 500);
+        assert_eq!(
+            dirty.len(),
+            500,
+            "tracker input must not use the clipped display"
+        );
     }
 
     /// Run git in `dir` — the same hermetic env `init_repo` uses.

@@ -3,7 +3,7 @@ use super::*;
 
 const DAY: u64 = 86400;
 
-fn safe(n: &Revision) -> bool {
+pub(super) fn safe(n: &Revision) -> bool {
     let text = n.text().to_lowercase();
     !looks_secret(&n.value)
         && !text.contains(['\n', '\r', '<', '>'])
@@ -98,10 +98,11 @@ impl MemoryStore {
         .map(str::trim)
         .filter(|v| !v.is_empty() && v.len() <= 600 && explicit(task, v))
         {
-            if !rows
-                .iter()
-                .any(|r| r.layer == Layer::Preference && r.value == value)
-            {
+            if !rows.iter().any(|r| {
+                matches!(r.layer, Layer::Preference | Layer::Fact)
+                    && r.value == value
+                    && r.state == State::Active
+            }) {
                 let note = Proposal {
                     layer: Layer::Fact,
                     subject: String::new(),
@@ -294,6 +295,63 @@ impl MemoryStore {
         n.valid_from = Some(ep.recorded_at);
         n.verified_at = Some(ep.recorded_at);
         Ok(())
+    }
+
+    // Only revalidate the same observed field. Never accept a changed value,
+    // refresh a user-invalidated claim or extend a retention deadline.
+    pub(super) fn refresh_observations(&self, snap: &Snapshot, view: u64) -> Res<bool> {
+        let mut refreshed = vec![];
+        for row in snap.rows.values().filter(|n| {
+            n.layer == Layer::Fact
+                && n.basis == Basis::Observed
+                && n.state == State::Stale
+                && n.reason == "file digest changed or unavailable"
+                && n.files.len() == 1
+                && n.files.contains_key(&n.subject)
+                && n.subject.ends_with(".json")
+                && n.valid_until.is_none()
+        }) {
+            // Respect the snapshot's file budget. A miss can also mean the
+            // file was never read, in which case it is not safe to renew.
+            let Some(Some(hash)) = snap.checked_files.get(&row.subject) else {
+                continue;
+            };
+            if row.files.get(&row.subject) == Some(hash) {
+                continue;
+            }
+            let mut n = row.clone();
+            n.files.insert(n.subject.clone(), hash.clone());
+            if self.matches_json(&n) == Some(true) {
+                refreshed.push(n);
+                if refreshed.len() == 16 {
+                    break;
+                }
+            }
+        }
+        if refreshed.is_empty() {
+            return Ok(false);
+        }
+        let ws = self.workspace_id;
+        let w = self.db.begin_write().map_err(err)?;
+        if meta_num(&w, &format!("memory.view.{ws}"))?.max(meta_num(&w, "memory.view.0")?) != view
+            || !self.enabled.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for row in refreshed {
+            let mut n = get(&w, ws, row.id)?;
+            if n.state != State::Active || n.reason != "已核对工作区 JSON 字段" || n.tx != row.tx
+            {
+                continue;
+            }
+            n.files = row.files;
+            n.verified_at = Some(now());
+            save(&w, ws, sequence(&w)?, &mut n)?;
+            changed = true;
+        }
+        w.commit().map_err(err)?;
+        Ok(changed)
     }
 
     // Only a host-tracked JSON file with the original digest can attest a field.

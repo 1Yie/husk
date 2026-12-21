@@ -261,6 +261,8 @@ pub struct MemoryStore {
     /// The root those facts describe. A fact that names paths is checked
     /// against it at recall: a tree that moved makes the fact wrong, not old.
     workspace_root: PathBuf,
+    /// The foreground request and tool follow-ups often repeat one query.
+    page_matches: Mutex<Option<ledger::PageMatches>>,
     /// Embedding dim for the hash-embedder.
     embed_dim: usize,
 }
@@ -311,6 +313,7 @@ impl MemoryStore {
         // creation and migrations have a version to compare against.
         {
             let w = db.begin_write().map_err(|e| e.to_string())?;
+            Self::init_pages(&w)?;
             w.open_table(FACTS).map_err(|e| e.to_string())?;
             w.open_table(EPISODES).map_err(|e| e.to_string())?;
             w.open_table(PERSONA).map_err(|e| e.to_string())?;
@@ -342,6 +345,7 @@ impl MemoryStore {
             workspace_id: workspace_id(workspace_root),
             workspace_root: workspace_root.to_path_buf(),
             embed_dim: 256,
+            page_matches: Mutex::default(),
         };
         store.migrate_embeddings()?;
         store.init_ledger()?;
@@ -711,7 +715,7 @@ impl MemoryStore {
     /// Wipe one area of the store. Every area clears only what this workspace
     /// can see: its own facts and episodes, and persona rows in its own scope
     /// or the global one — another repo's conventions are not this pane's to
-    /// drop. `all` = facts + episodes + persona. Returns rows removed.
+    /// drop. `all` also removes Markdown and Wiki revisions. Returns rows removed.
     pub fn clear(&self, what: &str) -> Result<u64, String> {
         let ws = self.workspace_id;
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
@@ -771,6 +775,9 @@ impl MemoryStore {
                     removed += 1;
                 }
             }
+        }
+        if what == "all" {
+            removed += self.clear_pages(&w)?;
         }
         self.clear_history(&w, what)?;
         w.commit().map_err(|e| e.to_string())?;
@@ -1224,7 +1231,9 @@ impl MemoryStore {
     /// withholds — the model asked, and there is no session dedupe here.
     pub fn search_report(&self, query: &str, limit: usize) -> Result<String, String> {
         let snap = self.snapshot()?;
-        let mut out = self.render_hits(&snap, query, limit.clamp(1, 20), STABLE_BLOCK_BUDGET)?;
+        let (mut out, _) =
+            self.render_hits(&snap, query, limit.clamp(1, 20), STABLE_BLOCK_BUDGET)?;
+        out.push_str(&self.page_hits_in(&snap, query, limit.clamp(1, 5), 2048, &[])?);
         if out.is_empty() {
             out.push_str("no stored fact matches this query\n");
         }

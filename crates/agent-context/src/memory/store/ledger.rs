@@ -229,7 +229,7 @@ fn dependents(w: &WriteTransaction, ws: u64, id: u64) -> Res<Vec<u64>> {
         .map(|r| r.map(|(k, _)| k.value().2).map_err(err))
         .collect()
 }
-fn save(w: &WriteTransaction, ws: u64, tx: u64, n: &mut Revision) -> Res<()> {
+fn mark_view(w: &WriteTransaction, ws: u64, tx: u64) -> Res<()> {
     w.open_table(META)
         .map_err(err)?
         .insert(
@@ -237,6 +237,10 @@ fn save(w: &WriteTransaction, ws: u64, tx: u64, n: &mut Revision) -> Res<()> {
             tx.to_be_bytes().as_slice(),
         )
         .map_err(err)?;
+    Ok(())
+}
+fn save(w: &WriteTransaction, ws: u64, tx: u64, n: &mut Revision) -> Res<()> {
+    mark_view(w, ws, tx)?;
     n.tx = tx;
     n.recorded_at = now();
     let data = encode(n)?;
@@ -326,7 +330,15 @@ fn fingerprint(n: &Revision) -> Res<String> {
     Ok(digest(&encode(&(
         n.layer,
         n.subject.trim().to_lowercase(),
-        n.predicate.trim().to_lowercase(),
+        // A proposal cannot bypass forgetting by changing its display category.
+        if n.layer == Layer::Fact
+            && n.subject.is_empty()
+            && matches!(n.predicate.as_str(), "decision" | "experience")
+        {
+            "note".to_owned()
+        } else {
+            n.predicate.trim().to_lowercase()
+        },
         value,
         &n.conditions,
     ))?))
@@ -336,10 +348,20 @@ fn fingerprint(n: &Revision) -> Res<String> {
 pub(super) struct Snapshot {
     pub(super) rows: BTreeMap<u64, Revision>,
     pub(super) usable: BTreeSet<u64>,
+    suppressed_notes: BTreeSet<String>,
+    checked_files: HashMap<String, Option<String>>,
 }
 impl Snapshot {
     fn load(r: &ReadTransaction, ws: u64, known: Option<u64>) -> Res<Self> {
         let mut s = Self::default();
+        let deny = r.open_table(DENY).map_err(err)?;
+        for entry in deny
+            .range((ws, "page/note/")..(ws, "page/note0"))
+            .map_err(err)?
+        {
+            s.suppressed_notes
+                .insert(entry.map_err(err)?.0.value().1.to_owned());
+        }
         if let Some(tx) = known {
             let log = r.open_table(LOG).map_err(err)?;
             for row in log
@@ -788,10 +810,26 @@ impl MemoryStore {
         epoch: u64,
         task: Option<&str>,
     ) -> Res<(u64, bool)> {
+        self.remember_from_turn("preference", key, value, epoch, task)
+    }
+    pub fn remember_from_turn(
+        &self,
+        kind: &str,
+        key: &str,
+        value: &str,
+        epoch: u64,
+        task: Option<&str>,
+    ) -> Res<(u64, bool)> {
+        let (layer, subject, predicate) = match kind {
+            "preference" => (Layer::Preference, "user", persona_key(key)),
+            "fact" => (Layer::Fact, "", "note".into()),
+            "decision" | "experience" => (Layer::Fact, "", kind.to_string()),
+            _ => return Err("unknown memory kind".into()),
+        };
         let w = self.db.begin_write().map_err(err)?;
         self.check_epoch(&w, epoch)?;
         let tx = sequence(&w)?;
-        let key = persona_key(key);
+
         let support =
             if let Some(task) = task.filter(|t| automatic::explicit(t, value) && t.len() <= 8192) {
                 vec![vec![source(
@@ -811,9 +849,9 @@ impl MemoryStore {
             &w,
             tx,
             &Proposal {
-                layer: Layer::Preference,
-                subject: "user".into(),
-                predicate: key,
+                layer,
+                subject: subject.into(),
+                predicate,
                 value: value.into(),
             },
             support,
@@ -1162,7 +1200,10 @@ impl MemoryStore {
 mod automatic;
 mod erase;
 mod jobs;
+mod pages;
 mod query;
+pub(super) use pages::PageMatches;
+pub use pages::{MemoryPage, PageDraft, PageKind};
 mod read;
 mod review;
 #[cfg(test)]

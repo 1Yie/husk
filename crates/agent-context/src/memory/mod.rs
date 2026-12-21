@@ -16,5 +16,6 @@ pub use semantic::init as init_semantic;
 pub use store::{Episode, Fact, MemoryStore, Persona, PersonaScope, PurgeReport};
 
 pub use store::ledger::{
-    Assertion, Assessment, Basis, Decision, Explanation, Layer, Revision, State,
+    Assertion, Assessment, Basis, Decision, Explanation, Layer, MemoryPage, PageDraft, PageKind,
+    Revision, State,
 };

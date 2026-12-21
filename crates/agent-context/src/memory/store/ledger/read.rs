@@ -1,7 +1,7 @@
 use super::*;
 
 impl MemoryStore {
-    // The only source of paths is the host's write tracker. Model output
+    // Paths come from tracker evidence or a user-selected document source. Model output
     // may select a tracked path, never introduce a file to open.
     pub(super) fn file_digest(&self, path: &str) -> Option<(String, String)> {
         self.tracked_bytes(path)
@@ -52,13 +52,12 @@ impl MemoryStore {
         })
     }
     fn check_files(&self, s: &mut Snapshot) {
-        let mut cache = HashMap::new();
         for n in s.rows.values_mut().rev().filter(|n| {
             n.layer == Layer::Fact
                 && matches!(n.state, State::Active | State::Tentative)
                 && !n.files.is_empty()
         }) {
-            if !self.files_match(n, &mut cache) {
+            if !self.files_match(n, &mut s.checked_files) {
                 n.state = State::Stale;
                 n.reason = "file digest changed or unavailable".into();
             }
