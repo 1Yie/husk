@@ -7,13 +7,19 @@ license = "MIT"
 default-run = "husk"
 build = "build.rs"
 
-[[bin]]
-name = "husk"
-path = "backend/main.rs"
-
+# Declare helper binaries before `husk`: tauri-bundler copies and codesigns
+# `[[bin]]` targets in Cargo.toml order, and signing the main bundle executable
+# (`CFBundleExecutable` = `husk`) signs the whole `.app` bundle. On
+# `x86_64-apple-darwin`, Apple's linker does not ad-hoc sign Mach-O binaries by
+# default, so `codesign` rejects `Contents/MacOS/husk` if any sibling binary in
+# `Contents/MacOS/` is still unsigned.
 [[bin]]
 name = "husk-code-mode-worker"
 path = "../husk-host/src/bin/husk-code-mode-worker.rs"
+
+[[bin]]
+name = "husk"
+path = "backend/main.rs"
 
 [[test]]
 name = "macos_traffic_lights"

@@ -199,3 +199,42 @@ impl KernelState {
         Ok((Self(Arc::new(Mutex::new(mgr))), rx))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// `tauri-bundler` signs macOS `[[bin]]` targets in `Cargo.toml` order.
+    /// Because signing `CFBundleExecutable` (`husk`) signs the whole `.app`
+    /// bundle, every sibling binary in `Contents/MacOS/` must be declared
+    /// (and therefore signed) before `husk` — otherwise `codesign` fails on
+    /// `x86_64-apple-darwin`, where `ld` leaves binaries unsigned by default.
+    #[test]
+    fn helper_bins_precede_main_bin_for_macos_inside_out_codesign() {
+        let manifest: toml::Value =
+            toml::from_str(include_str!("../Cargo.toml")).expect("parse app-tauri Cargo.toml");
+        let default_run = manifest
+            .get("package")
+            .and_then(|p| p.get("default-run"))
+            .and_then(toml::Value::as_str)
+            .expect("package.default-run");
+        let bins: Vec<&str> = manifest
+            .get("bin")
+            .and_then(toml::Value::as_array)
+            .expect("[[bin]] array")
+            .iter()
+            .map(|b| b.get("name").and_then(toml::Value::as_str).expect("bin name"))
+            .collect();
+        let main_idx = bins
+            .iter()
+            .position(|&name| name == default_run)
+            .expect("main bin present");
+        let worker_idx = bins
+            .iter()
+            .position(|&name| name == "husk-code-mode-worker")
+            .expect("husk-code-mode-worker bin present");
+        assert_eq!(default_run, "husk");
+        assert!(
+            worker_idx < main_idx && main_idx == bins.len() - 1,
+            "main bin `{default_run}` must be last in [[bin]] so tauri-bundler signs helper binaries before the bundle executable; got {bins:?}"
+        );
+    }
+}
