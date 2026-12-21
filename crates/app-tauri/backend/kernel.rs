@@ -180,10 +180,10 @@ impl KernelState {
     /// Each event is tagged `(workspace_root, session_id)` — session ids
     /// are per-workspace, the root keeps a parked workspace's still-running
     /// actors from colliding with the active one's.
-    pub fn spawn() -> (
+    pub fn spawn() -> std::io::Result<(
         Self,
-        std::sync::mpsc::Receiver<(String, i64, agent_ipc::UiEvent)>,
-    ) {
+        husk_host::session_manager::SessionEvents,
+    )> {
         let paths = app_paths();
         let (mut mgr, rx) = match installed_code_mode_runtime(&paths) {
             Ok(runtime) => SessionManager::spawn_with_code_mode_runtime(paths, runtime),
@@ -191,11 +191,11 @@ impl KernelState {
                 tracing::warn!("{error}");
                 SessionManager::spawn(paths)
             }
-        };
+        }?;
         husk_host::prefs::set_reply_display(husk_host::prefs::load_appearance_settings().reply_display);
         if std::env::args().any(|arg| arg == "--new-window") && mgr.workspace_active {
-            mgr.new_session();
+            mgr.new_session()?;
         }
-        (Self(Arc::new(Mutex::new(mgr))), rx)
+        Ok((Self(Arc::new(Mutex::new(mgr))), rx))
     }
 }

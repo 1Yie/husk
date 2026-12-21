@@ -11,6 +11,8 @@ mod ipc;
 mod kernel;
 mod logging;
 #[cfg(target_os = "macos")]
+mod macos_drag_drop;
+#[cfg(target_os = "macos")]
 mod macos_menu;
 #[cfg(target_os = "macos")]
 mod macos_traffic_lights;
@@ -30,7 +32,7 @@ use tauri::{Manager, WindowEvent};
 /// is launched (single-instance plugin), when the tray asks for the window,
 /// and when close-to-tray hid it earlier.
 fn focus_main_window(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -465,6 +467,153 @@ fn install_macos_traffic_lights(app: &tauri::App) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn active_workspace_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let state = app.state::<KernelState>();
+    let mgr = state.0.lock().map_err(|e| e.to_string())?;
+    if !mgr.workspace_active || mgr.workspace_root.as_os_str().is_empty() {
+        return Err("没有打开的工作区".into());
+    }
+    Ok(mgr.workspace_root.clone())
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_drag_drop(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::Emitter as _;
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let handle_enter = app.handle().clone();
+    let handle_leave = app.handle().clone();
+    let handle_paths = app.handle().clone();
+    let handle_bytes = app.handle().clone();
+    let handle_promise = app.handle().clone();
+    let handle_error = app.handle().clone();
+
+    let callbacks = macos_drag_drop::Callbacks {
+        on_enter: Box::new(move |info| {
+            let _ = handle_enter.emit_to("main", "husk://file-drag-enter", &info);
+        }),
+        on_leave: Box::new(move || {
+            let _ = handle_leave.emit_to("main", "husk://file-drag-leave", ());
+        }),
+        on_drop_paths: Box::new(move |paths| {
+            let _ = handle_paths.emit_to(
+                "main",
+                "husk://file-drag-drop",
+                serde_json::json!({ "paths": paths }),
+            );
+        }),
+        on_drop_bytes: Box::new(move |img| {
+            let app = handle_bytes.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let result = (|| -> Result<serde_json::Value, String> {
+                    let root = active_workspace_root(&app)?;
+                    let bytes = if img.convert_to_png {
+                        macos_drag_drop::convert_image_bytes_to_png(&img.bytes)?
+                    } else {
+                        img.bytes
+                    };
+                    ipc::sessions::stage_dropped_bytes(&bytes, &img.name, &root)
+                })();
+                match result {
+                    Ok(attachment) => {
+                        let _ = app.emit_to(
+                            "main",
+                            "husk://file-drag-attached",
+                            serde_json::json!({ "attachment": attachment }),
+                        );
+                    }
+                    Err(error) => {
+                        let _ = app.emit_to(
+                            "main",
+                            "husk://file-drag-error",
+                            serde_json::json!({ "error": error }),
+                        );
+                    }
+                }
+            });
+        }),
+        on_drop_promised_file: Box::new(move |temp_path| {
+            let app = handle_promise.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let result = (|| -> Result<serde_json::Value, String> {
+                    let root = active_workspace_root(&app)?;
+                    if macos_drag_drop::needs_png_conversion(&temp_path) {
+                        let raw = std::fs::read(&temp_path)
+                            .map_err(|e| format!("无法读取拖入的图片：{e}"))?;
+                        let png = macos_drag_drop::convert_image_bytes_to_png(&raw)?;
+                        let stem = temp_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("dropped-image");
+                        ipc::sessions::stage_dropped_bytes(&png, &format!("{stem}.png"), &root)
+                    } else {
+                        ipc::sessions::stage_dropped_file(&temp_path, &root)
+                    }
+                })();
+                let _ = std::fs::remove_file(&temp_path);
+                match result {
+                    Ok(attachment) => {
+                        let _ = app.emit_to(
+                            "main",
+                            "husk://file-drag-attached",
+                            serde_json::json!({ "attachment": attachment }),
+                        );
+                    }
+                    Err(error) => {
+                        let _ = app.emit_to(
+                            "main",
+                            "husk://file-drag-error",
+                            serde_json::json!({ "error": error }),
+                        );
+                    }
+                }
+            });
+        }),
+        on_error: Box::new(move |error| {
+            let _ = handle_error.emit_to(
+                "main",
+                "husk://file-drag-error",
+                serde_json::json!({ "error": error }),
+            );
+        }),
+    };
+
+    let installed = std::sync::Arc::new(std::sync::Mutex::new(Ok(())));
+    let slot = installed.clone();
+    window.with_webview(move |native| {
+        let res = unsafe { macos_drag_drop::install(native.inner().cast(), callbacks) };
+        if let Err(err) = &res {
+            tracing::error!(error = %err, "macos drag-drop install failed");
+        }
+        if let Ok(mut guard) = slot.lock() {
+            *guard = res;
+        }
+    })?;
+    let outcome = installed
+        .lock()
+        .map_err(|_| std::io::Error::other("drag-drop install lock poisoned"))?
+        .clone();
+    outcome.map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+fn restrict_web_content(
+    run: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool,
+) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    move |invoke| {
+        if invoke.message.webview().label().starts_with("page-") {
+            invoke
+                .resolver
+                .reject("Web content cannot invoke application commands");
+            return true;
+        }
+        run(invoke)
+    }
+}
+
 fn main() {
     // Before anything that can panic or block: a packaged GUI has no terminal,
     // so the file sink is the only record of a renderer/actor failure.
@@ -535,8 +684,39 @@ fn main() {
         // System clipboard access for image paste (see `paste_clipboard`).
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
+            use tauri::Emitter as _;
+            let browser_app = app.handle().clone();
+            husk_host::browser::init(
+                kernel::app_paths().config_file("browser.json"),
+                Box::new(move |event| {
+                    if let (Some(root), Some(id), Some(tab)) = (
+                        event["root"].as_str(),
+                        event["id"].as_i64(),
+                        event["closedTab"].as_str(),
+                    ) {
+                        ipc::browser::close_tab(&browser_app, root, id, tab);
+                    }
+                    if event["status"] == "closed" {
+                        if let (Some(root), Some(id)) =
+                            (event["root"].as_str(), event["id"].as_i64())
+                        {
+                            ipc::browser::close_pages(&browser_app, root, id);
+                        }
+                    } else if event["status"] == "deactivated" {
+                        if let (Some(root), Some(id)) =
+                            (event["root"].as_str(), event["id"].as_i64())
+                        {
+                            ipc::browser::hide_pages(&browser_app, root, id);
+                        }
+                    }
+                    let _ = browser_app.emit_to("main", "browser-activity", event);
+                }),
+            );
             #[cfg(target_os = "macos")]
-            install_macos_traffic_lights(app)?;
+            {
+                install_macos_traffic_lights(app)?;
+                install_macos_drag_drop(app)?;
+            }
             // System tray. Close-to-tray keeps the process alive, so a click
             // on the tray — or, in release, a relaunch — brings this window
             // back instead of booting a second shell. `退出` is the only real
@@ -596,10 +776,10 @@ fn main() {
             // Boot the shared kernel manager, take its event receiver, and
             // forward it to the webview. `event_rx` is `std::sync::mpsc`
             // so it's moved, not cloned — the manager lives in `KernelState`.
-            let (state, rx) = KernelState::spawn();
+            ipc::overlay::install(app.handle());
+            let (state, rx) = KernelState::spawn()?;
             let mgr = state.0.clone();
             app.manage(state);
-            app.manage(ipc::overlay::OverlayState::default());
             app.manage(ipc::update::UpdateState::default());
             ipc::forwarder::spawn(app.handle().clone(), rx, mgr);
 
@@ -634,7 +814,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(restrict_web_content(tauri::generate_handler![
             ipc::sidebar_glass::sidebar_glass_update,
             ipc::workspace_files::workspace_list_files,
             ipc::workspace_files::workspace_preview_file,
@@ -654,10 +834,13 @@ fn main() {
             ipc::update::install_update,
             ipc::update::cancel_update,
             ipc::update::relaunch_app,
+            ipc::overlay::computer_hud_ready,
             ipc::overlay::stop_computer_control,
             ipc::sessions::agent_session,
             ipc::sessions::mcp_probe,
-        ])
+            ipc::browser::browser_settings,
+            ipc::browser::browser_control,
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building Husk")
         .run(|app, event| {
@@ -670,6 +853,13 @@ fn main() {
                         let app = app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             state.shutdown();
+                            tauri::async_runtime::block_on(async {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(4),
+                                    husk_host::browser::shutdown(),
+                                )
+                                .await;
+                            });
                             app.exit(code.unwrap_or(0));
                         });
                     }

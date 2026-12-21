@@ -6,7 +6,7 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
 };
-use tauri::{Manager, WebviewWindow};
+use tauri::Webview;
 
 const MAX_ENTRIES: usize = 2_000;
 const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
@@ -41,34 +41,11 @@ pub struct FilePreview {
     data: Option<String>,
 }
 
-fn local_application(window: &WebviewWindow) -> Result<(), String> {
-    let url = window.url().map_err(|e| e.to_string())?;
-    let bundled = (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
-        || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"));
-    let mut local =
-        bundled && url.port().is_none() && url.username().is_empty() && url.password().is_none();
-    #[cfg(debug_assertions)]
-    if let Some(dev_url) = &window.app_handle().config().build.dev_url {
-        // Unlike a configurable remote dev server, only loopback development is local.
-        let loopback = matches!(
-            dev_url.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-        );
-        local |= loopback
-            && matches!(dev_url.scheme(), "http" | "https")
-            && url.origin() == dev_url.origin()
-            && url.username().is_empty()
-            && url.password().is_none();
-    }
-    if !local {
-        return Err("workspace files IPC requires a local application webview".into());
-    }
-    Ok(())
-}
+use super::local_application;
 
 #[tauri::command]
 pub async fn workspace_list_files(
-    window: WebviewWindow,
+    window: Webview,
     root: String,
     path: String,
 ) -> Result<DirectoryListing, String> {
@@ -80,7 +57,7 @@ pub async fn workspace_list_files(
 
 #[tauri::command]
 pub async fn workspace_preview_file(
-    window: WebviewWindow,
+    window: Webview,
     root: String,
     path: String,
 ) -> Result<FilePreview, String> {

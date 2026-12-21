@@ -19,7 +19,8 @@
         "hiddenTitle": true,
         "trafficLightPosition": { "x": 12, "y": 20 },
         "transparent": true,
-        "backgroundColor": "#00000000"
+        "backgroundColor": "#00000000",
+        "dragDropEnabled": false
       }
     ]
   }

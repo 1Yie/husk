@@ -111,7 +111,7 @@ fn rotate(path: &Path) {
 }
 
 fn append_line(line: &str) {
-    let Some(path) = LOG_PATH.get() else {
+    let Some(path) = log_path() else {
         return;
     };
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {

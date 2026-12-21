@@ -4,6 +4,9 @@ use base64::Engine as _;
 use tauri::{Manager, State};
 
 use crate::kernel::KernelState;
+pub(super) use husk_host::command::workspace_paths_match;
+use husk_host::command::SessionTarget;
+use husk_host::session_manager::SessionManager;
 
 /// History slice size returned by `open`/`fork`/workspace switches and
 /// each `history_page` call — ~5-10 turns worth of stream items, enough
@@ -108,6 +111,7 @@ struct PersistedSeed {
     runs: Option<u32>,
     tasks: Option<u32>,
     queued: Vec<String>,
+    queue_revision: u64,
 }
 
 /// New sidebar callers do not consume this legacy full-list field. Crucially
@@ -139,19 +143,21 @@ fn compatibility_sessions(
 }
 
 impl PersistedSeed {
-    fn of(mgr: &husk_host::session_manager::SessionManager, id: i64) -> Self {
-        match mgr.store_meta(id) {
+    fn of(store: &agent_store::SessionStore, id: i64) -> Self {
+        match store.meta(id) {
             Some(m) => Self {
                 usage: m.usage,
                 runs: m.runs,
                 tasks: m.tasks,
                 queued: m.queued_prompts,
+                queue_revision: m.queue_revision,
             },
             None => Self {
                 usage: None,
                 runs: None,
                 tasks: None,
                 queued: Vec::new(),
+                queue_revision: 0,
             },
         }
     }
@@ -159,6 +165,7 @@ impl PersistedSeed {
 
 #[tauri::command]
 pub async fn agent_session(
+    window: tauri::Webview,
     app: tauri::AppHandle,
     state: State<'_, KernelState>,
     op: String,
@@ -166,6 +173,7 @@ pub async fn agent_session(
     path: Option<String>,
     payload: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
+    super::local_application(&window)?;
     // Sync commands run on the main thread — and ops like
     // `set_plugin_enabled`/`reload_mcp` block for up to 8s per plugin on
     // MCP handshakes, freezing the whole UI until they finish. Shunt the
@@ -174,11 +182,355 @@ pub async fn agent_session(
     // `load_plugins` still works because spawn_blocking threads are not a
     // tokio context.
     let kernel = state.inner().0.clone();
+    if op == "test_provider_config" {
+        return test_provider_config_op(payload).await;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         agent_session_inner(app, kernel, op, id, path, payload)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+pub(super) fn session_target(path: Option<&str>, id: Option<i64>) -> Result<SessionTarget, String> {
+    SessionTarget::parse(path, id)
+}
+
+fn check_workspace(mgr: &SessionManager, root: &str) -> Result<(), String> {
+    if !mgr.workspace_active || !workspace_paths_match(root, &mgr.workspace_root) {
+        return Err("工作区已切换，请重新选择会话".into());
+    }
+    Ok(())
+}
+
+fn session_view(store: &agent_store::SessionStore, id: i64) -> Result<serde_json::Value, String> {
+    let (history, total, turns, offset, revision) = if id == 0 {
+        Default::default()
+    } else {
+        SessionManager::display_snapshot(store, id, None, HISTORY_PAGE)
+            .map_err(|e| e.to_string())?
+    };
+    let seed = PersistedSeed::of(store, id);
+    Ok(serde_json::json!({
+        "active": id, "history": history, "history_total": total, "turn_total": turns,
+        "turn_offset": offset, "run_total": seed.runs, "task_total": seed.tasks,
+        "usage": seed.usage, "queued_prompts": seed.queued, "revision": revision, "queue_revision":seed.queue_revision,
+        "interrupted": if id > 0 {store.interrupted_queue(id).map_err(|e|e.to_string())?} else {None},
+    }))
+}
+
+fn deletion_receipt(
+    id: i64,
+    active: i64,
+    mut warnings: Vec<String>,
+    result: Result<serde_json::Value, String>,
+) -> serde_json::Value {
+    let mut view = result.unwrap_or_else(|error| {
+        warnings.push(format!("会话已删除，读取下一会话失败: {error}"));
+        serde_json::json!({"active": active, "view_failed": true})
+    });
+    view["deleted"] = id.into();
+    view["warnings"] = warnings.into();
+    view
+}
+
+fn session_operation(
+    state: &std::sync::Mutex<husk_host::session_manager::SessionManager>,
+    op: &str,
+    id: Option<i64>,
+    path: Option<String>,
+    payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    // Register mutation guard up front so even partial failures after disk
+    // commits invalidate the sidebar snapshot; call `bump_now()` while still
+    // holding the manager lock so concurrent polls cannot read a stale revision.
+    let mut mutation = super::sidebar::Mutation::for_op(op);
+    if matches!(op, "pin" | "pin_global" | "archive" | "rename") {
+        let SessionTarget { root, id } = session_target(path.as_deref(), id)?;
+        let active_store = {
+            let mgr = state.lock().map_err(|e| e.to_string())?;
+            if mgr.workspace_active && workspace_paths_match(&root, &mgr.workspace_root) {
+                mgr.active_store()
+            } else {
+                None
+            }
+        };
+        let target_path = std::path::Path::new(&root);
+        let canon = target_path
+            .canonicalize()
+            .unwrap_or_else(|_| target_path.to_path_buf());
+        let is_office = husk_host::office::is_office_root(&canon);
+        let Some(store) = active_store
+            .or_else(|| agent_store::SessionStore::open_existing(&canon).map(std::sync::Arc::new))
+        else {
+            return Err("session not found".into());
+        };
+        let (ok, key) = match op {
+            "pin" => {
+                let pinned = payload
+                    .as_ref()
+                    .and_then(|p| p.get("pinned"))
+                    .and_then(|v| v.as_bool())
+                    .ok_or("pin needs payload.pinned")?;
+                (
+                    store.set_pinned(id, pinned).map_err(|e| e.to_string())?,
+                    "pinned",
+                )
+            }
+            "pin_global" => {
+                let pinned = payload
+                    .as_ref()
+                    .and_then(|p| p.get("pinned"))
+                    .and_then(|v| v.as_bool())
+                    .ok_or("pin_global needs payload.pinned")?;
+                (
+                    store
+                        .set_pinned_global(id, pinned && !is_office)
+                        .map_err(|e| e.to_string())?,
+                    "pinned",
+                )
+            }
+            "archive" => {
+                let archived = payload
+                    .as_ref()
+                    .and_then(|p| p.get("archived"))
+                    .and_then(|v| v.as_bool())
+                    .ok_or("archive needs payload.archived")?;
+                (
+                    store
+                        .set_archived(id, archived)
+                        .map_err(|e| e.to_string())?,
+                    "archived",
+                )
+            }
+            "rename" => {
+                let title = payload
+                    .as_ref()
+                    .and_then(|p| p.get("title"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("rename needs payload.title")?;
+                (
+                    store.rename(id, title).map_err(|e| e.to_string())?,
+                    "renamed",
+                )
+            }
+            _ => unreachable!(),
+        };
+        if !ok {
+            return Err("session not found".into());
+        }
+        {
+            let mut mgr = state.lock().map_err(|e| e.to_string())?;
+            mgr.refresh_active_metas(&store);
+            mutation.bump_now();
+        }
+        return Ok(serde_json::json!({ key: ok }));
+    }
+    let mut mgr = state.lock().map_err(|e| e.to_string())?;
+    if op == "new" {
+        check_workspace(&mgr, path.as_deref().ok_or("missing workspace path")?)?;
+        mgr.new_session().map_err(|e| e.to_string())?;
+        mutation.bump_now();
+        return Ok(serde_json::json!({"active": mgr.active_id}));
+    }
+    let SessionTarget { root, id } = session_target(path.as_deref(), id)?;
+    check_workspace(&mgr, &root)?;
+    if matches!(op, "stream_status" | "recover_view" | "ack_queue") {
+        if id != mgr.active_id {
+            return Err("当前会话已切换".into());
+        }
+        let stream = mgr.stream_status(id).ok_or("会话尚未加载")?;
+        let store = mgr.active_store().ok_or("no active workspace")?;
+        drop(mgr);
+        if op == "ack_queue" {
+            let token = payload
+                .as_ref()
+                .and_then(|p| p.get("claim"))
+                .and_then(|n| n.as_u64())
+                .ok_or("missing queue claim")?;
+            store
+                .acknowledge_interrupted(id, token)
+                .map_err(|e| e.to_string())?;
+            return Ok(serde_json::json!({}));
+        }
+        if op == "stream_status" {
+            let meta = store
+                .meta_checked(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("session not found")?;
+            return Ok(
+                serde_json::json!({"stream":stream, "queue_revision":meta.queue_revision,
+                "interrupted":store.interrupted_queue(id).map_err(|e|e.to_string())?}),
+            );
+        }
+        let mut view = session_view(&store, id)?;
+        view["stream"] = stream;
+        return Ok(view);
+    }
+    if matches!(
+        op,
+        "history_raw"
+            | "history_page"
+            | "changes_feed"
+            | "tool_rows_feed"
+            | "code_mode_execution_read"
+            | "open"
+    ) {
+        let store = mgr.active_store().ok_or("no active workspace")?;
+        let selected = mgr.active_id;
+        let epoch = if op == "open" { mgr.begin_open() } else { 0 };
+        drop(mgr);
+        if store.meta_checked(id).map_err(|e| e.to_string())?.is_none() {
+            return Err("session not found".into());
+        }
+        if matches!(
+            op,
+            "changes_feed" | "tool_rows_feed" | "code_mode_execution_read"
+        ) {
+            if op == "code_mode_execution_read" {
+                let request =
+                    serde_json::from_value(payload.ok_or("missing execution read payload")?)
+                        .map_err(|e| e.to_string())?;
+                return code_mode_execution_read(&store, id, request);
+            }
+            let tools: Vec<&str> = payload
+                .as_ref()
+                .and_then(|p| p.get("tools"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
+                .unwrap_or_default();
+            if tools.is_empty() {
+                return Err(format!("{op} needs tools"));
+            }
+            return if op == "changes_feed" {
+                let rows = store.tool_results(id, &tools).map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({ "rows": change_feed_rows(rows) }))
+            } else {
+                let rows = store.tool_rows(id, &tools).map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({ "rows": tool_rows_feed(rows) }))
+            };
+        }
+        return match op {
+            "open" => {
+                let mut view = session_view(&store, id)?;
+                let changed = selected != id;
+                let reload = payload
+                    .as_ref()
+                    .is_some_and(|p| p["discard_conflict"] == true);
+                SessionManager::finish_open(state, &store, id, selected, epoch, reload)?;
+                let stream = state.lock().map_err(|e| e.to_string())?.stream_status(id);
+                if !stream.as_ref().is_some_and(|s| s["running"] == true)
+                    && view["revision"]
+                        != format!(
+                            "{:016x}",
+                            store.current_revision(id).map_err(|e| e.to_string())?
+                        )
+                {
+                    view = session_view(&store, id)?;
+                }
+                view["stream"] = serde_json::json!(stream);
+                if changed {
+                    mutation.bump_now();
+                } else {
+                    // Opening the already-active session did not mutate sidebar state.
+                    mutation.disarm();
+                }
+                Ok(view)
+            }
+            "history_raw" => {
+                let before = payload
+                    .as_ref()
+                    .and_then(|p| p.get("before"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                // Both halves of the anchor are needed to check it; a partial one
+                // is ignored rather than guessed at.
+                let anchor_len = payload
+                    .as_ref()
+                    .and_then(|p| p.get("anchor_len"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let anchor = payload
+                    .as_ref()
+                    .and_then(|p| p.get("anchor"))
+                    .and_then(|v| v.as_str());
+                let anchor = anchor_len.zip(anchor);
+                // The anchor is checked against the same snapshot as the page.
+                let page = store
+                    .load_history_page_checked(id, before, RAW_HISTORY_PAGE, anchor)
+                    .map_err(|e| e.to_string())?;
+                let end = before.unwrap_or(page.total).min(page.total);
+                Ok(serde_json::json!({
+                    "history_start": end.saturating_sub(page.history.len()),
+                    "history_end": end,
+                    "history": page.history,
+                    "history_total": page.total,
+                    "history_revision": page.revision,
+                    "history_anchor_len": page.anchor_len,
+                    "history_anchor": page.anchor,
+                    "turn_total": page.turns,
+                    "turn_offset": page.turn_offset,
+                }))
+            }
+            // `before` is the exclusive end index into persisted chat history.
+            "history_page" => {
+                let before = payload
+                    .as_ref()
+                    .and_then(|p| p.get("before"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize);
+                let (history, total, turns, turn_from) =
+                    SessionManager::display_history_page(&store, id, before, HISTORY_PAGE)
+                        .map_err(|e| e.to_string())?;
+                Ok(
+                    serde_json::json!({ "history": history, "history_total": total, "turn_total": turns, "turn_offset": turn_from }),
+                )
+            }
+            _ => Err(format!("unknown session read: {op}")),
+        };
+    }
+    match op {
+        "delete" => {
+            let store = mgr.active_store().ok_or("no active workspace")?;
+            let warnings = mgr.delete_session(id).map_err(|e| e.to_string())?;
+            mutation.bump_now();
+            let active = mgr.active_id;
+            drop(mgr);
+            Ok(deletion_receipt(
+                id,
+                active,
+                warnings,
+                session_view(&store, active),
+            ))
+        }
+        "fork" => {
+            let store = mgr.active_store().ok_or("no active workspace")?;
+            let new_id = mgr.fork_session(id).map_err(|e| e.to_string())?;
+            mutation.bump_now();
+            drop(mgr);
+            let mut view = session_view(&store, new_id)?;
+            view["id"] = new_id.into();
+            Ok(view)
+        }
+        _ => Err("unknown session operation".into()),
+    }
+}
+
+pub(super) fn workspace_query<T>(
+    state: &std::sync::Mutex<SessionManager>,
+    read: impl FnOnce(&std::path::Path, bool) -> T,
+) -> Result<T, String> {
+    let (root, store) = {
+        let mgr = state.lock().map_err(|e| e.to_string())?;
+        (mgr.workspace_root.clone(), mgr.active_store())
+    };
+    let result = read(&root, store.is_some());
+    let mgr = state.lock().map_err(|e| e.to_string())?;
+    match (store, mgr.active_store()) {
+        (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a, &b) => Ok(result),
+        (None, None) if mgr.workspace_root == root => Ok(result),
+        _ => Err("工作区已切换，请重新查询".into()),
+    }
 }
 
 fn agent_session_inner(
@@ -189,33 +541,33 @@ fn agent_session_inner(
     path: Option<String>,
     payload: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    if op == "code_mode_execution_read" {
-        let request: CodeModeExecutionRead =
-            serde_json::from_value(payload.ok_or("missing execution read payload")?)
-                .map_err(|error| error.to_string())?;
-        let requested = std::path::PathBuf::from(path.ok_or("missing workspace path")?)
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        let (store, root) = {
-            let manager = state.lock().map_err(|error| error.to_string())?;
-            (
-                manager.active_store().ok_or("no active workspace")?,
-                manager.workspace_root.clone(),
-            )
-        };
-        if root.canonicalize().map_err(|error| error.to_string())? != requested {
-            return Err("workspace path does not match the active store".into());
-        }
-        return code_mode_execution_read(&store, id.ok_or("missing session ID")?, request);
+    if matches!(
+        op.as_str(),
+        "new"
+            | "stream_status"
+            | "recover_view"
+            | "ack_queue"
+            | "open"
+            | "history_raw"
+            | "history_page"
+            | "delete"
+            | "fork"
+            | "pin"
+            | "pin_global"
+            | "archive"
+            | "rename"
+            | "changes_feed"
+            | "tool_rows_feed"
+            | "code_mode_execution_read"
+    ) {
+        return session_operation(&state, &op, id, path, payload);
     }
     // Native dialogs (rfd → AppKit `runModal`) run on the MAIN thread via a
     // channel, and never while the kernel mutex is held: the modal loop's
     // nested runloop pumps webview IPC callbacks, and a re-entrant
     // `state.lock()` self-deadlocks the main thread (the 0.1.11 spindump:
     // NSSavePanel runModal → WebKit work → pthread mutex wait).
-    // Boot opens the already-active conversation to read history. That
-    // idempotent open must not force a second cold sidebar catalog scan.
-    let _sidebar_mutation = super::sidebar::Mutation::for_op(if op == "open" { "" } else { &op });
+    let mut sidebar_mutation = super::sidebar::Mutation::for_op(&op);
     if super::sidebar::handles(&op) {
         return super::sidebar::dispatch(&state, &op, path.as_deref(), id, payload);
     }
@@ -232,15 +584,13 @@ fn agent_session_inner(
         let picked = dialog_on_main(&app, move || {
             let mut dlg = rfd::FileDialog::new().set_title("添加附件");
             dlg = match kind.as_str() {
-                "image" => {
-                    dlg.add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"])
-                }
+                "image" => dlg.add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]),
                 "text" => dlg.add_filter(
                     "文本",
                     &[
-                        "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "csv",
-                        "log", "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "c", "cc",
-                        "cpp", "h", "hpp", "css", "html", "sh", "sql", "ini", "conf", "env",
+                        "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "svg",
+                        "csv", "log", "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "c",
+                        "cc", "cpp", "h", "hpp", "css", "html", "sh", "sql", "ini", "conf", "env",
                     ],
                 ),
                 _ => dlg,
@@ -362,46 +712,69 @@ fn agent_session_inner(
         return Ok(serde_json::json!({ "success": true }));
     }
     // Artifact actions for the office dock — open / reveal / save-as on a
-    // workspace-relative path the session produced. All three resolve under
-    // the CURRENT workspace root (office mode included — the office root IS
-    // the active workspace then); `..` and absolute paths are refused.
+    // workspace-relative path (or an absolute path inside a granted linked
+    // root) the session produced. `..` and ungranted escapes are refused.
     if op == "open_path" || op == "reveal_path" {
         let rel = payload
             .as_ref()
             .and_then(|p| p.get("path"))
             .and_then(|v| v.as_str())
             .ok_or(format!("{op} needs payload.path"))?;
-        let root = {
+        let (root, linked) = {
             let m = state.lock().map_err(|e| e.to_string())?;
-            m.workspace_root.clone()
+            let linked: Vec<std::path::PathBuf> = m
+                .active()
+                .map(|h| {
+                    h.linked_roots
+                        .snapshot()
+                        .iter()
+                        .map(|r| r.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (m.workspace_root.clone(), linked)
         };
-        let target = resolve_workspace_path(&root, rel)?;
+        let target = resolve_session_path(&root, &linked, rel)?;
         if op == "reveal_path" {
             // macOS has a real "reveal" — elsewhere the parent dir opens.
             #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open")
+            std::process::Command::new("open")
                 .args(["-R"])
                 .arg(&target)
-                .spawn();
+                .spawn()
+                .map_err(|e| format!("无法打开文件夹：{e}"))?;
             #[cfg(target_os = "linux")]
             {
                 let dir = target.parent().unwrap_or(target.as_path()).to_path_buf();
-                let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                std::process::Command::new("xdg-open")
+                    .arg(&dir)
+                    .spawn()
+                    .map_err(|e| format!("无法打开文件夹：{e}"))?;
             }
             #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("explorer")
+            std::process::Command::new("explorer")
                 .arg("/select,")
                 .arg(&target)
-                .spawn();
+                .spawn()
+                .map_err(|e| format!("无法打开文件夹：{e}"))?;
         } else {
             #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&target).spawn();
+            std::process::Command::new("open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("无法打开文件：{e}"))?;
             #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+            std::process::Command::new("xdg-open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("无法打开文件：{e}"))?;
             #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &target.to_string_lossy()])
-                .spawn();
+            // Never pass paths through `cmd /C start`: shell metacharacters
+            // (`&`, `|`, `^`, `%`) in document filenames would be interpreted.
+            std::process::Command::new("explorer")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("无法打开文件：{e}"))?;
         }
         return Ok(serde_json::json!({ "success": true }));
     }
@@ -411,12 +784,15 @@ fn agent_session_inner(
     // before the save dialog (same rule as `save_artifact`: never hold the
     // kernel mutex across a main-thread dialog).
     if op == "export" {
-        let id = id.ok_or("export needs id")?;
-        let (title, markdown) = {
-            let m = state.lock().map_err(|e| e.to_string())?;
-            m.export_session_markdown(path.as_deref(), id)
-                .ok_or("会话还没有可导出的记录")?
-        };
+        let SessionTarget { root, id } = session_target(path.as_deref(), id)?;
+        let store = state
+            .lock()
+            .map_err(|e| e.to_string())?
+            .session_store(&root)
+            .ok_or("未找到工作区")?;
+        let (title, markdown) = SessionManager::export_session_markdown(&store, id)
+            .map_err(|e| e.to_string())?
+            .ok_or("会话还没有可导出的记录")?;
         let name = format!("{}.md", export_file_stem(&title));
         let Some(target) = dialog_on_main(&app, move || {
             rfd::FileDialog::new()
@@ -440,11 +816,21 @@ fn agent_session_inner(
             .and_then(|p| p.get("path"))
             .and_then(|v| v.as_str())
             .ok_or("save_artifact needs payload.path")?;
-        let root = {
+        let (root, linked) = {
             let m = state.lock().map_err(|e| e.to_string())?;
-            m.workspace_root.clone()
+            let linked: Vec<std::path::PathBuf> = m
+                .active()
+                .map(|h| {
+                    h.linked_roots
+                        .snapshot()
+                        .iter()
+                        .map(|r| r.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (m.workspace_root.clone(), linked)
         };
-        let src = resolve_workspace_path(&root, rel)?;
+        let src = resolve_session_path(&root, &linked, rel)?;
         let name = src
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -480,13 +866,23 @@ fn agent_session_inner(
                     .collect()
             })
             .unwrap_or_default();
-        let root = {
+        let (root, linked) = {
             let m = state.lock().map_err(|e| e.to_string())?;
-            m.workspace_root.clone()
+            let linked: Vec<std::path::PathBuf> = m
+                .active()
+                .map(|h| {
+                    h.linked_roots
+                        .snapshot()
+                        .iter()
+                        .map(|r| r.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (m.workspace_root.clone(), linked)
         };
         let mut out = serde_json::Map::new();
         for rel in rels {
-            let exists = resolve_workspace_path(&root, &rel)
+            let exists = resolve_session_path(&root, &linked, &rel)
                 .map(|p| p.is_file())
                 .unwrap_or(false);
             out.insert(rel, serde_json::Value::Bool(exists));
@@ -500,9 +896,10 @@ fn agent_session_inner(
     if op == "recent_artifacts" {
         let mut found: Vec<(String, String, u64)> = Vec::new();
         if let Some(root) = husk_host::office::office_root() {
-            collect_recent_files(&root, &root, 3, &mut found);
+            let mut budget = MAX_RECENT_SCAN_ENTRIES;
+            collect_recent_files(&root, &root, 3, &mut budget, &mut found);
         }
-        found.sort_by(|a, b| b.2.cmp(&a.2));
+        found.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         found.truncate(100);
         return Ok(serde_json::Value::Array(
             found
@@ -533,69 +930,92 @@ fn agent_session_inner(
     // and holding it through the disk reads delayed every running session's
     // events (an approval looked ignored until the backlog drained).
     if op == "projects" {
-        let snapshot = state.lock().map_err(|e| e.to_string())?.projects_snapshot();
-        return serde_json::to_value(snapshot.build()).map_err(|e| e.to_string());
+        let seed = state.lock().map_err(|e| e.to_string())?.sidebar_seed();
+        return serde_json::to_value(seed.snapshot().build()).map_err(|e| e.to_string());
     }
-    // `changes_feed` — every write-tool result in the WHOLE persisted log.
-    // The mounted page is only the newest `HISTORY_PAGE` messages, so a
-    // longer session used to reopen with fewer files than it had written:
-    // the changes panel is a session-level summary, not a page-level one.
-    // Only the results of `payload.tools` ship — the changes panel's writers
-    // and the artifact dock's — nothing else in the transcript is needed.
-    // Only the store handle is taken under the kernel lock; the journal reads
-    // run without it, like `projects` above.
-    if op == "changes_feed" {
-        let id = id.ok_or("changes_feed needs id")?;
-        let tools: Vec<&str> = payload
-            .as_ref()
-            .and_then(|p| p.get("tools"))
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
-            .unwrap_or_default();
-        if tools.is_empty() {
-            return Err("changes_feed needs tools".into());
-        }
-        let store = state.lock().map_err(|e| e.to_string())?.active_store();
-        let rows = match store {
-            Some(store) => store.tool_results(id, &tools).map_err(|e| e.to_string())?,
-            None => Vec::new(),
-        };
-        return Ok(serde_json::json!({ "rows": change_feed_rows(rows) }));
+    if op == "get_onboarding_state" {
+        let model_configured = state
+            .lock()
+            .map_err(|e| e.to_string())?
+            .model_info()
+            .configured;
+        let cfg_dir = crate::kernel::app_paths().config_dir;
+        let has_config_file = husk_host::prefs::config_file_exists(&cfg_dir);
+        let config_load_error = agent_llm::AppConfig::load(&cfg_dir, None)
+            .err()
+            .map(|e| e.to_string());
+        let has_workspaces = !husk_host::prefs::load_recent_workspaces().is_empty()
+            || !husk_host::prefs::known_workspaces().is_empty();
+        let onboarding = husk_host::prefs::load_onboarding_state();
+        let should_show = husk_host::prefs::should_auto_show_onboarding(
+            &onboarding,
+            has_config_file,
+            model_configured,
+            has_workspaces,
+        );
+        return Ok(serde_json::json!({
+            "status": onboarding.status,
+            "version": onboarding.version,
+            "should_show": should_show,
+            "model_configured": model_configured,
+            "config_load_error": config_load_error,
+        }));
     }
-    // `tool_rows_feed` — every delegated child's tool result in the WHOLE
-    // persisted log, for the subagent sidebar. Same problem as `changes_feed`:
-    // the mounted page is only the newest `HISTORY_PAGE` messages, while the
-    // sidebar lists the session. Unlike it, a child's failed call still names
-    // the child, so failures ship too — and each row carries its history
-    // `index`, which lets the sidebar point at the row the webview already
-    // holds. Only the store handle is taken under the kernel lock.
-    if op == "tool_rows_feed" {
-        let id = id.ok_or("tool_rows_feed needs id")?;
-        let tools: Vec<&str> = payload
+    if op == "set_onboarding_state" {
+        let status: husk_host::prefs::OnboardingStatus = payload
             .as_ref()
-            .and_then(|p| p.get("tools"))
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
-            .unwrap_or_default();
-        if tools.is_empty() {
-            return Err("tool_rows_feed needs tools".into());
-        }
-        let store = {
-            let manager = state.lock().map_err(|e| e.to_string())?;
-            if let Some(root) = path.as_deref() {
-                if !manager.workspace_active
-                    || !workspace_paths_match(root, &manager.workspace_root)
-                {
-                    return Err("工作区已切换，请重新选择会话".into());
-                }
-            }
-            manager.active_store()
+            .and_then(|p| p.get("status"))
+            .ok_or_else(|| "set_onboarding_state requires payload.status".to_string())
+            .and_then(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))?;
+        let next = husk_host::prefs::OnboardingState {
+            status,
+            version: husk_host::prefs::CURRENT_ONBOARDING_VERSION,
         };
-        let rows = match store {
-            Some(store) => store.tool_rows(id, &tools).map_err(|e| e.to_string())?,
-            None => Vec::new(),
+        husk_host::prefs::save_onboarding_state(&next).map_err(|e| e.to_string())?;
+        return serde_json::to_value(next).map_err(|e| e.to_string());
+    }
+    if op == "workspace_info" {
+        let (active, root, active_id, store) = {
+            let mgr = state.lock().map_err(|e| e.to_string())?;
+            (
+                mgr.workspace_active,
+                mgr.workspace_root.clone(),
+                mgr.active_id,
+                mgr.active_store(),
+            )
         };
-        return Ok(serde_json::json!({ "rows": tool_rows_feed(rows) }));
+        let name = if active {
+            husk_host::prefs::project_name(
+                &root,
+                store.as_ref().and_then(|s| s.load_prefs().project_name),
+            )
+        } else {
+            String::new()
+        };
+        // 「最近打开」is the fallback for an EMPTY sidebar 项目 list — compute
+        // off-lock so scanning recents/stores never stalls the kernel mutex.
+        let recents = if husk_host::prefs::load_recent_workspaces()
+            .iter()
+            .all(|w| husk_host::office::is_office_root(&w.path))
+        {
+            husk_host::prefs::known_workspaces()
+        } else {
+            Vec::new()
+        };
+        let is_office = active && husk_host::office::is_office_root(&root);
+        return Ok(serde_json::json!({
+            "root": if active { root.to_string_lossy().to_string() } else { String::new() },
+            "active": active_id,
+            "name": name,
+            "is_office": is_office,
+            "office_root": husk_host::office::office_root()
+                .map(|p| p.canonicalize().unwrap_or(p).to_string_lossy().to_string())
+                .unwrap_or_default(),
+            "recents": recents.iter().map(|w| {
+                serde_json::json!({ "path": w.path.to_string_lossy(), "name": w.name, "last_opened": w.last_opened })
+            }).collect::<Vec<_>>(),
+            "storage_warning": agent_store::session_storage_warning(),
+        }));
     }
     // `subagent_transcript` — one delegated child's saved history. A child is
     // identified by the pair the stream tagged it with: its session and its id.
@@ -606,20 +1026,14 @@ fn agent_session_inner(
     // dir), so the file a child left behind is exactly the one this reads. Only the
     // root read takes the kernel lock — the file I/O below is plain disk work.
     if op == "subagent_transcript" {
-        let id = id.ok_or("subagent_transcript needs id")?;
+        let SessionTarget { root, id } = session_target(path.as_deref(), id)?;
         let child_id = payload
             .as_ref()
             .and_then(|p| p.get("child_id"))
             .and_then(|v| v.as_u64())
             .ok_or("subagent_transcript needs payload.child_id")?;
-        let root = match path.as_deref().filter(|p| !p.is_empty()) {
-            Some(given) => std::path::PathBuf::from(given),
-            None => state
-                .lock()
-                .map_err(|e| e.to_string())?
-                .workspace_root
-                .clone(),
-        };
+        let root = std::path::PathBuf::from(root);
+        let root = root.canonicalize().unwrap_or(root);
         let state_dir = crate::kernel::app_paths().workspace_dir(&root);
         let dir = husk_host::subagents::transcript_dir(&state_dir);
         let messages = match husk_host::subagents::find_transcript(&dir, id, child_id) {
@@ -635,24 +1049,14 @@ fn agent_session_inner(
     // live registry is the only description left; a session with no live actor
     // has no children, so the answer is empty rather than stale.
     if op == "active_children" {
-        let id = id.ok_or("active_children needs id")?;
+        let SessionTarget { root, id } = session_target(path.as_deref(), id)?;
         let (children, approvals, parent_approval, question) = {
             let m = state.lock().map_err(|e| e.to_string())?;
-            let root = match path.as_deref().filter(|p| !p.is_empty()) {
-                Some(given) => given.to_string(),
-                None => m.workspace_root.to_string_lossy().into_owned(),
-            };
-            let approvals = m
+            let (approvals, parent, question) = m
                 .handle_at(&root, id)
-                .map(|h| agent_kernel::tools::delegate::pending_child_approvals(h.child_owner))
+                .map(|h| h.pending_interactions())
                 .unwrap_or_default();
-            let handle = m.handle_at(&root, id);
-            (
-                m.active_children(&root, id),
-                approvals,
-                handle.and_then(|h| h.approvals.pending()),
-                handle.and_then(|h| h.ask.pending_question()),
-            )
+            (m.active_children(&root, id), approvals, parent, question)
         };
         return Ok(serde_json::json!({
             "approvals": approvals,
@@ -714,27 +1118,19 @@ fn agent_session_inner(
     // lock. `bg_control kill` waits for the monitor to reap the job (up to a
     // few seconds) and must not stall the event forwarder meanwhile.
     if matches!(op.as_str(), "bg_list" | "bg_logs" | "bg_control") {
-        let id = id.ok_or_else(|| format!("{op} needs id"))?;
-        let given = path.as_deref().filter(|root| !root.is_empty());
-        let (root, reg, display) = {
-            let mgr = state.lock().map_err(|e| e.to_string())?;
-            let root = given
-                .map(str::to_string)
-                .unwrap_or_else(|| mgr.workspace_root.to_string_lossy().into_owned());
-            // Only `bg_list` needs a list; control and logs need the handle.
-            // The list outlives the actor: it falls back to the record the
-            // session wrote, so the pane still shows what ran and how it ended.
-            let display = (op == "bg_list").then(|| mgr.bg_jobs_for_display(&root, id));
-            let reg = mgr.bg_registry(&root, id);
-            (root, reg, display)
-        };
+        let SessionTarget { root, id } = session_target(path.as_deref(), id)?;
         let field = |name: &str| payload.as_ref().and_then(|p| p.get(name));
         return match op.as_str() {
-            "bg_list" => Ok(serde_json::json!({
-                "jobs": display.unwrap_or_else(|| serde_json::json!([])),
-            })),
+            "bg_list" => {
+                let mgr = state.lock().map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({"jobs": mgr.bg_jobs_for_display(&root, id)}))
+            }
             "bg_logs" => {
-                let reg = reg.ok_or("会话未运行")?;
+                let reg = state
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .bg_registry(&root, id)
+                    .ok_or("会话未运行")?;
                 let job = field("job")
                     .and_then(|v| v.as_str())
                     .ok_or("bg_logs needs job")?;
@@ -745,34 +1141,16 @@ fn agent_session_inner(
                 let job = field("job")
                     .and_then(|v| v.as_str())
                     .ok_or("bg_control needs job")?;
-                let action = field("action").and_then(|v| v.as_str());
-                // A restored entry is a record, live actor or not: only its
-                // removal means anything, and the record is where it goes.
-                if action == Some("remove") {
-                    let removed = {
-                        let mgr = state.lock().map_err(|e| e.to_string())?;
-                        mgr.remove_bg_record(&root, id, job)
-                    };
-                    if let Some(jobs) = removed {
-                        return Ok(serde_json::json!({ "jobs": jobs }));
-                    }
-                }
-                let Some(reg) = reg else {
-                    // No actor and no such record entry: there is no process to
-                    // stop and nothing left to remove.
-                    return Err("会话未运行".to_string());
-                };
-                match action {
-                    Some("kill") => tauri::async_runtime::block_on(reg.kill(job))?,
-                    Some("pause") => reg.set_paused(job, true)?,
-                    Some("resume") => reg.set_paused(job, false)?,
-                    Some("remove") => reg.remove(job)?,
-                    other => return Err(format!("bg_control: unknown action {other:?}")),
-                }
-                // The pane replaces its list with this, so it is the whole one —
-                // the restored entries ahead of the live jobs, as `bg_list` gives.
-                let mgr = state.lock().map_err(|e| e.to_string())?;
-                Ok(serde_json::json!({ "jobs": mgr.bg_jobs_for_display(&root, id) }))
+                let action = field("action")
+                    .and_then(|v| v.as_str())
+                    .ok_or("bg_control needs action")?;
+                let jobs = tauri::async_runtime::block_on(SessionManager::control_job(
+                    &state,
+                    &SessionTarget { root, id },
+                    job,
+                    action,
+                ))?;
+                Ok(serde_json::json!({ "jobs": jobs }))
             }
         };
     }
@@ -801,6 +1179,57 @@ fn agent_session_inner(
             prefix.as_deref(),
         );
     }
+    match op.as_str() {
+        "git_info" => return workspace_query(&state, git_info_response)?,
+        "list_files" => {
+            return workspace_query(&state, |root, _| {
+                let query = payload
+                    .as_ref()
+                    .and_then(|p| p.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                serde_json::json!(workspace_file_index(root, &query, 400))
+            })
+        }
+        "list_skills" => {
+            return workspace_query(&state, |root, _| serde_json::json!(scan_skills(root)))
+        }
+        // Attachment staging & reading run strictly outside the global kernel
+        // mutex so disk I/O and image base64 encoding never stall event
+        // forwarding or approval replies.
+        "read_attachment" => {
+            let root = {
+                let mgr = state.lock().map_err(|e| e.to_string())?;
+                if !mgr.workspace_active || mgr.workspace_root.as_os_str().is_empty() {
+                    return Err("没有打开的工作区".into());
+                }
+                mgr.workspace_root.clone()
+            };
+            let p = payload
+                .as_ref()
+                .and_then(|p| p.get("path"))
+                .and_then(|v| v.as_str())
+                .ok_or("read_attachment needs path")?;
+            let read_only = payload
+                .as_ref()
+                .and_then(|p| p.get("read_only"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return read_attachment_payload(p, &root, read_only);
+        }
+        "attach_bytes" => {
+            let root = {
+                let mgr = state.lock().map_err(|e| e.to_string())?;
+                if !mgr.workspace_active || mgr.workspace_root.as_os_str().is_empty() {
+                    return Err("没有打开的工作区".into());
+                }
+                mgr.workspace_root.clone()
+            };
+            return stage_clipboard_payload(payload.as_ref(), &root);
+        }
+        _ => {}
+    }
     let mut mgr = state.lock().map_err(|e| e.to_string())?;
     // Memory pane ops share one store open — `~/.local/share/husk/memory.db`
     // keyed by the active workspace root, same path as the session actor's.
@@ -815,270 +1244,27 @@ fn agent_session_inner(
             serde_json::json!({"id":id,"title":t,"preview":p,"active":a,"running":r,"pinned":pn})
         }).collect::<Vec<_>>()),
         ),
-        "new" => {
-            mgr.new_session();
-            Ok(serde_json::json!({"active": mgr.active_id}))
-        }
-        // `open` also returns the persisted history so the webview can
-        // rebuild the stream for a session it has no in-memory view for
-        // (first open after launch, or a view that was dropped). The live
-        // actor is resumed separately — this is display-only data.
-        "open" => {
-            let id = id.ok_or("open needs id")?;
-            let root = path.as_deref().ok_or("open needs workspace")?;
-            if id <= 0 || !mgr.workspace_active || !workspace_paths_match(root, &mgr.workspace_root)
-            {
-                return Err("工作区已切换，请重新选择会话".into());
-            }
-            let _sidebar_open_mutation =
-                super::sidebar::Mutation::for_op(if mgr.active_id != id { "open" } else { "" });
-            mgr.open_session(id);
-            // Paged: only the newest slice mounts — older pages stream in
-            // on scroll-up via `history_page`. `history_total` lets the
-            // webview compute `loadedStart = total - history.len()`.
-            let (history, total, turns, turn_from) = mgr
-                .display_history_page(id, None, HISTORY_PAGE)
-                .map_err(|e| e.to_string())?;
-            let persisted = PersistedSeed::of(&mgr, id);
-            // `usage` is the persisted last-turn meter — seeds the header
-            // stats so a reopened session doesn't read 0/… until the next
-            // turn's `Usage` event.
-            Ok(serde_json::json!({
-                "active": mgr.active_id,
-                "history": history,
-                "history_total": total,
-                "turn_total": turns,
-                "turn_offset": turn_from,
-                "run_total": persisted.runs,
-                "task_total": persisted.tasks,
-                "usage": persisted.usage,
-                // The composer's parked queue is session state — a rebuilt
-                // view seeds it from here; live updates ride `QueuedPrompts`.
-                "queued_prompts": persisted.queued,
-            }))
-        }
-        "history_raw" => {
-            let id = id.ok_or("history_raw needs id")?;
-            let root = path
-                .as_deref()
-                .filter(|root| !root.is_empty())
-                .ok_or("执行轨迹需要工作区路径")?;
-            if !workspace_paths_match(root, &mgr.workspace_root) {
-                return Err("工作区已切换，请重新打开执行轨迹".into());
-            }
-            let before = payload
-                .as_ref()
-                .and_then(|p| p.get("before"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            // Both halves of the anchor are needed to check it; a partial one
-            // is ignored rather than guessed at.
-            let anchor_len = payload
-                .as_ref()
-                .and_then(|p| p.get("anchor_len"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            let anchor = payload
-                .as_ref()
-                .and_then(|p| p.get("anchor"))
-                .and_then(|v| v.as_str());
-            let anchor = anchor_len.zip(anchor);
-            // The anchor is checked against the same snapshot as the page.
-            let page = mgr
-                .store_history_page_checked(id, before, RAW_HISTORY_PAGE, anchor)
-                .map_err(|e| e.to_string())?;
-            let end = before.unwrap_or(page.total).min(page.total);
-            Ok(serde_json::json!({
-                "history_start": end.saturating_sub(page.history.len()),
-                "history_end": end,
-                "history": page.history,
-                "history_total": page.total,
-                "history_revision": page.revision,
-                "history_anchor_len": page.anchor_len,
-                "history_anchor": page.anchor,
-                "turn_total": page.turns,
-                "turn_offset": page.turn_offset,
-            }))
-        }
-        // `before` is the exclusive end index into persisted chat history.
-        "history_page" => {
-            let id = id.ok_or("history_page needs id")?;
-            let before = payload
-                .as_ref()
-                .and_then(|p| p.get("before"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
-            let (history, total, turns, turn_from) = mgr
-                .display_history_page(id, before, HISTORY_PAGE)
-                .map_err(|e| e.to_string())?;
-            Ok(
-                serde_json::json!({ "history": history, "history_total": total, "turn_total": turns, "turn_offset": turn_from }),
-            )
-        }
-        // `delete` mirrors `open` in returning the new active id + its
-        // history so the webview can rebuild the stream when the deleted
-        // session was the one on screen.
-        "delete" => {
-            let id = id.ok_or("delete needs id")?;
-            mgr.delete_session(id);
-            let (history, total, turns, turn_from) = mgr
-                .display_history_page(mgr.active_id, None, HISTORY_PAGE)
-                .map_err(|e| e.to_string())?;
-            let persisted = PersistedSeed::of(&mgr, mgr.active_id);
-            Ok(
-                serde_json::json!({"active": mgr.active_id, "history": history, "history_total": total, "turn_total": turns,
-                "turn_offset": turn_from, "run_total": persisted.runs, "task_total": persisted.tasks, "usage": persisted.usage,
-                "queued_prompts": persisted.queued}),
-            )
-        }
-        // `fork` copies the source session's latest snapshot into a new
-        // session and activates it — same return shape as `open`.
-        "fork" => {
-            let id = id.ok_or("fork needs id")?;
-            match mgr.fork_session(id) {
-                Some(new_id) => {
-                    let (history, total, turns, turn_from) = mgr
-                        .display_history_page(new_id, None, HISTORY_PAGE)
-                        .map_err(|e| e.to_string())?;
-                    let persisted = PersistedSeed::of(&mgr, new_id);
-                    Ok(serde_json::json!({
-                            "active": mgr.active_id,
-                            "id": new_id,
-                            "history": history,
-                            "history_total": total,
-                            "turn_total": turns,
-                    "turn_offset": turn_from,
-                            "run_total": persisted.runs,
-                            "task_total": persisted.tasks,
-                            "usage": persisted.usage,
-                            "queued_prompts": persisted.queued,
-                        }))
-                }
-                None => Err("session has no history to fork yet".into()),
-            }
-        }
-        // Session meta edits — `pin` (workspace), `pin_global`, `archive`,
-        // `rename`. Each flips a field in the session's index row; `path`
-        // names the workspace (absent = the active one), so rows of every
-        // listed project are editable. The sidebar re-reads `projects` after
-        // the call, so only the outcome flag comes back.
-        "pin" => {
-            let id = id.ok_or("pin needs id")?;
-            let pinned = payload
-                .as_ref()
-                .and_then(|p| p.get("pinned"))
-                .and_then(|v| v.as_bool())
-                .ok_or("pin needs payload.pinned")?;
-            let ok = mgr
-                .pin_session(path.as_deref(), id, pinned)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({ "pinned": ok }))
-        }
-        "pin_global" => {
-            let id = id.ok_or("pin_global needs id")?;
-            let pinned = payload
-                .as_ref()
-                .and_then(|p| p.get("pinned"))
-                .and_then(|v| v.as_bool())
-                .ok_or("pin_global needs payload.pinned")?;
-            let ok = mgr
-                .pin_session_global(path.as_deref(), id, pinned)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({ "pinned": ok }))
-        }
-        "archive" => {
-            let id = id.ok_or("archive needs id")?;
-            let archived = payload
-                .as_ref()
-                .and_then(|p| p.get("archived"))
-                .and_then(|v| v.as_bool())
-                .ok_or("archive needs payload.archived")?;
-            let ok = mgr
-                .archive_session(path.as_deref(), id, archived)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({ "archived": ok }))
-        }
-        "rename" => {
-            let id = id.ok_or("rename needs id")?;
-            let title = payload
-                .as_ref()
-                .and_then(|p| p.get("title"))
-                .and_then(|v| v.as_str())
-                .ok_or("rename needs payload.title")?;
-            let ok = mgr
-                .rename_session(path.as_deref(), id, title)
-                .map_err(|e| e.to_string())?;
-            Ok(serde_json::json!({ "renamed": ok }))
-        }
-        "workspace_info" => {
-            let name = mgr.workspace_name();
-            // 「最近打开」is the fallback for an EMPTY sidebar 项目 list —
-            // when the sidebar already lists the recents the grid is a
-            // duplicate, and a removed project's store stays on disk so
-            // the empty sidebar still has something to reopen.
-            let recents = if mgr.recent_workspaces().is_empty() {
-                husk_host::prefs::known_workspaces()
-            } else {
-                Vec::new()
-            };
-            Ok(serde_json::json!({
-                "root": if mgr.workspace_active { mgr.workspace_root.to_string_lossy().to_string() } else { String::new() },
-                "active": mgr.active_id,
-                "name": name,
-                // The office pseudo-workspace root — the sidebar's「办公」
-                // block and the composer compare against it to know when
-                // they're rendering office mode.
-                "office_root": husk_host::office::office_root()
-                    .map(|p| p.canonicalize().unwrap_or(p).to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                "recents": recents.iter().map(|w| {
-                    serde_json::json!({ "path": w.path.to_string_lossy(), "name": w.name, "last_opened": w.last_opened })
-                }).collect::<Vec<_>>(),
-                "storage_warning": agent_store::session_storage_warning(),
-            }))
-        }
         // `removed_active` = the open workspace is gone; show the empty state.
         "remove_workspace" => {
             let p = path.ok_or("remove_workspace needs path")?;
             let was_active = mgr.remove_workspace(&p);
+            sidebar_mutation.bump_now();
             Ok(serde_json::json!({ "removed_active": was_active }))
-        }
-        // Header chip + the dock's 改动 pill: branch and how much of the
-        // worktree is uncommitted. `repo` is what tells a plain folder apart
-        // from a clean repository — both report `dirty: 0`, but only the
-        // repository has anything to commit.
-        "git_info" => {
-            if !mgr.workspace_active {
-                return Ok(serde_json::json!({
-                    "repo": false,
-                    "branch": serde_json::Value::Null,
-                    "dirty": 0,
-                }));
-            }
-            match agent_context::git::git_snapshot(&mgr.workspace_root) {
-                Ok(snap) => Ok(serde_json::json!({
-                    "repo": true,
-                    "branch": snap.branch,
-                    "dirty": snap.dirty_count(),
-                })),
-                Err(_) => Ok(serde_json::json!({
-                    "repo": false,
-                    "branch": serde_json::Value::Null,
-                    "dirty": 0,
-                })),
-            }
         }
         "switch_workspace" => {
             let p = path.ok_or("switch_workspace needs path")?;
+            let target_path = std::path::Path::new(&p);
+            if p.trim().is_empty()
+                || (!husk_host::office::is_office_root(target_path) && !target_path.is_dir())
+            {
+                return Err("主目录不可用".into());
+            }
             if let Some(links) = payload.as_ref().and_then(|v| v.get("links")) {
                 #[derive(serde::Deserialize)]
                 struct Draft {
                     name: Option<String>,
                     before: Vec<husk_host::links::LinkEntry>,
                     after: Vec<husk_host::links::LinkEntry>,
-                }
-                if !std::path::Path::new(&p).is_dir() {
-                    return Err("主目录不可用".into());
                 }
                 let draft: Draft =
                     serde_json::from_value(links.clone()).map_err(|e| e.to_string())?;
@@ -1087,27 +1273,26 @@ fn agent_session_inner(
             }
             mgr.switch_workspace(std::path::PathBuf::from(p))
                 .map_err(|e| e.to_string())?;
-            let name = mgr.workspace_name();
-            let (history, total, turns, turn_from) = mgr
-                .display_history_page(mgr.active_id, None, HISTORY_PAGE)
-                .map_err(|e| e.to_string())?;
-            let persisted = PersistedSeed::of(&mgr, mgr.active_id);
-            Ok(serde_json::json!({
-                "root": mgr.workspace_root.to_string_lossy(),
-                "name": name,
-                "active": mgr.active_id,
-                "history": history,
-                "history_total": total,
-                "turn_total": turns,
-                "turn_offset": turn_from,
-                "run_total": persisted.runs,
-                "task_total": persisted.tasks,
-                "usage": persisted.usage,
-                "queued_prompts": persisted.queued,
-                "sessions": workspace_switch_sessions(&mgr, payload.as_ref()),
-            }))
+            sidebar_mutation.bump_now();
+            let store = mgr.active_store().ok_or("no active workspace")?;
+            let active = mgr.active_id;
+            drop(mgr);
+            let mut view = session_view(&store, active)?;
+            let mgr = state.lock().map_err(|e| e.to_string())?;
+            if mgr.active_id != active
+                || !mgr
+                    .active_store()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(&s, &store))
+            {
+                return Err("工作区或会话已切换，请重新选择会话".into());
+            }
+            view["root"] = mgr.workspace_root.to_string_lossy().into_owned().into();
+            view["name"] = mgr.workspace_name().into();
+            view["sessions"] = workspace_switch_sessions(&mgr, payload.as_ref());
+            Ok(view)
         }
         "set_orch" => {
+            session_target(path.as_deref(), id)?;
             let mode = serde_json::from_value(
                 payload
                     .as_ref()
@@ -1120,6 +1305,7 @@ fn agent_session_inner(
             Ok(serde_json::json!({"mode":mode}))
         }
         "set_fast_mode" => {
+            session_target(path.as_deref(), id)?;
             let tier = serde_json::from_value(
                 payload
                     .as_ref()
@@ -1209,18 +1395,21 @@ fn agent_session_inner(
         "usage_stats" => Ok(serde_json::json!({ "sessions": mgr.usage_stats() })),
         "agent_overview" => {
             let info = mgr.model_info();
+            let root = mgr.workspace_root.clone();
+            let plugins = mgr.plugin_reload_parts();
+            drop(mgr);
+            let paths = crate::kernel::app_paths();
             Ok(serde_json::json!({
                 "instructions": husk_host::session::SYSTEM_PROMPT_TEMPLATE,
                 "model": serde_json::to_value(&info).map_err(|e| e.to_string())?,
-                "skills": scan_skills(&mgr.workspace_root),
-                "plugins": mgr.plugin_overview(),
+                "skills": scan_skills(&root),
+                "plugins": SessionManager::plugin_overview_detached(&root, &paths, plugins.as_deref()),
                 // The `delegate` TOOL is the driver, not an agent — it's
                 // never listed. Rows = built-in agents + `*.md` manifests.
                 // One row per name: an override manifest replaces the
                 // built-in row it shadows, matching what `delegate` resolves.
                 "subagents": husk_host::subagents::agent_rows(
-                    &mgr.workspace_root,
-                    &crate::kernel::app_paths(),
+                    &root, &paths,
                 )
                     .into_iter()
                     .map(|a| serde_json::json!({
@@ -1234,7 +1423,7 @@ fn agent_session_inner(
                         "thinking": a.thinking,
                         "builtin": a.path.is_empty(),
                         "editable": a.path.is_empty() || husk_host::subagents::managed_agent(
-                            &mgr.workspace_root, &crate::kernel::app_paths(), std::path::Path::new(&a.path),
+                            &root, &paths, std::path::Path::new(&a.path),
                         ),
                     }))
                     .collect::<Vec<_>>(),
@@ -1242,8 +1431,7 @@ fn agent_session_inner(
                 // workspace rule shadows the global one — `discover_rules`
                 // already resolved that).
                 "rules": husk_host::rules::discover_rules(
-                    &mgr.workspace_root,
-                    &crate::kernel::app_paths(),
+                    &root, &paths,
                 )
                     .into_iter()
                     .map(|r| serde_json::json!({
@@ -1611,9 +1799,7 @@ fn agent_session_inner(
             // entry shape picks the transport — `{url}` = streamable HTTP,
             // `{command, args}` = spawned stdio child (mcp.rs §Transport).
             let entry = if http {
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    return Err("url 需要是 http(s) 地址".into());
-                }
+                let url = http_endpoint(&url)?.to_string();
                 let mut e = serde_json::json!({ "url": url });
                 if !headers.is_empty() {
                     e["headers"] = serde_json::json!(headers);
@@ -1703,38 +1889,29 @@ fn agent_session_inner(
             .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "success": true, "path": path.to_string_lossy() }))
         }
-        // Default preferences — the settings popup's backing store. These
-        // are the values NEW sessions spawn with; reading/writing them never
-        // touches a live session (no gate write, no UiCommand, no
-        // SystemMessage in the chat stream).
+        // Read a single consistent snapshot, including changes made by other windows.
         "get_default_prefs" => {
-            let (permission_mode, thinking_level, agent_mode, compact_at) = mgr.default_prefs();
-            let (approval_timeout_secs, question_timeout_secs) = mgr.timeout_prefs();
-            let (memory_enabled, memory_distill) = mgr.memory_prefs();
-            let (active_provider, active_model) = mgr.default_model();
-            let subagent = mgr.subagent_model();
-            let lim = husk_host::sandbox_prefs::current();
+            let saved = husk_host::prefs::checked_defaults().map_err(|e| e.to_string())?;
+            let lim = husk_host::sandbox_prefs::stored_limits(&saved);
             Ok(serde_json::json!({
-                "permission_mode": permission_mode,
-                "thinking_level": thinking_level,
-                "agent_mode": agent_mode,
-                "default_workspace_mode": mgr.default_workspace_mode(),
-                "compact_at": compact_at,
-                "approval_timeout_secs": approval_timeout_secs,
-                "question_timeout_secs": question_timeout_secs,
-                "active_provider": active_provider,
-                "active_model": active_model,
-                "subagent_provider": subagent.as_ref().map(|(p, _)| p),
-                "subagent_model": subagent.as_ref().map(|(_, m)| m),
-                "subagent_thinking_level": mgr.subagent_thinking_level.clone(),
-                "memory_enabled": memory_enabled,
-                "memory_distill": memory_distill,
-                "semantic_recall": mgr.semantic_recall_pref(),
-                "blueprint_enabled": mgr.blueprint_pref(),
-                "desktop_notifications": husk_host::prefs::load_default_preferences()
-                    .desktop_notifications,
-                "notification_sound": husk_host::prefs::load_default_preferences()
-                    .notification_sound,
+                "permission_mode": saved.permission_mode,
+                "permission_modes": husk_host::prefs::permission_modes(),
+                "thinking_level": saved.thinking_level,
+                "agent_mode": saved.agent_mode,
+                "default_workspace_mode": saved.default_workspace_mode,
+                "compact_at": saved.compact_at,
+                "approval_timeout_secs": saved.approval_timeout_secs,
+                "question_timeout_secs": saved.question_timeout_secs,
+                "active_provider": saved.active_provider,
+                "active_model": saved.active_model,
+                "subagent_provider": saved.subagent_provider,
+                "subagent_model": saved.subagent_model,
+                "subagent_thinking_level": saved.subagent_thinking_level,
+                "memory_enabled": saved.memory_enabled,
+                "memory_distill": saved.memory_distill,
+                "semantic_recall": saved.semantic_recall,
+                "desktop_notifications": saved.desktop_notifications,
+                "notification_sound": saved.notification_sound,
                 "sandbox_enabled": lim.enabled(),
                 "sandbox_network": lim.network_label(),
                 "sandbox_max_memory_mb": lim.max_memory_mb,
@@ -1748,7 +1925,9 @@ fn agent_session_inner(
             let permission_mode = p
                 .get("permission_mode")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(husk_host::prefs::parse_permission_mode)
+                .transpose()?
+                .map(|m| m.as_str().to_owned());
             let thinking_level = p
                 .get("thinking_level")
                 .and_then(|v| v.as_str())
@@ -1768,49 +1947,10 @@ fn agent_session_inner(
             // Boot-only preference — stored so the NEXT launch opens in the
             // chosen mode; the running workspace is untouched.
             if let Some(v) = p.get("default_workspace_mode").and_then(|v| v.as_str()) {
-                mgr.set_default_workspace_mode(v.to_string());
+                mgr.set_default_workspace_mode(v.to_string())
+                    .map_err(|e| e.to_string())?;
             }
-            // Sandbox overrides live in the process-wide slot — apply them
-            // BEFORE mgr.set_default_prefs so its persist captures the
-            // effective values. Any sandbox key in the payload rewrites all
-            // three fields from the merged view (UI sends the whole row).
-            let touched_sandbox = p.get("sandbox_enabled").is_some()
-                || p.get("sandbox_network").is_some()
-                || p.get("sandbox_max_memory_mb").is_some()
-                || p.get("sandbox_max_processes").is_some()
-                || p.get("sandbox_allowed_domains").is_some()
-                || p.get("sandbox_denied_domains").is_some();
-            if touched_sandbox {
-                let mut lim = husk_host::sandbox_prefs::current();
-                if let Some(v) = p.get("sandbox_enabled").and_then(|v| v.as_bool()) {
-                    lim.enabled = Some(v);
-                }
-                if let Some(v) = p.get("sandbox_network").and_then(|v| v.as_str()) {
-                    lim.network = husk_host::sandbox_prefs::network_from_label(v);
-                }
-                if p.get("sandbox_max_memory_mb").is_some() {
-                    lim.max_memory_mb = p.get("sandbox_max_memory_mb").and_then(|v| v.as_u64());
-                }
-                if let Some(v) = p.get("sandbox_allowed_domains").and_then(|v| v.as_array()) {
-                    lim.allowed_domains = v
-                        .iter()
-                        .filter_map(|s| s.as_str().map(String::from))
-                        .collect();
-                }
-                if let Some(v) = p.get("sandbox_denied_domains").and_then(|v| v.as_array()) {
-                    lim.denied_domains = v
-                        .iter()
-                        .filter_map(|s| s.as_str().map(String::from))
-                        .collect();
-                }
-                if p.get("sandbox_max_processes").is_some() {
-                    lim.max_processes = p
-                        .get("sandbox_max_processes")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32);
-                }
-                husk_host::sandbox_prefs::set(lim);
-            }
+            husk_host::sandbox_prefs::save_patch(&p)?;
             mgr.set_default_prefs(
                 permission_mode,
                 thinking_level,
@@ -1818,7 +1958,9 @@ fn agent_session_inner(
                 compact_at,
                 approval_timeout_secs,
                 question_timeout_secs,
-            );
+                None,
+            )
+            .map_err(|error| error.to_string())?;
             // Default model — `active_provider`+`active_model` arrive as a
             // pair or not at all ("" on either clears the override). Own
             // setter so the save lands in one `default_preferences` write.
@@ -1833,14 +1975,15 @@ fn agent_session_inner(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(String::from);
-                mgr.set_default_model(ap, am);
+                mgr.set_default_model(ap, am).map_err(|e| e.to_string())?;
             }
             // Subagent default model — same pair rule as the default model;
             // the manager pushes it into every live session's child route.
             if p.get("subagent_provider").is_some() || p.get("subagent_model").is_some() {
                 let field = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let pair = (field("subagent_provider"), field("subagent_model"));
-                mgr.set_subagent_model(Some(pair));
+                mgr.set_subagent_model(Some(pair))
+                    .map_err(|e| e.to_string())?;
             }
             // Global subagent thinking level — independent of the model pair:
             // a child may keep the parent's model and still think less.
@@ -1850,50 +1993,94 @@ fn agent_session_inner(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                mgr.set_subagent_thinking_level((!level.is_empty()).then_some(level));
+                mgr.set_subagent_thinking_level((!level.is_empty()).then_some(level))
+                    .map_err(|e| e.to_string())?;
             }
             // Memory switches ride the same payload — separate setter so the
             // save lands in one `default_preferences` write.
             let mem_en = p.get("memory_enabled").and_then(|v| v.as_bool());
             let mem_di = p.get("memory_distill").and_then(|v| v.as_bool());
             if mem_en.is_some() || mem_di.is_some() {
-                mgr.set_memory_prefs(mem_en, mem_di);
-                // Hot-apply to every live actor — stored prefs alone only
-                // reach the NEXT spawn; actors swap their store/distiller
-                // on the command.
-                mgr.broadcast_memory_prefs();
+                mgr.set_memory_prefs_checked(mem_en, mem_di)
+                    .map_err(|e| e.to_string())?;
             }
             // Semantic recall is one process-wide switch, not per actor, so it
             // needs no broadcast: the next recall anywhere reads it.
             if let Some(v) = p.get("semantic_recall").and_then(|v| v.as_bool()) {
-                mgr.set_semantic_recall(v);
-            }
-            if let Some(v) = p.get("blueprint_enabled").and_then(|v| v.as_bool()) {
-                mgr.set_blueprint_enabled(v);
+                mgr.set_semantic_recall(v).map_err(|e| e.to_string())?;
             }
             // Notification switch — the shell's own preference, so it is read
             // back and rewritten in place instead of routed through the
             // manager, which has no stake in it.
             if let Some(v) = p.get("desktop_notifications").and_then(|v| v.as_bool()) {
-                let mut prefs = husk_host::prefs::load_default_preferences();
-                prefs.desktop_notifications = v;
-                let _ = husk_host::prefs::save_default_preferences(&prefs);
+                husk_host::prefs::update_defaults(|prefs| prefs.desktop_notifications = v)
+                    .map_err(|e| e.to_string())?;
             }
             if let Some(v) = p.get("notification_sound").and_then(|v| v.as_bool()) {
-                let mut prefs = husk_host::prefs::load_default_preferences();
-                prefs.notification_sound = v;
-                let _ = husk_host::prefs::save_default_preferences(&prefs);
+                husk_host::prefs::update_defaults(|prefs| prefs.notification_sound = v)
+                    .map_err(|e| e.to_string())?;
             }
             Ok(serde_json::json!({ "success": true }))
         }
         // Memory pane — the three write paths (remember tool, /remember,
         // distill) all land on this store; the pane is its read/delete side.
+        "memory_page_save"
+        | "memory_page_delete"
+        | "memory_page_revision"
+        | "memory_page_auto"
+        | "memory_page_lock"
+        | "memory_page_backup"
+        | "memory_page_restore" => {
+            let p = payload.as_ref().ok_or("缺少页面参数")?;
+            if !mgr.workspace_active {
+                return Err("请先打开工作区".into());
+            }
+            let store = open_memory(&mgr).ok_or("记忆库不可用")?;
+            if p.get("workspace").and_then(|v| v.as_str())
+                != Some(store.workspace_id().to_string().as_str())
+            {
+                return Err("工作区已切换，请重新打开记忆设置".into());
+            }
+            drop(mgr);
+            match op.as_str() {
+                "memory_page_auto" => {
+                    store.set_auto_pages(p["enabled"].as_bool().ok_or("缺少开关状态")?)?;
+                    return Ok(serde_json::Value::Null);
+                }
+                "memory_page_backup" => {
+                    return Ok(serde_json::Value::String(store.backup_pages()?))
+                }
+                "memory_page_restore" => {
+                    return Ok(serde_json::json!(
+                        store.restore_pages(p["archive"].as_str().ok_or("缺少备份")?)?
+                    ))
+                }
+                _ => (),
+            }
+            if op == "memory_page_save" {
+                let draft =
+                    serde_json::from_value(p["draft"].clone()).map_err(|e| e.to_string())?;
+                return serde_json::to_value(store.save_page(draft)?).map_err(|e| e.to_string());
+            }
+            let id = p["id"].as_u64().ok_or("缺少页面编号")?;
+            let version = p["version"].as_u64().ok_or("缺少页面版本")?;
+            if op == "memory_page_lock" {
+                store.lock_page(id, version, p["locked"].as_bool().ok_or("缺少锁定状态")?)?;
+                Ok(serde_json::Value::Null)
+            } else if op == "memory_page_delete" {
+                store.delete_page(id, version)?;
+                Ok(serde_json::Value::Null)
+            } else {
+                serde_json::to_value(store.page_revision(id, version)?).map_err(|e| e.to_string())
+            }
+        }
         "memory_overview" => {
-            let (enabled, distill) = mgr.memory_prefs();
+            let saved = husk_host::prefs::checked_defaults().map_err(|e| e.to_string())?;
+            let (enabled, distill) = (saved.memory_enabled, saved.memory_distill);
             let mut out = serde_json::json!({
                 "enabled": enabled,
                 "distill": distill,
-                "semantic": mgr.semantic_recall_pref(),
+                "semantic": saved.semantic_recall,
                 // On but not ready while the model is still loading.
                 "semantic_ready": agent_context::memory::semantic::is_ready(),
                 // Whether this build carries the encoder at all — a build
@@ -1909,6 +2096,14 @@ fn agent_session_inner(
                 "episodes": 0,
             });
             if let Some(s) = open_memory(&mgr) {
+                let active_workspace = mgr.workspace_active;
+                drop(mgr);
+                if active_workspace {
+                    out["auto_pages"] = serde_json::json!(s.auto_pages_enabled()?);
+                    out["page_workspace"] = serde_json::json!(s.workspace_id().to_string());
+                    out["pages"] =
+                        serde_json::to_value(s.memory_pages()?).map_err(|e| e.to_string())?;
+                }
                 let active = s.active_preferences()?;
                 out["persona"]=s.all_persona()?.into_iter().map(|p|{
                     let confirmed=active.iter().any(|a|a.key==p.key && a.scope==p.scope && a.value==p.value);
@@ -2036,8 +2231,17 @@ fn agent_session_inner(
         }
         "memory_clear" => {
             let p = payload.clone().ok_or("memory_clear needs payload")?;
-            let table = p.get("table").and_then(|v| v.as_str()).unwrap_or("all");
+            let table = p
+                .get("table")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少清理范围")?;
             let s = open_memory(&mgr).ok_or("memory store unavailable")?;
+            if table == "all"
+                && mgr.workspace_active
+                && p["workspace"].as_str() != Some(s.workspace_id().to_string().as_str())
+            {
+                return Err("工作区已切换，请重新打开记忆设置".into());
+            }
             let removed = s.clear(table)?;
             Ok(serde_json::json!({ "success": true, "removed": removed }))
         }
@@ -2063,16 +2267,14 @@ fn agent_session_inner(
             let url = payload
                 .and_then(|p| p.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()))
                 .ok_or("open_url needs a url")?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("open_url only accepts http(s) urls".into());
-            }
+            let url = http_endpoint(&url)?.to_string();
             #[cfg(target_os = "macos")]
             let _ = std::process::Command::new("open").arg(&url).spawn();
             #[cfg(target_os = "linux")]
             let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
             #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url])
+            let _ = std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", &url])
                 .spawn();
             Ok(serde_json::json!({ "success": true }))
         }
@@ -2106,11 +2308,12 @@ fn agent_session_inner(
             let mut config_val =
                 serde_json::to_value(&cfg).unwrap_or_else(|_| serde_json::json!({}));
             mask_config_keys(&mut config_val);
+            let permission_mode = mgr.active_permission_mode();
             Ok(serde_json::json!({
                 "path": path.to_string_lossy().to_string(),
                 "config": config_val,
                 "load_error": load_error,
-                "permission_mode": mgr.permission_mode,
+                "permission_mode": permission_mode,
                 "thinking_level": mgr.active_thinking_level,
             }))
         }
@@ -2164,58 +2367,33 @@ fn agent_session_inner(
             Ok(serde_json::json!({ "success": true }))
         }
         "get_sandbox_info" => {
-            let (backend, loud) = agent_sandbox::detect_backend();
+            let backend = husk_host::sandbox_prefs::detected();
+            let caps = backend.capabilities();
             Ok(serde_json::json!({
                 "backend": backend.id(),
                 "tier": format!("{:?}", backend.tier()),
-                "is_fallback": loud,
+                "is_fallback": !caps.filesystem || !caps.network,
+                "filesystem": caps.filesystem,
+                "network": caps.network,
+                "command_limits": backend.supports_command_limits(),
             }))
         }
-        // `@` mention picker — workspace-relative file list (gitignore-aware,
-        // capped) for the composer autocomplete. Returns paths only; the
-        // kernel inlines content when the prompt is submitted.
-        "list_files" => {
-            let q = payload
-                .as_ref()
-                .and_then(|p| p.get("query"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let files = workspace_file_index(&mgr.workspace_root, &q, 400);
-            Ok(serde_json::json!(files))
-        }
-        // `/` + `$` picker — the kernel's `scan_all_skills` (workspace +
-        // user-level dirs, Claude-Code/pi-compatible SKILL.md manifests).
-        "list_skills" => Ok(serde_json::json!(scan_skills(&mgr.workspace_root))),
         // `/` picker's plugin half — declared `capabilities.commands` from
         // enabled plugins, qualified names included for collisions.
         "plugin_commands" => Ok(serde_json::json!(mgr.plugin_commands())),
-        // Read one picked file for the attachment chips. Picked paths may
-        // live outside the workspace — the sandbox's rw mounts are the
-        // workspace + a per-run tmp dir, so an outside path is invisible
-        // to `read`/`bash`. `stage_attachment` copies it into
-        // `.husk/attachments/` (inside the rw mount, durable for replay)
-        // and the staged path is what reaches the model.
-        "read_attachment" => {
-            let p = payload
-                .as_ref()
-                .and_then(|p| p.get("path"))
-                .and_then(|v| v.as_str())
-                .ok_or("read_attachment needs path")?;
-            let source = std::path::PathBuf::from(p);
-            let name = source
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| p.to_string());
-            let path = stage_attachment(&source, &mgr.workspace_root);
-            describe_attachment(&path, name)
-        }
-        // Clipboard paste — a pasted image/file has no path to hand over
-        // (the webview only ever gives us the bytes), so the frontend sends
-        // them base64-encoded and we stage them exactly like a picked file.
-        // Same chip JSON back, so paste and `+` feed one Attachment list.
-        "attach_bytes" => stage_clipboard_payload(payload.as_ref(), &mgr.workspace_root),
         _ => Err(format!("unknown session op: {op}")),
+    }
+}
+
+fn git_info_response(root: &std::path::Path, active: bool) -> Result<serde_json::Value, String> {
+    match active.then(|| agent_context::git::git_info(root)) {
+        Some(Ok((branch, dirty))) => {
+            Ok(serde_json::json!({"repo": true, "branch": branch, "dirty": dirty}))
+        }
+        None | Some(Err(agent_context::git::GitError::NotARepo(_))) => {
+            Ok(serde_json::json!({"repo": false, "branch": null, "dirty": 0}))
+        }
+        Some(Err(e)) => Err(e.to_string()),
     }
 }
 
@@ -2269,23 +2447,204 @@ fn scan_skills(root: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Hard size cap for staged attachments and images (20 MiB — matches
+/// `ImageRef::MAX_IMAGE_BYTES` so staging and wire framing never disagree).
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// Target PNG byte budget (~3.43 MiB raw → ~4.58 MiB base64) so oversized
+/// screenshots fit comfortably under Anthropic's 5 MiB base64 image limit.
+const TARGET_PNG_BYTES: usize = 3_600_000;
+/// Maximum edge length for auto-downscaled clipboard / oversized PNG images.
+const MAX_PNG_DIM: u32 = 2048;
+
+/// Create `<workspace>/.husk/attachments/` safely without following symlinks
+/// at `.husk`, `.husk/attachments`, or `.husk/.gitignore`.
+fn ensure_attachments_dir(workspace_root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+    let ws_canon = workspace_root
+        .canonicalize()
+        .map_err(|_| "工作区目录不可用".to_string())?;
+    let husk_dir = ws_canon.join(".husk");
+    let dir = husk_dir.join("attachments");
+    for p in [&husk_dir, &dir] {
+        if p.symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err("附件目录不能是符号链接".into());
+        }
+        if !p.exists() {
+            std::fs::create_dir(p).map_err(|e| format!("无法创建附件目录：{e}"))?;
+        }
+    }
+    let dir_canon = dir
+        .canonicalize()
+        .map_err(|e| format!("附件目录不可用：{e}"))?;
+    if !dir_canon.starts_with(&ws_canon) {
+        return Err("附件目录超出工作区范围".into());
+    }
+    let gitignore = husk_dir.join(".gitignore");
+    if !gitignore
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        if let Ok(mut f) = std::fs::File::create_new(&gitignore) {
+            let _ = f.write_all(b"*\n");
+        }
+    }
+    Ok(dir_canon)
+}
+
+/// Sanitize an untrusted attachment filename into safe `(stem, dot_ext)` pieces:
+/// strips path separators, quotes, control chars and caps lengths so staged
+/// filenames never break filesystem limits or `<attached-* path="…">` markers.
+fn sanitize_attachment_filename(name: &str) -> (String, String) {
+    let as_path = std::path::Path::new(name);
+    let raw_stem = as_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(64)
+        .collect();
+    let stem = stem.trim().trim_matches('.').to_string();
+    let stem = if stem.is_empty() { "file".into() } else { stem };
+    let ext = as_path
+        .extension()
+        .map(|e| {
+            e.to_string_lossy()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect::<String>()
+        })
+        .filter(|e| !e.is_empty())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    (stem, ext)
+}
+
+/// Downscale an oversized PNG so it fits within [`TARGET_PNG_BYTES`] (keeping
+/// base64 under Anthropic's 5 MiB wire cap). Non-PNG or small inputs pass
+/// through unchanged.
+fn shrink_png_if_needed(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if bytes.len() <= TARGET_PNG_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let Ok(mut img) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png) else {
+        return std::borrow::Cow::Borrowed(bytes);
+    };
+    let mut best: Option<Vec<u8>> = None;
+    for max_dim in [MAX_PNG_DIM, 1536, 1280, 1024, 768] {
+        if img.width() > max_dim || img.height() > max_dim {
+            img = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
+        } else if best.is_some() {
+            let nw = (img.width() * 3 / 4).max(1);
+            let nh = (img.height() * 3 / 4).max(1);
+            img = img.resize(nw, nh, image::imageops::FilterType::Triangle);
+        }
+        let mut buf = Vec::new();
+        if img
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .is_ok()
+        {
+            let fits = buf.len() <= TARGET_PNG_BYTES;
+            if best.as_ref().is_none_or(|prev| buf.len() < prev.len()) {
+                best = Some(buf);
+            }
+            if fits {
+                break;
+            }
+        }
+    }
+    match best {
+        Some(smaller) if smaller.len() < bytes.len() => std::borrow::Cow::Owned(smaller),
+        _ => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+/// Read one attachment path. When `read_only` is true (e.g. historical message
+/// thumbnail replay), external paths are strictly refused and nothing is ever
+/// staged into the workspace.
+fn read_attachment_payload(
+    p: &str,
+    workspace_root: &std::path::Path,
+    read_only: bool,
+) -> Result<serde_json::Value, String> {
+    let source = std::path::PathBuf::from(p);
+    let name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.to_string());
+    let path = if read_only {
+        let ws_canon = workspace_root
+            .canonicalize()
+            .map_err(|_| "工作区目录不可用".to_string())?;
+        let canon = source
+            .canonicalize()
+            .map_err(|e| format!("无法读取附件：{e}"))?;
+        if !canon.starts_with(&ws_canon) || !canon.is_file() {
+            return Err("附件不在当前工作区内".into());
+        }
+        canon
+    } else {
+        stage_attachment(&source, workspace_root)?
+    };
+    describe_attachment(&path, name)
+}
+
 /// Stage a user-picked attachment into `<workspace>/.husk/attachments/` —
 /// the sandbox's rw mounts are the workspace + a per-run tmp dir, so a
 /// path outside the workspace is invisible to `read`/`bash`. The staged
 /// copy lands inside the mount AND survives restart (session replay and
 /// later turns can still resolve it). In-workspace files pass through
-/// unchanged. The dir carries its own `.gitignore` so uploads never
-/// pollute `git status`.
+/// unchanged (checked via canonicalized paths, never lexical `starts_with`).
 fn stage_attachment(
     source: &std::path::Path,
     workspace_root: &std::path::Path,
-) -> std::path::PathBuf {
-    if source.starts_with(workspace_root) {
-        return source.to_path_buf();
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Read as _;
+    let canon_src = source
+        .canonicalize()
+        .map_err(|e| format!("无法读取文件 {}：{e}", source.display()))?;
+    let meta = std::fs::metadata(&canon_src)
+        .map_err(|e| format!("无法读取文件 {}：{e}", source.display()))?;
+    if !meta.is_file() {
+        return Err("只能附加普通文件".into());
     }
-    let Ok(bytes) = std::fs::read(source) else {
-        return source.to_path_buf();
-    };
+    let ws_canon = workspace_root
+        .canonicalize()
+        .map_err(|_| "工作区目录不可用".to_string())?;
+    if canon_src.starts_with(&ws_canon) {
+        return Ok(canon_src);
+    }
+    if meta.len() as usize > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "文件过大（{} MB，上限 {} MB）",
+            meta.len().div_ceil(1024 * 1024),
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_ATTACHMENT_BYTES));
+    std::fs::File::open(&canon_src)
+        .map_err(|e| format!("无法打开文件：{e}"))?
+        .take((MAX_ATTACHMENT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取文件：{e}"))?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "文件过大（上限 {} MB）",
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
     let name = source
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -2298,29 +2657,35 @@ fn stage_attachment(
 ///
 /// Content-hash name — re-pasting the same image is idempotent, and two
 /// different files sharing a filename never collide.
-fn stage_bytes(bytes: &[u8], name: &str, workspace_root: &std::path::Path) -> std::path::PathBuf {
-    let dir = workspace_root.join(".husk").join("attachments");
-    let gitignore = workspace_root.join(".husk").join(".gitignore");
-    if std::fs::create_dir_all(&dir).is_ok() && !gitignore.exists() {
-        let _ = std::fs::write(&gitignore, "*\n");
+fn stage_bytes(
+    bytes: &[u8],
+    name: &str,
+    workspace_root: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "附件过大（{} MB，上限 {} MB）",
+            bytes.len().div_ceil(1024 * 1024),
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
     }
-    let hash = xxhash_rust::xxh3::xxh3_64(bytes);
-    let as_path = std::path::Path::new(name);
-    let stem = as_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".into());
-    let ext = as_path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+    let dir = ensure_attachments_dir(workspace_root)?;
+    let normalized = shrink_png_if_needed(bytes);
+    let data = normalized.as_ref();
+    if data.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "附件过大（{} MB，上限 {} MB）",
+            data.len().div_ceil(1024 * 1024),
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    let hash = xxhash_rust::xxh3::xxh3_64(data);
+    let (stem, ext) = sanitize_attachment_filename(name);
     let staged = dir.join(format!("{stem}-{hash:016x}{ext}"));
-    if !staged.exists() && std::fs::write(&staged, bytes).is_err() {
-        // Unwritable workspace — hand back nothing rather than a path that
-        // does not exist (`describe_attachment` then reports the failure).
-        return staged;
+    if !staged.exists() {
+        std::fs::write(&staged, data).map_err(|e| format!("无法保存附件：{e}"))?;
     }
-    staged
+    Ok(staged)
 }
 
 /// Stage a PNG read from the *system* clipboard (see `paste_clipboard`) and
@@ -2330,13 +2695,70 @@ pub(crate) fn stage_clipboard_image(
     png: &[u8],
     workspace_root: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
-    let path = stage_bytes(png, "clipboard.png", workspace_root);
+    if png.is_empty() {
+        return Err("剪贴板图片为空".into());
+    }
+    let path = stage_bytes(png, "clipboard.png", workspace_root)?;
     describe_attachment(&path, "clipboard.png".into())
 }
 
+/// Stage raw bytes received from a native macOS image drag (e.g. Chrome/Safari
+/// `<img>`, Preview, WeChat, or transcoded TIFF/HEIC promise) using the exact
+/// same attachment pipeline, size cap, and thumbnail format as clipboard paste.
+#[cfg(target_os = "macos")]
+pub(crate) fn stage_dropped_bytes(
+    bytes: &[u8],
+    name: &str,
+    workspace_root: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    if bytes.is_empty() {
+        return Err("拖入的图片为空".into());
+    }
+    let path = stage_bytes(bytes, name, workspace_root)?;
+    describe_attachment(&path, name.to_string())
+}
+
+/// Stage a local file delivered asynchronously by an `NSFilePromiseReceiver`
+/// (e.g. macOS Screenshot HUD or Photos) into `<workspace>/.husk/attachments/`.
+#[cfg(target_os = "macos")]
+pub(crate) fn stage_dropped_file(
+    source: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let p = source.to_string_lossy();
+    read_attachment_payload(&p, workspace_root, false)
+}
+
 /// RGBA8 → PNG. Needed because the clipboard hands over raw pixels while every
-/// provider (and `ImageRef`) speaks a real image format.
+/// provider (and `ImageRef`) speaks a real image format. Downscales oversized
+/// screenshots (> [`MAX_PNG_DIM`]) before encoding so Retina captures fit
+/// comfortably within provider size caps.
 pub(crate) fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "png encode: dimensions overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "png encode: rgba buffer length {} != expected {}",
+            rgba.len(),
+            expected
+        ));
+    }
+    if width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+        if let Some(buf) = image::RgbaImage::from_raw(width, height, rgba.to_vec()) {
+            let resized = image::DynamicImage::ImageRgba8(buf).resize(
+                MAX_PNG_DIM,
+                MAX_PNG_DIM,
+                image::imageops::FilterType::Triangle,
+            );
+            let mut out = Vec::new();
+            resized
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .map_err(|e| format!("png encode: {e}"))?;
+            return Ok(shrink_png_if_needed(&out).into_owned());
+        }
+    }
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -2349,7 +2771,7 @@ pub(crate) fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>
             .write_image_data(rgba)
             .map_err(|e| format!("png encode: {e}"))?;
     }
-    Ok(out)
+    Ok(shrink_png_if_needed(&out).into_owned())
 }
 
 /// The chip payload for one staged file — the single shape both
@@ -2380,21 +2802,27 @@ fn stage_clipboard_payload(
         .get("data")
         .and_then(|v| v.as_str())
         .ok_or("attach_bytes needs data")?;
+    // Pre-check encoded length before allocating decode buffer.
+    if data.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 16 {
+        return Err(format!(
+            "粘贴内容过大（上限 {} MB）",
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| format!("attach_bytes: bad base64: {e}"))?;
     if bytes.is_empty() {
         return Err("attach_bytes: empty payload".into());
     }
-    const MAX_PASTE_BYTES: usize = 24 * 1024 * 1024;
-    if bytes.len() > MAX_PASTE_BYTES {
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(format!(
             "粘贴内容过大（{} MB，上限 {} MB）",
-            bytes.len() / (1024 * 1024),
-            MAX_PASTE_BYTES / (1024 * 1024)
+            bytes.len().div_ceil(1024 * 1024),
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
         ));
     }
-    let path = stage_bytes(&bytes, &name, workspace_root);
+    let path = stage_bytes(&bytes, &name, workspace_root)?;
     describe_attachment(&path, name)
 }
 
@@ -2442,7 +2870,7 @@ fn notify_desktop(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        if let Some(win) = app.get_webview_window("main") {
+        if let Some(win) = app.get_window("main") {
             let _ = win.request_user_attention(Some(tauri::UserAttentionType::Informational));
         }
     }
@@ -2559,7 +2987,7 @@ pub(crate) fn open_from_notification(app: &tauri::AppHandle, target: serde_json:
     use tauri::Emitter as _;
     let app2 = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app2.get_webview_window("main") {
+        if let Some(win) = app2.get_window("main") {
             let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
@@ -2639,6 +3067,40 @@ fn workspace_changes_response(
         Err(GitError::NotARepo(_)) => Ok(serde_json::json!({ "repo": false, "files": [] })),
         Err(error) => Err(format!("workspace_changes_failed: {error}")),
     }
+}
+
+/// Workspace-relative path OR absolute path inside a granted linked root →
+/// canonicalized and contained. `..` escapes and ungranted paths are refused.
+fn resolve_session_path(
+    root: &std::path::Path,
+    linked: &[std::path::PathBuf],
+    raw: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty path".into());
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("path escapes workspace".into());
+    }
+    if p.is_absolute() {
+        let canon = p.canonicalize().map_err(|e| format!("{trimmed}: {e}"))?;
+        let ws = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if canon.starts_with(&ws) {
+            return Ok(canon);
+        }
+        for base in linked {
+            let base = base.canonicalize().unwrap_or_else(|_| base.clone());
+            if canon.starts_with(&base) {
+                return Ok(canon);
+            }
+        }
+        return Err("path escapes workspace".into());
+    }
+    resolve_workspace_path(root, trimmed)
 }
 
 /// Workspace-relative path → absolute, canonicalized and contained —
@@ -2754,36 +3216,69 @@ fn mime_ext(mime: &str) -> Option<&'static str> {
     }
 }
 
+/// Cut `bytes` to at most `max_bytes` without splitting a multi-byte UTF-8 char.
+fn utf8_safe_prefix(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    let mut n = max_bytes;
+    while n > 0 && (bytes[n] & 0b1100_0000) == 0b1000_0000 {
+        n -= 1;
+    }
+    &bytes[..n]
+}
+
 fn describe_attachment(path: &std::path::Path, name: String) -> Result<serde_json::Value, String> {
+    use std::io::Read as _;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("无法读取附件 {}：{e}", path.display()))?;
+    if !meta.is_file() {
+        return Err("附件不是普通文件".into());
+    }
+    let size = meta.len();
     let staged = path.to_string_lossy().to_string();
     if let Some(img) = agent_llm::types::ImageRef::for_path(path.to_path_buf()) {
+        if size == 0 {
+            return Err("图片文件为空".into());
+        }
+        if size as usize > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "图片过大（{} MB，上限 {} MB）",
+                size.div_ceil(1024 * 1024),
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        let data_url = img
+            .data_url()
+            .ok_or_else(|| format!("无法读取图片：{}", path.display()))?;
         return Ok(serde_json::json!({
             "path": staged, "name": name, "kind": "image",
-            "data_url": img.data_url(),
+            "data_url": data_url,
+            "size": size,
         }));
     }
     const MAX_BYTES: usize = 32 * 1024;
-    match std::fs::read(path) {
-        Ok(bytes) if bytes.contains(&0) => Ok(serde_json::json!({
-            "path": staged, "name": name, "kind": "binary",
-        })),
-        Ok(bytes) => {
-            let truncated = bytes.len() > MAX_BYTES;
-            let capped = if truncated {
-                &bytes[..MAX_BYTES]
-            } else {
-                &bytes[..]
-            };
-            Ok(serde_json::json!({
-                "path": staged,
-                "name": name,
-                "kind": "text",
-                "content": String::from_utf8_lossy(capped),
-                "truncated": truncated,
-            }))
-        }
-        Err(e) => Err(format!("read {}: {e}", path.display())),
+    let mut bytes = Vec::with_capacity((size as usize).min(MAX_BYTES + 1));
+    std::fs::File::open(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.contains(&0) {
+        return Ok(serde_json::json!({
+            "path": staged, "name": name, "kind": "binary", "size": size,
+        }));
     }
+    let truncated = bytes.len() > MAX_BYTES || size as usize > MAX_BYTES;
+    let capped = utf8_safe_prefix(&bytes, MAX_BYTES);
+    Ok(serde_json::json!({
+        "path": staged,
+        "name": name,
+        "kind": "text",
+        "content": String::from_utf8_lossy(capped),
+        "truncated": truncated,
+        "size": size,
+    }))
 }
 
 /// The two skill roots the app writes to (`create_skill`), so anything else
@@ -2925,6 +3420,69 @@ fn unmask_config_keys(payload: &mut serde_json::Value, stored: &agent_llm::AppCo
     }
 }
 
+fn parse_probe_payload(
+    payload: Option<serde_json::Value>,
+    stored: &agent_llm::AppConfig,
+) -> Result<(agent_llm::ProviderConfig, String), String> {
+    let val = payload.ok_or("test_provider_config requires payload")?;
+    let model = val
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("请填写要测试的模型 ID")?
+        .to_string();
+    let provider_id = val
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut provider_val = val
+        .get("provider")
+        .cloned()
+        .ok_or("test_provider_config requires payload.provider")?;
+    let is_mask = provider_val
+        .get("api_key")
+        .or_else(|| provider_val.get("apiKey"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|k| k == KEY_MASK);
+    if is_mask {
+        let kept = provider_id
+            .and_then(|id| stored.providers.get(id))
+            .map(|p| p.api_key.clone())
+            .unwrap_or_default();
+        if let Some(obj) = provider_val.as_object_mut() {
+            obj.remove("apiKey");
+            obj.insert("api_key".into(), serde_json::Value::String(kept));
+        }
+    }
+    let provider: agent_llm::ProviderConfig =
+        serde_json::from_value(provider_val).map_err(|e| format!("provider config: {e}"))?;
+    Ok((provider, model))
+}
+
+async fn test_provider_config_op(
+    payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let cfg_dir = crate::kernel::app_paths().config_dir;
+    let stored = agent_llm::AppConfig::load(&cfg_dir, None).unwrap_or_default();
+    let (provider, model) = parse_probe_payload(payload, &stored)?;
+    let result = agent_llm::probe::probe_provider(
+        &provider,
+        &model,
+        agent_llm::probe::DEFAULT_PROBE_TIMEOUT,
+    )
+    .await;
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+fn http_endpoint(raw: &str) -> Result<reqwest::Url, String> {
+    reqwest::Url::parse(raw)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some())
+        .ok_or_else(|| "需要有效的 HTTP(S) 地址".to_owned())
+}
+
 /// Slug check for user-created ids (skill names, plugin ids, subagent
 /// names) — lowercase alnum + `-`/`_` only, so names stay path-safe.
 fn valid_slug(s: &str) -> bool {
@@ -2933,31 +3491,39 @@ fn valid_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+const MAX_RECENT_SCAN_ENTRIES: usize = 5_000;
+
 /// Recursive walk for `recent_artifacts` — `(rel path, file name, mtime
-/// secs)` per file, depth-capped so a stray deep tree can't stall the UI.
+/// secs)` per file, depth- and entry-capped so a stray large directory can't
+/// stall the UI.
 fn collect_recent_files(
     root: &std::path::Path,
     dir: &std::path::Path,
     depth: usize,
+    budget: &mut usize,
     out: &mut Vec<(String, String, u64)>,
 ) {
-    if depth == 0 {
+    if depth == 0 || *budget == 0 {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Hidden entries (`.dashi-ppt-project`) and officecli's own crash
-        // dumps are workspace bookkeeping, not produced files.
-        if name.starts_with('.') || name.starts_with("hs_err") {
+        // Hidden entries, Office temp lock files (`~$...`), and crash dumps
+        // are workspace bookkeeping, not produced deliverables.
+        if name.starts_with('.') || name.starts_with("~$") || name.starts_with("hs_err") {
             continue;
         }
         let path = entry.path();
         match entry.file_type() {
             Ok(ft) if ft.is_dir() => {
-                collect_recent_files(root, &path, depth - 1, out);
+                collect_recent_files(root, &path, depth - 1, budget, out);
             }
             Ok(ft) if ft.is_file() => {
                 let Ok(rel) = path.strip_prefix(root) else {
@@ -2995,22 +3561,6 @@ fn new_mcp_manifest(id: &str, name: &str, entry: serde_json::Value) -> serde_jso
     m
 }
 
-/// Existing workspace paths may be aliases (symlinks or platform spelling).
-/// A missing path fails closed rather than becoming the current directory.
-pub(super) fn workspace_paths_match(root: &str, expected: &std::path::Path) -> bool {
-    if root.is_empty() {
-        return false;
-    }
-    let requested = std::path::Path::new(root);
-    if requested == expected {
-        return true;
-    }
-    match (requested.canonicalize(), expected.canonicalize()) {
-        (Ok(requested), Ok(expected)) => requested == expected,
-        _ => false,
-    }
-}
-
 fn merge_appearance_settings(
     current: &husk_host::prefs::AppearanceSettings,
     patch: &serde_json::Value,
@@ -3032,6 +3582,88 @@ fn merge_appearance_settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_operations_reject_a_stale_workspace_before_touching_the_same_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let paths =
+            agent_paths::AppPaths::new(tmp.path().join("config"), tmp.path().join("data"), ".husk");
+        let (mut mgr, _events) = super::SessionManager::spawn_at(Some(a.clone()), paths).unwrap();
+        let store_a = mgr.active_store().unwrap();
+        store_a.set_pinned(1, true).unwrap();
+        mgr.switch_workspace(b.clone()).unwrap();
+        let store_b = mgr.active_store().unwrap();
+        store_b
+            .snapshot(1, &[agent_llm::types::ChatMessage::user("only B")])
+            .unwrap();
+        let state = std::sync::Mutex::new(mgr);
+        let call = |op, root: Option<&std::path::Path>, id| {
+            super::session_operation(
+                &state,
+                op,
+                id,
+                root.map(|p| p.to_string_lossy().into_owned()),
+                Some(serde_json::json!({"tools": ["write"], "pinned": true})),
+            )
+        };
+        for op in [
+            "open",
+            "delete",
+            "fork",
+            "history_page",
+            "history_raw",
+            "changes_feed",
+            "tool_rows_feed",
+        ] {
+            for (path, id) in [
+                (Some(&a), Some(1)),
+                (None, Some(1)),
+                (Some(&b), None),
+                (Some(&b), Some(0)),
+                (Some(&b), Some(-1)),
+            ] {
+                assert!(call(op, path.map(|p| p.as_path()), id).is_err(), "{op}");
+            }
+        }
+        assert!(call("new", Some(&a), None).is_err());
+        assert!(call("new", None, None).is_err());
+        assert!(call("pin_global", None, Some(1)).is_err());
+        call("pin_global", Some(&a), Some(1)).unwrap();
+        assert!(store_a.meta(1).unwrap().pinned_global);
+        assert!(!store_b.meta(1).unwrap().pinned_global);
+        assert_eq!(store_b.list().len(), 1);
+        let page = call("history_page", Some(&a.join("../b")), Some(1)).unwrap();
+        assert_eq!(page["history_total"], 1);
+        assert_eq!(call("fork", Some(&b), Some(1)).unwrap()["id"], 2);
+        let receipt = call("delete", Some(&b), Some(2)).unwrap();
+        assert_eq!(receipt["deleted"], 2);
+        assert_eq!(receipt["active"], 1);
+        assert!(call("delete", Some(&b), Some(2)).is_err());
+        assert!(call("history_page", Some(&b), Some(2)).is_err());
+    }
+
+    #[test]
+    fn failed_post_delete_view_preserves_commit_and_cleanup_error() {
+        let receipt = super::deletion_receipt(1, 2, vec!["cleanup".into()], Err("read".into()));
+        assert_eq!(receipt["deleted"], 1);
+        assert_eq!(receipt["active"], 2);
+        assert_eq!(receipt["view_failed"], true);
+        assert_eq!(receipt["warnings"].as_array().unwrap().len(), 2);
+        assert!(receipt.get("history").is_none());
+    }
+
+    #[test]
+    fn endpoints_require_http_and_a_host() {
+        assert!(super::http_endpoint("https://example.org/path?q=a&b=2").is_ok());
+        assert!(super::http_endpoint("http://127.0.0.1:8080").is_ok());
+        for bad in ["https://", "https://bad host/", "file:///tmp/test"] {
+            assert!(super::http_endpoint(bad).is_err());
+        }
+    }
+
     #[test]
     fn appearance_patch_saves_strip_order_and_hidden_modules() {
         let current = husk_host::prefs::AppearanceSettings {
@@ -3100,6 +3732,21 @@ mod tests {
             .success());
         let (_, prefix) = workspace_changes_scope(&repo.join("nested")).unwrap();
         assert_eq!(prefix.as_deref(), Some(std::path::Path::new("nested")));
+    }
+
+    #[test]
+    fn git_info_distinguishes_a_plain_folder_from_a_failed_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert_eq!(
+            super::git_info_response(dir.path(), true).unwrap()["repo"],
+            false
+        );
+        assert_eq!(
+            super::git_info_response(&missing, false).unwrap()["dirty"],
+            0
+        );
+        assert!(super::git_info_response(&missing, true).is_err());
     }
 
     #[test]
@@ -3397,6 +4044,48 @@ mod tests {
     }
 
     #[test]
+    fn probe_payload_unmasks_saved_provider_key_and_requires_model() {
+        let stored: agent_llm::AppConfig = serde_json::from_value(serde_json::json!({
+            "providers": {
+                "openai": {
+                    "kind": "openai_completions",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-stored-secret"
+                }
+            }
+        }))
+        .unwrap();
+
+        let (cfg, model) = parse_probe_payload(
+            Some(serde_json::json!({
+                "provider_id": "openai",
+                "model": "gpt-4.1-mini",
+                "provider": {
+                    "kind": "openai_completions",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": KEY_MASK
+                }
+            })),
+            &stored,
+        )
+        .unwrap();
+        assert_eq!(cfg.api_key, "sk-stored-secret");
+        assert_eq!(model, "gpt-4.1-mini");
+
+        assert!(parse_probe_payload(
+            Some(serde_json::json!({
+                "model": "   ",
+                "provider": {
+                    "kind": "openai_completions",
+                    "base_url": "https://api.openai.com/v1"
+                }
+            })),
+            &stored,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn stdio_mcp_added_from_ui_is_sandboxed() {
         let m = new_mcp_manifest(
             "fs",
@@ -3426,13 +4115,13 @@ mod tests {
     #[test]
     fn staged_bytes_are_idempotent_and_content_addressed() {
         let ws = tempfile::tempdir().unwrap();
-        let a = stage_bytes(PNG, "clipboard.png", ws.path());
-        let b = stage_bytes(PNG, "clipboard.png", ws.path());
+        let a = stage_bytes(PNG, "clipboard.png", ws.path()).unwrap();
+        let b = stage_bytes(PNG, "clipboard.png", ws.path()).unwrap();
         assert_eq!(a, b, "same bytes + name must reuse one staged file");
         assert!(a.exists());
-        assert!(a.starts_with(ws.path().join(".husk/attachments")));
+        assert!(a.starts_with(ws.path().canonicalize().unwrap().join(".husk/attachments")));
 
-        let other = stage_bytes(b"different", "clipboard.png", ws.path());
+        let other = stage_bytes(b"different", "clipboard.png", ws.path()).unwrap();
         assert_ne!(a, other, "different content must not collide");
         // Uploads never pollute `git status`.
         assert!(ws.path().join(".husk/.gitignore").exists());
@@ -3442,22 +4131,57 @@ mod tests {
     fn describe_classifies_image_text_and_binary() {
         let ws = tempfile::tempdir().unwrap();
 
-        let img = stage_bytes(PNG, "clipboard.png", ws.path());
+        let img = stage_bytes(PNG, "clipboard.png", ws.path()).unwrap();
         let chip = describe_attachment(&img, "clipboard.png".into()).unwrap();
         assert_eq!(chip["kind"], "image");
+        assert_eq!(chip["size"], PNG.len());
         assert!(chip["data_url"]
             .as_str()
             .unwrap()
             .starts_with("data:image/png;base64,"));
 
-        let txt = stage_bytes(b"hello\n", "note.md", ws.path());
+        let txt = stage_bytes(b"hello\n", "note.md", ws.path()).unwrap();
         let chip = describe_attachment(&txt, "note.md".into()).unwrap();
         assert_eq!(chip["kind"], "text");
         assert_eq!(chip["content"], "hello\n");
+        assert_eq!(chip["size"], 6);
 
-        let bin = stage_bytes(b"a\0b", "blob.bin", ws.path());
+        let bin = stage_bytes(b"a\0b", "blob.bin", ws.path()).unwrap();
         let chip = describe_attachment(&bin, "blob.bin".into()).unwrap();
         assert_eq!(chip["kind"], "binary");
+        assert_eq!(chip["size"], 3);
+    }
+
+    #[test]
+    fn missing_image_and_symlink_attachments_dir_are_rejected() {
+        let ws = tempfile::tempdir().unwrap();
+        assert!(describe_attachment(&ws.path().join("missing.png"), "missing.png".into()).is_err());
+        assert!(read_attachment_payload("/nonexistent/file.png", ws.path(), false).is_err());
+
+        // UTF-8 safe truncation never emits replacement characters at the 32 KiB cut.
+        let chinese = "中".repeat(12_000); // 36,000 bytes (> 32 KiB)
+        let staged = stage_bytes(chinese.as_bytes(), "cn.txt", ws.path()).unwrap();
+        let chip = describe_attachment(&staged, "cn.txt".into()).unwrap();
+        assert_eq!(chip["truncated"], true);
+        let content = chip["content"].as_str().unwrap();
+        assert!(!content.contains('\u{FFFD}'));
+        assert!(content.chars().all(|c| c == '中'));
+
+        // Sanitized filenames cannot inject quotes or path separators.
+        let (stem, ext) = sanitize_attachment_filename("a/b\"c\n.png");
+        assert!(!stem.contains(['/', '"', '\n']));
+        assert_eq!(ext, ".png");
+
+        // Symlinked `.husk/attachments` is refused.
+        #[cfg(unix)]
+        {
+            let ws2 = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir(ws2.path().join(".husk")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), ws2.path().join(".husk/attachments"))
+                .unwrap();
+            assert!(stage_bytes(PNG, "x.png", ws2.path()).is_err());
+        }
     }
 
     #[test]
@@ -3534,6 +4258,61 @@ mod tests {
         assert!(stage_clipboard_payload(Some(&bad_b64), ws.path()).is_err());
         let empty = serde_json::json!({ "name": "x.png", "data": "" });
         assert!(stage_clipboard_payload(Some(&empty), ws.path()).is_err());
+    }
+
+    #[test]
+    fn resolve_session_path_allows_workspace_and_linked_roots_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let linked = tmp.path().join("linked");
+        let outside = tmp.path().join("outside");
+        for d in [&ws, &linked, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(ws.join("a.docx"), "a").unwrap();
+        std::fs::write(linked.join("b.pptx"), "b").unwrap();
+        std::fs::write(outside.join("c.xlsx"), "c").unwrap();
+
+        assert!(resolve_session_path(&ws, &[linked.clone()], "a.docx").is_ok());
+        assert!(resolve_session_path(
+            &ws,
+            &[linked.clone()],
+            linked.join("b.pptx").to_str().unwrap()
+        )
+        .is_ok());
+        assert!(resolve_session_path(
+            &ws,
+            &[linked.clone()],
+            outside.join("c.xlsx").to_str().unwrap()
+        )
+        .is_err());
+        assert!(resolve_session_path(&ws, &[linked], "../outside/c.xlsx").is_err());
+    }
+
+    #[test]
+    fn collect_recent_files_skips_office_locks_and_respects_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("report.docx"), "ok").unwrap();
+        std::fs::write(root.join("~$report.docx"), "lock").unwrap();
+        std::fs::write(root.join(".hidden"), "h").unwrap();
+        std::fs::write(root.join("hs_err_pid1.log"), "crash").unwrap();
+
+        let mut found = Vec::new();
+        let mut budget = MAX_RECENT_SCAN_ENTRIES;
+        collect_recent_files(root, root, 3, &mut budget, &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, "report.docx");
+
+        // Tight budget caps total entries scanned.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.path().join(format!("f{i}.docx")), "x").unwrap();
+        }
+        let mut capped = Vec::new();
+        let mut small_budget = 5;
+        collect_recent_files(dir.path(), dir.path(), 3, &mut small_budget, &mut capped);
+        assert!(capped.len() <= 5, "got {}", capped.len());
     }
 }
 

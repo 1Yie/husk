@@ -112,10 +112,18 @@ fn git_target(address: &str) -> bool {
         return false;
     }
     if let Ok(url) = tauri::Url::parse(address) {
+        let host_ok = url
+            .host_str()
+            .is_some_and(|host| !host.is_empty() && !host.starts_with('-'));
+        let user_ok = if url.scheme() == "ssh" {
+            !url.username().starts_with('-')
+        } else {
+            url.username().is_empty()
+        };
         return matches!(url.scheme(), "https" | "ssh")
-            && url.host_str().is_some()
+            && host_ok
             && url.password().is_none()
-            && (url.scheme() == "ssh" || url.username().is_empty())
+            && user_ok
             && url.path().len() > 1;
     }
     // Git's scp-style SSH shorthand.
@@ -179,19 +187,56 @@ impl Source {
 
     pub(super) fn prepare(&self, path: &Path) -> Result<PathBuf, String> {
         let slot = self.destination().ok_or("请选择 Git 或 SSH")?;
-        let mut selected = slot.lock().map_err(|e| e.to_string())?;
-        if selected.as_deref() != Some(path) || path.canonicalize().ok().as_deref() != Some(path) {
-            return Err("请重新选择本地文件夹".into());
-        }
+        // Validate and consume the selected directory under the lock, then
+        // release it BEFORE running a potentially 600s `git clone` / 30s `sshfs`
+        // so concurrent picker calls never deadlock on the static mutex.
+        let verified = {
+            let mut selected = slot.lock().map_err(|e| e.to_string())?;
+            if selected.as_deref() != Some(path)
+                || path.canonicalize().ok().as_deref() != Some(path)
+            {
+                return Err("请重新选择本地文件夹".into());
+            }
+            selected.take().unwrap()
+        };
         let target = match self {
-            Self::Git { address } => clone_target(path, address)?,
+            Self::Git { address } => match clone_target(&verified, address) {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Ok(mut selected) = slot.lock() {
+                        if selected.is_none() {
+                            *selected = Some(verified);
+                        }
+                    }
+                    return Err(e);
+                }
+            },
             _ => {
-                require_empty(path)?;
-                path.to_owned()
+                if let Err(e) = require_empty(&verified) {
+                    if let Ok(mut selected) = slot.lock() {
+                        if selected.is_none() {
+                            *selected = Some(verified);
+                        }
+                    }
+                    return Err(e);
+                }
+                verified.clone()
             }
         };
-        self.run(&target)?;
-        *selected = None;
+        let is_git = matches!(self, Self::Git { .. });
+        if let Err(e) = self.run(&target) {
+            // Reclaim half-cloned directory created by an aborted/timed-out git
+            // clone so a retry isn't permanently blocked by "已存在".
+            if is_git && target != verified && target.exists() {
+                let _ = std::fs::remove_dir_all(&target);
+            }
+            if let Ok(mut selected) = slot.lock() {
+                if selected.is_none() {
+                    *selected = Some(verified);
+                }
+            }
+            return Err(e);
+        }
         Ok(target)
     }
 
@@ -213,6 +258,7 @@ impl Source {
             }
             Self::Git { address } => {
                 let mut cmd = Command::new("git");
+                let cli_target = external_path(path);
                 cmd.env("GIT_TERMINAL_PROMPT", "0")
                     .env("GIT_ALLOW_PROTOCOL", "https:ssh")
                     .env(
@@ -220,7 +266,7 @@ impl Source {
                         "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15",
                     )
                     .args(["clone", "--", address])
-                    .arg(path);
+                    .arg(&cli_target);
                 (cmd, "Git 克隆失败，请检查仓库地址、网络和凭据", 600)
             }
         };
@@ -264,6 +310,23 @@ impl Source {
     }
 }
 
+/// Strip Windows `\\?\` verbatim prefixes produced by `canonicalize()` before
+/// handing a path to MSYS2/MinGW `git.exe`, which fails on verbatim paths.
+fn external_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 fn sshfs() -> PathBuf {
     #[cfg(target_os = "macos")]
     for file in ["/opt/homebrew/bin/sshfs", "/usr/local/bin/sshfs"] {
@@ -305,6 +368,8 @@ mod tests {
             "ext::cmd",
             "https://token@example.org/r",
             "user@-host:repo",
+            "ssh://-oProxyCommand=id@example.org/team/repo.git",
+            "ssh://git@-example.org/team/repo.git",
         ] {
             assert!(!git_target(value), "{value}");
         }

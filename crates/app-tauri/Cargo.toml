@@ -20,6 +20,29 @@ name = "macos_traffic_lights"
 path = "backend/macos_traffic_lights_test.rs"
 harness = false
 
+[[test]]
+name = "native_desktop"
+path = "backend/native_desktop_test.rs"
+harness = false
+
+[[test]]
+name = "native_browser"
+path = "backend/native_browser_test.rs"
+harness = false
+
+[[test]]
+name = "macos_drag_drop"
+path = "backend/macos_drag_drop_test.rs"
+harness = false
+
+[[test]]
+name = "macos_sidebar_glass"
+path = "backend/macos_sidebar_glass_test.rs"
+harness = false
+
+[dev-dependencies]
+agent-testkit.workspace = true
+
 [dependencies]
 agent-context = { path = "../agent-context" }
 agent-code-mode = { workspace = true }
@@ -34,13 +57,14 @@ agent-paths = { workspace = true }
 agent-sandbox = { workspace = true }
 dirs.workspace = true
 base64.workspace = true
-tauri = { version = "2.13", features = ["tray-icon"] }
+tauri = { version = "2.13", features = ["tray-icon", "unstable"] }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 rfd = "0.18"
+image.workspace = true
 png = "0.18"
 portable-pty = "0.9"
 fontdb = "0.24"

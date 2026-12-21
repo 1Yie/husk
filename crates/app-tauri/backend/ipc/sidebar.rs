@@ -48,6 +48,20 @@ impl Mutation {
                 | "remove_workspace"
         ))
     }
+
+    /// Bump `REVISION` immediately (e.g. while still holding the manager lock,
+    /// before reading post-mutation views off-lock) and disarm the drop hook so
+    /// the revision only increments once. Early error returns still bump on Drop.
+    pub(super) fn bump_now(&mut self) {
+        if self.0 {
+            self.0 = false;
+            REVISION.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.0 = false;
+    }
 }
 impl Drop for Mutation {
     fn drop(&mut self) {
@@ -119,12 +133,16 @@ struct CachedProject {
 }
 impl CachedProject {
     fn refresh(&mut self, id: i64) -> Option<ProjectSessionRow> {
-        let row = self
-            .source
-            .store
-            .as_ref()
-            .and_then(|s| s.meta(id))
-            .map(|m| self.source.row(m));
+        let Some(store) = self.source.store.as_ref() else {
+            return self.rows.get(&id).cloned();
+        };
+        // Distinguish real deletion (`Ok(None)`) from transient disk/lock I/O
+        // errors (`Err(_)`) so a temporary hiccup never evicts a live row.
+        let meta = match store.meta_checked(id) {
+            Ok(meta) => meta,
+            Err(_) => return self.rows.get(&id).cloned(),
+        };
+        let row = meta.map(|m| self.source.row(m));
         // A new/missing row or archive transition changes enumeration, unlike
         // title/preview/stamp edits. Never publish it under the old cursors.
         self.dirty |= self.rows.get(&id).map(|r| r.archived) != row.as_ref().map(|r| r.archived);
@@ -219,19 +237,29 @@ impl SidebarCache {
         }
         for p in &mut self.projects {
             // Clear stale flags when a parked turn ends or active id changes.
+            // Track rows transitioning `running: true -> false` (retired parked
+            // actors that disappeared from `p.source.live`) so their final
+            // committed title, preview, and `updated_at` refresh immediately
+            // instead of staying stale until `RECONCILE_TTL`.
+            let mut retired_ids = Vec::new();
             for row in p.rows.values_mut() {
-                row.active = p.source.project.current && row.id == p.source.active_id;
-                row.running = p
+                let was_running = row.running;
+                let now_running = p
                     .source
                     .live
                     .get(&row.id)
                     .is_some_and(|(_, running)| *running);
+                row.active = p.source.project.current && row.id == p.source.active_id;
+                row.running = now_running;
                 if let Some((preview, _)) = p.source.live.get(&row.id) {
                     row.preview = sidebar_text(preview);
+                } else if was_running && !now_running {
+                    retired_ids.push(row.id);
                 }
             }
             if !rebuild {
                 let mut ids: Vec<_> = p.source.live.keys().copied().collect();
+                ids.extend(retired_ids);
                 if p.source.active_id != 0 {
                     ids.push(p.source.active_id);
                 }
@@ -269,7 +297,9 @@ impl SidebarCache {
                 }
             })
             .collect();
-        let mut all: Vec<_> = self
+        // Sort borrowed references and only clone the surviving global-pinned +
+        // top-6 recent entries rather than cloning every row across all projects.
+        let mut refs: Vec<(&CachedProject, &ProjectSessionRow)> = self
             .projects
             .iter()
             .filter(|p| !p.source.project.office)
@@ -277,19 +307,18 @@ impl SidebarCache {
                 p.rows
                     .values()
                     .filter(|r| !r.archived)
-                    .map(|r| p.entry(r.clone()))
+                    .map(move |r| (p, r))
             })
             .collect();
-        all.sort_by(|a, b| {
-            b.row
-                .updated_at
-                .cmp(&a.row.updated_at)
-                .then(a.root.cmp(&b.root))
-                .then(b.row.id.cmp(&a.row.id))
+        refs.sort_by(|(pa, a), (pb, b)| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| pa.source.project.root.cmp(&pb.source.project.root))
+                .then_with(|| b.id.cmp(&a.id))
         });
-        let mut remaining = 6;
-        all.retain(|e| {
-            e.row.pinned_global
+        let mut remaining = 6usize;
+        refs.retain(|(_, r)| {
+            r.pinned_global
                 || if remaining > 0 {
                     remaining -= 1;
                     true
@@ -297,7 +326,11 @@ impl SidebarCache {
                     false
                 }
         });
-        all.sort_by_key(|e| !e.row.pinned_global);
+        refs.sort_by_key(|(_, r)| !r.pinned_global);
+        let all: Vec<Entry> = refs
+            .into_iter()
+            .map(|(p, r)| p.entry(r.clone()))
+            .collect();
         let active = self
             .projects
             .iter()
@@ -411,27 +444,45 @@ pub(super) fn dispatch(
 ) -> Result<serde_json::Value, String> {
     let request: Request = serde_json::from_value(payload.unwrap_or_else(|| serde_json::json!({})))
         .map_err(|_| "invalid sidebar request")?;
+    if matches!(op, "sidebar_row" | "session_title") {
+        super::sessions::session_target(root, id)?;
+    }
+    if matches!(op, "sidebar_page" | "sidebar_rows")
+        && (root.is_none_or(|s| s.trim().is_empty()) || request.ids.iter().any(|id| *id <= 0))
+    {
+        return Err("invalid sidebar target".into());
+    }
     if matches!(op, "sidebar" | "sidebar_row" | "session_title") {
         let (seed, revision) = {
             let mgr = state.lock().map_err(|e| e.to_string())?;
             (mgr.sidebar_seed(), REVISION.load(Ordering::SeqCst))
         };
         // Including canonicalization, recents IO, and opening inactive stores.
-        let sources = seed.snapshot().sidebar_sources();
+        let snapshot = seed.snapshot();
         if op != "sidebar" {
             let root = root.ok_or("session detail needs path")?;
             let id = id.ok_or("session detail needs id")?;
-            let source = sources.iter().find(|p| p.project.root == root);
-            let meta = source.and_then(|p| p.store.as_ref().and_then(|s| s.meta(id)));
+            let source = snapshot
+                .sidebar_source_matching(|p| super::sessions::workspace_paths_match(root, p));
+            let meta = match source.as_ref() {
+                Some(source) => match source.store.as_ref() {
+                    Some(store) => store.meta_checked(id).map_err(|e| e.to_string())?,
+                    // A known project without a store yet (e.g. fresh office
+                    // workspace before its first session) has no rows, not an I/O error.
+                    None => None,
+                },
+                None => None,
+            };
             // Explicit editor detail, never placed in the bounded sidebar cache.
             if op == "session_title" {
                 return meta
                     .map(|m| serde_json::json!({ "title": m.title }))
                     .ok_or_else(|| "session not found".into());
             }
-            let row = source.and_then(|p| meta.map(|m| p.row(m)));
+            let row = source.as_ref().and_then(|p| meta.map(|m| p.row(m)));
             return Ok(serde_json::json!({ "known_project": source.is_some(), "row": row }));
         }
+        let sources = snapshot.sidebar_sources();
         let mut cache = CACHE.lock().map_err(|e| e.to_string())?;
         if revision != REVISION.load(Ordering::SeqCst) {
             return Err(EXPIRED.into());
@@ -475,7 +526,11 @@ pub(super) fn dispatch(
             .ok_or(EXPIRED)?;
         let mut rows = Vec::new();
         let mut missing = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(request.ids.len());
         for id in request.ids {
+            if !seen.insert(id) {
+                continue;
+            }
             if let Some(row) = p.refresh(id) {
                 rows.push(row);
             } else {
@@ -736,11 +791,27 @@ mod tests {
         for p in &mut stopped {
             p.live.clear();
         }
+        // Retired parked session commits final title/preview/updated_at before
+        // disappearing from `live`; warm poll must refresh it without relisting.
+        b.upsert_meta(SessionMeta {
+            id: 1,
+            title: "parked final title".into(),
+            preview: "parked final preview".into(),
+            updated_at: 2000,
+            pinned_global: true,
+            ..Default::default()
+        })
+        .unwrap();
         let stopped = cache.summary(stopped, 0, false, now, |_| {
             panic!("stop overlay must not list")
         });
         assert!(stopped.projects.iter().all(|p| !p.running));
         assert!(!stopped.active.unwrap().row.running);
+        let parked_after = cache.page("/b", false, &gen, None, 30, 0, now).unwrap();
+        assert_eq!(parked_after.rows[0].title, "parked final title");
+        assert_eq!(parked_after.rows[0].preview, "parked final preview");
+        assert_eq!(parked_after.rows[0].updated_at, 2000);
+        assert!(!parked_after.rows[0].running);
     }
 
     #[test]

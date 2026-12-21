@@ -1,7 +1,7 @@
 //! Window-local native backdrop for the React application shell.
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub mod macos;
 
 use serde::Deserialize;
 
@@ -44,8 +44,26 @@ impl Surface {
         Ok(())
     }
 
+    /// Whether this surface spans the entire WebView viewport (within subpixel
+    /// rounding tolerance, e.g. fractional DPR `getBoundingClientRect` vs
+    /// integer `innerWidth`). Full-viewport surfaces track window resizes
+    /// natively via AppKit autoresizing instead of lagging behind async IPC.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn fills_viewport(&self) -> bool {
+        let tol_x = 0.5_f64.min(self.viewport_width * 0.01);
+        let tol_y = 0.5_f64.min(self.viewport_height * 0.01);
+        self.width > 0.0
+            && self.height > 0.0
+            && self.x <= tol_x
+            && self.y <= tol_y
+            && self.x + self.width >= self.viewport_width - tol_x
+            && self.y + self.height >= self.viewport_height - tol_y
+    }
+
     /// CSS viewport coordinates become WebView-local AppKit points, never pixels.
     fn clipped(&self, width: f64, height: f64, flipped: bool) -> [f64; 4] {
+        let width = width.max(0.0);
+        let height = height.max(0.0);
         let sx = width / self.viewport_width;
         let sy = height / self.viewport_height;
         let x = (self.x * sx).clamp(0.0, width);
@@ -63,13 +81,11 @@ impl Surface {
 
 #[tauri::command]
 pub async fn sidebar_glass_update(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     revision: f64,
     surface: Option<Surface>,
 ) -> Result<bool, String> {
-    if window.label() != "main" {
-        return Err("sidebar glass is restricted to the main window".into());
-    }
+    super::local_application(&window)?;
     if !revision.is_finite() || !(0.0..=1e16).contains(&revision) {
         return Err("invalid sidebar glass revision".into());
     }
@@ -119,6 +135,7 @@ mod tests {
         assert_eq!(s.clipped(1000.0, 600.0, false), [0.0, 0.0, 200.0, 580.0]);
         s.width = 0.0;
         assert_eq!(s.clipped(1000.0, 600.0, false)[2], 0.0);
+        assert_eq!(s.clipped(-10.0, -20.0, false), [0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -132,5 +149,36 @@ mod tests {
         s.background[1] = 0.5;
         s.viewport_width = 0.0;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn detects_full_viewport_and_partial_surfaces() {
+        let full = Surface {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 840.0,
+            viewport_width: 1280.0,
+            viewport_height: 840.0,
+            background: [1.0; 3],
+            dark: false,
+        };
+        assert!(full.fills_viewport());
+
+        // Subpixel DPR rounding from `getBoundingClientRect()` vs integer `innerWidth`.
+        let subpixel = Surface {
+            width: 1279.67,
+            height: 839.75,
+            ..full.clone()
+        };
+        assert!(subpixel.fills_viewport());
+
+        // Partial sidebar surface or zero-sized surface must not use full autoresizing.
+        assert!(!surface().fills_viewport());
+        assert!(!Surface {
+            width: 0.0,
+            ..full
+        }
+        .fills_viewport());
     }
 }

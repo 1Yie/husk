@@ -11,12 +11,10 @@
 //!   screen"), shows the live action, and carries the **stop** button
 //!   that revokes the session whitelist.
 //!
-//! Both are spawned on `UiEvent::SessionToolWhitelisted{stopped:false}`
-//! for `tool_name == "computer"` and destroyed on `stopped:true` (or on
-//! app close). They are NOT in `tauri.conf.json`'s `windows` array —
-//! spawned imperatively so they can be brought up / down mid-session.
+//! The host reserves the desktop for a turn. An action waits for its HUD
+//! on the main thread, independently of approval events and the chat stream.
 
-use agent_ipc::UiEvent;
+use husk_host::desktop::{OverlayEvent, StopHandle};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// Logical size of the HUD bubble — one line of text plus the stop
@@ -32,7 +30,15 @@ const HUD_MARGIN: f64 = 12.0;
 /// `open_computer_overlay` on an already-open overlay repositions the
 /// HUD to the current monitor instead of duplicating it.
 pub fn open_computer_overlay(app: &AppHandle) -> Result<(), String> {
-    spawn_glow(app)?;
+    // The fullscreen frame is decorative. Without a transparent native
+    // window on macOS it would cover the very desktop we need to see.
+    #[cfg(not(target_os = "macos"))]
+    if let Err(error) = spawn_glow(app) {
+        tracing::warn!(%error, "desktop frame unavailable");
+        if let Some(window) = app.get_webview_window("computer-glow") {
+            let _ = window.destroy();
+        }
+    }
     spawn_hud(app)?;
     Ok(())
 }
@@ -42,7 +48,7 @@ pub fn open_computer_overlay(app: &AppHandle) -> Result<(), String> {
 pub fn close_computer_overlay(app: &AppHandle) {
     for label in ["computer-glow", "computer-hud"] {
         if let Some(w) = app.get_webview_window(label) {
-            let _ = w.close();
+            let _ = w.destroy();
         }
     }
 }
@@ -50,6 +56,7 @@ pub fn close_computer_overlay(app: &AppHandle) {
 /// The fullscreen click-through frame — owns the colored edge gradient.
 /// Click-through is the whole point: a normal window would eat every
 /// click the agent (and the user) tried to make.
+#[cfg(not(target_os = "macos"))]
 fn spawn_glow(app: &AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("computer-glow") {
         let _ = w.show();
@@ -72,6 +79,8 @@ fn spawn_glow(app: &AppHandle) -> Result<(), String> {
         WebviewUrl::App("overlay-glow.html".into()),
     )
     .title("Husk — computer control")
+    .focused(false)
+    .focusable(false)
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
@@ -83,12 +92,6 @@ fn spawn_glow(app: &AppHandle) -> Result<(), String> {
         builder.fullscreen(true)
     };
 
-    // `.transparent` is compiled out on macOS (`#[cfg(any(not(macos),
-    // macos-private-api))]`) — calling it unconditionally breaks the macOS
-    // cross-compile. Real overlay transparency there needs the
-    // `macos-private-api` Tauri feature; until that's enabled the glow is
-    // non-transparent on macOS but the window still builds and runs.
-    #[cfg(not(target_os = "macos"))]
     let builder = builder.transparent(true);
 
     let win = builder
@@ -132,6 +135,8 @@ fn spawn_hud(app: &AppHandle) -> Result<(), String> {
             WebviewUrl::App("overlay-hud.html".into()),
         )
         .title("Husk — controlling")
+        .focused(false)
+        .focusable(false)
         .decorations(false)
         // NOT transparent — the HUD is a solid card filling its window, so
         // alpha buys nothing (and `.transparent` doesn't even exist on macOS).
@@ -166,7 +171,7 @@ fn spawn_hud(app: &AppHandle) -> Result<(), String> {
     // (falls back to primary). `outer_position` is physical px; the HUD
     // `inner_size` is logical — convert through the scale factor so the
     // frame lands where the math says it should.
-    let main = app.get_webview_window("main");
+    let main = app.get_window("main");
     let monitor = main
         .as_ref()
         .and_then(|w| w.current_monitor().ok().flatten())
@@ -186,12 +191,8 @@ fn spawn_hud(app: &AppHandle) -> Result<(), String> {
     }
 
     win.show().map_err(|e| e.to_string())?;
-    // The glow is also `always_on_top` and fullscreen — the HUD must be
-    // raised ABOVE it or the click-through region still shadows the stop
-    // button under XWayland. Re-asserting always-on-top + focus pops the
-    // HUD to the front of the always-on-top layer so its clicks land.
-    let _ = win.set_always_on_top(true);
-    let _ = win.set_focus();
+    // Never focus the HUD. The application underneath receives keystrokes.
+    win.set_always_on_top(true).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -244,94 +245,126 @@ pub fn hud_set_status_js(text: &str) -> String {
     format!("(function(){{var e=document.getElementById('action');if(e)e.textContent={lit};}})();")
 }
 
-/// The session that currently holds the desktop. Captured when the grant
-/// lands, with the handles needed to stop it — so "停止" never has to take the
-/// manager lock (which an MCP handshake can hold for seconds) and never acts
-/// on whichever session happens to be active *now*.
-pub struct Controlled {
-    pub root: String,
-    pub session: i64,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    permissions: std::sync::Arc<std::sync::RwLock<agent_kernel::permissions::PermissionGate>>,
-    ui: agent_kernel::channels::UiSink,
+type Ack = tokio::sync::oneshot::Sender<Result<(), String>>;
+struct Overlay {
+    stop: StopHandle,
+    ready: bool,
+    pending: Option<(String, Ack)>,
 }
 
-impl Controlled {
-    pub fn of(root: &str, session: i64, h: &husk_host::session_manager::SessionHandle) -> Self {
-        Self {
-            root: root.to_string(),
-            session,
-            cancel: h.cancel.clone(),
-            permissions: h.permissions.clone(),
-            ui: h.ui.clone(),
-        }
-    }
-
-    pub fn is(&self, root: &str, session: i64) -> bool {
-        self.session == session && self.root == root
-    }
-}
-
-/// Tauri state: who is driving the desktop right now (`None` = nobody). One
-/// at a time — a newer grant takes over the overlay.
 #[derive(Default)]
-pub struct OverlayState(pub std::sync::Mutex<Option<Controlled>>);
+pub struct OverlayState(std::sync::Mutex<Option<Overlay>>);
 
-/// Tear both windows down and bring the main window back — it was hidden
-/// behind the fullscreen glow while the agent drove, so on release the user
-/// should land back on Husk, not a bare desktop with a dead overlay.
-/// MUST run on the main thread (touches windows).
-pub fn close_and_restore(app: &AppHandle) {
-    close_computer_overlay(app);
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.unminimize();
-        let _ = main.show();
-        // tao drops `set_focus` while the window still reads as minimized, and
-        // `unminimize` only takes effect on the next loop turn. Focus once the
-        // restore has landed, or a finished turn leaves Husk minimized.
-        #[cfg(target_os = "linux")]
-        {
-            let main = main.clone();
-            gtk::glib::idle_add_local_once(move || {
-                let _ = main.set_focus();
-            });
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = main.set_focus();
+fn display(app: &AppHandle, text: &str) -> Result<(), String> {
+    app.get_webview_window("computer-hud")
+        .ok_or("desktop HUD was closed")?
+        .eval(hud_set_status_js(text))
+        .map_err(|e| e.to_string())
+}
+
+fn acknowledge(app: &AppHandle, overlay: &mut Overlay) {
+    if overlay.ready {
+        if let Some((text, tx)) = overlay.pending.take() {
+            let _ = tx.send(display(app, &text));
         }
     }
 }
 
-/// The user pressed 停止: end the grant on the session that holds it, abort
-/// its in-flight turn (a revoke alone only affects the *next* call — the one
-/// already running, and every queued one, would still go through), and close
-/// the overlay. No-op for the kernel half when nobody is controlling.
-pub fn stop_controlled(app: &AppHandle) {
-    let taken = app
+/// Called by the HUD after its stop handler has been registered.
+#[tauri::command]
+pub fn computer_hud_ready(window: tauri::WebviewWindow) {
+    if window.label() != "computer-hud" {
+        return;
+    }
+    let app = window.app_handle();
+    let state = app.state::<OverlayState>();
+    let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(overlay) = slot.as_mut() {
+        overlay.ready = true;
+        acknowledge(app, overlay);
+    }
+}
+
+pub fn install(app: &AppHandle) {
+    app.manage(OverlayState::default());
+    let app = app.clone();
+    husk_host::desktop::install_overlay(move |event| {
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || handle_event(&handle, event)) {
+            tracing::error!(%error, "desktop HUD dispatch failed");
+        }
+    });
+}
+
+fn handle_event(app: &AppHandle, event: OverlayEvent) {
+    let state = app.state::<OverlayState>();
+    match event {
+        OverlayEvent::Show(stop, action, ack) => {
+            if !stop.active() || ack.is_closed() {
+                return;
+            }
+            let first = {
+                let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                let first = slot.as_ref().is_none_or(|o| !o.stop.same(&stop));
+                if first {
+                    *slot = Some(Overlay {
+                        stop,
+                        ready: false,
+                        pending: None,
+                    });
+                }
+                let overlay = slot.as_mut().unwrap();
+                overlay.pending = Some((hud_action_label("computer", &action), ack));
+                acknowledge(app, overlay);
+                first
+            };
+            if first {
+                // Never hold the state lock across native window creation.
+                if let Err(error) = open_computer_overlay(app) {
+                    let current = state.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(mut overlay) = current {
+                        if let Some((_, ack)) = overlay.pending.take() {
+                            let _ = ack.send(Err(error));
+                        }
+                    }
+                    close_computer_overlay(app);
+                }
+            }
+        }
+        OverlayEvent::Idle(stop) => {
+            if state
+                .0
+                .lock()
+                .is_ok_and(|s| s.as_ref().is_some_and(|o| o.stop.same(&stop)))
+            {
+                let _ = display(app, HUD_IDLE);
+            }
+        }
+        OverlayEvent::Close(stop) => {
+            let old = state
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|o| o.stop.same(&stop));
+            if old.is_some() {
+                close_computer_overlay(app);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn stop_computer_control(app: AppHandle) -> Result<(), String> {
+    let current = app
         .state::<OverlayState>()
         .0
         .lock()
-        .ok()
-        .and_then(|mut g| g.take());
-    if let Some(c) = taken {
-        if let Ok(mut gate) = c.permissions.write() {
-            gate.revoke_grants("computer");
-        }
-        c.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = c.ui.send(UiEvent::SessionToolWhitelisted {
-            tool_name: "computer".to_string(),
-            stopped: true,
-        });
+        .map_err(|e| e.to_string())?
+        .take();
+    if let Some(overlay) = current {
+        overlay.stop.stop();
+        close_computer_overlay(&app);
     }
-    close_and_restore(app);
-}
-
-/// Tauri command for the HUD's "停止" button. A dedicated IPC (not `agent_cmd`)
-/// so the stop path never queues behind a congested command pump.
-#[tauri::command]
-pub fn stop_computer_control(app: AppHandle) -> Result<(), String> {
-    stop_controlled(&app);
     Ok(())
 }
 

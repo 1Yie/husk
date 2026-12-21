@@ -2,24 +2,13 @@
 //! existing capability/origin gate still applies; do not grant remote access.
 use tauri::{
     ipc::{Channel, InvokeResponseBody},
-    Manager, State, WebviewWindow,
+    State, Webview,
 };
 
 use crate::terminal::{OpenedTerminal, TerminalEvent, TerminalState};
 
-fn owner(window: &WebviewWindow) -> Result<String, String> {
-    let url = window.url().map_err(|e| e.to_string())?;
-    let bundled = (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
-        || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"));
-    let mut local =
-        bundled && url.port().is_none() && url.username().is_empty() && url.password().is_none();
-    #[cfg(debug_assertions)]
-    if let Some(dev_url) = &window.app_handle().config().build.dev_url {
-        local |= url.origin() == dev_url.origin();
-    }
-    if !local {
-        return Err("terminal IPC requires a local application webview".into());
-    }
+fn owner(window: &Webview) -> Result<String, String> {
+    super::local_application(window)?;
     Ok(window.label().to_owned())
 }
 
@@ -57,7 +46,7 @@ fn collect_font_families(fonts: &fontdb::Database) -> Vec<TerminalFont> {
 }
 
 #[tauri::command]
-pub async fn terminal_fonts(window: WebviewWindow) -> Result<Vec<TerminalFont>, String> {
+pub async fn terminal_fonts(window: Webview) -> Result<Vec<TerminalFont>, String> {
     owner(&window)?;
     tauri::async_runtime::spawn_blocking(|| {
         let mut fonts = fontdb::Database::new();
@@ -70,7 +59,7 @@ pub async fn terminal_fonts(window: WebviewWindow) -> Result<Vec<TerminalFont>, 
 
 #[tauri::command]
 pub async fn terminal_open(
-    window: WebviewWindow,
+    window: Webview,
     state: State<'_, TerminalState>,
     cwd: Option<String>,
     ssh: Option<String>,
@@ -108,7 +97,7 @@ fn event_body(event: TerminalEvent) -> Result<InvokeResponseBody, String> {
 
 #[tauri::command]
 pub async fn terminal_write(
-    window: WebviewWindow,
+    window: Webview,
     state: State<'_, TerminalState>,
     id: String,
     data: String,
@@ -122,7 +111,7 @@ pub async fn terminal_write(
 
 #[tauri::command]
 pub async fn terminal_resize(
-    window: WebviewWindow,
+    window: Webview,
     state: State<'_, TerminalState>,
     id: String,
     cols: u32,
@@ -137,7 +126,7 @@ pub async fn terminal_resize(
 
 #[tauri::command]
 pub async fn terminal_close(
-    window: WebviewWindow,
+    window: Webview,
     state: State<'_, TerminalState>,
     id: String,
 ) -> Result<(), String> {
