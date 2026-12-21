@@ -18,7 +18,7 @@
 
 Husk 是一个在本机运行的编码 Agent。它能读代码、改代码、跑测试、查资料。写操作遵循会话权限与审批规则。普通命令是否隔离取决于沙箱设置和可用后端。
 
-编排逻辑都在一个和界面无关的 Rust 内核里，桌面端和 CLI 是接在内核上的两个适配层。
+编排逻辑在与界面无关的 Rust 宿主和内核中运行。当前工作区维护 Tauri 桌面端，CLI 和 TUI 属于本地客户端，已从共享构建中排除。
 
 
 ## 特性
@@ -39,15 +39,21 @@ Husk 是一个在本机运行的编码 Agent。它能读代码、改代码、跑
 
 编排类工具有 `batch_execute`（批量执行观察类调用，一次最多 16 个）、`delegate`（子代理）、`todo`、`ask_question`、`skill`，以及 `serena`。`serena` 接入了 [Serena](https://github.com/oraios/serena)，提供 `find_symbol`、`replace_symbol_body`、`rename_symbol` 等符号级操作。
 
+### 侧栏浏览器
+
+桌面端使用原生 WebView，用户和智能体在同一组标签页中操作。开启网页访问后，已有会话从下一次用户任务开始提供网页工具，计划模式和子代理不提供这些工具。关闭访问会停止当前网页任务。浏览器核心和宿主回归分别见 [agent-browser](crates/agent-browser/) 与 [会话一致性测试](crates/husk-host/tests/session_consistency.rs)。
+
 ### 桌面操作（computer use）
 
-`screenshot` 用于只读观察，抓取屏幕并把 PNG 交给模型。`computer` 用于驱动鼠标键盘，支持点击、拖拽、输入、按键、滚动和等待。
+`screenshot` 只读抓屏，默认无需逐次确认，截图可能包含其他应用的内容。支持图片输入的模型会收到 PNG。每轮结束时，Husk 只清理本会话暂存的桌面截图。
 
-- 坐标：`screenshot` 会打印图片分辨率和真实分辨率。模型按图片坐标给 `computer` 传参，后端再换算成真实屏幕坐标。
+`computer` 支持点击、拖拽、输入、按键、滚动、等待、读取光标和启动应用。同一个 Husk 进程内，每轮首次执行 `computer` 时取得桌面独占权，直到回合结束。桌面端会先显示带停止按钮的悬浮窗。点击停止会撤销本轮授权并取消对应回合。
+
+- 模型使用最近一张截图的 `image` 坐标。后端换算到 `display` 坐标，macOS 按主屏逻辑点计算。
 - 图片回传：截图会随工具消息进入下一轮请求。Anthropic 的 `tool_result` 自带 image 块。Chat Completions、Responses、Gemini 三种协议的 tool 输出只接受文本，所以截图改为放进紧随其后的一条合成 user 消息里。模型没有声明支持 `image` 输入时，只返回文件路径。
-- 权限：`default` 和 `acceptEdits` 下每次动作都要确认，`dontAsk` 直接拒绝，`auto` 和 `bypassPermissions` 自动放行。`plan` 模式只保留 `screenshot`，能看不能操作。子代理的注册表里没有 `computer`。
-- 后端：目前支持 X11，依赖 `xdotool` 和 `scrot`（或 ImageMagick 的 `import`）。PNG 缩放到长边不超过 1568，由纯 Rust 的 `image` 库完成。没有 `$DISPLAY` 或缺少依赖时，工具会返回明确的安装提示。
-- 沙箱：桌面后端不走 `bwrap`。`--clearenv` 和 `--tmpfs /tmp` 会让 X socket 无法访问，工具在沙箱里根本用不了。这一块靠权限门把关，没有文件系统隔离。
+- `default`、`acceptEdits` 和 `auto` 默认询问。选择“本轮允许”后无需逐次确认，启动应用仍要单独批准。切换权限模式或回合结束会撤销临时授权。`dontAsk` 默认拒绝，`bypassPermissions` 自动批准，显式禁止规则仍生效。
+- 计划模式和子代理只提供 `screenshot`。主代理每轮最多执行 60 次 `computer`。桌面输入和应用启动直接作用于真实桌面，不受文件系统沙箱隔离。
+- macOS 截图需要录屏权限，键鼠输入需要辅助功能权限。Windows 使用 GDI 和 SendInput。X11 需要 `xdotool` 及 `scrot`、ImageMagick `import` 或 `spectacle`。Wayland 需要支持 libei 的远程桌面门户和 `spectacle`，不能读取光标位置。截图长边最多 1568 像素。
 
 ### 子代理
 
@@ -69,32 +75,10 @@ Husk 是一个在本机运行的编码 Agent。它能读代码、改代码、跑
 ### 上下文与持久化
 
 - 上下文用到约 80% 时自动压缩，前面的内容会被压成一条 `NOTE`。压缩检查点设在每个回合开始时，以及每两个工具轮之间。界面会显示压缩卡片，也可以用 `/compact` 手动触发。
-- 会话按工作区保存为独立 JSONL 文件，桌面端、CLI 和 TUI 可同时访问。历史按消息追加，通过独立索引按页读取；只有写入同一会话时才短暂加锁，不持有全局数据库锁。
+- 会话按工作区保存为独立 JSONL 文件，多个窗口可同时访问。历史按消息追加，通过独立索引按页读取，只有写入同一会话时才短暂加锁，不持有全局数据库锁。
 - 旧 redb `sessions.db` 和 JSONL 记录首次启动时从校验过的副本导入，原文件保留，不要求关闭占用旧库的进程。
 - `husk --new-window` 打开独立窗口和新会话；开发窗口启动时不会结束已有窗口。两个窗口同时修改同一会话时，较旧的历史提交会被拒绝，避免覆盖另一个窗口的记录。
 - 粘贴到输入框的图片会存到 `<workspace>/.husk/attachments/`。
-
-### 架构蓝图
-
-工作区根目录有 `.blueprint/` 时自动启用，没有这个目录则零开销。每个节点是一个 Markdown 文件，开头是 TOML frontmatter：
-
-```markdown
-+++
-owns = ["crates/agent-kernel/**"]
-forbidden_deps = ["iced*", "tauri*"]
-invariants = ["工具输出必须经过截断预算"]
-+++
-纯异步编排引擎：ReAct 循环、工具注册表、权限门。
-
-## 职责
-## 不做
-```
-
-- 文件里只写代码推导不出的意图。依赖图每次从包清单（Cargo / npm / Go / Python）和源码 import 现算，不落盘，所以不会与代码漂移。
-- 节点索引常驻系统提示词。`blueprint` 工具（所有模式可用）提供 `locate` / `read` / `check` / `graph`。修改节点文件走普通补丁工具，与代码改动一起过 diff 审阅。
-- 回合结束时检查本轮写过的文件（`bash` 新建的文件通过回合起止的文件快照比对补查）：违反 `forbidden_deps`、新文件不属于任何节点算错误，给模型一次隐藏的返工机会；仍未修正则发出 `BlueprintReport`。`/blueprint check` 另会对匹配不到文件的 `owns`、被多个节点同时拥有的文件和围栏写坏的节点文件给出提示。goal 模式下会撤回已宣告的完成。改了包清单但节点文件没动，只给警告。
-- 计划卡的步骤带 `nodes`，`architecture` 字段描述拟议的节点变更，执行时先改蓝图再改代码。
-- `/blueprint` 查看索引，`/blueprint check` 做全量检查，`/blueprint graph` 输出 Mermaid 依赖图，`/blueprint init` 让 agent 起草初版。设置 → 通用 → 架构蓝图 可整体关闭。
 
 ### 权限与沙箱
 
@@ -126,6 +110,8 @@ Tauri → SessionManager → SessionActor → Engine ↔ agent-llm
                                           └─ codemode → QuickJS → 同一调用网关
 ```
 
+模型选择器显示执行器已确认的模型。切换时如果配置无效，会话继续使用原来的部署。多个窗口同时编辑待执行队列时，旧版本会被拒绝并刷新。若队列任务在完成确认前中断，请先核对实际执行结果，再解除暂停。遇到历史冲突时，可以保留本地副本，也可以放弃本地更改并载入已保存的历史。
+
 模型可以直接调用工具，也可以在 [`codemode`](crates/husk-host/README.md#code-mode-runtime) 里用 JavaScript 并行读取和筛选结果。脚本和普通调用使用相同的权限、审批和工作区。已完成的编辑立即生效，脚本后续报错不会自动撤销。聊天记录中可以查看本次脚本的输出，旧会话中未发布的私有改动仍可单独处理。
 
 通用内核来自 [korei](https://github.com/1Yie/korei)，沙箱、Code Mode 和工具来自 [korei-ext](https://github.com/1Yie/korei-ext)。根清单和锁文件固定 Git 提交，独立构建无需同级检出。`./scripts/check-deps.sh` 检查实际解析的 Git 来源与工作区依赖方向。
@@ -145,7 +131,7 @@ Intel Mac 发版前，先确认 `main` 上的 `Warm Intel ONNX cache` 任务成�
 ### 环境要求
 
 - Rust stable 和 Cargo
-- Node.js 20+ 和 npm
+- Node.js 24 和 npm，前端测试与 CI 使用相同的 Node.js 版本
 - Tauri CLI 2，用 `cargo install tauri-cli --version "^2"` 安装
 - Linux 系统库
 
@@ -289,12 +275,16 @@ run()
 
 | Crate | 职责 |
 | --- | --- |
-| `agent-ipc` | `UiCommand` / `UiEvent` 的定义与编解码 |
+| `husk-host` | 会话实例、`UiCommand`、模型路由和工具装配 |
+| `agent-store` | 会话历史、检查点、待执行队列与偏好存储 |
+| `agent-browser` | 共享网页标签、页面操作和浏览器驱动接口 |
+| `husk-terminal` | 终端会话和伪终端管理 |
+| `agent-ipc` | `UiEvent` 及内核事件的编解码 |
 | `agent-kernel` | 工具注册表、ReAct 循环、权限门、压缩、会话、技能、子代理 |
 | `agent-llm` | Provider 适配器、SSE 采样、重试与降级、密钥解析 |
 | `agent-context` | 文件树扫描、git 快照、hunk 追踪 |
 | `agent-sandbox` | bwrap 后端、命令审计、环境脱敏、资源限制 |
-| `agent-computer` | 桌面控制后端，包括抓屏（纯 Rust 缩放）和合成输入，支持 X11 与 `none` |
+| `agent-computer` | 桌面控制后端，包括抓屏（纯 Rust 缩放）和合成输入，支持 macOS、Windows、X11 和 Wayland |
 | `agent-plugin` | 插件清单、MCP stdio 桥、hook 链 |
 | `app-tauri`（`husk`） | Tauri 后端，以及 React / Tailwind / Radix 前端 |
 

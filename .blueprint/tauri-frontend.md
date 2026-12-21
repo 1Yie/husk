@@ -10,10 +10,13 @@ Husk 桌面端 React 前端：聊天流、会话侧栏、设置与产物面板�
 
 ## 职责
 
+- `browser-panel` 为原生网页和显式选择的 Browser Pilot 共用标签行、导航和地址栏，两个目标独立保留页面。只有 Pilot 使用串流画面和输入转发。侧栏尺寸与可见性同步到原生子视图；设置覆盖时隐藏该视图。macOS 在收展与弹层期间用内存中的单帧画面保留网页，缩放时更新该帧，结束后恢复原视图。
+
 - 「设置 → 模型」内有「模型」和「编排器」两个标签。前者管理提供商、模型和降级链，原样保留已有模型数据。模型行以图标展示输入模态（文本/图片）、思考等级、Fast 和 Ultra Fast；配置思考等级映射即显示思考图标。`OrchSettings` 原地展开四个角色，编辑主备模型、推理等级和工具权限。调度角色的独立委派默认关闭，要求工具权限跟随会话。切换标签保留草稿。
 - 聊天工具栏的 `ModelPicker` 用一个按钮切换「编排器」或「模型」。后者进入「模型与思考」，分别打开模型列表和思考面板。选择具体模型恢复手动模式。编排器按钮只显示图标和名称，未配置时通过 `openSettings('orch')` 打开「编排器」。
 - 手动模型的思考面板按配置显示闪电入口。仅配置 Fast 时可以一键开关。配置 Ultra Fast 后，紧凑菜单列出默认和可用加速档。等待会话确认时保留原选中项和亮度，阻止重复切换。工具栏用单、双闪电分别表示 Fast 和 Ultra Fast。仅手动切档确认后，图标与间距同步推入、退出。切换会话时，闪电随模型信息原位更新。减少动态效果时立即切换。设置中两档分别保存，各自的「高级参数」独立展开。
-- `apply-event` 只用父任务实际请求的 `orch.route` 更新用量归属。逐次路由与 Token 报告留在后台，聊天流保留正常答复、工具活动和真实错误。
+- `apply-event` 用父请求的 `orch.route` 或手动请求的 `usage.deployment` 标记用量。实时与历史视图按 `(provider, model)` 匹配报价；只有模型名时须唯一匹配。部署不明或没有报价时保留 Token，隐藏成本。
+- 删除与分叉确认绑定发起时的工作区、编号和导航代际。队列编辑提交原有序列表 `expected`，过期请求不得恢复已经消费的任务。
 - 渲染 `UiEvent`（`apply-event`）并发出命令；设置页与产物面板
 - 前端类型与 `agent-ipc` 的事件契约保持一致
 - 无工作区及工作区无活动会话共用 `WorkspaceWelcome`；活跃对话卡按欢迎内容的本地 inline-size container 决定显隐，阈值由 `index.css` 的 `workspace-welcome` 查询定义。问候、主操作和最近入口独立显示；office 展示最近产物，已有会话空问候与设置统计保持各自布局。
@@ -23,8 +26,9 @@ Husk 桌面端 React 前端：聊天流、会话侧栏、设置与产物面板�
 - 工作区改动按 root 缓存成功快照：初次读取前 `repo:null`，仅明确 `repo:false` 才回退会话改动；失败保留上次成功的文件、仓库判定与时间戳，在 dock（包括零文件工具空态）显示明确失败、初次未读/旧结果可能过期和重试。后续成功清除错误，项目切换只读新 root，迟到结果不得展示为另一项目；这是错误表达修复，不是 Git 扫描阻塞/安全性修复
 - `SUMMARY_TOOLS`（`apply-event.ts`）是 feed 工具清单的唯一来源：写工具 + 产物写入/触碰工具，随请求传给后端
 - 右侧 dock 是会话产出的唯一侧栏：改动 / 产物 / 后台 / 子代理四个列表视图加一个只读 files 视图，工具落地页是空 dock 的入口；后台视图读 `husk:bg_jobs` 快照，日志按需经 `bg_logs` 拉取，控制经 `bg_control`；输入框上方的任务胶囊与 dock 胶囊并列，点击切到后台视图；任务状态的措辞集中在 `lib/bg-jobs.ts`。各视图的视觉语法由 `dock/panel-ui.tsx` 统一（工具条、列表行、状态药丸、内嵌代码/日志面与空态），`workspace-files` 的文件头与目录行沿用同一高度和间距；面板只提供内容与行为，不各自发明表面样式
-- 主回答 `CappedAssistantText` 向 `MemoStreamdown` 提供当前工作区策略；思考、工具、用户文本、计划与更新说明等共享 Markdown 调用方保持各自默认链接策略。`features/workspace-files/file-reference.ts` 解析本地文件引用，`chat-stream/markdown-stream.tsx` 在净化前适配合法目标，并保留默认 sanitize/harden。工作区 root 取自 `ChatPage`，由其私有、非持久的请求携带工作区与会话归属及 activation，沿现有回调链打开 `SessionDock` 的 `WorkspaceFiles`；过期归属由页面过滤，重复激活由预览重新定位。
+- 主回答只从 Markdown 链接目标解析文件。正文和行内代码里的文件名、路径保持原文；用户发送的消息另支持显式 `@` 文件引用。工具行只有路径或网址文字打开对应目标，其余区域切换详情。`features/workspace-files/file-reference.ts` 解析工作区与关联目录中的引用，`chat-stream/markdown-stream.tsx` 在净化前适配合法目标，并保留默认 sanitize/harden。工作区 root 取自 `ChatPage`，请求携带工作区与会话归属及 activation，沿现有回调链打开 `SessionDock` 的 `WorkspaceFiles`；过期归属由页面过滤，重复激活由预览重新定位。
 - 编程与工作（office）模式均可使用只读 files 页，changes 保留编程模式限制，策略由 `dock/state.ts` 与 `dock/workspace-tools.tsx` 管理。`workspace-files/workspace-files.tsx` 复用已有读取及异步代际保护，负责源码行列滚动与高亮、Markdown 数字位置切换源码、无效位置和截断范围提示及现有扩大预览入口；预览边界以该 owner 为准。最终文件系统边界由后端 `ipc/workspace_files.rs` 验证，前端引用转换只负责导航。
+- 文件树使用 `DOCK_ROW` 及侧栏共用图标列；文件名与预览标题对齐，父目录只占剩余空间。Markdown 的预览和源码使用共享 Tabs，侧栏不足 20rem 时模式切换独占第二行。源码与放大窗口的行号和代码使用用户配置的代码字体。
 - 文件管理的 Markdown「预览」由 `workspace-files/markdown-resources.tsx` 独立渲染。资源以当前文档目录为基准，规范化后仍须位于可信工作区内；文件链接复用已有 reader，数字行列沿用源码定位。普通标题片段打开对应文档并提示标题定位尚未支持，本地 URL 查询参数显示明确的不支持原因。本地图片经受限预览 IPC 读取后端验证的 raster 数据，保留 alt、错误与大小限制；无凭据的绝对 HTTPS 图片通过原生 `<img>` 和 `no-referrer` 加载，SVG 限于图片上下文，失败显示错误；HTTP 与其他未授权来源保持占位。安全 width/height 属性传给图片，按真实比例显示并受预览宽度约束，同段图片自然 inline 排列和换行。文件或 root 切换废弃旧响应。小预览和展开预览使用同一策略，保留 `skipHtml` 以及默认 raw、sanitize、harden。
 - Streamdown 本地引用插件将 root（文件预览还包括文档路径）放入标准插件 tuple 的显式选项；processor 缓存按插件名称及选项区分上下文。聊天默认解析规则仍由 `file-reference.ts` 的 `parseWorkspaceFileReference` 管理，文档相对资源使用独立入口。
 - `App` 按点击顺序执行宿主切换，只有最后一次选择可以发布工作区与会话、揭开加载层；失败时从 `workspace_info` 同步实际会话。输入框、排队消息与子会话插话携带渲染时的 `(root, id)`，拒绝投递时保留输入。
@@ -32,7 +36,9 @@ Husk 桌面端 React 前端：聊天流、会话侧栏、设置与产物面板�
 - 通知中心（`lib/notifications.ts`）：循环通知投递到铃铛与系统通知；后台任务失败按会话记住已通知的任务 id，每个失败只通知一次，前台会话且窗口在前时交给页面 toast。`SystemMessage` 的非空反馈直接进入共享 toast，不投递收件箱、OS 通知或提示音，也不进入实时或回放的会话投影。
 - 提示音（`lib/notification-sound.ts`）：agent loop 停下（回合结束 / 等审批或回答 / 失败）时用 Web Audio 合成一段短音，不受窗口可见性门控，也不依赖系统通知开关；`notification_sound` 偏好独立控制
 - 通知点击导航：订阅后按序读取后端保留的点击目标，等待启动会话恢复完成再打开目标项目和会话，处理后确认消费。
-- 指令面板与聊天流里的命令标签共用 `composer-bar/commands.ts` 一份清单。`local` 类命令只驱动界面（模型选择器 / 改动 dock / 设置页，经 `lib/settings-bus.ts`），**绝不**作为文本发给内核；`send` 类才交给 `CommandRegistry`
+- 指令面板与聊天流命令标签共用 `composer-bar/commands.ts`。裸 `/model`、`/diff`、`/skills`、`/memory` 只打开本地界面；没有改动时 `/diff` 提示空结果。`/model provider/id` 由宿主校验，当前会话的 `husk:model_changed` 触发模型刷新。
+- 指令只在开头补全；选插件写入 `/id:name`，选技能写入 `$name`，正文里也能补全技能。面板按需读取一次技能和插件目录，在本地过滤，文件仍按查询读取。方向键、Tab 和 Enter 只操作已有候选，Shift+Enter 保留换行。失焦、提交或切换会话关闭面板。
+- 指令格式或附件不合法时保留草稿。清空和撤销仅在空闲时确认提交；排队指令不能转为插话。收到 `husk:history_cleared` 时复位对应会话的消息、用量和翻页位置，保留队列、后台任务和 Code Mode 状态。
 - 输入框底部工具栏按自身宽度分档（`composer-bar/toolbar-density.ts`：宽 / 中 / 窄），不靠元素被动收缩：中档模式按钮转图标，窄档代理模式与权限合并且一个菜单。**只有模型名允许截断**，其余控件一律不压缩
 
 macOS 的 `MainLayout` 以 panel 外框包住透明的 `main-col` 排布层，聊天、右侧 `SessionDock` 和底部 `TerminalPanel` 各自绘制主题一致的不透明圆角工作面。`TitleBar` 是横跨主区的透明统一工具条，顶部与会话侧栏顶栏对齐；外框只在左右和底部留白。圆角取共享尺寸，面板间隙露出同一个外框；具体几何由 `app/layout/main-layout/index.tsx`、`features/chat/pages/chat/index.tsx` 和面板 owner 定义。Dock 的宽度与终端的高度偏好表示可见卡片尺寸，各自的 reveal wrapper 额外承担间隙，关闭时同时收回；拖动本地预览，释放后落盘。终端 reveal 的目标、拖动初值与最大高度都计入同一间隙预算。聊天卡片按可用高度约束内联命令菜单的滚动区，浮动 composer 保持原定位和键盘行为。侧栏开关及面板布局变化保持聊天与 renderer 的节点身份，其他平台继续使用平铺布局。
@@ -45,7 +51,9 @@ macOS 的 `MainLayout` 以 panel 外框包住透明的 `main-col` 排布层，�
 
 设置页以同一 WebView 中的覆盖页呈现，工作区保持挂载。macOS 的 `features/settings/pages/index.tsx` 复用 `main-workspace-frame` 作为整页外框，导航与标题条透明。固定外框绘制实色圆角卡片，内层 `[data-settings-content]` 滚动。卡片四边留白，间距和圆角由组件中的共享样式控制。绝对定位的窗口拖动层与 `WindowControls` 保留。原生材质激活且覆盖页存在时，`index.css` 仅关闭下层 MainLayout 的绘制和指针命中，根矩形、私有侧栏宽度与玻璃 owner 保持。关闭设置恢复工作区，其他平台保持平铺表面。设置导航、表单与共享控件沿用各自 owner，覆盖页和 portal 的层级保持 `App.tsx` 与共享菜单定义；真实组件 mock 验收入口见 `scripts/terminal-reveal/README.md`。
 
-聊天和设置正文仅在上方有内容被遮住时显示顶部阴影。系统弹窗按上下两端分别显示阴影，内容全可见时两端都隐藏。表单弹窗的主滚动区延伸至左右内边框，滚动条贴右侧，阴影横跨正文宽度。表单字段保留内容留白，内嵌列表在自己的边界内滚动。会话与设置导航沿用边缘渐隐；模型选择器的模型列表也使用同一边缘渐隐，行从标题分隔线下淡出而不是被硬裁切。
+初始引导覆盖页（`features/onboarding/`）在欢迎阶段以全屏 `GradientASCII` WebGL2 画布（随 `.dark` 切换 `lightMode` 并遵循减少动态效果）配合 `motion/react` 分段入场动效，仅呈现图标、`Husk`、`欢迎使用` 与开始按钮；点击「开始配置」后卸载 `GradientASCII` 与全屏欢迎层，切回与设置页一致的 `.settings-layout`、原生玻璃外框（`framedShell`）、240px 左侧步骤栏与固定底部导航栏，依次复用共享组件完成外观主题、配置模型与安全默认设置。`App` 在 `wsReady` 且宿主返回 `should_show` 时自动打开，打开期间计入 `workspaceCovered` 并推迟启动更新检查；跳过后永不自动重弹，由 `WorkspaceWelcome` 在 `!model_info.configured` 时直达模型配置步，并可在「设置 → 关于」随时从欢迎页重开而不覆盖已有配置。
+
+聊天和设置正文滚动时不显示边缘阴影。系统弹窗按上下两端分别显示阴影，内容全可见时两端都隐藏。表单弹窗的主滚动区延伸至左右内边框，滚动条贴右侧，阴影横跨正文宽度。表单字段保留内容留白，内嵌列表在自己的边界内滚动。会话与设置导航沿用边缘渐隐；模型选择器的模型列表也使用同一边缘渐隐，行从标题分隔线下淡出而不是被硬裁切。
 
 `components/ui/scroll-edges.tsx` 监听滚动，并用 `ResizeObserver` 观察滚动区和内容尺寸。阴影由滚动区外的定位容器绘制，紧贴可视边界，触控板回弹时保持原位。阴影不接收指针事件。透明度过渡为 200 毫秒，启用减少动态效果时立即切换。
 
@@ -59,9 +67,17 @@ macOS 的 `MainLayout` 以 panel 外框包住透明的 `main-col` 排布层，�
 
 卡片、浮层和输入框清单共用 `todo-view` 的解析、状态标记和进度条。任务名、备注和后台命令各自保持单行。`TruncatedText` 只在文字被截断时显示 Husk Tooltip，提示中的长文本按可用空间换行并可滚动查看。
 
+## 聊天图片
+
+用户已发送的图片和工具返回的图片默认使用同一个 `ImageLightbox`，在当前窗口全屏查看。点击缩略图从该图打开，复用本条消息的附件数据与原文件名；加载失败时保留文件名。普通工具和 Code Mode 外层结果通过 `tool.images` 或历史 `images` 在工具行显示图片数量，入口独立于文件路径和工具详情。工具图片按需调用 `workspace_preview_file`，沿用工作区和关联目录边界、图片格式及 8 MiB 上限。
+
+图片菜单、左右方向键和箭头只在同条消息或同次工具结果内切换；可选择倍率、拖动放大图或另存。关闭后焦点回到触发预览的缩略图或工具行图片按钮。
+
 ## 上下文压缩
 
 聊天流只在当前运行状态行显示压缩 Orb 和「正在压缩上下文」。压缩成功时，`AssistantStatus` 在发生位置显示「上下文已压缩」完成行，`Compacted` 同步刷新用量。历史回放沿用同一完成行，摘要仅供模型使用。失败与无需压缩沿用系统提示。
+
+单击带统计的完成行展开手动或自动压缩详情。节省比例以压缩前估算占用为分母，窗口剩余量按当时 `context_window` 减去压缩后估算占用计算，最低为零。旧记录缺少窗口时只显示已知统计；没有前后计数时保留静态完成行。
 
 ## 状态栏与共享控件
 

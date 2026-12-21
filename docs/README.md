@@ -11,6 +11,8 @@
 当前文档只陈述现状；实现或约束改变时直接改写相应事实。同一事实只在一个位置维护，
 其余位置使用链接；代码或配置已有的事实引用其来源，不再复制一份清单。
 
+- [侧栏浏览器](../crates/husk-host/README.md#侧栏浏览器)说明同页操作、中断和附件限制。[agent-browser](../crates/agent-browser/README.md)记录实现和测试。
+
 ## 架构决策与目标
 
 `docs/adr/` 记录架构选择、理由和代价，`docs/goals/` 持续跟踪目标、阶段进度和验收证据。
@@ -24,6 +26,8 @@
 `docs/` 中已有的 handoff、summary 等文件保持现有路径；再次涉及其内容时先判断它属于
 当前文档还是记录，不为统一布局批量搬迁。
 
+[系统提示词 v3 验证记录](./research/2026-12-18-prompt-context-v3.md)包含首次请求成本对照、行为验证和测量范围。
+
 当前提案：
 
 - [`cognitive-memory`](./proposals/proposed/2026-12-15-cognitive-memory/proposal.md) 区分事实生效时间与获知时间，按证据修订记忆、复核依赖，并在发送前检查权限和有效性。
@@ -35,15 +39,23 @@
 
 已实施提案：
 
+- [初始引导](./proposals/implemented/2026-12-21-onboarding/proposal.md) 记录全新安装 3 步引导、模型预设与真实链路连通探测、欢迎页兜底与设置页重开验收。
+- [agent-browser](./proposals/implemented/2026-12-18-agent-browser/proposal.md) 统一用户与智能体使用的侧栏标签和内置网页工具。
+- 会话与执行：[会话身份和存储结果](./proposals/implemented/2026-12-17-session-targets/proposal.md)、[宿主命令提交](./proposals/implemented/2026-12-17-host-command-ownership/proposal.md)。
+- 展示：[部署用量](./proposals/implemented/2026-12-17-deployment-usage/proposal.md)、[Git 状态计数](./proposals/implemented/2026-12-17-git-status-count/proposal.md)。
+
+- [斜杠指令](./proposals/implemented/2026-12-17-slash-commands/proposal.md)记录面板选中、会话分发、控制操作与结果反馈的验收。
+
 - [dock 视觉语法](./proposals/implemented/2026-12-16-dock-visual-grammar/proposal.md)记录改动/文件/产物/后台/子代理统一工具条、行、药丸与内嵌面，以及固定工具条的验收。
 
 - [独立构建及跨仓联调](./proposals/implemented/2026-12-17-reproducible-build/proposal.md)记录内核与扩展版本、锁定构建和本地覆盖的验收。
+- [会话运行与回收](./proposals/implemented/2026-12-17-session-runtime/proposal.md)记录实例隔离、资源占用、恢复代价和慢查询期间的控制回归。
 
 - [会话标题](./proposals/implemented/2026-12-15-session-titles/proposal.md)记录回合结束后的自动命名、手动命名保护和侧栏刷新验收。
 - [Ultra Fast](./proposals/implemented/2026-12-15-ultra-fast/proposal.md)记录模型加速配置、会话选择与闪电动效的验收。
 - [`codemode-tool-parity`](./proposals/implemented/2026-12-15-codemode-tool-parity/proposal.md) 让脚本和普通会话共享角色权限、工具参数与编排反馈，支持排队提问、长时间等待、大结果和多图。
 - [`responses-item-arguments`](./proposals/implemented/2026-12-15-responses-item-arguments/proposal.md)：入站 SSE 修补为缺 `arguments` 的工具调用起始项补空串，避免该帧被当作协议错误结束整轮。
-- [滚动边缘阴影](./proposals/implemented/2026-12-15-scroll-edge-shadows/proposal.md)记录聊天、设置和系统弹窗的固定阴影与回弹验证。
+- [弹窗滚动阴影](./proposals/implemented/2026-12-17-dialog-scroll-shadows/proposal.md)记录聊天与设置正文移除顶部阴影的范围；[滚动边缘阴影](./proposals/implemented/2026-12-15-scroll-edge-shadows/proposal.md)记录固定边缘与回弹验证。
 - [可点击控件指针](./proposals/implemented/2026-12-15-click-cursors/proposal.md)记录状态栏按钮及各类控件的鼠标反馈。
 - [会话活动概况](./proposals/implemented/2026-12-15-activity-summary/proposal.md)、[显示位置](./proposals/implemented/2026-12-15-activity-placement/proposal.md)与[自适应侧卡](./proposals/implemented/2026-12-15-adaptive-session-activity/proposal.md)记录聊天区侧卡、外观偏好和收放动效的选择。
 

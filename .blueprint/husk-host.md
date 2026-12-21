@@ -10,14 +10,22 @@ Husk 宿主层：把内核装配成产品——会话、命令面、模式表、
 
 ## 职责
 
+- Code Mode 历史：手动会话和编排器先按原工具组筛选历史，再由 `live_context::project_script_results` 在请求副本内按轮次、调用 ID 匹配。已脱敏的脚本结果和图片作为宿主报告跟在同轮直接工具结果之后；省略脚本调用、历史标记误调用及其报错。会话存档与 UI 执行树保留原记录。
+
+- `browser` 在桌面环境注册 `agent-browser` 工具，当前用户任务绑定共享的原生 WebView 标签。请求时检查可见性，执行时再次核对任务和开关，切换会话或关闭访问时取消任务。
+
 - `SessionActor` 在用户回合成功保存后，使用最终回复的模型异步总结[会话标题](../crates/husk-host/README.md#会话标题)。编排器保留提供商和模型的完整部署信息。
 - [编排器](../crates/husk-host/README.md#编排器)在同一个 `SessionActor` 内为下一次普通请求选择模型。`Router` 根据会话模式、当前工作和网关确认的完整工具组匹配职责。一次采样消费一次组内结果，连续探索、读取或核对的判断依据限于当前指令，子任务独立。`orch::Session` 持有请求视图缓存和本轮统计。普通会话执行工具、恢复错误并决定何时答复。
 - `orch::context` 从权威历史投影目标部署可用的完整工具组，保留当前指令和必要附件。重复的纯读取可在请求视图中去重。私有状态按部署隔离，读取缓存使用前会核对工作区授权和内容。工具清单与实际调用都受当前角色和会话约束。
 - `SessionActor` / `SessionConfig` / `SessionManager`（session.rs / session_manager.rs）：装配 provider、registry、ctx、plugins、skills、sandbox、memory
+- [会话运行与回收](../crates/husk-host/README.md#会话运行与回收)：管理器负责选择、停放与关闭，实例负责判断能否冷恢复，并在自己的运行时中转发事件。
 - 模型元数据：`SessionManager::model_info` 将存储中的占位 provider/model 对解析到当前配置，`configured` 区分真实选择与空配置；provider reload 使用同一模型解析规则。
 - `SessionManager::model_info` 分别返回 `supports_fast_mode`、`supports_ultra_fast_mode` 和当前 `active_fast_mode`。`set_fast_mode` 接受 `payload.tier`，取值为 `off`、`fast` 或 `ultra_fast`。宿主核对会话与工作区，预留命令容量后把生效档位写入 `husk:fast_mode`，通过 `fast_mode` 回传。旧布尔值对应默认或 Fast。分叉继承当前档位，重开或切换到缺少该档的模型时恢复默认。运行中的请求保留原配置。
 - 回合检查点（checkpoint.rs）：派发 hook 记录真实调用，结束事件按 `ToolCallFinished.call_id` 取回对应记录；未派发的排队取消不占用别的记录，同名调用乱序完成仍按各自身份落盘。
+- 工具返回的结构化图片随原结果存档。检查点在下一次请求或回合结束时从原始工具结果发出 `tool.images`，携带调用 ID、名称和图片引用，不传图片数据。重发同一位置的结果只通知一次。
 - 命令面（command.rs 的 `UiCommand`、commands.rs 的斜杠命令）与模式表（mode.rs 的 `AgentMode`）；文件引用相对规范化的工作区根解析，缺失文件保留未找到分类。
+- `CommandRegistry` 只解释输入开头的一条指令，按空白分隔参数，依次匹配内置、插件、技能。`$name` 只查技能，`/id:name` 指定插件。未知名称提示后按普通消息处理；进入模型的提示词（含展开后的技能、插件和文件引用）经过 `on_user_input`。内置指令拒绝附件，无参指令拒绝尾文；`/remember` 可跨行输入，按全局偏好保存。
+- `/clear` 成功提交历史后才广播 `husk:history_cleared`，写入冲突保留当前记录。`/undo` 单独报告成功、跳过与写入失败。两项只接受直接提交。`/model provider/id` 验证配置和提供商后才退出编排器、切换模型并发出 `husk:model_changed`。
 - 沙盒偏好（sandbox_prefs.rs）、插件适配（plugins.rs）、子代理宿主（subagents.rs）
 - 关联工作区的策略（link_policy.rs）：`validate` 是唯一的准入判断（拒绝 `/`、`$HOME`、系统目录及其祖先、包含工作区的祖先、应用数据与凭据目录及其祖先；系统目录按 canonical 路径比较，包含 macOS 符号链接别名），`normalize` 让列表 canonical、按路径去重（同一路径取更宽的那份，嵌套路径**保留**——`scope_of` 取最具体根，所以只读父 + 读写子必须两条都在，否则等于把父级整棵树放开），桌面目录选择器通过 `grant_directory` 精确关联选中的目录，`grant_target` 保留显式目录，仅对文件推断项目根或父目录，`same_path` 让已消失的目录仍能被取消关联
 - 关联工作区的唯一写路径（links.rs）：`LinkHub` 经 `hub_for` 按 canonical 根共享。添加按作用域持锁读改写；切换读写和取消关联经 `update_link_layers` 一并编辑匹配的两层。注册与发布在同一个锁内读取最新状态，跨层写入报错也按实际存储刷新。`listing` 只为管理界面列出两个来源和生效权限，失效路径可移除，工具和提示词仅接收验证通过的目录。
@@ -32,10 +40,12 @@ Husk 宿主层：把内核装配成产品——会话、命令面、模式表、
 - 系统提示词资产（assets/kernel-system-prompt.md）、办公根目录（office.rs）、待办存储（todo_store.rs）、全局偏好（prefs.rs）。提示里有一段常驻的「如何在需要别的目录时申请」——它必须在没有任何关联时也存在，否则模型不知道这条路
 - 会话任务板：`SessionTodoStorage::install` 经内核 `todo::install_shared` 安装可继承的存储槽，父代理与委派子代理写同一份会话记录。任务语义与序列化由 SDK `todo` 定义，宿主负责 session store 的持久化与种子读取；系统提示中的操作约定随工具 schema 对齐。
 - 外观布局：`AppearanceSettings` 的全局状态栏字段保存顺序和隐藏项，缺省使用前端模块注册表，模块 id 按原值存储。DTO 与默认值由 `prefs.rs` 定义，Tauri 的补丁合并归其 IPC 层。
+- 初始引导状态（`prefs.rs` 的独立全局行 `onboarding`）：记录 `pending` / `completed` / `skipped` 与版本号，与 `default_preferences` 解耦；`should_auto_show_onboarding` 仅在状态为 `pending` 且无配置文件、无已配置模型、无历史工作区时返回 `true`，老用户升级不自动弹出。
 - 提示词缓存布局：固定指令在前，可刷新目录与会话上下文在后；mode / permission / linked roots 不改写出生系统提示，由 `live_context` 在每次前台请求中从引擎共享槽生成可信 system 说明，仅修改 wire 副本。`foreground_provider` 统一 spawn / reload / fallback 的 `checkpoint(context(warming(provider)))` 装配：checkpoint 只看真实历史，warming 捕获并重放实际 wire 快照；独立 compaction / distill / child route 不注入父 contract。动态路径在 JSON 引用前后均脱敏；附加状态后的消息预算复用内核 estimator/fitter，仅整理 wire 副本，完整状态和最新任务/输出不能静默截断。mode/gate/roots 各槽及已生成的 schema 不是跨槽原子快照，不从 schema 推断模式，不在宿主重建 registry。每条消息相关的记忆作为隐藏 user 行随消息发送；会话在回合结束与历史改写时通知保活（`WarmingControl`）
 - 上下文压缩：会话日志与恢复检查点保留原始消息，`CompactedMemory` 标记历史前缀的摘要边界。普通会话在检查点之后通过 `model_history` 选择固定提示、最新有效摘要、当前任务和近期证据，再注入实时状态与召回。编排器按同一边界组织该部署的请求。重试、分叉、导出与分页读取原始记录，回退越过边界时相应摘要随之失效。
 - 请求预算：内核 `message_budget` 扣除输出预留与工具定义。普通会话只在请求副本上裁剪，保护当前用户任务、追加指令、最近完整工具组和确认偏好。必需内容过大时拒绝发送。摘要为空、超限或没有缩减上下文时保留历史，失败后隔一轮在接近上限时自动重试一次。
 - 根会话和子代理各自用 `ObservationLedger` 记录已查看内容。手动压缩成功、自动压缩所在回合结束或回退历史时清空对应账本。手动和自动压缩都按压缩后的估算更新占用并清除旧缓存计数，实际采样用量随后覆盖估值。
+- 手动、自动压缩及中断恢复的 `Compacted` 标记在原有计数上保存当时引擎的 `context_window`。按本回合前已有的标记数区分新旧记录，避免插入 `CompactedMemory` 后用当前容量覆盖早期统计。
 - 召回在阻塞池上跑：`run_prompt` 把召回整段交给 `spawn_blocking`——语义模型就绪后第一次召回要补算整库向量，那是秒级 CPU，不能占运行时 worker
 - 会话身份：`conversation_key`（本机随机盐 + 持久化会话 id + 工作区；盐存在全局行里，存储不可用时退化为进程内随机）传给本会话的每个 provider 构建点——会话 provider、降级链、后台 provider、子代理路由，重建时路由键不变
 - 计数广播（`history_counts` / `emit_counts`）：assistant 行 = 步（一次模型请求及其工具），tool 行 = 调用；轮次取 store 的 `counts_as_turn`，随每次提交与 runs/tasks 一起下发，前端据此重定基准
@@ -61,7 +71,7 @@ Husk 宿主层：把内核装配成产品——会话、命令面、模式表、
 
 ## 对外契约
 
-- `SessionManager` / `SessionActor` 以 `UiCommand` 驱动、`UiEvent` 回流；`base_registries()` 组装完整工具集（patch 工具与 `serena` 元工具在此经 `agent_coding::blueprint::guard_patch` 包装，`.blueprint/` 只能由 `blueprint_edit` 写入；观察工具经 `agent_coding::observe::{read, grep, list, bash}` 包装以追加注记；记忆读写工具 `remember` / `memory_search` 同在这里注册）。观察包装**不得**把 `ToolError::OutOfScope` 拍平成 `Failed`——那会把授权卡吞掉
+- `SessionManager` / `SessionActor` 以 `UiCommand` 驱动、`UiEvent` 回流；`base_registries()` 组装完整工具集（观察工具经 `agent_coding::observe::{read, grep, list, bash}` 包装以追加注记；记忆读写工具 `remember` / `memory_search` 同在这里注册）。观察包装**不得**把 `ToolError::OutOfScope` 拍平成 `Failed`——那会把授权卡吞掉
 - 关联工作区：`links::hub_for(root, paths)` 交出该工作区唯一的 `LinkHub`；`LinkHub::{effective, layers, listing, grant, grant_directory, revoke, set_access, register, refresh}`。`Layer::{Session, Workspace}` 由卡片 action id 决定（`link:session` / `link:workspace`，未知 id 一律拒绝）。`persist: true` 写工作区偏好（该工作区的每个会话都继承），`false` 只写本会话文件。取消关联会把两层里同一路径都删掉——「取消」的意思是这个会话不再能到达它
 - 斜杠命令 `/remember`（全局作用域）、`/forget`（两个作用域）、`/memory`（列出 persona 并标注作用域，`/memory purge` 走 `MemoryStore::purge_polluted` 迁移旧库）
 - 子代理默认：`SessionManager::set_subagent_model` / `set_subagent_thinking_level` 各写一份全局偏好，并一起经 `broadcast_subagent_defaults` 推给每个活/挂起 actor（`UiCommand::SetSubagentModel` / `UiCommand::SetSubagentThinking`）；空值表示「跟随父会话」

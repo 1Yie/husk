@@ -10,10 +10,13 @@ LLM provider 层：把各家协议归一为 StreamChunk。
 
 ## 职责
 
+- `rig_bridge` 将 `NoticeKind::Host` 的报告正文包在 `host-notice` 围栏中，转义正文里的结束标签，随附图片复用用户消息编码。报告和图片均以用户权限发送。
+
 - `AppConfig.orch` 保存浏览、推理、执行、调度的主备目标、推理等级和工具权限。`OrchConfig::validate` 校验目标及委派授权，`Target::resolve` 合并模型兼容配置并保护受控请求字段。`PromptCache::active_lifetime` 给出当前保留策略下的前缀有效期。
 - `FastTier` 在默认、Fast 和 Ultra Fast 中选择一档。`WireSettings::resolve` 只应用当前模型对应的[请求配置](../crates/agent-llm/FAST_MODE.md)，保留逻辑模型和思考等级。
 - `rig_bridge` 是唯一的 provider 实现，按 `ProviderKind`（openai_completions / openai_responses / openai_codex_responses / anthropic / gemini）分发，方言差异由 `ProviderCompat` 处理
 - 配置加载、密钥解析（env:/keyring:）、出站脱敏（`EgressMasker`）、重试与续写
+- 连通探测（`probe::probe_provider`）：用独立短超时 HTTP 客户端经真实 `RigProvider` 发最小单轮请求，首块有效响应或完成即止，并在返回错误前脱敏已解析密钥（含 URL 编码形式）
 - 客户端标识：出站请求统一带前端在启动时声明的 `User-Agent`（`set_client_user_agent`，版本取发行二进制而非本 crate），单个 provider 可用 `userAgent` 覆盖——按客户端路由或计量的网关要求客户端自报名称，而非挂 SDK 名
 - 提示词缓存：请求侧断点与 `prompt_cache_key`/粘性路由头（`HUSK_CACHE_RETENTION`），路由键由调用方传入的会话身份经 SHA-256 截断派生（`build_with_conversation`），同一会话内重建 provider 不换键；`cache_warm` 按模型 `promptCache` 寿命与价格在过期前重放上一次请求保活（`HUSK_CACHE_WARMING`）
 - 会话亲缘头（`x-session-affinity` / `x-session-id` / `x-opencode-session`，方言由 `sessionAffinityFormat` 选择）：未设开关时对网关端点默认发送，对第一方厂商端点（api.openai.com / api.anthropic.com / generativelanguage.googleapis.com）默认不发；显式 `sendSessionAffinityHeaders = true` 或自报 `sessionAffinityHeaders` 则任何端点都发，显式 `false` 任何端点都不发；未知网关可用 `sessionAffinityHeaders` 自报头名（列表或逗号分隔字符串），优先于方言；与 `HUSK_CACHE_RETENTION` 解耦
