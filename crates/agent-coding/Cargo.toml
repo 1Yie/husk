@@ -2,7 +2,7 @@
 name = "agent-coding"
 version = "0.1.0"
 edition = "2021"
-description = "The coding product's semantics: plan/goal/blueprint contracts, the blueprint tool and the coding turn policy"
+description = "The coding product's semantics: plan/goal contracts and the coding turn policy"
 license = "MIT"
 
 [dependencies]
@@ -13,9 +13,6 @@ agent-tools-fs = { workspace = true }
 agent-ipc = { workspace = true }
 agent-skills.workspace = true
 agent-llm-core = { workspace = true }
-globset.workspace = true
-similar.workspace = true
-toml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true

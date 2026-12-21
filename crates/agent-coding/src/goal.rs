@@ -22,7 +22,6 @@ pub enum GoalState {
     Complete = 1,
     Blocked = 2,
     Undeclared = 3,
-    ValidationFailed = 4,
 }
 
 impl GoalState {
@@ -31,7 +30,6 @@ impl GoalState {
             1 => Self::Complete,
             2 => Self::Blocked,
             3 => Self::Undeclared,
-            4 => Self::ValidationFailed,
             _ => Self::Running,
         }
     }
@@ -50,7 +48,7 @@ pub enum GoalSignal {
 }
 
 /// State and payload change under a single lock, including concurrent
-/// declarations from one program. Only policy validation can reopen a goal.
+/// declarations from one program. The first declaration holds until reset.
 pub struct GoalController {
     inner: Mutex<(GoalState, Option<GoalSignal>)>,
 }
@@ -89,11 +87,9 @@ impl GoalController {
         self.declare(GoalState::Blocked, GoalSignal::Blocked { reason })
     }
 
-    pub(crate) fn finish_validation(&self, failed: bool) {
+    pub(crate) fn finish_turn(&self) {
         let mut current = self.inner.lock().unwrap();
-        if failed && current.0 == GoalState::Complete {
-            *current = (GoalState::ValidationFailed, None);
-        } else if current.0 == GoalState::Running {
+        if current.0 == GoalState::Running {
             current.0 = GoalState::Undeclared;
         }
     }
@@ -106,7 +102,6 @@ impl GoalController {
         match self.state() {
             GoalState::Complete => "goal_complete",
             GoalState::Blocked => "goal_blocked",
-            GoalState::ValidationFailed => "goal_validation_failed",
             _ => "goal_undeclared",
         }
     }
@@ -114,7 +109,6 @@ impl GoalController {
     pub fn report(&self) -> Option<String> {
         let current = self.inner.lock().unwrap();
         match &*current {
-            (GoalState::ValidationFailed, _) => Some("目标验收未通过，架构蓝图仍有错误。".into()),
             (GoalState::Undeclared, _) => Some("已达到目标提醒上限，尚未声明完成或阻塞。".into()),
             (
                 _,
@@ -123,7 +117,7 @@ impl GoalController {
                     reported_evidence,
                 }),
             ) => Some(match reported_evidence {
-                Some(notes) => format!("{summary}\n\n{notes}"),
+                Some(notes) => format!("{summary}\n\n验收依据（模型自报）\n{notes}"),
                 None => summary.clone(),
             }),
             (_, Some(GoalSignal::Blocked { reason })) => Some(format!("目标受阻，{reason}")),
@@ -148,8 +142,7 @@ struct GoalCompleteArgs {
     summary: String,
     /// Model-REPORTED acceptance notes: the checks you ran and their
     /// outcomes (tests passed, build green). Declared, not verified.
-    #[serde(default)]
-    reported_evidence: Option<String>,
+    reported_evidence: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -202,19 +195,19 @@ async fn exec_complete(args: Args, ctx: Arc<ToolCtx>) -> Result<ToolResult, Tool
     if summary.is_empty() {
         return Err(ToolError::Args("summary must not be empty".into()));
     }
-    let evidence = parsed
-        .reported_evidence
-        .map(|e| e.trim().to_string())
-        .filter(|e| !e.is_empty());
+    let evidence = parsed.reported_evidence.trim();
+    if evidence.is_empty() {
+        return Err(ToolError::Args(
+            "reported_evidence must describe checks and outcomes".into(),
+        ));
+    }
     let goal = ctx.require::<GoalController>("goal control")?;
-    if !goal.complete(summary.to_string(), evidence.clone()) {
+    if !goal.complete(summary.to_owned(), Some(evidence.to_owned())) {
         return Err(ToolError::Failed("goal already settled".into()));
     }
-    let mut out = format!("✅ 目标已宣告完成\n{summary}");
-    if let Some(ev) = evidence {
-        out.push_str(&format!("\n\n验收依据（模型声明，未经验证）：\n{ev}"));
-    }
-    Ok(ToolResult::text(out))
+    Ok(ToolResult::text(format!(
+        "✅ 目标已宣告完成\n{summary}\n\n验收依据（模型自报）\n{evidence}"
+    )))
 }
 
 async fn exec_blocked(args: Args, ctx: Arc<ToolCtx>) -> Result<ToolResult, ToolError> {

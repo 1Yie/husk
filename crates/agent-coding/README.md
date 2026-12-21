@@ -6,11 +6,10 @@ Coding contracts and tools assembled by Husk over `agent-kernel`.
 
 [`CodingPolicy`](src/policy.rs) implements the kernel's context-aware
 `TurnPolicy`. Construct it with `CodingPolicy::from_ctx(&ctx)` after
-`install_contract(&mut ctx)`. The host retains its architecture switch.
+`install_contract(&mut ctx)`.
 
 `before_dispatch` resolves the executing workspace and write tracker from the
-current `ToolCtx`. Architecture baselines and touched files stay private to each
-workspace/tracker pair. Action limits and follow-up counters belong to the policy
+current `ToolCtx`. Action limits and follow-up counters belong to the policy
 for the whole turn, including calls through multiple execution scopes.
 `begin_turn` resets that turn state. A scoped call requires its own tracker and
 an installed workspace.
@@ -23,14 +22,6 @@ remaining budget intact.
 
 This factory supplies the coding contract. Execution-specific sandbox services
 and command-hook binding belong to the host's scope assembly.
-
-## Blueprint edits
-
-`blueprint_edit` finds and reads nodes through the executing context's
-`WorkspaceIo`. Node paths remain workspace-relative, including when directory
-enumeration uses private-view coordinates. Consecutive edits can update or delete
-a node created in the same unpublished view. Staged writes retain their pinned
-preimages for optimistic verification.
 
 ## Verification
 

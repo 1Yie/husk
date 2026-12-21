@@ -1,15 +1,13 @@
 //! agent-coding — the coding product's semantics, one layer above the kernel.
 //!
-//! Everything here names a coding-specific concept: the plan/goal/blueprint
-//! turn contracts, the `blueprint` tool, and the coding turn policy. The
+//! Everything here names a coding-specific concept: the plan/goal
+//! turn contracts and the coding turn policy. The
 //! kernel stays a pure engine and knows none of them; the host (husk-host)
 //! assembles this crate into the kernel's mode table, policy slot and
 //! registries at spawn time.
 //!
 //! Dependency law: agent-coding depends on the kernel, never the reverse.
 
-pub mod blueprint;
-pub mod blueprint_tool;
 pub mod computer_policy;
 pub mod goal;
 pub mod observe;

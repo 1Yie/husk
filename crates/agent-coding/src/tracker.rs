@@ -4,8 +4,7 @@
 //! The kernel engine knows nothing about files. The file tools report every
 //! change they apply through the observer installed on the tool context, and
 //! this is what listens: the host reads it for undo/rewind and the files-changed
-//! list, and [`crate::policy::CodingPolicy`] reads it for "what did this turn
-//! touch" before the architecture check.
+//! list.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,7 +13,7 @@ use agent_context::{HunkTracker, TrackingMode};
 use agent_tools_fs::commit::{WriteObserver, WriteObserverSlot};
 
 /// Cloning shares the tracker: the host keeps one handle, the context's
-/// observer slot and the policy hold the others.
+/// observer slot and extension map hold the others.
 #[derive(Clone)]
 pub struct WriteTracker(Arc<Mutex<HunkTracker>>);
 

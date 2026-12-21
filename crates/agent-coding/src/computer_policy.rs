@@ -69,8 +69,8 @@ mod tests {
     }
 
     #[test]
-    fn computer_asks_in_every_interactive_mode_until_granted() {
-        for mode in ["default", "acceptEdits", "auto", "bypass"] {
+    fn computer_asks_until_granted_outside_full_access() {
+        for mode in ["default", "acceptEdits", "auto"] {
             let mut g = gate(mode);
             assert!(matches!(decide(&g), Decision::Ask { .. }), "{mode}");
             g.allow_tool_for_session("computer");
@@ -80,8 +80,18 @@ mod tests {
     }
 
     #[test]
+    fn full_access_approves_desktop_actions_without_a_session_grant() {
+        let g = gate("bypassPermissions");
+        assert_eq!(decide(&g), Decision::Allow);
+        assert_eq!(
+            g.escalate("computer", "launch", decide(&g), "x"),
+            Decision::Allow
+        );
+    }
+
+    #[test]
     fn launch_asks_even_under_a_session_grant() {
-        for mode in ["default", "acceptEdits", "auto", "bypass"] {
+        for mode in ["default", "acceptEdits", "auto"] {
             let mut g = gate(mode);
             g.allow_tool_for_session("computer");
             for action in ["left_click", "type"] {

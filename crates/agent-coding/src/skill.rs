@@ -19,7 +19,7 @@ use agent_skills::SkillManager;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct SkillArgs {
-    /// Skill name exactly as the `## Skills` catalog lists it (e.g. `review`).
+    /// Skill name exactly as the catalog lists it (e.g. `review`).
     /// Omit when `list` is set.
     name: Option<String>,
     /// Arguments for the skill. An object keyed by the names the skill
@@ -27,10 +27,15 @@ struct SkillArgs {
     /// string is passed through for free-form skills.
     #[serde(default)]
     args: Option<serde_json::Value>,
-    /// Dump the whole catalog. A fallback for when the system prompt's catalog
-    /// is missing or stale — not the normal path.
+    /// List a page of metadata, including entries absent from the initial index.
     #[serde(default)]
     list: Option<bool>,
+    /// Optional substring of the name or full description when listing.
+    #[serde(default)]
+    query: Option<String>,
+    /// Start at this result when listing.
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 pub fn spec() -> ToolSpec {
@@ -43,10 +48,33 @@ pub fn spec() -> ToolSpec {
         };
         async move {
             let manager = SkillManager::new(ctx.root()?.to_path_buf());
-            // `list` is the escape hatch: the catalog is already in the system
-            // prompt, so a model that calls this first just spends a round trip.
+            // Search the complete catalog before paging. No skill body is needed.
             if parsed.list.unwrap_or(false) {
-                return Ok(ToolResult::text(manager.catalog_listing()));
+                let query = parsed.query.unwrap_or_default().trim().to_lowercase();
+                let offset = parsed.offset.unwrap_or_default();
+                let mut matches: Vec<_> = manager
+                    .list()
+                    .into_iter()
+                    .filter(|s| {
+                        query.is_empty()
+                            || s.name.to_lowercase().contains(&query)
+                            || s.description.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                // Match the host index: local skills first, stable name order within each scope.
+                matches.sort_by_key(|s| s.global);
+                let entries: Vec<_> = matches
+                    .iter()
+                    .skip(offset)
+                    .take(16)
+                    .map(|s| agent_skills::prompt::line(s, usize::MAX))
+                    .collect();
+                return Ok(ToolResult::text(
+                    serde_json::json!({
+                        "total":matches.len(), "offset":offset, "skills":entries,
+                    })
+                    .to_string(),
+                ));
             }
             // Missing name is a caller mistake, not a lookup miss — the
             // registry's convention is an `Args` error for that.
@@ -76,13 +104,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "skill",
         schema: schema_for::<SkillArgs>(
-            "Load an installed skill's instructions. The `## Skills` catalog in the\n\
-             system prompt already lists what is installed — call this with the skill's\n\
-             `name` when a task matches one, BEFORE starting it; the returned\n\
-             instructions govern that task. Pass `args` as an object keyed by the\n\
-             argument names the catalog shows (a plain string only for free-form\n\
-             skills). Reach for `list: true` only when the catalog is missing or you\n\
-             need to verify a name.",
+            "Load a matching skill by name within the authorized scope. Pass declared args as an object. Discover metadata via list=true, optional query and offset (16 per page).",
         ),
         // Reads instruction files only — no workspace mutation, so it is
         // auto-approved and stays available in plan mode.
@@ -193,6 +215,43 @@ mod tests {
             "{}",
             out.content
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_pages_all_matching_entries_without_loading_bodies() {
+        let (dir, name) = temp_root_with_skill();
+        for i in 0..18 {
+            let path = dir
+                .path()
+                .join(".agents/skills")
+                .join(format!("{name}-{i:02}.md"));
+            std::fs::write(
+                path,
+                format!(
+                    "---\nname: {name}-{i:02}\ndescription: {} uniquetrigger{name}\n---\nBODY-ONLY",
+                    "word ".repeat(50)
+                ),
+            )
+            .unwrap();
+        }
+        let mut names = std::collections::HashSet::new();
+        for offset in [0, 16] {
+            let out = (spec().exec)(
+                json!({"list":true, "query":format!("uniquetrigger{name}"), "offset":offset}),
+                ctx(dir.path()),
+            )
+            .await
+            .unwrap();
+            assert!(!out.content.contains("BODY-ONLY"));
+            let page: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+            assert_eq!(page["total"], 18);
+            for entry in page["skills"].as_array().unwrap() {
+                let line = entry.as_str().unwrap();
+                assert!(line.contains("uniquetrigger"));
+                assert!(names.insert(line.to_owned()));
+            }
+        }
+        assert_eq!(names.len(), 18);
     }
 
     #[tokio::test]
