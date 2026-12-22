@@ -284,8 +284,9 @@
 	outline-offset: 1px;
 }
 .husk-chat-code [data-streamdown='code-block-body'] {
+	--code-inset: 14px;
 	overflow-x: auto;
-	padding: 4px 14px 14px;
+	padding: 4px var(--code-inset) 14px;
 	border: 0;
 	background: none;
 	color: var(--md-ink);

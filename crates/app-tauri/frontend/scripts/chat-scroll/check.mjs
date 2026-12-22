@@ -81,14 +81,58 @@ try {
 		const { checkCodeMode } = await import('./code-mode-check.mjs');
 		await checkCodeMode(page, url, pageErrors);
 	} else {
-		await checkTable(page, url);
+		if (!process.argv.includes('--code')) await checkTable(page, url);
+		if (!process.argv.includes('--table')) await checkCode(page, url);
 		assert.deepEqual(pageErrors, []);
-		if (!process.argv.includes('--table'))
+		if (!process.argv.includes('--table') && !process.argv.includes('--code'))
 			await checkScroll(page, url, pageErrors);
 	}
 } finally {
 	await browser?.close();
 	await server.close();
+}
+
+async function checkCode(page, url) {
+	await page.goto(url + '?code');
+	await page.getByRole('button', { name: /sample.ts/ }).click();
+	await page.locator('[data-code-line-number]').first().waitFor();
+	await page.mouse.move(0, 0);
+	await page.evaluate(() => document.fonts.ready);
+	// Streamdown generates numbers with ::before. Compare the painted gutter
+	// across both rows, including the one much shorter than the scrollport.
+	for (const view of [
+		page.locator('[data-streamdown="code-block-body"]'),
+		page.locator('.overflow-x-auto:has([data-code-line-number])'),
+	]) {
+		const token = view.locator('.token.keyword').first();
+		await token.waitFor();
+		const start = await token.boundingBox();
+		const box = await view.boundingBox();
+		// Avoid the tool output's 20px scroll shadow.
+		const x =
+			box.x +
+			((await view.locator('[data-code-line-number]').count()) ? 20 : 0);
+		const clip = { x, y: start.y, width: Math.floor(start.x - x), height: 38 };
+		const gutter = () => page.screenshot({ clip });
+		const initial = await gutter();
+		await view.evaluate((el) => (el.scrollLeft = el.scrollWidth));
+		assert.ok((await token.boundingBox()).x < start.x - box.width);
+		assert.ok(
+			initial.equals(await gutter()),
+			'line numbers stay fixed at the rightmost scroll position'
+		);
+		await view.evaluate((el) => (el.scrollLeft = 0));
+		assert.ok(
+			await token.evaluate((el) => {
+				const rect = el.getBoundingClientRect();
+				return el.contains(
+					document.elementFromPoint(rect.left + 1, rect.top + 5)
+				);
+			}),
+			'the gutter must not cover the first character'
+		);
+	}
+	console.log('Code scrolling passed', engine);
 }
 
 async function checkTable(page, url) {

@@ -713,13 +713,34 @@ img.emoji {
 	color: inherit !important;
 }
 
-/* No code-block download button: `controls` keeps it from mounting, so there is no rule to hide. */
+/* Give even short lines the full horizontal travel of the longest one.
+   The sticky number also covers both gaps so tokens cannot peek through. */
+[data-streamdown='code-block-body'] pre {
+	min-width: max-content;
+}
+[data-streamdown='code-block-body'] code > span::before,
+[data-code-line-number] {
+	position: sticky;
+	left: calc(-1 * var(--code-inset));
+	z-index: 1;
+	box-sizing: content-box;
+	margin-left: calc(-1 * var(--code-inset));
+	padding-left: var(--code-inset);
+}
+[data-streamdown='code-block-body'] code > span::before {
+	margin-right: 0;
+	padding-right: 1rem;
+	background: var(--md-code-bg);
+}
+
 [data-streamdown='code-block-body']:where(:not(.husk-chat-code *)) {
-	background-color: #16161a !important;
+	--md-code-bg: #16161a;
+	--code-inset: 1rem;
+	background-color: var(--md-code-bg) !important;
 	color: #e4e4e7 !important;
 	border: none !important;
 	border-radius: 0 !important;
-	padding: 0.875rem 1rem !important;
+	padding: 0.875rem var(--code-inset) !important;
 	font-size: 13px !important;
 	font-family:
 		'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,

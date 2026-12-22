@@ -146,14 +146,14 @@ const HighlightedLine = memo(function HighlightedLine({
 		const highlighted = highlightCodeToHtml(code, lang);
 		return (
 			<div
-				className="-mx-1 rounded-xs px-1 font-mono leading-5 whitespace-pre
-					transition-colors
-					hover:bg-[color-mix(in_srgb,var(--husk-n200)_40%,transparent)]"
+				className="-mx-1 rounded-xs bg-[color:var(--line-bg)] px-1 font-mono
+					leading-5 whitespace-pre transition-colors
+					hover:bg-[color-mix(in_srgb,var(--husk-n200)_40%,var(--line-bg))]"
 			>
 				<span
 					data-code-line-number=""
-					className="text-text-secondary mr-2 inline-block min-w-[2.5rem]
-						text-right font-mono select-none"
+					className="text-text-secondary inline-block min-w-[2.5rem] bg-inherit
+						pr-2 text-right font-mono select-none"
 				>
 					{prefix}
 				</span>
@@ -335,7 +335,9 @@ function DetailLines({
 					data-code-line={source ? idx + 1 : undefined}
 					tabIndex={source ? -1 : undefined}
 					className={
-						source && targetLine === idx + 1 ? 'bg-rose-500/10' : undefined
+						source && targetLine === idx + 1
+							? '[--line-bg:color-mix(in_srgb,var(--color-rose-500)_10%,var(--code-bg,var(--husk-bg)))]'
+							: undefined
 					}
 				>
 					<HighlightedLine
@@ -348,9 +350,9 @@ function DetailLines({
 				<button
 					type="button"
 					onClick={() => setRevealed((r) => r + EXPAND_STEP)}
-					className="text-text-secondary hover:text-text-primary mt-1 w-full
-						border-t border-neutral-200 pt-1.5 text-center font-mono text-[11px]
-						select-none"
+					className="text-text-secondary hover:text-text-primary sticky left-0
+						mt-1 w-[100cqw] border-t border-neutral-200 pt-1.5 text-center
+						font-mono text-[11px] select-none"
 				>
 					… 还有 {hidden} 行，点击再展开 {Math.min(EXPAND_STEP, hidden)} 行
 				</button>
@@ -373,12 +375,15 @@ const DetailScroll = memo(function DetailScroll({
 		<div className="relative">
 			<div
 				ref={ref}
-				className="max-h-[400px] overflow-x-auto overflow-y-auto px-3 py-1
-					font-mono text-[11.5px] leading-relaxed text-neutral-700 select-text"
+				className="max-h-[400px] overflow-x-auto overflow-y-auto
+					px-[var(--code-inset)] py-1 font-mono text-[11.5px] leading-relaxed
+					text-neutral-700 select-text [--code-inset:0.75rem]"
 			>
-				{/* The frame thing the vertical pair measures — one box that grows
-				    with every revealed line. */}
-				<div>{children}</div>
+				{/* Measure the reveal button inside the scrollbar. All rows share
+				    the longest line's width so their sticky numbers travel together. */}
+				<div className="@container [--line-bg:var(--code-bg,var(--husk-bg))]">
+					<div className="min-w-max">{children}</div>
+				</div>
 			</div>
 			<ScrollShadowsX scrollRef={ref} />
 		</div>

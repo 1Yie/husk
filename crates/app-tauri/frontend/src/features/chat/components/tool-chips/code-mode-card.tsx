@@ -411,7 +411,8 @@ export function CodeModeCard({
 			aria-label="Code Mode"
 			className="w-full min-w-0 overflow-hidden rounded-xl border
 				border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
-				bg-[color-mix(in_srgb,var(--husk-n100)_45%,transparent)]"
+				[--code-bg:color-mix(in_srgb,var(--husk-n100)_45%,var(--husk-bg))]
+				bg-[color:var(--code-bg)]"
 		>
 			<button
 				type="button"
@@ -556,9 +557,13 @@ export function CodeModeCard({
 									tabIndex={0}
 									role="region"
 									aria-label="程序源码"
-									className="max-h-80 overflow-auto px-1 font-mono text-xs"
+									className="max-h-80 overflow-auto [--code-inset:0.25rem] px-[var(--code-inset)] font-mono text-xs"
 								>
-									{renderSource(program.code, targetLine)}
+									<div className="@container [--line-bg:var(--code-bg)]">
+										<div className="min-w-max">
+											{renderSource(program.code, targetLine)}
+										</div>
+									</div>
 								</div>
 								<ScrollShadowsX scrollRef={source} />
 							</div>

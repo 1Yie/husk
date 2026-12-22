@@ -4,6 +4,7 @@ import '../../src/index.css';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
 import { ChatStream } from '@/features/chat/components/chat-stream';
+import { ToolChips } from '@/features/chat/components/tool-chips';
 import { viewFromHistory } from '@/features/chat/hooks/view-from-history';
 import type { ChatMessage } from '@/types';
 
@@ -154,6 +155,37 @@ function TableFixture() {
 	);
 }
 
+function CodeFixture() {
+	const lines = ['const x = 1;', `const y = "${'abc'.repeat(70)}";`];
+	return (
+		<TooltipProvider>
+			<div style={{ width: 360, margin: 24 }}>
+				<MemoStreamdown
+					surface="answer"
+					text={['~~~ts', ...lines, '~~~'].join('\n')}
+				/>
+				<ToolChips
+					rows={[
+						{
+							id: 'read',
+							label: 'smart_read',
+							chip: 'sample.ts',
+							status: 'done',
+							detail: lines.map((line, i) => `${i + 1} │ ${line}`),
+						},
+					]}
+				/>
+			</div>
+		</TooltipProvider>
+	);
+}
+
 createRoot(document.getElementById('root')!).render(
-	params.has('table') ? <TableFixture /> : <Fixture />
+	params.has('code') ? (
+		<CodeFixture />
+	) : params.has('table') ? (
+		<TableFixture />
+	) : (
+		<Fixture />
+	)
 );
