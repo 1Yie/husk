@@ -149,6 +149,8 @@ test('tool targets open in the dock without losing the detail toggle', async () 
 	expect(navigation.openFile).not.toHaveBeenCalled();
 	const toggle = screen.getByRole('button', { name: '收起工具详情' });
 	expect(toggle).toHaveAttribute('aria-expanded', 'true');
+	expect(toggle.parentElement).toBe(action.parentElement);
+	expect(toggle).not.toHaveClass('hover:bg-hover');
 	const path = screen.getByRole('link', { name: 'src/App.tsx' });
 	expect(path.closest('[title]')).toBeNull();
 	fireEvent.click(path);
@@ -156,8 +158,49 @@ test('tool targets open in the dock without losing the detail toggle', async () 
 		path: 'src/App.tsx',
 	});
 	expect(toggle).toHaveAttribute('aria-expanded', 'true');
-	fireEvent.click(action);
+	fireEvent.click(toggle);
 	expect(toggle).toHaveAttribute('aria-expanded', 'false');
 	fireEvent.click(screen.getByText('https://example.org/abc'));
 	expect(navigation.openWeb).toHaveBeenCalledWith('https://example.org/abc');
+});
+
+test('the downloaded image path opens the file without a separate gallery badge', async () => {
+	const { WorkspaceNavigationContext } =
+		await import('@/lib/workspace-navigation');
+	const { ToolChips } = await import('../../tool-chips');
+	const navigation = {
+		root: '/repo',
+		linked: [],
+		openWeb: vi.fn(),
+		openFile: vi.fn(),
+	};
+	const path = 'masterkong-iced-tea/assets/classic500.png';
+	renderWithProviders(
+		<WorkspaceNavigationContext.Provider value={navigation}>
+			<ToolChips
+				rows={[
+					{
+						id: 'image',
+						label: 'web_download',
+						chip: JSON.stringify({
+							url: 'https://example.org/image.png',
+							path,
+						}),
+						imagePaths: ['/repo/' + path],
+						detail: ['downloaded'],
+						status: 'done',
+					},
+				]}
+			/>
+		</WorkspaceNavigationContext.Provider>
+	);
+	const link = screen.getByRole('link', { name: path });
+	const toggle = screen.getByRole('button', { name: '展开工具详情' });
+	expect(screen.getAllByRole('button')).toEqual([toggle]);
+	fireEvent.click(link);
+	expect(navigation.openFile).toHaveBeenCalledExactlyOnceWith({ path });
+	expect(toggle).toHaveAttribute('aria-expanded', 'false');
+	fireEvent.click(toggle);
+	expect(toggle).toHaveAttribute('aria-expanded', 'true');
+	expect(navigation.openWeb).not.toHaveBeenCalled();
 });

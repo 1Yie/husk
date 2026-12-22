@@ -45,24 +45,30 @@ const scales = [0, 50, 100, 150, 200, 300];
 const scaleLabel = (scale: number) => (scale ? `${scale}%` : '适应窗口');
 const filename = (path: string) => path.split(/[\\/]/).pop() || '图像';
 
-export function ToolImages(props: Extract<Props, { paths: string[] }>) {
-	const count = props.paths.length;
+export function ToolImageLink({
+	label,
+	...props
+}: Extract<Props, { paths: string[] }> & { label?: string }) {
+	const text = label || filename(props.paths[0]);
 	return (
-		<ImageLightbox {...props}>
-			<button
-				type="button"
-				aria-label={`查看图片，共 ${count} 张`}
-				className={cn(
-					`inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5
-					align-middle text-xs text-neutral-600 transition-colors
-					hover:text-neutral-900`,
-					FOCUS_RING
-				)}
-			>
-				<Image size={15} strokeWidth={1.7} aria-hidden />
-				{count}
-			</button>
-		</ImageLightbox>
+		// Portal clicks bubble through React, including next/close in the viewer.
+		<span
+			className="max-w-full min-w-0"
+			onClick={(event) => event.stopPropagation()}
+		>
+			<ImageLightbox {...props}>
+				<button
+					type="button"
+					title={text}
+					className={cn(
+						'block max-w-full cursor-pointer truncate text-inherit',
+						FOCUS_RING
+					)}
+				>
+					{text}
+				</button>
+			</ImageLightbox>
+		</span>
 	);
 }
 

@@ -4,7 +4,7 @@ import { memo, useContext, useMemo, useRef, useState } from 'react';
 import { StepHistory } from '../chat-stream/history-state';
 import { formatChipArgs, partialFailures, toolAction } from './tool-activity';
 import { ActivityChevron } from '../activity-chevron';
-import { ToolImages } from '../image-lightbox';
+import { ToolImageLink } from '../image-lightbox';
 import { AgentCard } from '@/features/chat/components/tool-chips/agent-card';
 import { CodeModeCard } from '@/features/chat/components/tool-chips/code-mode-card';
 
@@ -444,15 +444,10 @@ export function ToolChips({
 
 	const renderRow = (row: ToolChipRow, depth = 0) => {
 		const root = workspaceRoot || navigation?.root;
-		const pictures =
-			root && row.imagePaths?.length ? (
-				<ToolImages
-					key={sessionKey}
-					paths={row.imagePaths}
-					root={root}
-					linked={navigation?.linked}
-				/>
-			) : null;
+		const images =
+			root && row.imagePaths?.length
+				? { root, paths: row.imagePaths, linked: navigation?.linked }
+				: null;
 		if (row.kind === 'agent') {
 			return (
 				<AgentCard
@@ -523,14 +518,14 @@ export function ToolChips({
 							/>
 						)}
 						tools={
-							row.children && row.children.length > 0
-								? row.children
-										.filter((child) => !child.approval)
-										.map((child) => renderRow(child, depth + 1))
-								: null
+							<>
+								{images && <ToolImageLink key={sessionKey} {...images} />}
+								{row.children
+									?.filter((child) => !child.approval)
+									.map((child) => renderRow(child, depth + 1))}
+							</>
 						}
 					/>
-					{pictures}
 				</div>
 			);
 		}
@@ -605,7 +600,7 @@ export function ToolChips({
 		const url = webAddress(displayChipText);
 		const file =
 			navigation &&
-			/^(?:smart_read|read_file|fs_read|read|apply_patch|edit_file|write_file|fs_write|fuzzy_patch|view_image|office_(?:create|open|save))$/.test(
+			/^(?:smart_read|read_file|fs_read|read|apply_patch|edit_file|write_file|fs_write|fuzzy_patch|web_download|view_image|office_(?:create|open|save))$/.test(
 				row.label
 			) &&
 			!/[,\n]|^\{/.test(displayChipText)
@@ -621,7 +616,21 @@ export function ToolChips({
 				: navigation && file
 					? () => navigation.openFile(file)
 					: undefined;
-		const Summary = preview ? 'div' : 'button';
+		// A workspace path already opens the file in the dock. For captures
+		// and galleries use the filename itself as the lightbox trigger.
+		const imagePath =
+			row.label === 'web_download' || row.label === 'view_image';
+		const imageLink =
+			images && (!file || images.paths.length > 1) ? (
+				<ToolImageLink
+					key={sessionKey}
+					{...images}
+					label={imagePath && !url ? displayChipText : undefined}
+				/>
+			) : null;
+		const inlineImage = imageLink && (!displayChipText || (imagePath && !url));
+		const hasPreview = Boolean(preview || inlineImage);
+		const Summary = hasPreview ? 'div' : 'button';
 		const toggle = hasDetail ? () => toggleRow(row.id, rowOpen) : undefined;
 		const quiet =
 			!failedCount &&
@@ -643,23 +652,19 @@ export function ToolChips({
 				{showParent && (
 					<>
 						<Summary
-							aria-expanded={!preview && hasDetail ? rowOpen : undefined}
+							aria-expanded={!hasPreview && hasDetail ? rowOpen : undefined}
 							className={cn(
 								`flex min-h-7 w-fit max-w-full items-center gap-2 rounded-md
 								px-1.5 text-left text-[13px] font-normal text-neutral-500
 								transition-colors select-none`,
-								preview &&
-									hasDetail &&
-									'inline-flex max-w-[calc(100%-1.75rem)] align-middle',
 								hasDetail
 									? `cursor-pointer hover:text-neutral-800 focus-visible:ring-1
 										focus-visible:ring-neutral-400`
 									: 'cursor-default',
-								rowOpen && 'text-neutral-700',
-								pictures && 'inline-flex max-w-[calc(100%-6rem)] align-middle'
+								rowOpen && 'text-neutral-700'
 							)}
 							onClick={toggle}
-							type={preview ? undefined : 'button'}
+							type={hasPreview ? undefined : 'button'}
 						>
 							<Icon
 								size={15}
@@ -669,7 +674,9 @@ export function ToolChips({
 							/>
 							<span className="shrink-0">{delegates ? '委派结果' : label}</span>
 							{localized && <span className="sr-only">{name}</span>}
-							{displayChipText ? (
+							{inlineImage ? (
+								imageLink
+							) : displayChipText ? (
 								<TooltipSimple
 									content={
 										<div
@@ -726,22 +733,23 @@ export function ToolChips({
 							>
 								{statusText}
 							</span>
-							{hasDetail && !preview && <ActivityChevron open={rowOpen} />}
+							{hasDetail &&
+								(hasPreview ? (
+									<button
+										type="button"
+										className="-mx-1.5 inline-flex min-h-7 shrink-0
+											cursor-pointer items-center px-1.5 focus-visible:ring-1
+											focus-visible:ring-neutral-400"
+										aria-label={rowOpen ? '收起工具详情' : '展开工具详情'}
+										aria-expanded={rowOpen}
+									>
+										<ActivityChevron open={rowOpen} />
+									</button>
+								) : (
+									<ActivityChevron open={rowOpen} />
+								))}
 						</Summary>
-						{hasDetail && preview && (
-							<button
-								type="button"
-								className="text-text-muted hover:bg-hover inline-flex h-7 w-7
-									cursor-pointer items-center justify-center rounded-md
-									align-middle"
-								aria-label={rowOpen ? '收起工具详情' : '展开工具详情'}
-								aria-expanded={rowOpen}
-								onClick={toggle}
-							>
-								<ActivityChevron open={rowOpen} />
-							</button>
-						)}
-						{pictures}
+						{!inlineImage && !hasDetail && imageLink}
 					</>
 				)}
 
@@ -754,6 +762,7 @@ export function ToolChips({
 							className="ml-[calc(0.375rem+7px)] overflow-hidden border-l
 								border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]"
 						>
+							{rowOpen && !inlineImage && imageLink}
 							{diffContent ? (
 								<DiffView diff={diffContent} maxHeight={600} variant="inline" />
 							) : isTodo ? (

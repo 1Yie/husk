@@ -68,7 +68,7 @@ test('tool images load on demand, stay on the latest call and leave details alon
 	);
 	fireEvent.click(screen.getByRole('button', { name: '已截图' }));
 	expect(preview).not.toHaveBeenCalled();
-	fireEvent.click(screen.getByRole('button', { name: '查看图片，共 2 张' }));
+	fireEvent.click(screen.getByRole('button', { name: 'shot.png' }));
 	expect(await screen.findByRole('img', { name: 'shot.png' })).toBeVisible();
 	expect(preview.mock.calls[0][0]).toMatchObject({
 		root: '/project',
@@ -375,12 +375,10 @@ test('a reloaded script keeps its source and independent child results across a 
 	fireEvent.click(
 		screen.getByRole('button', { name: /2 次工具调用.*1 个失败/ })
 	);
-	expect(
-		screen.getByRole('button', { name: '查看图片，共 1 张' })
-	).toBeVisible();
 	fireEvent.click(
 		screen.getByRole('button', { name: /^Code Mode.*调用工具 2 次.*1 个失败/ })
 	);
+	expect(screen.getByRole('button', { name: 'screen.png' })).toBeVisible();
 	expect(document.querySelector('[data-code-line]')).toHaveTextContent(
 		'return 42'
 	);
