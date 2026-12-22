@@ -306,3 +306,58 @@ async fn office_subagent_inherits_office_and_asset_tools() {
         );
     }
 }
+
+/// Run the compiled test next to the packaged husk-officecli, with no
+/// officecli on PATH. This exercises discovery, session wiring and real writes.
+#[tokio::test]
+#[ignore = "requires the desktop OfficeCLI sidecar beside the test executable"]
+async fn bundled_officecli_creates_documents() {
+    assert!(!agent_tools_office::office::is_available());
+    assert!(husk_host::office::officecli_available());
+    #[cfg(target_os = "macos")]
+    husk_host::sandbox_prefs::set(husk_host::sandbox_prefs::SandboxLimits {
+        enabled: Some(true),
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Arc::new(ScriptedProvider::new());
+    let files = ["文档 A.docx", "表格 B.xlsx", "演示 C.pptx"];
+    for (index, file) in files.iter().enumerate() {
+        stub.push_script(vec![
+            StreamChunk::ToolCallDelta {
+                slot: 0,
+                id: Some(format!("call_{index}")),
+                name: Some("office_create".into()),
+                args_delta: serde_json::json!({ "file": file }).to_string(),
+            },
+            StreamChunk::Done {
+                prompt_tokens: None,
+                completion_tokens: None,
+                cached_tokens: None,
+            },
+        ]);
+    }
+    stub.script_text("done");
+    let (mut actor, _ch) = spawn(dir.path(), "office", stub.clone());
+    actor
+        .handle(UiCommand::SetPermissionMode {
+            mode: "bypassPermissions".into(),
+        })
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        actor.handle(UiCommand::Prompt {
+            text: "Create three Office documents".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    for file in files {
+        let bytes = std::fs::read(dir.path().join(file)).unwrap_or_else(|err| {
+            let messages = stub.seen_messages.lock().unwrap();
+            let response = messages.last().and_then(|m| m.last());
+            panic!("{file}: {err}, last tool response: {response:?}")
+        });
+        assert!(bytes.starts_with(b"PK\x03\x04"), "{file}");
+    }
+}

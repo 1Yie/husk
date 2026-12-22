@@ -202,7 +202,16 @@ jobs:
           prerelease: false
           args: --target ${{ matrix.target }} ${{ matrix.tauri_args }}
 
-      - name: Verify packaged macOS SDK
+      - name: Verify OfficeCLI sidecar
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="target/${{ matrix.target }}/release/husk-officecli"
+          if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
+          OFFICECLI_SKIP_UPDATE=1 OFFICECLI_NO_AUTO_RESIDENT=1 "$cli" --version
+
+      - name: Verify packaged macOS SDK and OfficeCLI
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -214,6 +223,13 @@ jobs:
           trap 'hdiutil detach "$mnt"' EXIT
           app="$mnt/Husk.app"
           test -x "$app/Contents/MacOS/husk-code-mode-worker"
+          # Preserve the upstream CoreCLR JIT entitlement through signing.
+          cli="$app/Contents/MacOS/husk-officecli"
+          cmp "$cli" crates/app-tauri/binaries/husk-officecli
+          OFFICECLI_SKIP_UPDATE=1 OFFICECLI_NO_AUTO_RESIDENT=1 "$cli" --version
+          for notice in LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do
+            test -s "$app/Contents/Resources/third-party/officecli/$notice"
+          done
           build=$(xcrun vtool -show-build "$app/Contents/MacOS/husk")
           printf '%s\n' "$build"
           sdk=$(awk '$1 == "sdk" {print $2}' <<<"$build")

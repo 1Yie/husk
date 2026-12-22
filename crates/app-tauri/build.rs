@@ -1,3 +1,5 @@
+mod officecli;
+
 fn main() {
     // The webview assets are embedded from `frontend/dist`. Cargo does not
     // watch that directory, so `npm run build` alone left the PREVIOUS binary
@@ -14,6 +16,7 @@ fn main() {
             .expect("Wayland overlays require gtk-layer-shell development files");
     }
     link_compiler_rt_on_macos();
+    officecli::prepare().expect("prepare the bundled OfficeCLI executable");
     tauri_build::build()
 }
 

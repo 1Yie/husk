@@ -31,6 +31,8 @@
   },
   "bundle": {
     "active": true,
+    "externalBin": ["binaries/husk-officecli"],
+    "resources": ["third-party/officecli/"],
     "targets": [
       "deb",
       "rpm",

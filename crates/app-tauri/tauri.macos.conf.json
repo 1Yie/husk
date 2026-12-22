@@ -1,6 +1,10 @@
 {
   "bundle": {
+    "externalBin": [],
     "macOS": {
+      "files": {
+        "MacOS/husk-officecli": "binaries/husk-officecli"
+      },
       "minimumSystemVersion": "13.4",
       "signingIdentity": "-"
     }

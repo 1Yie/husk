@@ -1592,6 +1592,9 @@ impl SessionActor {
             agent_tools_computer::screenshot::ScreenshotFiles::default(),
         ));
         crate::sandbox_prefs::install(&mut tool_ctx, detected, &cfg.paths);
+        if let Some(cli) = crate::office::bundled_cli() {
+            tool_ctx.ext.insert_shared(Arc::new(cli));
+        }
         // Background services belong to this session: its `service` tool lists
         // and stops only its own, and they are killed when the session drops.
         agent_tools_shell::services::install_registry(&mut tool_ctx);

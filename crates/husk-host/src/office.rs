@@ -18,9 +18,21 @@ pub fn office_root() -> Option<PathBuf> {
     agent_store::app_data_dir().map(|d| d.join("office"))
 }
 
-/// Whether the external `officecli` binary is available on `PATH`.
+/// Tauri installs external binaries beside the main executable, including
+/// during development. Keep the lookup independent of the workspace and PATH.
+pub(crate) fn bundled_cli() -> Option<agent_tools_office::office::OfficeCli> {
+    let executable = std::env::current_exe().ok()?;
+    let cli = executable.with_file_name(if cfg!(windows) {
+        "husk-officecli.exe"
+    } else {
+        "husk-officecli"
+    });
+    agent_tools_office::office::OfficeCli::from_path(&cli)
+}
+
+/// Non-desktop hosts can still use a separately installed OfficeCLI.
 pub fn officecli_available() -> bool {
-    agent_tools_office::office::is_available()
+    bundled_cli().is_some() || agent_tools_office::office::is_available()
 }
 
 /// Whether `root` is the office pseudo-workspace. Compared both raw and
