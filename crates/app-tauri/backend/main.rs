@@ -9,6 +9,7 @@
 mod dev_config;
 mod ipc;
 mod kernel;
+mod lifecycle;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_drag_drop;
@@ -21,23 +22,13 @@ mod terminal;
 mod webview_recovery;
 
 use kernel::KernelState;
+use lifecycle::focus_main_window;
+use tauri::Manager;
 #[cfg(not(target_os = "linux"))]
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
-use tauri::{Manager, WindowEvent};
-
-/// Bring the main window back to the foreground — used when a second instance
-/// is launched (single-instance plugin), when the tray asks for the window,
-/// and when close-to-tray hid it earlier.
-fn focus_main_window(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-}
 
 /// The bundled 32x32 app icon as raw RGBA — tray backends want pixels, not a
 /// file, and `png` is already a dependency.
@@ -793,27 +784,7 @@ fn main() {
             webview_recovery::install(app);
             Ok(())
         })
-        // Close (title-bar X, Alt+F4) hides to the tray instead of destroying
-        // the window — `prevent_close` keeps the process alive, which is what
-        // makes the single-instance restore path work. Real quit lives on the
-        // tray menu. The computer-use overlay intentionally does NOT hide with
-        // the main window: the whole point is that the user sees "AI is
-        // controlling your screen" even when they've parked Husk itself —
-        // the glow + HUD die with the process, or when the user clicks the
-        // HUD's stop button.
-        .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) {
-                window
-                    .state::<terminal::TerminalState>()
-                    .destroy_owner(window.label());
-            }
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
-        })
+        .on_window_event(lifecycle::on_window_event)
         .invoke_handler(restrict_web_content(tauri::generate_handler![
             ipc::sidebar_glass::sidebar_glass_update,
             ipc::workspace_files::workspace_list_files,
@@ -843,29 +814,7 @@ fn main() {
         ]))
         .build(tauri::generate_context!())
         .expect("error while building Husk")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                let state = app.state::<terminal::TerminalState>();
-                if !state.shutdown_complete() {
-                    api.prevent_exit();
-                    if state.start_shutdown() {
-                        let state = state.inner().clone();
-                        let app = app.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            state.shutdown();
-                            tauri::async_runtime::block_on(async {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(4),
-                                    husk_host::browser::shutdown(),
-                                )
-                                .await;
-                            });
-                            app.exit(code.unwrap_or(0));
-                        });
-                    }
-                }
-            }
-        });
+        .run(lifecycle::on_run_event);
 }
 
 /// Husk draws its own chrome. Use GTK's built-in theme by default instead

@@ -22,6 +22,11 @@ name = "husk"
 path = "backend/main.rs"
 
 [[test]]
+name = "macos_window"
+path = "backend/macos_window_test.rs"
+harness = false
+
+[[test]]
 name = "macos_traffic_lights"
 path = "backend/macos_traffic_lights_test.rs"
 harness = false

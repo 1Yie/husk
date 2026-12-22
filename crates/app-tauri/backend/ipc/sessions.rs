@@ -2987,11 +2987,7 @@ pub(crate) fn open_from_notification(app: &tauri::AppHandle, target: serde_json:
     use tauri::Emitter as _;
     let app2 = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app2.get_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+        crate::lifecycle::focus_main_window(&app2);
         NOTIFICATION_CLICKS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
