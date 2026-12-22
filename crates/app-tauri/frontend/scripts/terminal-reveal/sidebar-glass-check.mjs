@@ -60,9 +60,31 @@ if (process.argv.includes('--build')) {
 		});
 		const errors = [];
 		page.on('pageerror', (error) => errors.push(error.message));
-		await page.goto(
-			`${server.resolvedUrls.local[0]}scripts/terminal-reveal/sidebar-glass.html`
-		);
+		const fixture = `${server.resolvedUrls.local[0]}scripts/terminal-reveal/sidebar-glass.html`;
+		await page.goto(`${fixture}?office`);
+		const categories = page.locator('.sidebar-heading + div');
+		const assets = categories.getByText('素材', { exact: true });
+		const checkShortList = async () => {
+			await categories.getByText('PPT', { exact: true }).hover();
+			// WebKit paints the first mask frame even on an inactive timeline.
+			assert.deepEqual(
+				await categories.evaluate((el) => {
+					const style = getComputedStyle(el);
+					return [style.maskImage, style.animationName];
+				}),
+				['none', 'none']
+			);
+		};
+		await checkShortList();
+		await assets.click();
+		await page.locator('[data-fade-bottom] .sidebar-heading').waitFor();
+		await assets.click();
+		await page
+			.locator('[data-fade-bottom] .sidebar-heading')
+			.waitFor({ state: 'detached' });
+		await checkShortList();
+
+		await page.goto(fixture);
 		await page.waitForSelector('html[data-sidebar-glass]');
 		await page.addStyleTag({ content: bootStyle });
 		await page.addScriptTag({ content: bootTheme });
@@ -148,15 +170,12 @@ if (process.argv.includes('--build')) {
 		};
 		const checkGroup = async (solid) => {
 			const group = page.getByRole('button', { name: /^Fixture project/ });
-			assert.equal(
-				await group.evaluate((e) =>
-					e.parentElement.classList.contains('session-navigation-surface')
-				),
-				true
-			);
-			const background = await group.evaluate(
-				(e) => getComputedStyle(e.parentElement).backgroundColor
-			);
+			const background = await group.evaluate((e) => {
+				const heading = e.closest(
+					'.sidebar-heading.session-navigation-surface'
+				);
+				return heading && getComputedStyle(heading).backgroundColor;
+			});
 			assert.equal(
 				background,
 				solid ? (await geometry()).panel : 'rgba(0, 0, 0, 0)'
@@ -555,9 +574,7 @@ if (process.argv.includes('--build')) {
 				value: 'Mozilla/5.0 (X11; Linux x86_64)',
 			});
 		});
-		await flat.goto(
-			`${server.resolvedUrls.local[0]}scripts/terminal-reveal/sidebar-glass.html`
-		);
+		await flat.goto(fixture);
 		await flat.waitForSelector('.main-col');
 		for (const width of [240, 0]) {
 			await flat.waitForFunction(

@@ -13,6 +13,7 @@ import type { AppearanceConfig } from '@/lib/agent-ipc';
 import '@/index.css';
 
 const native = isTauri();
+const office = new URLSearchParams(location.search).has('office');
 const metrics = {
 	calls: [] as {
 		at: number;
@@ -49,6 +50,13 @@ if (!native) {
 		}
 		if (command === 'agent_session' && args.op === 'get_appearance')
 			return config;
+		if (command === 'agent_session' && args.op === 'recent_artifacts') {
+			const mtime = Math.floor(Date.now() / 1000);
+			return Array.from({ length: 31 }, (_, i) => {
+				const name = i ? `asset-${i}.png` : 'deck.pptx';
+				return { path: name, name, mtime };
+			});
+		}
 		if (command === 'agent_session') return [];
 		if (command === 'plugin:event|listen') return 1;
 		return null;
@@ -76,6 +84,7 @@ const projects = [
 	{
 		root: '/fixture',
 		name: 'Fixture project',
+		office,
 		current: true,
 		last_opened: 0,
 		sessions: rows,
@@ -158,8 +167,8 @@ function Fixture() {
 				>
 					<div
 						id="opaque-workspace-card"
-						className={`min-h-0 flex-1 bg-workspace p-4
-						${isMac ? 'rounded-lg border border-hairline' : ''}`}
+						className={`bg-workspace min-h-0 flex-1 p-4
+						${isMac ? 'border-hairline rounded-lg border' : ''}`}
 					>
 						<h1>Sidebar glass integration</h1>
 						<button

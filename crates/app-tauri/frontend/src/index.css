@@ -395,7 +395,9 @@ html[data-sidebar-glass] .main-workspace-frame {
 	.sidebar-heading {
 		height: var(--heading-height);
 	}
-	.sidebar-heading + div {
+	/* WebKit paints the first mask frame on lists without overflow.
+	   Either edge keeps the timeline active throughout a real scroll. */
+	:is([data-fade-top], [data-fade-bottom]) .sidebar-heading + div {
 		mask-size: 100% 200%;
 		mask-repeat: no-repeat;
 		animation: sidebar-cover linear forwards;
