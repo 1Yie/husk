@@ -1011,3 +1011,7 @@
 		animation: none !important;
 	}
 }
+
+:global(:root[data-layout-resizing]) .glyph * {
+	animation-play-state: paused !important;
+}

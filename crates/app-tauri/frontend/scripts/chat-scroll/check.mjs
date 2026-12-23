@@ -84,12 +84,65 @@ try {
 		if (!process.argv.includes('--code')) await checkTable(page, url);
 		if (!process.argv.includes('--table')) await checkCode(page, url);
 		assert.deepEqual(pageErrors, []);
-		if (!process.argv.includes('--table') && !process.argv.includes('--code'))
+		if (!process.argv.includes('--table') && !process.argv.includes('--code')) {
+			await checkDock(page, url);
+			assert.deepEqual(pageErrors, []);
 			await checkScroll(page, url, pageErrors);
+		}
 	}
 } finally {
 	await browser?.close();
 	await server.close();
+}
+
+async function checkDock(page, url) {
+	await page.goto(url + '?dock');
+	const list = page.locator('[data-output-list]');
+	await list.locator('button[aria-expanded=false]').first().waitFor();
+	await list.evaluate((el) => {
+		for (const button of el.querySelectorAll('button[aria-expanded=false]'))
+			button.click();
+	});
+	// Every detail must have a real fallback before the browser can skip it.
+	await page.waitForFunction(
+		() => {
+			const bodies = document.querySelectorAll(
+				'[data-output-list] [style*="content-visibility"]'
+			);
+			return (
+				bodies.length === 32 &&
+				[...bodies].every((body) =>
+					/^auto [1-9]/.test(body.style.containIntrinsicHeight)
+				)
+			);
+		},
+		undefined,
+		{ timeout: 5000 }
+	);
+	await page.waitForTimeout(350);
+	const height = await list.evaluate((el) => {
+		el.scrollTop = el.scrollHeight / 2;
+		return el.scrollHeight;
+	});
+	assert.ok(height > 10000);
+	const row = list.locator('[data-history-rows] > div').nth(16);
+	const y = () => row.evaluate((el) => el.getBoundingClientRect().top);
+	const before = await y();
+	for (let i = 0; i < 2; i++) {
+		await page.getByRole('button', { name: 'Toggle' }).click();
+		await page.waitForTimeout(400);
+		assert.ok(
+			Math.abs((await y()) - before) <= 1,
+			'dock moved the reading position'
+		);
+		assert.equal(await list.evaluate((el) => el.scrollHeight), height);
+	}
+	await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
+	await list.getByText('step-31', { exact: true }).last().waitFor();
+	console.log({
+		engine,
+		dock: 'expanded tool heights and reading position preserved',
+	});
 }
 
 async function checkCode(page, url) {

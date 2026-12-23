@@ -3,6 +3,7 @@ import { useState } from 'react';
 import '../../src/index.css';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
+import { SessionDock } from '@/features/chat/components/dock';
 import { ChatStream } from '@/features/chat/components/chat-stream';
 import { ToolChips } from '@/features/chat/components/tool-chips';
 import { viewFromHistory } from '@/features/chat/hooks/view-from-history';
@@ -155,6 +156,31 @@ function TableFixture() {
 	);
 }
 
+// A single expanded tool round can outgrow the step virtualization window.
+function DockFixture() {
+	const [open, setOpen] = useState(false);
+	const [rows] = useState(() =>
+		Array.from({ length: 32 }, (_, i) => ({
+			id: String(i),
+			label: 'bash',
+			chip: `echo step-${i}`,
+			status: 'done' as const,
+			detail: [`step-${i}\n${'output\n'.repeat(50)}`],
+		}))
+	);
+	return (
+		<TooltipProvider>
+			<div className="flex h-screen">
+				<div data-output-list="" className="min-w-0 flex-1 overflow-auto">
+					<ToolChips rows={rows} />
+				</div>
+				<button onClick={() => setOpen(!open)}>Toggle</button>
+				<SessionDock changes={[]} artifacts={[]} open={open} />
+			</div>
+		</TooltipProvider>
+	);
+}
+
 function CodeFixture() {
 	const lines = ['const x = 1;', `const y = "${'abc'.repeat(70)}";`];
 	return (
@@ -181,7 +207,9 @@ function CodeFixture() {
 }
 
 createRoot(document.getElementById('root')!).render(
-	params.has('code') ? (
+	params.has('dock') ? (
+		<DockFixture />
+	) : params.has('code') ? (
 		<CodeFixture />
 	) : params.has('table') ? (
 		<TableFixture />

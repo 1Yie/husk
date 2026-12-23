@@ -1128,12 +1128,8 @@ html[data-theme-switching] *::after {
 	backdrop-filter: none !important;
 }
 
-/* Panel expand/collapse & splitter drags: keep the panel's own slide
-   transition running, while suspending expensive per-frame blur compositing
-   and orb animations underneath. */
-:root[data-layout-resizing] *,
-:root[data-layout-resizing] *::before,
-:root[data-layout-resizing] *::after {
-	animation-play-state: paused !important;
+/* Only invalidate the blurred surfaces. Matching every node and pseudo-element
+   here restyled the entire transcript twice for each dock toggle. */
+:root[data-layout-resizing] :is(.backdrop-blur-sm, .backdrop-blur-md) {
 	backdrop-filter: none !important;
 }
