@@ -172,7 +172,7 @@ export function ReleaseDialog({
 							exit="exit"
 							className="absolute inset-0"
 						>
-							<SlideMedia version={release.version} media={current.media} />
+							<SlideMedia media={current.media} />
 						</motion.div>
 					</AnimatePresence>
 					<button

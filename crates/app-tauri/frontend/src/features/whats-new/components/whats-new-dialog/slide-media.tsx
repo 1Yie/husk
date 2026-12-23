@@ -4,7 +4,7 @@ import type { ReleaseMedia, ReleaseMediaVideo } from '../../types';
 import { FOCUS_RING } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
-export function SlideMedia({ media, version }: { media: ReleaseMedia; version: string }) {
+export function SlideMedia({ media }: { media: ReleaseMedia }) {
 	switch (media.kind) {
 		case 'preview': {
 			const Preview = media.component;
@@ -14,9 +14,6 @@ export function SlideMedia({ media, version }: { media: ReleaseMedia; version: s
 					className="relative flex h-full w-full items-center justify-center overflow-hidden select-none"
 				>
 					<Preview />
-					<span className="text-text-muted/70 absolute bottom-3.5 left-4 text-[11px] font-medium tabular-nums">
-						v{version}
-					</span>
 				</div>
 			);
 		}
