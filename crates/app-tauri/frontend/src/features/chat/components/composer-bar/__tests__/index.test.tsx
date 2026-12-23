@@ -43,6 +43,48 @@ describe('composer model and thinking controls', () => {
 		expect(screen.queryByRole('button', { name: /^思考强度/ })).toBeNull();
 	});
 
+	test('draft mode fetches workspace default model info instead of the outgoing session', async () => {
+		const calls: unknown[] = [];
+		mockCommand(
+			'agent_session',
+			(args) => {
+				calls.push(args);
+				const defaults = (args as { payload?: { defaults?: boolean } })?.payload
+					?.defaults;
+				return defaults
+					? { ...modelInfo(), active_model: 'model-a' }
+					: { ...modelInfo(), active_model: 'model-b' };
+			},
+			'model_info'
+		);
+		const ensure = vi.fn(async () => 2);
+		const { rerender } = renderWithProviders(
+			<ComposerBar
+				view={emptyView()}
+				sessionKey="/ws:0"
+				onEnsureSession={ensure}
+			/>
+		);
+		await waitFor(() => expect(modelButton()).toHaveTextContent('Model A'));
+		expect(calls.at(-1)).toMatchObject({
+			op: 'model_info',
+			payload: { defaults: true },
+		});
+
+		// Config broadcasts use the current draft flag rather than a stale closure.
+		window.dispatchEvent(new Event(CONFIG_CHANGED_EVENT));
+		await waitFor(() => expect(calls.length).toBe(2));
+		expect(calls.at(-1)).toMatchObject({
+			op: 'model_info',
+			payload: { defaults: true },
+		});
+
+		// Switching back to a real session omits `defaults`.
+		rerender(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await waitFor(() => expect(modelButton()).toHaveTextContent('Model B'));
+		expect((calls.at(-1) as { payload?: unknown })?.payload).toBeUndefined();
+	});
+
 	test('selecting a model matches its tiers and dispatches one atomic model command', async () => {
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
@@ -74,7 +116,8 @@ describe('composer model and thinking controls', () => {
 					cmd === 'agent_cmd' && 'SetThinkingLevel' in (args?.cmd as object)
 			)
 		).toHaveLength(0);
-		await user.click(modelButton());
+		// Picking the model returns to 模型与思考 with the menu still open.
+		expect(screen.getByText('模型与思考')).toBeInTheDocument();
 		await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
 		const slider = screen.getByRole('slider', { name: '思考等级' });
 		// End is the highest tier this model declares.
@@ -683,18 +726,31 @@ describe('composer IME keyboard handling', () => {
 	)(
 		'$label leaves mention candidates alone, then ordinary $acceptKey accepts',
 		async (event) => {
+			mockCommand(
+				'agent_session',
+				() => [
+					{
+						name: 'review',
+						qualified: 'demo:review',
+						pluginId: 'demo',
+						action: 'prompt:review',
+						description: '代码评审',
+					},
+				],
+				'plugin_commands'
+			);
 			const user = userEvent.setup();
 			renderWithProviders(
 				<ComposerBar view={emptyView()} sessionKey="/ws:1" />
 			);
 			await loaded();
 			const input = screen.getByRole('textbox');
-			await user.type(input, '/rem');
+			await user.type(input, '/rev');
 			const candidate = await screen.findByRole('option', {
-				name: /^\/remember/,
+				name: /^\/demo:review/,
 			});
 			const unhandled = confirmIme(input, event);
-			expect(input).toHaveValue('/rem');
+			expect(input).toHaveValue('/rev');
 			expect(candidate).toBeInTheDocument();
 			expect(unhandled).toBe(true);
 			expect(commands()).toHaveLength(0);
@@ -703,7 +759,10 @@ describe('composer IME keyboard handling', () => {
 				key: event.acceptKey,
 				keyCode: event.acceptKey === 'Enter' ? 13 : 9,
 			});
-			expect(input).toHaveValue('/remember ');
+			expect(
+				document.querySelector('[data-composer-token="/demo:review"]')
+			).toBeInTheDocument();
+			expect(input).toHaveValue('');
 			expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
 			expect(commands()).toHaveLength(0);
 		}
@@ -712,6 +771,26 @@ describe('composer IME keyboard handling', () => {
 	test.each(imeEvents)(
 		'$label does not navigate or dismiss mentions',
 		async (event) => {
+			mockCommand(
+				'agent_session',
+				() => [
+					{
+						name: 'one',
+						qualified: 'demo:one',
+						pluginId: 'demo',
+						action: 'prompt:one',
+						description: '命令一',
+					},
+					{
+						name: 'two',
+						qualified: 'demo:two',
+						pluginId: 'demo',
+						action: 'prompt:two',
+						description: '命令二',
+					},
+				],
+				'plugin_commands'
+			);
 			const user = userEvent.setup();
 			renderWithProviders(
 				<ComposerBar view={emptyView()} sessionKey="/ws:1" />
@@ -869,7 +948,10 @@ describe('slash command panel', () => {
 			expect(screen.getByRole('dialog')).toBeVisible();
 			expect(sent()).toHaveLength(0);
 			await user.keyboard('{Escape}');
-			expect(input).toHaveValue(`${command} `);
+			expect(
+				document.querySelector(`[data-composer-token="${command}"]`)
+			).toBeInTheDocument();
+			expect(input).toHaveValue('');
 			await user.click(screen.getByRole('button', { name: '发送' }));
 			await user.click(
 				screen.getByRole('button', {
@@ -889,16 +971,24 @@ describe('slash command panel', () => {
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		const input = screen.getByRole('textbox');
-		for (const text of [
-			'/undo how',
-			'/clear example',
-			'/model missing',
-			'/diff HEAD',
-			'/remember ',
-		]) {
+		const cases = [
+			['/undo how', '/undo', 'how'],
+			['/clear example', '/clear', 'example'],
+			['/model missing', '/model', 'missing'],
+			['/diff HEAD', '/diff', 'HEAD'],
+			['/remember ', '/remember', ''],
+		] as const;
+		for (const [text, token, rest] of cases) {
+			const remove = document.querySelector<HTMLButtonElement>(
+				'[data-composer-token] button'
+			);
+			if (remove) await user.click(remove);
 			await user.clear(input);
 			await user.type(input, text + '{Enter}');
-			expect(input).toHaveValue(text);
+			expect(
+				document.querySelector(`[data-composer-token="${token}"]`)
+			).toBeInTheDocument();
+			expect(input).toHaveValue(rest);
 		}
 		expect(sent()).toHaveLength(0);
 		expect(toast.error).toHaveBeenCalledTimes(5);
@@ -938,12 +1028,18 @@ describe('slash command panel', () => {
 		await user.click(
 			await screen.findByRole('option', { name: /custom skill/ })
 		);
-		expect(input).toHaveValue('$clear ');
-		await user.clear(input);
+		expect(
+			document.querySelector('[data-composer-token="$clear"]')
+		).toBeInTheDocument();
+		expect(input).toHaveValue('');
+		await user.click(screen.getByRole('button', { name: '移除 clear' }));
 		await user.type(input, '/cl');
 		await user.click(await screen.findByRole('option', { name: /visible/ }));
-		expect(input).toHaveValue('/demo:clear ');
-		await user.clear(input);
+		expect(
+			document.querySelector('[data-composer-token="/demo:clear"]')
+		).toBeInTheDocument();
+		expect(input).toHaveValue('');
+		await user.click(screen.getByRole('button', { name: '移除 /demo:clear' }));
 		await user.type(input, '请使用 /cl');
 		expect(screen.queryByRole('option', { name: /^\/clear/ })).toBeNull();
 		await user.keyboard('{Tab}');
@@ -951,23 +1047,39 @@ describe('slash command panel', () => {
 	});
 
 	test('reads the catalogs once, replaces whole tokens and dismisses on blur', async () => {
+		mockCommand(
+			'agent_session',
+			() => [
+				{
+					name: 'review',
+					qualified: 'demo:review',
+					pluginId: 'demo',
+					action: 'prompt:review',
+					description: '代码评审',
+				},
+			],
+			'plugin_commands'
+		);
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		const input = screen.getByRole('textbox');
-		await user.type(input, '/remember');
+		await user.type(input, '/review');
 		for (const op of ['list_skills', 'plugin_commands']) {
 			expect(
 				tauri.invoke.mock.calls.filter(([, args]) => args?.op === op)
 			).toHaveLength(1);
 		}
-		const row = screen.getByRole('option', { selected: true });
+		const row = await screen.findByRole('option', { selected: true });
 		expect(input.getAttribute('aria-activedescendant')).toBe(row.id);
 		await user.pointer({ keys: '[MouseRight]', target: row });
-		expect(input).toHaveValue('/remember');
+		expect(input).toHaveValue('/review');
 		await user.keyboard('{ArrowLeft}{ArrowLeft}{Tab}');
-		expect(input).toHaveValue('/remember ');
-		await user.clear(input);
+		expect(
+			document.querySelector('[data-composer-token="/demo:review"]')
+		).toBeInTheDocument();
+		expect(input).toHaveValue('');
+		await user.click(screen.getByRole('button', { name: '移除 /demo:review' }));
 		await user.type(input, '/');
 		await user.click(document.body);
 		expect(screen.queryByRole('listbox')).toBeNull();
@@ -1008,7 +1120,10 @@ describe('slash command panel', () => {
 		expect(buttons[2]).toBeEnabled();
 		const input = screen.getByRole('textbox');
 		await user.type(input, '/clear {Enter}');
-		expect(input).toHaveValue('/clear ');
+		expect(
+			document.querySelector('[data-composer-token="/clear"]')
+		).toBeInTheDocument();
+		expect(input).toHaveValue('');
 		expect(sent()).toHaveLength(0);
 	});
 
@@ -1026,21 +1141,85 @@ describe('slash command panel', () => {
 		expect(after.queuedPrompts).toEqual(['next']);
 	});
 
-	test('typing / groups the catalog under a 命令 header', async () => {
+	test('typing / advertises /computer and plugin commands while omitting legacy builtins', async () => {
+		mockCommand(
+			'agent_session',
+			() => [
+				{
+					name: 'review',
+					qualified: 'demo:review',
+					pluginId: 'demo',
+					action: 'prompt:review',
+					description: '代码评审',
+				},
+			],
+			'plugin_commands'
+		);
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
-		await user.type(screen.getByRole('textbox'), '/');
-		expect(await screen.findByText('命令')).toBeInTheDocument();
-		// A command that takes an argument shows its placeholder.
-		expect(screen.getByText('<内容>')).toBeInTheDocument();
-		// A local command says what it does instead of promising an insert.
+		const input = screen.getByRole('textbox');
+		await user.type(input, '/');
 		expect(
-			screen.getByRole('option', { name: /^\/diff\s*查看改动\s*打开$/ })
+			await screen.findByRole('option', { name: /^电脑控制/ })
 		).toBeInTheDocument();
+		expect(
+			screen.getByRole('option', { name: /^\/demo:review/ })
+		).toBeInTheDocument();
+		for (const name of [
+			'clear',
+			'compact',
+			'undo',
+			'remember',
+			'model',
+			'diff',
+			'skills',
+			'memory',
+		]) {
+			expect(
+				screen.queryByRole('option', { name: new RegExp(`^\\/${name}\\b`) })
+			).toBeNull();
+		}
+		await user.click(screen.getByRole('option', { name: /^电脑控制/ }));
+		expect(
+			document.querySelector('[data-composer-token="/computer"]')
+		).toHaveTextContent('电脑控制');
+		expect(input).toHaveValue('');
+		await user.keyboard('打开系统设置{Enter}');
+		expect(sent()[0]?.[1]).toMatchObject({
+			cmd: { Prompt: { text: '/computer 打开系统设置' } },
+		});
 	});
 
-	test('picking /diff opens the dock on 改动 and never sends', async () => {
+	test('removes leading command chip via Backspace at caret 0 or close button', async () => {
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '/computer 打开微信');
+		expect(
+			document.querySelector('[data-composer-token="/computer"]')
+		).toHaveTextContent('电脑控制');
+		expect(input).toHaveValue('打开微信');
+		await user.click(screen.getByRole('button', { name: '移除 电脑控制' }));
+		expect(
+			document.querySelector('[data-composer-token="/computer"]')
+		).toBeNull();
+		expect(input).toHaveValue('打开微信');
+
+		await user.clear(input);
+		await user.type(input, '/compact ');
+		expect(
+			document.querySelector('[data-composer-token="/compact"]')
+		).toHaveTextContent('压缩上下文');
+		await user.keyboard('{Backspace}');
+		expect(
+			document.querySelector('[data-composer-token="/compact"]')
+		).toBeNull();
+		expect(input).toHaveValue('');
+	});
+
+	test('typed /diff still opens the dock on 改动 and never sends', async () => {
 		const user = userEvent.setup();
 		useDockStore.setState({ open: false, tab: 'artifacts' });
 		renderWithProviders(
@@ -1048,11 +1227,9 @@ describe('slash command panel', () => {
 		);
 		await loaded();
 		const input = screen.getByRole('textbox');
-		await user.type(input, '/diff');
-		await user.click(screen.getByRole('option', { name: /^\/diff/ }));
+		await user.type(input, '/diff{Enter}');
 		expect(useDockStore.getState().open).toBe(true);
 		expect(useDockStore.getState().tab).toBe('changes');
-		// A local pick leaves no text behind.
 		expect(input).toHaveValue('');
 		expect(
 			tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'agent_cmd')
@@ -1076,45 +1253,43 @@ describe('slash command panel', () => {
 		).toHaveLength(0);
 	});
 
-	test.each(['/compact ', '/com{Tab}'])(
-		'does not offer a second control command after %s',
-		async (first) => {
-			const user = userEvent.setup();
-			renderWithProviders(
-				<ComposerBar view={emptyView()} sessionKey="/ws:1" />
-			);
-			await loaded();
-			const input = screen.getByRole('textbox');
-			await user.type(input, first);
-			expect(input).toHaveValue('/compact ');
-			await user.keyboard('/');
-			expect(screen.queryByRole('option', { name: /^\/remember/ })).toBeNull();
-			await user.keyboard('remember {Enter}');
-			expect(input).toHaveValue('/compact /remember ');
-			expect(sent()).toHaveLength(0);
-			expect(screen.queryByRole('listbox')).toBeNull();
-		}
-	);
-
-	test('picking /remember inserts the command and leaves room for its argument', async () => {
+	test('does not offer a second plugin command after a leading command', async () => {
+		mockCommand(
+			'agent_session',
+			() => [
+				{
+					name: 'review',
+					qualified: 'demo:review',
+					pluginId: 'demo',
+					action: 'prompt:review',
+					description: '代码评审',
+				},
+			],
+			'plugin_commands'
+		);
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		const input = screen.getByRole('textbox');
-		await user.type(input, '/remember');
-		await user.click(screen.getByRole('option', { name: /^\/remember/ }));
-		expect(input).toHaveValue('/remember ');
+		await user.type(input, '/compact /');
+		expect(screen.queryByRole('option', { name: /^\/demo:review/ })).toBeNull();
+		await user.keyboard('review {Enter}');
+		expect(
+			document.querySelector('[data-composer-token="/compact"]')
+		).toBeInTheDocument();
+		expect(input).toHaveValue('/review ');
+		expect(sent()).toHaveLength(0);
+		expect(screen.queryByRole('listbox')).toBeNull();
 	});
 
-	test('picking /skills asks the shell to open 设置 on 技能', async () => {
+	test('typed /skills still asks the shell to open 设置 on 技能', async () => {
 		const user = userEvent.setup();
 		const heard: string[] = [];
 		const off = onOpenSettings((page) => heard.push(page));
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		const input = screen.getByRole('textbox');
-		await user.type(input, '/skills');
-		await user.click(screen.getByRole('option', { name: /^\/skills/ }));
+		await user.type(input, '/skills{Enter}');
 		off();
 		expect(heard).toEqual(['skills']);
 		expect(input).toHaveValue('');
@@ -1304,7 +1479,10 @@ describe('queued prompt editing', () => {
 		expect(input).toHaveValue('看这张图');
 		await user.clear(input);
 		await user.type(input, '/remember 用中文{Enter}');
-		expect(input).toHaveValue('/remember 用中文');
+		expect(
+			document.querySelector('[data-composer-token="/remember"]')
+		).toHaveTextContent('记住偏好');
+		expect(input).toHaveValue('用中文');
 		expect(screen.getByText('shot.png')).toBeInTheDocument();
 		expect(setQueuedCalls()).toEqual([{ expected, items: [] }]);
 	});

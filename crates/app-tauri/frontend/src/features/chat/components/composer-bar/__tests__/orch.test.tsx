@@ -1,6 +1,6 @@
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { CONFIG_CHANGED_EVENT } from '@/lib/agent-ipc/sessions';
 import { ComposerBar } from '../index';
 import { emptyView } from '@/features/chat/hooks/stream-view';
@@ -250,4 +250,55 @@ test('unconfigured orchestrator stays off and opens directly on 模型与思考'
 	expect(
 		tauri.invoke.mock.calls.some(([, args]) => args?.op === 'set_orch')
 	).toBe(false);
+});
+
+test('in draft mode, selecting a model after 编排器 switches off 编排器 and keeps it off on send', async () => {
+	mockCommand(
+		'agent_session',
+		() => ({
+			...modelInfo(),
+			orch_configured: true,
+			active_orch: 'off',
+		}),
+		'model_info'
+	);
+	const onEnsureSession = vi.fn(async () => 2);
+	render(
+		<ComposerBar
+			view={emptyView()}
+			workspaceRoot="/repo"
+			sessionKey="/repo:0"
+			onEnsureSession={onEnsureSession}
+		/>
+	);
+	const user = userEvent.setup();
+	await user.click(
+		await screen.findByRole('button', { name: /当前模型: Model A/ })
+	);
+	await user.click(screen.getByRole('menuitem', { name: '编排器' }));
+	const trigger = await screen.findByRole('button', {
+		name: '当前模型: 编排器',
+	});
+	await user.click(trigger);
+	await user.click(screen.getByRole('menuitem', { name: '模型' }));
+	await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
+	await user.click(screen.getByRole('menuitem', { name: /Model B/ }));
+
+	// Returns to 模型与思考 instead of dismissing the picker.
+	expect(await screen.findByText('模型与思考')).toBeInTheDocument();
+	expect(
+		await screen.findByRole('button', { name: /当前模型: Model B/ })
+	).toBeVisible();
+	expect(screen.queryByRole('button', { name: '当前模型: 编排器' })).toBeNull();
+	await user.keyboard('{Escape}');
+
+	await user.type(screen.getByRole('textbox'), 'hello{Enter}');
+	await waitFor(() => expect(onEnsureSession).toHaveBeenCalledTimes(1));
+	expect(onEnsureSession).toHaveBeenCalledWith(
+		expect.objectContaining({
+			provider: 'test',
+			model: 'model-b',
+			orch: 'off',
+		})
+	);
 });

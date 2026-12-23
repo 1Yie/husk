@@ -5,7 +5,14 @@
  * keeps focus. */
 
 import { Fragment, useEffect, useRef } from 'react';
-import { FileCode, Plug, Sparkles, Terminal } from '@keyline-icons/react';
+import {
+	CursorSparkles,
+	Globe,
+	FileCode,
+	Plug,
+	Sparkles,
+	Terminal,
+} from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
 import {
 	BORDER_OVERLAY_DIVIDER,
@@ -23,7 +30,7 @@ export interface MentionRow {
 	key: string;
 	label: string;
 	hint: string;
-	icon: 'file' | 'cmd' | 'skill' | 'plugin';
+	icon: 'file' | 'cmd' | 'computer' | 'browser' | 'skill' | 'plugin';
 	/** What the pick writes into the composer. Absent on local rows: they run an
 	 *  action and never leave text behind. */
 	insert?: string;
@@ -46,6 +53,8 @@ const GROUP_LABEL: Record<MentionGroup, string> = {
 
 function RowIcon({ icon }: { icon: MentionRow['icon'] }) {
 	if (icon === 'file') return <FileCode className="h-3.5 w-3.5" />;
+	if (icon === 'browser') return <Globe className="h-3.5 w-3.5" />;
+	if (icon === 'computer') return <CursorSparkles className="h-3.5 w-3.5" />;
 	if (icon === 'skill') return <Sparkles className="h-3.5 w-3.5" />;
 	if (icon === 'plugin') return <Plug className="h-3.5 w-3.5" />;
 	return <Terminal className="h-3.5 w-3.5" />;

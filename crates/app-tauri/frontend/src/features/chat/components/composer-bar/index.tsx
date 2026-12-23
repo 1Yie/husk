@@ -20,6 +20,9 @@ import {
 	Square,
 	FileText,
 	Terminal,
+	CursorSparkles,
+	Globe,
+	Sparkles,
 	GitCompare,
 	FolderOpen,
 	Search,
@@ -71,6 +74,7 @@ import { useDockStore } from '@/features/chat/components/dock/state';
 import { openSettings } from '@/lib/settings-bus';
 import { AttachmentChips } from '@/features/chat/components/composer-bar/attachment-chips';
 import { isMentionQuery, TokenMirror } from './token-mirror';
+import { splitLeadingToken } from './leading-token';
 import {
 	ModePicker,
 	PERMISSION_MODES,
@@ -91,7 +95,7 @@ import { hasRunningChildren } from '@/features/chat/hooks/running-children';
 import { pendingApprovalOf } from '@/features/chat/hooks/stream-view';
 import { sameComposerView } from './composer-state';
 import { planToMarkdown } from '@/features/chat/components/chat-stream/plan-card';
-import { onQuoteRequest } from '@/lib/selection-bus';
+import { onComposerPrefill, onQuoteRequest } from '@/lib/selection-bus';
 import { isLinux } from '@/lib/platform';
 import { useAgentStore, refreshAgentChips } from '@/stores/agent-store';
 import { toast } from '@/lib/toast';
@@ -116,6 +120,7 @@ import {
 	INK_MUTED,
 	SUBTLE_BORDER,
 	SURFACE_OVERLAY,
+	TOKEN_CHIP_SURFACE,
 } from '@/lib/theme';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -154,9 +159,19 @@ function toolIcon(name: string) {
 }
 
 function composerPlaceholder(streaming: boolean, officeMode?: boolean): string {
-	if (streaming) return '插入指示引导生成 (Steer)…';
-	if (officeMode) return '输入消息…';
-	return '输入消息… @ 引用文件 · / 命令 · $ 技能';
+	if (streaming) return '补充指示以调整生成…';
+	if (officeMode) return '说说你想做什么…';
+	return '说说你想做什么，输入 / 使用快捷指令、@ 引用文件或 $ 调用技能';
+}
+
+export interface DraftSessionSettings {
+	provider?: string;
+	model?: string;
+	thinkingLevel?: string;
+	permissionMode?: string;
+	agentMode?: string;
+	fastMode?: agent.FastTier;
+	orch?: agent.OrchMode;
 }
 
 export const ComposerBar = memo(
@@ -167,6 +182,7 @@ export const ComposerBar = memo(
 		previous.hasChanges === next.hasChanges &&
 		previous.officeMode === next.officeMode &&
 		previous.showTodos === next.showTodos &&
+		previous.onEnsureSession === next.onEnsureSession &&
 		sameComposerView(previous.view, next.view)
 );
 
@@ -178,6 +194,7 @@ function ComposerBarContent({
 	sessionKey,
 	officeMode = false,
 	onMentionOpenChange,
+	onEnsureSession,
 }: {
 	view: SessionView;
 	hasChanges?: boolean;
@@ -192,6 +209,9 @@ function ComposerBarContent({
 	/** The `/@/$` panel opened/closed — the page hides the floating pills
 	 *  while it is up, and the panel paints above them. */
 	onMentionOpenChange?: (open: boolean) => void;
+	/** Present when composing an unsent draft (`sessionId === 0`): creates the
+	 *  real session on first send, applying any local setting overrides. */
+	onEnsureSession?: (draft: DraftSessionSettings) => Promise<number | null>;
 }) {
 	const [text, setText] = useState('');
 	const [mode, setMode] = useState<string>('default');
@@ -201,6 +221,11 @@ function ComposerBarContent({
 		const id = tail ? Number(tail) : NaN;
 		return Number.isFinite(id) ? id : undefined;
 	}, [sessionKey]);
+	const draftMode = (sessionId ?? 0) === 0 && !!onEnsureSession;
+	const draftModeRef = useRef(draftMode);
+	draftModeRef.current = draftMode;
+	const draftSettingsRef = useRef<DraftSessionSettings>({});
+	const creatingRef = useRef(false);
 	// Agent mode (build/plan/goal) — orthogonal to the permission mode: the
 	// gate decides HOW calls get approved, the mode decides WHAT the session
 	// may do at all (plan = readonly registry, goal = completion contract).
@@ -312,6 +337,18 @@ function ComposerBarContent({
 			});
 		});
 	}, []);
+	useEffect(() => {
+		return onComposerPrefill((next) => {
+			setText(next);
+			requestAnimationFrame(() => {
+				const el = document.querySelector<HTMLTextAreaElement>(
+					'textarea[data-composer]'
+				);
+				el?.focus();
+				el?.setSelectionRange(el.value.length, el.value.length);
+			});
+		});
+	}, []);
 
 	// Agent mode, permission gate and thinking level live on the SESSION actor,
 	// so the composer's copies are re-read whenever the visible session changes.
@@ -332,36 +369,49 @@ function ComposerBarContent({
 
 	const fetchModels = async (forSession?: string) => {
 		const seq = ++fetchSeq.current;
+		const isDraft = draftModeRef.current;
 		try {
-			const info = await agent.getModelInfo();
+			const info = await agent.getModelInfo(
+				isDraft ? { defaults: true } : undefined
+			);
 			// Stale: a newer fetch was issued after this one — its response is
 			// the authoritative config, this one would roll the picker back.
 			if (seq !== fetchSeq.current) return;
 			if (forSession !== undefined && forSession !== sessionKeyRef.current)
 				return;
 			if (info) {
-				setOrchMode(info.orch_configured ? (info.active_orch ?? 'off') : 'off');
+				const draft = isDraft ? draftSettingsRef.current : {};
+				setOrchMode(
+					info.orch_configured
+						? (draft.orch ?? info.active_orch ?? 'off')
+						: 'off'
+				);
 				setOrchConfigured(!!info.orch_configured);
 				if (info.configured === false) setModelConfigured(false);
 				else setModelConfigured(true);
-				if (info.active_model) setActiveModel(info.active_model);
-				if (info.active_provider) setActiveProvider(info.active_provider);
+				const nextModel = draft.model ?? info.active_model;
+				const nextProvider = draft.provider ?? info.active_provider;
+				if (nextModel) setActiveModel(nextModel);
+				if (nextProvider) setActiveProvider(nextProvider);
 				const active = info.models?.find(
 					(model) =>
-						model.model === info.active_model &&
-						model.provider === info.active_provider
+						model.model === nextModel && model.provider === nextProvider
 				);
 				setActiveThinkingLevel(
 					normalizeThinkingLevel(
-						info.active_thinking_level,
+						draft.thinkingLevel ?? info.active_thinking_level,
 						active?.available_levels
 					)
 				);
 				setAnimateFastMode(false);
-				setActiveFastMode(effectiveFastTier(active, info.active_fast_mode));
+				setActiveFastMode(
+					effectiveFastTier(active, draft.fastMode ?? info.active_fast_mode)
+				);
 				setPermissionModes(info.permission_modes);
-				if (info.active_permission_mode) setMode(info.active_permission_mode);
-				if (info.active_agent_mode) setAgentMode(info.active_agent_mode);
+				if (draft.permissionMode ?? info.active_permission_mode)
+					setMode((draft.permissionMode ?? info.active_permission_mode)!);
+				if (draft.agentMode ?? info.active_agent_mode)
+					setAgentMode((draft.agentMode ?? info.active_agent_mode)!);
 				if (info.models && Array.isArray(info.models)) {
 					setModels(info.models);
 				}
@@ -382,6 +432,7 @@ function ComposerBarContent({
 	useEffect(() => {
 		++fastModeSeq.current;
 		++orchSeq.current;
+		draftSettingsRef.current = {};
 		setOrchConfigured(false);
 		setOrchPending(false);
 		setOrchMode('off');
@@ -424,6 +475,11 @@ function ComposerBarContent({
 	);
 
 	const selectOrch = async (mode: agent.OrchMode) => {
+		if (draftMode) {
+			draftSettingsRef.current = { ...draftSettingsRef.current, orch: mode };
+			setOrchMode(mode);
+			return;
+		}
 		const seq = ++orchSeq.current;
 		const key = sessionKeyRef.current;
 		++fetchSeq.current;
@@ -449,6 +505,35 @@ function ComposerBarContent({
 		}
 	};
 	const handleSelectModel = async (provider: string, model: string) => {
+		if (draftMode) {
+			const nextObj = models.find(
+				(candidate) =>
+					candidate.model === model && candidate.provider === provider
+			);
+			const nextLevel = normalizeThinkingLevel(
+				draftSettingsRef.current.thinkingLevel ?? activeThinkingLevel,
+				nextObj?.available_levels
+			);
+			const nextFast = effectiveFastTier(
+				nextObj,
+				draftSettingsRef.current.fastMode ?? activeFastMode
+			);
+			draftSettingsRef.current = {
+				...draftSettingsRef.current,
+				provider,
+				model,
+				thinkingLevel: nextLevel,
+				fastMode: nextFast,
+				orch: 'off',
+			};
+			setOrchMode('off');
+			setActiveProvider(provider);
+			setActiveModel(model);
+			setActiveThinkingLevel(nextLevel);
+			setAnimateFastMode(false);
+			setActiveFastMode(nextFast);
+			return;
+		}
 		// The actor confirms the applied deployment via husk:model_changed.
 		// Keep the last confirmed chip while an earlier turn is running.
 		++fetchSeq.current;
@@ -463,6 +548,14 @@ function ComposerBarContent({
 	const handleSelectThinkingLevel = async (level: string) => {
 		if (!effectiveThinkingLevels.some((candidate) => candidate.value === level))
 			return;
+		if (draftMode) {
+			draftSettingsRef.current = {
+				...draftSettingsRef.current,
+				thinkingLevel: level,
+			};
+			setActiveThinkingLevel(level);
+			return;
+		}
 		++fetchSeq.current;
 		setActiveThinkingLevel(level);
 		try {
@@ -481,6 +574,15 @@ function ComposerBarContent({
 			effectiveFastTier(currentModelObj, tier) !== tier
 		)
 			return;
+		if (draftMode) {
+			draftSettingsRef.current = {
+				...draftSettingsRef.current,
+				fastMode: tier,
+			};
+			setAnimateFastMode(true);
+			setActiveFastMode(tier);
+			return;
+		}
 		const seq = ++fastModeSeq.current;
 		const forSession = sessionKeyRef.current;
 		++fetchSeq.current;
@@ -523,6 +625,7 @@ function ComposerBarContent({
 	const [mention, setMention] = useState<Mention | null>(null);
 	const [selectedKey, setSelectedKey] = useState<string>();
 	const [files, setFiles] = useState<FileItem[]>([]);
+	const [knownFileMentions, setKnownFileMentions] = useState<string[]>([]);
 	const [skills, setSkills] = useState<SkillItem[]>([]);
 	const [pluginCmds, setPluginCmds] = useState<agent.PluginCommand[]>([]);
 
@@ -560,6 +663,7 @@ function ComposerBarContent({
 	useEffect(() => {
 		setMention(null);
 		setFiles([]);
+		setKnownFileMentions([]);
 		setSkills([]);
 		setPluginCmds([]);
 	}, [sessionKey, officeMode]);
@@ -625,15 +729,17 @@ function ComposerBarContent({
 		}
 		const rows: MentionRow[] = [];
 		if (showCommands) {
-			// Builtin catalog — `send` rows reach the kernel as text, `local` rows
-			// drive the desktop UI and are never dispatched.
+			// Only explicitly listed builtin shortcuts (e.g. `/computer`) and
+			// user-facing plugin commands appear in the desktop `/` popup; other
+			// builtins stay hand-typable via `commandError` / `localCommandOf`.
 			for (const c of BUILTIN_COMMANDS) {
-				if (q && !c.name.startsWith(q)) continue;
+				if (!c.listed) continue;
+				if (q && !c.name.startsWith(q) && !c.label?.includes(q)) continue;
 				rows.push({
 					key: `/${c.name}`,
-					label: `/${c.name}`,
+					label: c.label ?? `/${c.name}`,
 					hint: c.desc,
-					icon: 'cmd',
+					icon: c.name === 'computer' || c.name === 'browser' ? c.name : 'cmd',
 					group: 'command',
 					args: c.args,
 					local: c.kind === 'local',
@@ -641,11 +747,6 @@ function ComposerBarContent({
 					insert: c.kind === 'local' ? undefined : `/${c.name}`,
 				});
 			}
-			// A bare plugin name may also match a builtin or a hidden tool proxy.
-			// `tool:` actions are AI-call proxies — the kernel still dispatches
-			// a hand-typed `/name`, but advertising them next to real commands
-			// makes a model-tool masquerade as a user command. Only `prompt:`
-			// and other user-facing actions earn a picker row.
 			const userCmds = pluginCmds.filter(
 				(pc) => !pc.action.startsWith('tool:')
 			);
@@ -724,6 +825,11 @@ function ComposerBarContent({
 		}
 		const insert = row.insert;
 		if (insert === undefined) return;
+		if (row.group === 'file' && insert.includes(' ')) {
+			setKnownFileMentions((prev) =>
+				prev.includes(insert) ? prev : [...prev, insert]
+			);
+		}
 		const el = document.querySelector<HTMLTextAreaElement>(
 			'textarea[data-composer]'
 		);
@@ -1094,6 +1200,10 @@ function ComposerBarContent({
 		}
 		if (confirmed && confirmed !== trimmed) return;
 		if (trimmed === '/clear' || trimmed === '/undo') {
+			if (draftMode) {
+				toast.info('当前是新草稿，尚无对话记录');
+				return;
+			}
 			if (trimmed === '/undo' && officeMode) {
 				setText('');
 				toast.info('工作模式的文档修改暂不支持 /undo 撤销');
@@ -1116,6 +1226,7 @@ function ComposerBarContent({
 			runLocalCommand(localCommand.name);
 			return;
 		}
+		if (creatingRef.current) return;
 		// Attachments ride inside the prompt text — see `buildPayload` for the markers.
 		const payload = buildPayload(text, attachments);
 		const edit = editing;
@@ -1123,14 +1234,37 @@ function ComposerBarContent({
 			setText('');
 			setAttachments([]);
 		}
+		let targetSession = steerSession;
+		const startedInDraft = draftMode;
+		if (startedInDraft && onEnsureSession) {
+			creatingRef.current = true;
+			let createdId: number | null = null;
+			try {
+				createdId = await onEnsureSession(draftSettingsRef.current);
+			} catch (e) {
+				console.error('ensureSession failed:', e);
+				toast.error(`创建会话失败：${String(e)}`);
+			} finally {
+				creatingRef.current = false;
+			}
+			if (!createdId) {
+				if (!edit && sessionKeyRef.current === sessionKey) {
+					setText((current) => (current ? `${text}\n${current}` : text));
+					setAttachments((current) => [...attachments, ...current]);
+				}
+				return;
+			}
+			draftSettingsRef.current = {};
+			targetSession = { root: steerSession.root, id: createdId };
+		}
 		try {
 			if (streaming && edit) {
 				const items = insertAt(edit.remaining, edit.index, payload);
 				if (!(await pushQueued(edit.remaining, items))) return;
 			} else if (streaming) {
-				await agent.enqueue(payload, steerSession);
+				await agent.enqueue(payload, targetSession);
 			} else {
-				await agent.sendPrompt(payload, steerSession);
+				await agent.sendPrompt(payload, targetSession);
 			}
 		} catch (e) {
 			console.error('agent_cmd failed:', e);
@@ -1139,7 +1273,12 @@ function ComposerBarContent({
 					? '入队失败——会话已不可用'
 					: '发送失败——会话已不可用，请重启会话'
 			);
-			if (!edit && sessionKeyRef.current === sessionKey) {
+			const activeKey = `${targetSession.root}:${targetSession.id}`;
+			if (
+				!edit &&
+				(sessionKeyRef.current === sessionKey ||
+					(startedInDraft && sessionKeyRef.current === activeKey))
+			) {
 				setText((current) => (current ? `${text}\n${current}` : text));
 				setAttachments((current) => [...attachments, ...current]);
 			}
@@ -1416,6 +1555,14 @@ function ComposerBarContent({
 
 	const modeSeq = useRef(0);
 	const switchMode = async (m: string) => {
+		if (draftMode) {
+			draftSettingsRef.current = {
+				...draftSettingsRef.current,
+				permissionMode: m,
+			};
+			setMode(m);
+			return;
+		}
 		const key = sessionKeyRef.current;
 		const seq = ++modeSeq.current;
 		try {
@@ -1433,6 +1580,13 @@ function ComposerBarContent({
 
 	const switchAgentMode = async (m: string) => {
 		setAgentMode(m);
+		if (draftMode) {
+			draftSettingsRef.current = {
+				...draftSettingsRef.current,
+				agentMode: m,
+			};
+			return;
+		}
 		try {
 			await agent.setAgentMode(steerSession, m);
 		} catch (e) {
@@ -2171,6 +2325,7 @@ function ComposerBarContent({
 									mentionIndex={mentionIndex}
 									setMentionIndex={setMentionIndex}
 									mentionRows={mentionRows}
+									knownMentions={knownFileMentions}
 									onRefreshMention={refreshMention}
 									onAcceptMention={acceptMention}
 									onDismissMention={() => setMention(null)}
@@ -2245,6 +2400,7 @@ function ComposerBarContent({
 								mentionIndex={mentionIndex}
 								setMentionIndex={setMentionIndex}
 								mentionRows={mentionRows}
+								knownMentions={knownFileMentions}
 								onRefreshMention={refreshMention}
 								onAcceptMention={acceptMention}
 								onDismissMention={() => setMention(null)}
@@ -2572,6 +2728,7 @@ function ComposerTextarea({
 	mentionIndex,
 	setMentionIndex,
 	mentionRows,
+	knownMentions,
 	onRefreshMention,
 	onAcceptMention,
 	onDismissMention,
@@ -2597,6 +2754,7 @@ function ComposerTextarea({
 	mentionIndex: number;
 	setMentionIndex: (i: number) => void;
 	mentionRows: MentionRow[];
+	knownMentions?: readonly string[];
 	onRefreshMention: (value: string, caret: number) => void;
 	onAcceptMention: (row: MentionRow) => void;
 	onDismissMention: () => void;
@@ -2634,17 +2792,21 @@ function ComposerTextarea({
 	const open = mention !== null;
 	const listId = useId();
 	const hasOptions = open && mentionRows.length > 0;
+	const leading = officeMode ? null : splitLeadingToken(value);
+	const rawPrefix = leading?.raw ?? '';
+	const prefixLen = rawPrefix.length;
+	const displayValue = leading ? leading.rest : value;
 
 	/** Replace the current selection with `snippet` and put the caret after it —
 	 * the textarea is controlled, so this is the only way to insert. */
 	const insertAtCaret = (snippet: string) => {
 		const el = taRef.current;
-		const start = el?.selectionStart ?? value.length;
-		const end = el?.selectionEnd ?? start;
+		const start = prefixLen + (el?.selectionStart ?? displayValue.length);
+		const end = prefixLen + (el?.selectionEnd ?? start - prefixLen);
 		onChange(value.slice(0, start) + snippet + value.slice(end));
 		requestAnimationFrame(() => {
 			el?.focus();
-			const pos = start + snippet.length;
+			const pos = start - prefixLen + snippet.length;
 			el?.setSelectionRange(pos, pos);
 		});
 	};
@@ -2656,11 +2818,13 @@ function ComposerTextarea({
 		const end = el.selectionEnd ?? start;
 		if (start === end) return;
 		try {
-			await navigator.clipboard.writeText(value.slice(start, end));
+			await navigator.clipboard.writeText(displayValue.slice(start, end));
 		} catch {
 			// Clipboard unavailable — still cut, so the menu item isn't a no-op.
 		}
-		onChange(value.slice(0, start) + value.slice(end));
+		onChange(
+			rawPrefix + displayValue.slice(0, start) + displayValue.slice(end)
+		);
 		requestAnimationFrame(() => {
 			el.focus();
 			el.setSelectionRange(start, start);
@@ -2674,7 +2838,7 @@ function ComposerTextarea({
 		const end = el.selectionEnd ?? start;
 		if (start === end) return;
 		try {
-			await navigator.clipboard.writeText(value.slice(start, end));
+			await navigator.clipboard.writeText(displayValue.slice(start, end));
 		} catch (e) {
 			console.error('copy failed:', e);
 		}
@@ -2699,7 +2863,16 @@ function ComposerTextarea({
 		el.style.overflowY = el.scrollHeight > MAX_HEIGHT ? 'auto' : 'hidden';
 		// Mirror must track the new top scroll position after the resize.
 		if (mirrorRef.current) mirrorRef.current.scrollTop = el.scrollTop;
-	}, [value]);
+	}, [displayValue]);
+
+	const LeadingIcon =
+		leading?.kind === 'computer'
+			? CursorSparkles
+			: leading?.kind === 'browser'
+				? Globe
+				: leading?.kind === 'skill'
+					? Sparkles
+					: Terminal;
 
 	return (
 		<div className="relative">
@@ -2711,185 +2884,248 @@ function ComposerTextarea({
 					onPick={onAcceptMention}
 				/>
 			)}
-			{/* Mirror layer — see TokenMirror; its box metrics must track the
-          Textarea's exactly or the chips drift off the glyphs. */}
-			<TokenMirror value={value} mirrorRef={mirrorRef} plain={officeMode} />
-			<Textarea
-				ref={taRef}
-				data-composer
-				aria-autocomplete="list"
-				aria-controls={hasOptions ? listId : undefined}
-				aria-activedescendant={
-					hasOptions ? `${listId}-${mentionIndex}` : undefined
-				}
-				onBlur={onDismissMention}
-				value={value}
-				onContextMenu={(e) => {
-					// Owning the right-click here means suppressing the native menu
-					// ourselves: the app-wide guard skips editable surfaces, because the
-					// other menus' triggers do this inside Radix.
-					e.preventDefault();
-					setMenuPoint({ x: e.clientX, y: e.clientY });
-				}}
-				onChange={(e) => {
-					onChange(e.target.value);
-					onRefreshMention(
-						e.target.value,
-						e.target.selectionStart ?? e.target.value.length
-					);
-				}}
-				onScroll={(e) => {
-					if (mirrorRef.current) {
-						mirrorRef.current.scrollTop = e.currentTarget.scrollTop;
+			{leading && (
+				<div className="flex flex-wrap items-center gap-1.5 px-2 pt-1.5 pb-0.5">
+					<span
+						data-composer-token={leading.token}
+						className={cn(
+							`inline-flex h-6 max-w-[min(19rem,100%)] items-center gap-1
+							rounded-md px-1.5 text-[13px] leading-5 font-medium
+							transition-colors select-none`,
+							TOKEN_CHIP_SURFACE
+						)}
+					>
+						<LeadingIcon className="size-3.5 shrink-0 opacity-80" />
+						<span className="truncate">{leading.label}</span>
+						<button
+							type="button"
+							aria-label={`移除 ${leading.label}`}
+							onClick={() => {
+								onChange(leading.rest);
+								requestAnimationFrame(() => taRef.current?.focus());
+							}}
+							className="-mr-0.5 ml-0.5 inline-flex size-4 cursor-pointer
+								items-center justify-center rounded-sm opacity-60
+								transition-opacity hover:opacity-100"
+						>
+							<X className="size-3" aria-hidden="true" />
+						</button>
+					</span>
+				</div>
+			)}
+			<div className="relative">
+				{/* Mirror layer — see TokenMirror; its box metrics must track the
+            Textarea's exactly or the chips drift off the glyphs. */}
+				<TokenMirror
+					value={displayValue}
+					mirrorRef={mirrorRef}
+					plain={officeMode}
+					knownMentions={knownMentions}
+				/>
+				<Textarea
+					ref={taRef}
+					data-composer
+					aria-autocomplete="list"
+					aria-controls={hasOptions ? listId : undefined}
+					aria-activedescendant={
+						hasOptions ? `${listId}-${mentionIndex}` : undefined
 					}
-				}}
-				onSelect={(e) => {
-					const el = e.currentTarget;
-					if (el.selectionStart !== el.selectionEnd) onDismissMention();
-					else if (el === document.activeElement)
-						onRefreshMention(el.value, el.selectionStart ?? el.value.length);
-					setHasSelection((el.selectionStart ?? 0) !== (el.selectionEnd ?? 0));
-				}}
-				onPaste={(e) => {
-					if (linuxPasteTimerRef.current !== null) {
-						window.clearTimeout(linuxPasteTimerRef.current);
-						linuxPasteTimerRef.current = null;
-					}
-					const dt = e.clipboardData;
-					if (import.meta.env.DEV) {
-						console.debug('[paste] types:', Array.from(dt?.types ?? []));
-					}
-					if (!dt) {
-						if (isLinux) onAttachClipboardImage(false);
-						return;
-					}
-					const files = pastedFiles(dt);
-					if (files.length > 0) {
-						// The browser would otherwise drop the blob (or paste a stray
-						// filename) — the chip list is the destination.
+					onBlur={onDismissMention}
+					value={displayValue}
+					onContextMenu={(e) => {
+						// Owning the right-click here means suppressing the native menu
+						// ourselves: the app-wide guard skips editable surfaces, because the
+						// other menus' triggers do this inside Radix.
 						e.preventDefault();
-						onAttachFiles(files);
-						return;
-					}
-					const text = dt.getData('text/plain');
-					const types = Array.from(dt.types ?? []);
-					// Some WebKit paths advertise `Files` yet expose nothing on the
-					// event (and no text either) — that paste would otherwise do
-					// nothing at all.
-					if (!text && types.includes('Files')) {
-						e.preventDefault();
-						void clipboardImages().then((imgs) => {
-							if (imgs.length > 0) onAttachFiles(imgs);
-							else if (isLinux) onAttachClipboardImage(false);
-						});
-						return;
-					}
-					if (!text && isLinux && types.length === 0) {
-						onAttachClipboardImage(false);
-						return;
-					}
-					const path = loneAttachablePath(text);
-					if (!path) return; // ordinary text paste — leave it to the browser
-					// A pasted path is usually a *reference* to a file the user just
-					// copied (screenshot tools, pi's `/tmp/pi-clipboard-*.png`). Attach
-					// it; if it turns out to be unreadable, type it as the user meant.
-					e.preventDefault();
-					const snapshot = valueRef.current;
-					const start = e.currentTarget.selectionStart ?? snapshot.length;
-					const end = e.currentTarget.selectionEnd ?? start;
-					void onAttachPath(path).then((attached) => {
-						if (attached) return;
-						const current = valueRef.current;
-						if (current === snapshot) {
-							onChange(
-								`${current.slice(0, start)}${text}${current.slice(end)}`
-							);
-						} else {
-							insertAtCaret(text);
+						setMenuPoint({ x: e.clientX, y: e.clientY });
+					}}
+					onChange={(e) => {
+						const next = rawPrefix + e.target.value;
+						onChange(next);
+						onRefreshMention(
+							next,
+							prefixLen + (e.target.selectionStart ?? e.target.value.length)
+						);
+					}}
+					onScroll={(e) => {
+						if (mirrorRef.current) {
+							mirrorRef.current.scrollTop = e.currentTarget.scrollTop;
 						}
-					});
-				}}
-				onKeyDown={(e) => {
-					if (isImeKeyDown(e.nativeEvent)) return;
-					if (
-						isLinux &&
-						(e.ctrlKey || e.metaKey) &&
-						(e.key === 'v' || e.key === 'V')
-					) {
-						// WebKitGTK can omit paste events or deliver empty clipboardData
-						// for images. Defer the native fallback by one short tick so a
-						// real `onPaste` with `files` cancels it instead of attaching the
-						// same screenshot twice.
+					}}
+					onSelect={(e) => {
+						const el = e.currentTarget;
+						if (el.selectionStart !== el.selectionEnd) onDismissMention();
+						else if (el === document.activeElement)
+							onRefreshMention(
+								rawPrefix + el.value,
+								prefixLen + (el.selectionStart ?? el.value.length)
+							);
+						setHasSelection(
+							(el.selectionStart ?? 0) !== (el.selectionEnd ?? 0)
+						);
+					}}
+					onPaste={(e) => {
 						if (linuxPasteTimerRef.current !== null) {
 							window.clearTimeout(linuxPasteTimerRef.current);
-						}
-						linuxPasteTimerRef.current = window.setTimeout(() => {
 							linuxPasteTimerRef.current = null;
+						}
+						const dt = e.clipboardData;
+						if (import.meta.env.DEV) {
+							console.debug('[paste] types:', Array.from(dt?.types ?? []));
+						}
+						if (!dt) {
+							if (isLinux) onAttachClipboardImage(false);
+							return;
+						}
+						const files = pastedFiles(dt);
+						if (files.length > 0) {
+							// The browser would otherwise drop the blob (or paste a stray
+							// filename) — the chip list is the destination.
+							e.preventDefault();
+							onAttachFiles(files);
+							return;
+						}
+						const text = dt.getData('text/plain');
+						const types = Array.from(dt.types ?? []);
+						// Some WebKit paths advertise `Files` yet expose nothing on the
+						// event (and no text either) — that paste would otherwise do
+						// nothing at all.
+						if (!text && types.includes('Files')) {
+							e.preventDefault();
+							void clipboardImages().then((imgs) => {
+								if (imgs.length > 0) onAttachFiles(imgs);
+								else if (isLinux) onAttachClipboardImage(false);
+							});
+							return;
+						}
+						if (!text && isLinux && types.length === 0) {
 							onAttachClipboardImage(false);
-						}, 50);
-					}
-					if (e.altKey && e.key === 'ArrowUp' && !value.trim()) {
-						// Codex parity — Alt+↑ on an empty composer pops the newest
-						// queued prompt back into the draft for editing.
-						const popped = onPopQueued();
-						if (popped) {
-							e.preventDefault();
 							return;
 						}
-					}
-					if (open && e.key === 'Escape') {
+						const path = loneAttachablePath(text);
+						if (!path) return; // ordinary text paste — leave it to the browser
+						// A pasted path is usually a *reference* to a file the user just
+						// copied (screenshot tools, pi's `/tmp/pi-clipboard-*.png`). Attach
+						// it; if it turns out to be unreadable, type it as the user meant.
 						e.preventDefault();
-						onDismissMention();
-						return;
-					}
-					if (
-						hasOptions &&
-						!e.shiftKey &&
-						!e.altKey &&
-						!e.metaKey &&
-						!e.ctrlKey
-					) {
-						if (e.key === 'ArrowDown') {
+						const snapshot = valueRef.current;
+						const start =
+							prefixLen +
+							(e.currentTarget.selectionStart ?? displayValue.length);
+						const end =
+							prefixLen + (e.currentTarget.selectionEnd ?? start - prefixLen);
+						void onAttachPath(path).then((attached) => {
+							if (attached) return;
+							const current = valueRef.current;
+							if (current === snapshot) {
+								onChange(
+									`${current.slice(0, start)}${text}${current.slice(end)}`
+								);
+							} else {
+								insertAtCaret(text);
+							}
+						});
+					}}
+					onKeyDown={(e) => {
+						if (isImeKeyDown(e.nativeEvent)) return;
+						if (
+							e.key === 'Backspace' &&
+							leading &&
+							e.currentTarget.selectionStart === 0 &&
+							e.currentTarget.selectionEnd === 0
+						) {
 							e.preventDefault();
-							setMentionIndex(
-								Math.min(mentionIndex + 1, mentionRows.length - 1)
-							);
+							onChange(leading.rest);
 							return;
 						}
-						if (e.key === 'ArrowUp') {
+						if (
+							isLinux &&
+							(e.ctrlKey || e.metaKey) &&
+							(e.key === 'v' || e.key === 'V')
+						) {
+							// WebKitGTK can omit paste events or deliver empty clipboardData
+							// for images. Defer the native fallback by one short tick so a
+							// real `onPaste` with `files` cancels it instead of attaching the
+							// same screenshot twice.
+							if (linuxPasteTimerRef.current !== null) {
+								window.clearTimeout(linuxPasteTimerRef.current);
+							}
+							linuxPasteTimerRef.current = window.setTimeout(() => {
+								linuxPasteTimerRef.current = null;
+								onAttachClipboardImage(false);
+							}, 50);
+						}
+						if (e.altKey && e.key === 'ArrowUp' && !value.trim()) {
+							// Codex parity — Alt+↑ on an empty composer pops the newest
+							// queued prompt back into the draft for editing.
+							const popped = onPopQueued();
+							if (popped) {
+								e.preventDefault();
+								return;
+							}
+						}
+						if (open && e.key === 'Escape') {
 							e.preventDefault();
-							setMentionIndex(Math.max(mentionIndex - 1, 0));
+							onDismissMention();
 							return;
 						}
-						if (e.key === 'Enter' || e.key === 'Tab') {
+						if (
+							hasOptions &&
+							!e.shiftKey &&
+							!e.altKey &&
+							!e.metaKey &&
+							!e.ctrlKey
+						) {
+							if (e.key === 'ArrowDown') {
+								e.preventDefault();
+								setMentionIndex(
+									Math.min(mentionIndex + 1, mentionRows.length - 1)
+								);
+								return;
+							}
+							if (e.key === 'ArrowUp') {
+								e.preventDefault();
+								setMentionIndex(Math.max(mentionIndex - 1, 0));
+								return;
+							}
+							if (e.key === 'Enter' || e.key === 'Tab') {
+								e.preventDefault();
+								const row =
+									mentionRows[Math.min(mentionIndex, mentionRows.length - 1)];
+								if (row) onAcceptMention(row);
+								return;
+							}
+						}
+						if (editing && e.key === 'Escape') {
 							e.preventDefault();
-							const row =
-								mentionRows[Math.min(mentionIndex, mentionRows.length - 1)];
-							if (row) onAcceptMention(row);
+							onCancelEdit();
 							return;
 						}
+						if (e.key === 'Enter' && !e.shiftKey) {
+							e.preventDefault();
+							onSubmit();
+						}
+					}}
+					placeholder={
+						leading?.kind === 'computer'
+							? '输入要执行的桌面任务…'
+							: leading?.kind === 'browser'
+								? '输入要执行的网页任务…'
+								: leading?.kind === 'skill'
+									? '补充说明（可选）…'
+									: composerPlaceholder(streaming, officeMode)
 					}
-					if (editing && e.key === 'Escape') {
-						e.preventDefault();
-						onCancelEdit();
-						return;
-					}
-					if (e.key === 'Enter' && !e.shiftKey) {
-						e.preventDefault();
-						onSubmit();
-					}
-				}}
-				placeholder={composerPlaceholder(streaming, officeMode)}
-				rows={1}
-				// `dark:bg-transparent` is load-bearing: the base Textarea carries an opaque
-				// dark surface, and a plain `bg-transparent` cannot cancel a `dark:` variant.
-				chrome="none"
-				className="relative max-h-[180px] min-h-[42px] resize-none
-					bg-transparent px-2 pt-1 text-[14px] leading-relaxed text-transparent
-					caret-neutral-800
-					selection:bg-[color-mix(in_srgb,var(--husk-n300)_70%,transparent)]
-					dark:bg-transparent"
-			/>
+					rows={1}
+					// `dark:bg-transparent` is load-bearing: the base Textarea carries an opaque
+					// dark surface, and a plain `bg-transparent` cannot cancel a `dark:` variant.
+					chrome="none"
+					className="relative max-h-[180px] min-h-[42px] resize-none
+						bg-transparent px-2 pt-1 text-[14px] leading-relaxed
+						text-transparent caret-neutral-800
+						selection:bg-[color-mix(in_srgb,var(--husk-n300)_70%,transparent)]
+						dark:bg-transparent"
+				/>
+			</div>
 			{menuPoint && (
 				<ComposerMenu
 					point={menuPoint}

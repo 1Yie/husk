@@ -32,6 +32,29 @@ export function requestQuote(text: string) {
 	else queued = text;
 }
 
+let prefillHandler: QuoteHandler | null = null;
+let queuedPrefill: string | null = null;
+
+/** Composer registers its prefill setter; unregisters on unmount. */
+export function onComposerPrefill(fn: QuoteHandler): () => void {
+	prefillHandler = fn;
+	if (queuedPrefill != null) {
+		const next = queuedPrefill;
+		queuedPrefill = null;
+		fn(next);
+	}
+	return () => {
+		if (prefillHandler === fn) prefillHandler = null;
+	};
+}
+
+/** Prefill the composer input (e.g. from a What's New quick-launch button)
+ *  and focus the caret at the end. */
+export function requestComposerPrefill(text: string) {
+	if (prefillHandler) prefillHandler(text);
+	else queuedPrefill = text;
+}
+
 /** Read the current window selection inside `root` (empty string = none). */
 export function selectionWithin(root: HTMLElement | null): string {
 	const sel = window.getSelection();

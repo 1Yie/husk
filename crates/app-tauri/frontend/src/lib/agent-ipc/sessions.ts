@@ -665,8 +665,11 @@ export function setOrch(mode: OrchMode, id: number, root: string) {
 	});
 }
 
-export function getModelInfo() {
-	return invoke<ModelInfo>('agent_session', { op: 'model_info' });
+export function getModelInfo(opts?: { defaults?: boolean }) {
+	return invoke<ModelInfo>('agent_session', {
+		op: 'model_info',
+		...(opts?.defaults ? { payload: { defaults: true } } : {}),
+	});
 }
 
 /** Acknowledged by the host after applying the session preference. */

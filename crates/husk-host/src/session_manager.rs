@@ -2879,9 +2879,30 @@ impl SessionManager {
 
     /// Model info (active provider, active model, active thinking level, configured models list, config path).
     pub fn model_info(&mut self) -> SessionModelInfo {
+        self.model_info_inner(false)
+    }
+
+    /// Model info resolved from the workspace default template — what a new
+    /// (not-yet-created) draft session will spawn with, without mutating
+    /// manager state or leaking the outgoing active session's choices.
+    pub fn default_model_info(&mut self) -> SessionModelInfo {
+        self.model_info_inner(true)
+    }
+
+    fn model_info_inner(&mut self, defaults_only: bool) -> SessionModelInfo {
         // Pick up an edit in `config.toml` (and pass it on to live actors) so no
         // change needs a restart.
         self.reload_model_config();
+
+        let defaults = defaults_only.then(|| {
+            let mut setup = assembly::Assembly::capture(self);
+            setup.resolve_defaults();
+            setup
+        });
+        let fallback_model_name = defaults
+            .as_ref()
+            .map(|d| d.model_name.as_str())
+            .unwrap_or(self.model_name.as_str());
 
         let mut models = Vec::new();
         for (pname, pcfg) in &self.provider_cfg.providers {
@@ -2924,11 +2945,11 @@ impl SessionManager {
                     cost: None,
                 });
             } else {
-                let opts = pcfg.model_opts(&self.model_name);
+                let opts = pcfg.model_opts(fallback_model_name);
                 models.push(ModelDetails {
                     provider: pname.clone(),
-                    model: self.model_name.clone(),
-                    name: Some(self.model_name.clone()),
+                    model: fallback_model_name.to_string(),
+                    name: Some(fallback_model_name.to_string()),
                     reasoning: false,
                     supports_fast_mode: opts.fast_mode.is_some(),
                     supports_ultra_fast_mode: opts.ultra_fast_mode.is_some(),
@@ -2948,24 +2969,28 @@ impl SessionManager {
         // snaps the pickers/chips back to it. Same rule as the live
         // permission/thinking/agent-mode reads below. The last confirmed
         // deployment stays authoritative while a switch waits behind a turn.
-        let live_model = self
-            .active()
-            .and_then(|h| h.model.read().ok().map(|g| g.clone()))
-            .filter(|(p, m)| !p.is_empty() && !m.is_empty());
-        let (active_provider, active_model) = live_model.unwrap_or_else(|| {
-            self.store
-                .list()
-                .into_iter()
-                .find(|m| m.id == self.active_id)
-                .map(|m| (m.provider, m.model))
-                .map(|(p, m)| {
-                    (
-                        p.unwrap_or_else(|| self.provider_name.clone()),
-                        m.unwrap_or_else(|| self.model_name.clone()),
-                    )
-                })
-                .unwrap_or_else(|| (self.provider_name.clone(), self.model_name.clone()))
-        });
+        let (active_provider, active_model) = if let Some(d) = defaults.as_ref() {
+            (d.provider_name.clone(), d.model_name.clone())
+        } else {
+            let live_model = self
+                .active()
+                .and_then(|h| h.model.read().ok().map(|g| g.clone()))
+                .filter(|(p, m)| !p.is_empty() && !m.is_empty());
+            live_model.unwrap_or_else(|| {
+                self.store
+                    .list()
+                    .into_iter()
+                    .find(|m| m.id == self.active_id)
+                    .map(|m| (m.provider, m.model))
+                    .map(|(p, m)| {
+                        (
+                            p.unwrap_or_else(|| self.provider_name.clone()),
+                            m.unwrap_or_else(|| self.model_name.clone()),
+                        )
+                    })
+                    .unwrap_or_else(|| (self.provider_name.clone(), self.model_name.clone()))
+            })
+        };
 
         // Session metadata can retain a placeholder until a model is configured.
         let (active_provider, active_model) =
@@ -3005,21 +3030,28 @@ impl SessionManager {
         // session's actual gate/level, which may differ from the stored
         // defaults once the settings popup changes them (prefs only apply to
         // sessions spawned afterwards).
-        let (live_mode, live_level, live_agent_mode) = self
-            .active()
-            .map(|h| {
-                let m = h
-                    .permissions
-                    .read()
-                    .ok()
-                    .map(|g| g.mode().as_str().to_string());
-                let t = h.thinking_level.read().ok().and_then(|l| l.clone());
-                let a = h.agent_mode.read().ok().map(|m| m.clone());
-                (m, t, a)
-            })
-            .unwrap_or((None, None, None));
+        let (live_mode, live_level, live_agent_mode) = if defaults_only {
+            (None, None, None)
+        } else {
+            self.active()
+                .map(|h| {
+                    let m = h
+                        .permissions
+                        .read()
+                        .ok()
+                        .map(|g| g.mode().as_str().to_string());
+                    let t = h.thinking_level.read().ok().and_then(|l| l.clone());
+                    let a = h.agent_mode.read().ok().map(|m| m.clone());
+                    (m, t, a)
+                })
+                .unwrap_or((None, None, None))
+        };
 
-        let requested_level = live_level.or_else(|| self.active_thinking_level.clone());
+        let requested_level = if let Some(d) = defaults.as_ref() {
+            d.active_thinking_level.clone()
+        } else {
+            live_level.or_else(|| self.active_thinking_level.clone())
+        };
         let active_map = models
             .iter()
             .find(|model| model.provider == active_provider && model.model == active_model)
@@ -3032,7 +3064,11 @@ impl SessionManager {
                 .to_string_lossy()
                 .to_string(),
         );
-        let active_fast_mode = self.normalize_active_fast_mode(&active_provider, &active_model);
+        let active_fast_mode = if defaults_only {
+            FastTier::Off
+        } else {
+            self.normalize_active_fast_mode(&active_provider, &active_model)
+        };
         let configured = models.iter().any(|m| m.model != UNCONFIGURED_MODEL);
         SessionModelInfo {
             active_provider,
@@ -3040,18 +3076,29 @@ impl SessionManager {
             active_thinking_level,
             active_fast_mode,
             orch_configured: crate::orch::configured(&self.provider_cfg),
-            active_orch: self
-                .active()
-                .map(|h| *h.orch.read().unwrap())
-                .unwrap_or_default(),
+            active_orch: if defaults_only {
+                crate::orch::Mode::Off
+            } else {
+                self.active()
+                    .map(|h| *h.orch.read().unwrap())
+                    .unwrap_or_default()
+            },
             permission_modes: crate::prefs::permission_modes(),
-            active_permission_mode: live_mode.or_else(|| Some(self.permission_mode.clone())),
+            active_permission_mode: if let Some(d) = defaults.as_ref() {
+                Some(d.permission_mode.clone())
+            } else {
+                live_mode.or_else(|| Some(self.permission_mode.clone()))
+            },
             // Same rule as the gate/level above. Reporting the manager-level
             // default here made plan mode look workspace-wide: a plan ran in
             // one session, and the "计划已就绪 / 批准并执行" strip then
             // appeared in every other session that happened to end on an
             // assistant block.
-            active_agent_mode: live_agent_mode.or_else(|| Some(self.agent_mode.clone())),
+            active_agent_mode: if let Some(d) = defaults.as_ref() {
+                Some(d.agent_mode.clone())
+            } else {
+                live_agent_mode.or_else(|| Some(self.agent_mode.clone()))
+            },
             configured,
             config_path: path,
             models,
@@ -4656,56 +4703,56 @@ max = "max"
         assert_eq!(info.active_thinking_level.as_deref(), Some("high"));
     }
 
+    /// A stand-in actor for `model_info` tests.
+    fn fake_handle(
+        id: i64,
+        mode: String,
+    ) -> (
+        SessionHandle,
+        tokio::sync::mpsc::Receiver<crate::command::UiCommand>,
+    ) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(4);
+        let (ui, _ui_rx) = agent_kernel::channels::UiSink::channel();
+        (
+            SessionHandle {
+                code_mode: None,
+                id,
+                cmd_tx,
+                approvals: Default::default(),
+                ask: Arc::new(agent_kernel::tools::registry::AskChannel::new(None)),
+                permissions: Arc::new(std::sync::RwLock::new(
+                    agent_kernel::permissions::PermissionGate::from_mode_str("default"),
+                )),
+                agent_mode: Arc::new(std::sync::RwLock::new(mode)),
+                thinking_level: Arc::new(std::sync::RwLock::new(None)),
+                orch: Arc::default(),
+                fast_mode: Arc::default(),
+                model: Arc::default(),
+                steer_tx: tokio::sync::mpsc::channel(1).0,
+                queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                background_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                child_owner: Default::default(),
+                lifecycle: Arc::default(),
+                shutdown: Arc::new(tokio::sync::Notify::new()),
+                preview: String::new(),
+                linked_roots: Default::default(),
+                notices: tokio::sync::mpsc::channel(1).0,
+                running: false,
+                ui,
+                bg_jobs: Default::default(),
+                bg_restored: Default::default(),
+            },
+            cmd_rx,
+        )
+    }
+
     /// `model_info` answers for the ACTIVE session, not for the workspace. The
     /// composer's plan hand-off keys off `active_agent_mode`, and reporting the
     /// manager's workspace-wide default lit the "计划已就绪 / 批准并执行" strip
     /// up in every session that happened to end on an assistant block.
     #[test]
     fn model_info_reports_the_active_sessions_agent_mode() {
-        /// A stand-in actor — only its agent-mode slot is read here.
-        fn fake_handle(
-            id: i64,
-            mode: String,
-        ) -> (
-            SessionHandle,
-            tokio::sync::mpsc::Receiver<crate::command::UiCommand>,
-        ) {
-            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(4);
-            let (ui, _ui_rx) = agent_kernel::channels::UiSink::channel();
-            (
-                SessionHandle {
-                    code_mode: None,
-                    id,
-                    cmd_tx,
-                    approvals: Default::default(),
-                    ask: Arc::new(agent_kernel::tools::registry::AskChannel::new(None)),
-                    permissions: Arc::new(std::sync::RwLock::new(
-                        agent_kernel::permissions::PermissionGate::from_mode_str("default"),
-                    )),
-                    agent_mode: Arc::new(std::sync::RwLock::new(mode)),
-                    thinking_level: Arc::new(std::sync::RwLock::new(None)),
-                    orch: Arc::default(),
-                    fast_mode: Arc::default(),
-                    model: Arc::default(),
-                    steer_tx: tokio::sync::mpsc::channel(1).0,
-                    queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    background_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    child_owner: Default::default(),
-                    lifecycle: Arc::default(),
-                    shutdown: Arc::new(tokio::sync::Notify::new()),
-                    preview: String::new(),
-                    linked_roots: Default::default(),
-                    notices: tokio::sync::mpsc::channel(1).0,
-                    running: false,
-                    ui,
-                    bg_jobs: Default::default(),
-                    bg_restored: Default::default(),
-                },
-                cmd_rx,
-            )
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let (mut mgr, _rx) =
             SessionManager::spawn_at(Some(dir.path().to_path_buf()), test_paths()).unwrap();
@@ -4727,6 +4774,57 @@ max = "max"
         assert_eq!(mgr.model_info().active_agent_mode.as_deref(), Some("build"));
         mgr.active_id = 1;
         assert_eq!(mgr.model_info().active_agent_mode.as_deref(), Some("plan"));
+    }
+
+    /// Draft sessions fetch `default_model_info` before any backend session is
+    /// created — it must report the workspace default template, never the
+    /// outgoing active session's per-session model/mode/orch overrides.
+    #[test]
+    fn default_model_info_ignores_active_session_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _rx) =
+            SessionManager::spawn_at(Some(dir.path().to_path_buf()), test_paths()).unwrap();
+        mgr.workspace_active = true;
+        let pcfg: agent_llm::ProviderConfig = serde_json::from_value(serde_json::json!({
+            "kind": "openai_completions",
+            "base_url": "https://example.invalid",
+            "models": ["default-model"]
+        }))
+        .unwrap();
+        mgr.provider_cfg
+            .providers
+            .insert("default-provider".into(), pcfg);
+        mgr.store
+            .update_prefs(|p| {
+                p.provider = Some("default-provider".into());
+                p.model = Some("default-model".into());
+                p.agent_mode = Some("build".into());
+            })
+            .unwrap();
+
+        let (handle, _rx) = fake_handle(1, "plan".into());
+        *handle.model.write().unwrap() = ("custom-provider".into(), "custom-model".into());
+        *handle.orch.write().unwrap() = crate::orch::Mode::On;
+        mgr.handles.insert(1, handle);
+        mgr.active_id = 1;
+        mgr.mirror_active_settings();
+
+        let live = mgr.model_info();
+        assert_eq!(live.active_provider, "custom-provider");
+        assert_eq!(live.active_model, "custom-model");
+        assert_eq!(live.active_agent_mode.as_deref(), Some("plan"));
+        assert_eq!(live.active_orch, crate::orch::Mode::On);
+
+        let defaults = mgr.default_model_info();
+        assert_eq!(defaults.active_provider, "default-provider");
+        assert_eq!(defaults.active_model, "default-model");
+        assert_eq!(defaults.active_agent_mode.as_deref(), Some("build"));
+        assert_eq!(defaults.active_orch, crate::orch::Mode::Off);
+        assert_eq!(defaults.active_fast_mode, FastTier::Off);
+
+        // Reading defaults must not disturb the live active session or its mirror.
+        assert_eq!(mgr.active_id, 1);
+        assert_eq!(mgr.model_info().active_model, "custom-model");
     }
 
     /// The core regression: switching sessions must re-point the manager's

@@ -943,9 +943,12 @@ export function ModelPicker({
 														return (
 															<DropdownMenuItem
 																key={`${item.provider}/${item.model}`}
-																onClick={() => {
+																// Stay open and return to 模型与思考 so the reader can
+																// adjust thinking/fast for the model they just picked.
+																onSelect={(e) => {
+																	e.preventDefault();
 																	void onSelectModel(item.provider, item.model);
-																	setView('root');
+																	setView('manual');
 																}}
 																className="flex min-w-0 cursor-pointer
 																	items-center justify-between overflow-hidden

@@ -1353,7 +1353,16 @@ fn agent_session_inner(
             Ok(serde_json::json!({ "fast_mode": fast_mode }))
         }
         "model_info" => {
-            let info = mgr.model_info();
+            let defaults = payload
+                .as_ref()
+                .and_then(|p| p.get("defaults"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let info = if defaults {
+                mgr.default_model_info()
+            } else {
+                mgr.model_info()
+            };
             Ok(serde_json::to_value(&info).map_err(|e| e.to_string())?)
         }
         // Agent overview — the settings page's read-only display of the
