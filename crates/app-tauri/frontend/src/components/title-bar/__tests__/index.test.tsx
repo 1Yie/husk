@@ -445,6 +445,7 @@ describe('session activity', () => {
 			expect(trigger.getAttribute('aria-expanded')).toBe('false');
 			expect(within(room).queryByRole('complementary')).toBeNull();
 			const slot = room.firstElementChild as HTMLDivElement;
+			expect(slot).toHaveClass('order-last');
 			const animate = vi.fn((_keyframes: Keyframe[]) => ({ cancel: vi.fn() }));
 			Object.defineProperty(slot, 'animate', { value: animate });
 

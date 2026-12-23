@@ -598,7 +598,8 @@ export function SessionActivity({
 					ref={slotRef}
 					style={target}
 					className={cn(
-						'h-full flex-none overflow-hidden',
+						// The portal can mount before the chat when leaving the welcome page.
+						'order-last h-full flex-none overflow-hidden',
 						!shown && 'invisible'
 					)}
 					aria-hidden={!shown}
