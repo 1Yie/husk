@@ -8,8 +8,8 @@ import {
 	parseMarkdownResourceReference,
 	workspaceFileHref,
 	type MarkdownResourceTarget,
-} from './file-reference';
-import type { FilePreview } from './types';
+} from '../../lib/file-reference';
+import type { FilePreview } from '../../types';
 
 interface ResourceNode {
 	type?: string;

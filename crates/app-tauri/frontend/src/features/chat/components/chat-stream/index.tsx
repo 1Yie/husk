@@ -20,7 +20,7 @@ import {
 import { isLayoutResizing, onLayoutResizeEnd } from '@/lib/layout-resize';
 export { scrollAnchorDelta } from './step-measurements';
 import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
-import type { WorkspaceFileTarget } from '@/features/workspace-files/file-reference';
+import type { WorkspaceFileTarget } from '@/features/workspace-files/lib/file-reference';
 
 interface WorkspaceLinkProps {
 	workspaceRoot?: string;

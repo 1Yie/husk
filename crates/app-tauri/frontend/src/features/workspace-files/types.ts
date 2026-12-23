@@ -1,3 +1,5 @@
+import type { MarkdownResourceTarget } from './lib/file-reference';
+
 export interface WorkspaceEntry {
 	name: string;
 	path: string;
@@ -20,3 +22,5 @@ export interface FilePreview {
 	mime?: string;
 	data?: string;
 }
+
+export type FileLocation = MarkdownResourceTarget & { activation: number };

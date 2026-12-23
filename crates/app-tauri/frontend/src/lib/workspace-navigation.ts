@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { WorkspaceFileTarget } from '@/features/workspace-files/file-reference';
+import type { WorkspaceFileTarget } from '@/features/workspace-files/lib/file-reference';
 
 export interface WorkspaceNavigation {
 	root: string;

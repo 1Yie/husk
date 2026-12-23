@@ -2,7 +2,7 @@ import React from 'react';
 import { ScrollShadowsX, useScrollEdges } from '@/components/ui/scroll-edges';
 import { StepHistory } from './history-state';
 import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
-import { resolveWorkspaceLink } from '@/features/workspace-files/file-reference';
+import { resolveWorkspaceLink } from '@/features/workspace-files/lib/file-reference';
 import { ChevronDown } from '@keyline-icons/react';
 import { renderWithTwemoji } from '@/lib/twemoji';
 

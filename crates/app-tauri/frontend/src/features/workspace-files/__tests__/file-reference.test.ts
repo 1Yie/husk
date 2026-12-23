@@ -3,7 +3,7 @@ import {
 	parseWorkspaceFileReference as parse,
 	parseMarkdownResourceReference as parseMarkdown,
 	workspaceFileHref,
-} from '../file-reference';
+} from '../lib/file-reference';
 
 describe('workspace file reference boundary', () => {
 	it.each([

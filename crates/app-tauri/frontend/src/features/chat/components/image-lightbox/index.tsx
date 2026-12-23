@@ -24,7 +24,7 @@ import {
 	DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
-import { resolveWorkspaceLink } from '@/features/workspace-files/file-reference';
+import { resolveWorkspaceLink } from '@/features/workspace-files/lib/file-reference';
 import type { FilePreview } from '@/features/workspace-files/types';
 import { saveDownload } from '@/lib/agent-ipc/sessions';
 import { FOCUS_RING, SURFACE_FLOATING_PILL } from '@/lib/theme';

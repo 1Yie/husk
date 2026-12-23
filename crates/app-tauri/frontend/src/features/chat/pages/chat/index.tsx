@@ -25,7 +25,7 @@ import { ChatStream } from '@/features/chat/components/chat-stream';
 import type {
 	WorkspaceFileRequest,
 	WorkspaceFileTarget,
-} from '@/features/workspace-files/file-reference';
+} from '@/features/workspace-files/lib/file-reference';
 import { SessionDock } from '@/features/chat/components/dock';
 import {
 	resolveDockTab,

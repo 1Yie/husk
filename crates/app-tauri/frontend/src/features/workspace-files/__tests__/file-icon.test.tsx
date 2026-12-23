@@ -1,6 +1,6 @@
 import { render } from '@testing-library/react';
 import { expect, test } from 'vitest';
-import { WorkspaceFileIcon, workspaceFileIcon } from '../file-icon';
+import { WorkspaceFileIcon, workspaceFileIcon } from '../components/file-icon';
 
 test.each([
 	['main.js', '_javascript'],

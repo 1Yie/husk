@@ -5,7 +5,7 @@ import type { FilePreview } from '../types';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
-import { WorkspaceMarkdown } from '../markdown-resources';
+import { WorkspaceMarkdown } from '../components/markdown-resources';
 
 beforeEach(() => {
 	invoke.mockReset();

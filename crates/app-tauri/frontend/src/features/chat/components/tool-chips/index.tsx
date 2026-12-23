@@ -1,5 +1,5 @@
 import { useWorkspaceNavigation, webAddress } from '@/lib/workspace-navigation';
-import { resolveWorkspaceLink } from '@/features/workspace-files/file-reference';
+import { resolveWorkspaceLink } from '@/features/workspace-files/lib/file-reference';
 import { memo, useContext, useMemo, useRef, useState } from 'react';
 import { StepHistory } from '../chat-stream/history-state';
 import { formatChipArgs, partialFailures, toolAction } from './tool-activity';

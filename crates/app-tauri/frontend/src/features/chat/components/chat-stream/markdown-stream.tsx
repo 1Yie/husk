@@ -22,7 +22,7 @@ import {
 	resolveWorkspaceLink,
 	workspaceFileLinks,
 	type WorkspaceFileTarget,
-} from '@/features/workspace-files/file-reference';
+} from '@/features/workspace-files/lib/file-reference';
 import {
 	codeHighlightPlugin,
 	codeHighlightPluginStreaming,

@@ -16,7 +16,7 @@ import {
 	X,
 } from '@keyline-icons/react';
 import { useLayoutStore } from '@/app/layout/layout-store';
-import { WorkspaceFileIcon } from '@/features/workspace-files/file-icon';
+import { WorkspaceFileIcon } from '@/features/workspace-files/components/file-icon';
 import { listFiles, type FileItem } from '@/lib/agent-ipc/sessions';
 import { bindingLabel } from '@/lib/shortcuts';
 import { useShortcutStore } from '@/lib/shortcuts-store';
