@@ -1,0 +1,104 @@
+.window {
+	background-color: #ffffff;
+	border: 1px solid rgba(24, 24, 27, 0.08);
+	box-shadow:
+		0 1px 2px rgba(24, 24, 27, 0.04),
+		0 12px 32px rgba(24, 24, 27, 0.08);
+}
+
+:global(.dark) .window {
+	background-color: #1d1d22;
+	border-color: rgba(255, 255, 255, 0.08);
+	box-shadow:
+		0 1px 2px rgba(0, 0, 0, 0.3),
+		0 16px 36px rgba(0, 0, 0, 0.45);
+}
+
+.divider {
+	border-color: rgba(24, 24, 27, 0.07);
+}
+
+:global(.dark) .divider {
+	border-color: rgba(255, 255, 255, 0.07);
+}
+
+.barMid {
+	background-color: rgba(24, 24, 27, 0.22);
+}
+
+:global(.dark) .barMid {
+	background-color: rgba(255, 255, 255, 0.24);
+}
+
+.barSoft {
+	background-color: rgba(24, 24, 27, 0.1);
+}
+
+:global(.dark) .barSoft {
+	background-color: rgba(255, 255, 255, 0.12);
+}
+
+@keyframes wn-cursor-breathe {
+	0%,
+	100% {
+		opacity: 0.62;
+	}
+	50% {
+		opacity: 1;
+	}
+}
+
+.cursor {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 0;
+	height: 0;
+	pointer-events: none;
+	z-index: 10;
+	will-change: transform;
+}
+
+.cursor::before {
+	content: '';
+	position: absolute;
+	inset: -42px;
+	border-radius: 50%;
+	background: radial-gradient(
+		circle,
+		#8b7cf77a,
+		#5884ff38 44%,
+		transparent 70%
+	);
+	animation: wn-cursor-breathe 2s ease-in-out infinite alternate;
+}
+
+.cursorWave {
+	position: absolute;
+	inset: -9px;
+	border-radius: 50%;
+	border: 1.5px solid #9687ff;
+	opacity: 0;
+}
+
+.cursorArrow {
+	position: absolute;
+	top: -4px;
+	left: -4px;
+	width: 28px;
+	height: 28px;
+	transform-origin: 4px 4px;
+}
+
+.cursorSvg {
+	position: absolute;
+	width: 28px;
+	height: 28px;
+	transform-origin: 4px 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.cursor::before {
+		animation: none;
+	}
+}

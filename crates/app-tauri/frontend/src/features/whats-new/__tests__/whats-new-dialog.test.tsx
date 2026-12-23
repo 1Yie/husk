@@ -3,11 +3,11 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { getVersion } from '@tauri-apps/api/app';
 import { useDockStore } from '@/features/chat/components/dock/state';
 import { onComposerPrefill } from '@/lib/selection-bus';
-import { WhatsNewDialog } from '../whats-new-dialog';
-import { WHATS_NEW_STORAGE_KEY, resolveWhatsNewRelease } from '../storage';
-import { RELEASES } from '../releases';
-
 import { openSettings } from '@/lib/settings-bus';
+import { WhatsNewDialog } from '..';
+import { WHATS_NEW_STORAGE_KEY } from '../lib/storage';
+import { ReleaseDialog } from '../components/whats-new-dialog/release-dialog';
+import { deferred } from '@/test/tauri';
 
 vi.mock('@/lib/settings-bus', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('@/lib/settings-bus')>();
@@ -18,6 +18,7 @@ vi.mock('@tauri-apps/api/app', () => ({
 	getVersion: vi.fn(),
 }));
 
+const RELEASE_VERSION = '0.5.2';
 const mockedGetVersion = vi.mocked(getVersion);
 
 describe('WhatsNewDialog', () => {
@@ -26,24 +27,22 @@ describe('WhatsNewDialog', () => {
 		mockedGetVersion.mockReset();
 	});
 
-	test('resolveWhatsNewRelease tracks seen versions and skips empty releases', () => {
-		expect(resolveWhatsNewRelease('0.5.1', '0.5.0')).toEqual({
-			release: RELEASES[0],
-			shouldRecordSilently: false,
-		});
-		expect(resolveWhatsNewRelease('0.5.1', '0.5.1')).toEqual({
-			release: null,
-			shouldRecordSilently: false,
-		});
-		expect(resolveWhatsNewRelease('9.9.9', '0.5.1')).toEqual({
-			release: null,
-			shouldRecordSilently: true,
-		});
+	test('retries when the workspace becomes unavailable during a version check', async () => {
+		const pending = deferred<string>();
+		mockedGetVersion
+			.mockReturnValueOnce(pending.promise)
+			.mockResolvedValue(RELEASE_VERSION);
+		const { rerender } = render(<WhatsNewDialog enabled />);
+		rerender(<WhatsNewDialog enabled={false} />);
+		pending.resolve('9.9.9');
+		rerender(<WhatsNewDialog enabled />);
+		expect(await screen.findByRole('dialog')).toBeInTheDocument();
+		expect(localStorage.getItem(WHATS_NEW_STORAGE_KEY)).toBeNull();
 	});
 
 	test('shows once on an upgraded version with highlights and persists dismissal', async () => {
 		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.0');
-		mockedGetVersion.mockResolvedValue('0.5.1');
+		mockedGetVersion.mockResolvedValue(RELEASE_VERSION);
 
 		const { rerender } = render(<WhatsNewDialog enabled={false} />);
 		expect(screen.queryByRole('dialog')).toBeNull();
@@ -55,12 +54,12 @@ describe('WhatsNewDialog', () => {
 
 		fireEvent.click(screen.getByRole('button', { name: '稍后' }));
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-		expect(localStorage.getItem(WHATS_NEW_STORAGE_KEY)).toBe('0.5.1');
+		expect(localStorage.getItem(WHATS_NEW_STORAGE_KEY)).toBe(RELEASE_VERSION);
 	});
 
 	test('does not reopen when the current version was already seen', async () => {
-		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.1');
-		mockedGetVersion.mockResolvedValue('0.5.1');
+		localStorage.setItem(WHATS_NEW_STORAGE_KEY, RELEASE_VERSION);
+		mockedGetVersion.mockResolvedValue(RELEASE_VERSION);
 
 		render(<WhatsNewDialog enabled />);
 		await waitFor(() => expect(mockedGetVersion).toHaveBeenCalledTimes(1));
@@ -68,7 +67,7 @@ describe('WhatsNewDialog', () => {
 	});
 
 	test('silently records versions without release highlights', async () => {
-		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.1');
+		localStorage.setItem(WHATS_NEW_STORAGE_KEY, RELEASE_VERSION);
 		mockedGetVersion.mockResolvedValue('9.9.9');
 
 		render(<WhatsNewDialog enabled />);
@@ -80,30 +79,41 @@ describe('WhatsNewDialog', () => {
 
 	test('renders cleanly when optional features are omitted', async () => {
 		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.0');
-		mockedGetVersion.mockResolvedValue('0.5.1');
+		mockedGetVersion.mockResolvedValue(RELEASE_VERSION);
 		render(<WhatsNewDialog enabled />);
 		expect(await screen.findByRole('dialog')).toBeInTheDocument();
 		expect(screen.queryByRole('list')).toBeNull();
 	});
 
-	test('renders optional features when provided', async () => {
-		const slide = RELEASES[0].slides![0];
-		const saved = slide.features;
-		slide.features = [{ icon: 'computer', text: '示例亮点' }];
-		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.0');
-		mockedGetVersion.mockResolvedValue('0.5.1');
-		try {
-			render(<WhatsNewDialog enabled />);
-			expect(await screen.findByRole('dialog')).toBeInTheDocument();
-			expect(screen.getByText('示例亮点')).toBeInTheDocument();
-		} finally {
-			slide.features = saved;
-		}
+	test('renders one slide with optional features without navigation', () => {
+		render(
+			<ReleaseDialog
+				release={{
+					version: 'test',
+					slides: [
+						{
+							title: '示例',
+							description: '说明',
+							features: [{ icon: 'computer', text: '示例亮点' }],
+							media: { kind: 'image', src: 'example.png', alt: '示例预览' },
+							primaryAction: {
+								label: '前往设置',
+								kind: 'settings',
+								page: 'orch',
+							},
+						},
+					],
+				}}
+			/>
+		);
+		expect(screen.getByText('示例亮点')).toBeInTheDocument();
+		expect(screen.getByAltText('示例预览')).toBeInTheDocument();
+		expect(screen.queryByRole('group', { name: '切换新功能' })).toBeNull();
 	});
 
 	test('switches between computer control and built-in browser slides', async () => {
 		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.0');
-		mockedGetVersion.mockResolvedValue('0.5.1');
+		mockedGetVersion.mockResolvedValue(RELEASE_VERSION);
 		render(<WhatsNewDialog enabled />);
 		expect(await screen.findByRole('dialog')).toBeInTheDocument();
 		expect(screen.getByText(/直接操控桌面应用/)).toBeInTheDocument();
@@ -126,7 +136,7 @@ describe('WhatsNewDialog', () => {
 		const off = onComposerPrefill((text) => prefilled.push(text));
 		useDockStore.setState({ open: false, tab: 'tools' });
 		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.0');
-		mockedGetVersion.mockResolvedValue('0.5.1');
+		mockedGetVersion.mockResolvedValue(RELEASE_VERSION);
 
 		const { unmount } = render(
 			<WhatsNewDialog enabled onNewSession={onNewSession} />
@@ -157,7 +167,7 @@ describe('WhatsNewDialog', () => {
 	test('orchestrator slide jumps to orch settings', async () => {
 		vi.mocked(openSettings).mockClear();
 		localStorage.setItem(WHATS_NEW_STORAGE_KEY, '0.5.0');
-		mockedGetVersion.mockResolvedValue('0.5.1');
+		mockedGetVersion.mockResolvedValue(RELEASE_VERSION);
 		render(<WhatsNewDialog enabled />);
 		expect(await screen.findByRole('dialog')).toBeInTheDocument();
 		fireEvent.click(screen.getByRole('button', { name: '查看第 3 项' }));

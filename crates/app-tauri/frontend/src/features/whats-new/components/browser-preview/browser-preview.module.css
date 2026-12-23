@@ -1,120 +1,80 @@
+.pointer {
+	animation: wn-browser-cursor-move 7.5s cubic-bezier(0.32, 0.05, 0.25, 1)
+		infinite;
+}
+.press {
+	animation: wn-browser-cursor-press 7.5s ease-out infinite;
+}
+.arrow {
+	animation: wn-browser-cursor-tilt 7.5s cubic-bezier(0.32, 0.05, 0.25, 1)
+		infinite;
+}
+.wave {
+	animation: wn-browser-cursor-wave 7.5s ease-out infinite;
+}
+
 /* Calm miniature built-in browser pipeline mockup sharing CursorPreview's
    neutral stage and Husk's real virtual cursor (#8b7cf7 / #9687ff). */
-.wn-browser-url {
+.url {
 	background-color: #f4f4f6;
 	border: 1px solid rgba(24, 24, 27, 0.08);
 }
 
-.dark .wn-browser-url {
+:global(.dark) .url {
 	background-color: rgba(255, 255, 255, 0.05);
 	border-color: rgba(255, 255, 255, 0.08);
 }
 
-.wn-browser-step {
+.step {
 	background-color: #fafafa;
 	border: 1px solid rgba(24, 24, 27, 0.07);
 }
 
-.dark .wn-browser-step {
+:global(.dark) .step {
 	background-color: rgba(255, 255, 255, 0.03);
 	border-color: rgba(255, 255, 255, 0.07);
 }
 
-.wn-browser-progress {
+.progress {
 	transform-origin: left center;
 	background-color: #8b7cf7;
 	animation: wn-browser-progress 7.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-.wn-browser-dot-1 {
+.dot1 {
 	animation: wn-browser-dot-1 7.5s ease-out infinite;
 }
 
-.wn-browser-dot-2 {
+.dot2 {
 	animation: wn-browser-dot-2 7.5s ease-out infinite;
 }
 
-.wn-browser-dot-3 {
+.dot3 {
 	animation: wn-browser-dot-3 7.5s ease-out infinite;
 }
 
-.wn-browser-check-1 {
+.check1 {
 	animation: wn-browser-check-1 7.5s ease-out infinite;
 }
 
-.wn-browser-check-2 {
+.check2 {
 	animation: wn-browser-check-2 7.5s ease-out infinite;
 }
 
-.wn-browser-check-3 {
+.check3 {
 	animation: wn-browser-check-3 7.5s ease-out infinite;
 }
 
-.wn-browser-step-1 {
+.step1 {
 	animation: wn-browser-step-1 7.5s ease-out infinite;
 }
 
-.wn-browser-step-2 {
+.step2 {
 	animation: wn-browser-step-2 7.5s ease-out infinite;
 }
 
-.wn-browser-step-3 {
+.step3 {
 	animation: wn-browser-step-3 7.5s ease-out infinite;
-}
-
-.wn-browser-cursor {
-	position: absolute;
-	top: 0;
-	left: 0;
-	width: 0;
-	height: 0;
-	pointer-events: none;
-	z-index: 10;
-	will-change: transform;
-	animation: wn-browser-cursor-move 7.5s cubic-bezier(0.32, 0.05, 0.25, 1)
-		infinite;
-}
-
-.wn-browser-cursor::before {
-	content: '';
-	position: absolute;
-	inset: -42px;
-	border-radius: 50%;
-	background: radial-gradient(
-		circle,
-		#8b7cf77a,
-		#5884ff38 44%,
-		transparent 70%
-	);
-	animation: wn-cursor-breathe 2s ease-in-out infinite alternate;
-}
-
-.wn-browser-cursor-wave {
-	position: absolute;
-	inset: -9px;
-	border-radius: 50%;
-	border: 1.5px solid #9687ff;
-	opacity: 0;
-	animation: wn-browser-cursor-wave 7.5s ease-out infinite;
-}
-
-.wn-browser-cursor-arrow {
-	position: absolute;
-	top: -4px;
-	left: -4px;
-	width: 28px;
-	height: 28px;
-	transform-origin: 4px 4px;
-	animation: wn-browser-cursor-tilt 7.5s cubic-bezier(0.32, 0.05, 0.25, 1)
-		infinite;
-}
-
-.wn-browser-cursor-svg {
-	position: absolute;
-	width: 28px;
-	height: 28px;
-	transform-origin: 4px 4px;
-	animation: wn-browser-cursor-press 7.5s ease-out infinite;
 }
 
 /* 7.5s pipeline sequence inside 268 x 214 browser frame:
@@ -386,42 +346,41 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.wn-browser-cursor,
-	.wn-browser-cursor::before,
-	.wn-browser-cursor-wave,
-	.wn-browser-cursor-arrow,
-	.wn-browser-cursor-svg,
-	.wn-browser-progress,
-	.wn-browser-step-1,
-	.wn-browser-step-2,
-	.wn-browser-step-3,
-	.wn-browser-dot-1,
-	.wn-browser-dot-2,
-	.wn-browser-dot-3,
-	.wn-browser-check-1,
-	.wn-browser-check-2,
-	.wn-browser-check-3 {
+	.pointer,
+	.wave,
+	.arrow,
+	.press,
+	.progress,
+	.step1,
+	.step2,
+	.step3,
+	.dot1,
+	.dot2,
+	.dot3,
+	.check1,
+	.check2,
+	.check3 {
 		animation: none;
 	}
 
-	.wn-browser-cursor {
+	.pointer {
 		transform: translate3d(212px, 122px, 0);
 	}
 
-	.wn-browser-progress {
+	.progress {
 		transform: scaleX(1);
 		opacity: 1;
 	}
 
-	.wn-browser-dot-1,
-	.wn-browser-dot-2,
-	.wn-browser-dot-3 {
+	.dot1,
+	.dot2,
+	.dot3 {
 		background-color: #8b7cf7;
 	}
 
-	.wn-browser-check-1,
-	.wn-browser-check-2,
-	.wn-browser-check-3 {
+	.check1,
+	.check2,
+	.check3 {
 		opacity: 1;
 		transform: scale(1);
 	}

@@ -1,100 +1,55 @@
-/* Quiet neutral desktop stage so Husk's real violet virtual cursor
-   (crates/agent-browser/src/scripts/cursor.js) is the sole focal point. */
-.wn-cursor-stage {
-	background-color: #f3f3f5;
+.pointer {
+	animation: wn-cursor-move 7.5s cubic-bezier(0.32, 0.05, 0.25, 1) infinite;
+}
+.press {
+	animation: wn-cursor-press 7.5s ease-out infinite;
+}
+.arrow {
+	animation: wn-cursor-tilt 7.5s cubic-bezier(0.32, 0.05, 0.25, 1) infinite;
+}
+.wave {
+	animation: wn-cursor-wave 7.5s ease-out infinite;
 }
 
-.dark .wn-cursor-stage {
-	background-color: #141418;
-}
-
-.wn-window {
-	background-color: #ffffff;
-	border: 1px solid rgba(24, 24, 27, 0.08);
-	box-shadow:
-		0 1px 2px rgba(24, 24, 27, 0.04),
-		0 12px 32px rgba(24, 24, 27, 0.08);
-}
-
-.dark .wn-window {
-	background-color: #1d1d22;
-	border-color: rgba(255, 255, 255, 0.08);
-	box-shadow:
-		0 1px 2px rgba(0, 0, 0, 0.3),
-		0 16px 36px rgba(0, 0, 0, 0.45);
-}
-
-.wn-divider {
-	border-color: rgba(24, 24, 27, 0.07);
-}
-
-.dark .wn-divider {
-	border-color: rgba(255, 255, 255, 0.07);
-}
-
-.wn-bar-strong {
-	background-color: #27272a;
-}
-
-.dark .wn-bar-strong {
-	background-color: #e4e4e7;
-}
-
-.wn-bar-mid {
-	background-color: rgba(24, 24, 27, 0.22);
-}
-
-.dark .wn-bar-mid {
-	background-color: rgba(255, 255, 255, 0.24);
-}
-
-.wn-bar-soft {
-	background-color: rgba(24, 24, 27, 0.1);
-}
-
-.dark .wn-bar-soft {
-	background-color: rgba(255, 255, 255, 0.12);
-}
-
-.wn-search {
+.search {
 	background-color: #fafafa;
 	border: 1px solid rgba(24, 24, 27, 0.1);
 	animation: wn-search-focus 7.5s ease-out infinite;
 }
 
-.dark .wn-search {
+:global(.dark) .search {
 	background-color: rgba(255, 255, 255, 0.04);
 	border-color: rgba(255, 255, 255, 0.1);
 	animation-name: wn-search-focus-dark;
 }
 
-.wn-row {
+.row {
 	background-color: #fafafa;
 	border: 1px solid rgba(24, 24, 27, 0.07);
 }
 
-.dark .wn-row {
+:global(.dark) .row {
 	background-color: rgba(255, 255, 255, 0.03);
 	border-color: rgba(255, 255, 255, 0.07);
 }
 
-.wn-toggle-track {
+.toggleTrack {
 	background-color: rgba(24, 24, 27, 0.14);
 	animation: wn-toggle-track 7.5s ease-out infinite;
 }
 
-.dark .wn-toggle-track {
+:global(.dark) .toggleTrack {
 	background-color: rgba(255, 255, 255, 0.16);
 	animation-name: wn-toggle-track-dark;
 }
 
-.wn-btn {
+.btn {
 	background-color: #18181b;
 	color: #ffffff;
 	animation: wn-btn-press 7.5s ease-out infinite;
 }
 
-.dark .wn-btn {
+:global(.dark) .btn {
 	background-color: #f4f4f5;
 	color: #18181b;
 	animation-name: wn-btn-press-dark;
@@ -148,16 +103,6 @@
 	}
 	94% {
 		transform: rotate(-9deg);
-	}
-}
-
-@keyframes wn-cursor-breathe {
-	0%,
-	100% {
-		opacity: 0.62;
-	}
-	50% {
-		opacity: 1;
 	}
 }
 
@@ -398,111 +343,57 @@
 	}
 }
 
-.wn-cursor {
-	position: absolute;
-	top: 0;
-	left: 0;
-	width: 0;
-	height: 0;
-	pointer-events: none;
-	z-index: 10;
-	will-change: transform;
-	animation: wn-cursor-move 7.5s cubic-bezier(0.32, 0.05, 0.25, 1) infinite;
-}
-
-.wn-cursor::before {
-	content: '';
-	position: absolute;
-	inset: -42px;
-	border-radius: 50%;
-	background: radial-gradient(
-		circle,
-		#8b7cf77a,
-		#5884ff38 44%,
-		transparent 70%
-	);
-	animation: wn-cursor-breathe 2s ease-in-out infinite alternate;
-}
-
-.wn-cursor-wave {
-	position: absolute;
-	inset: -9px;
-	border-radius: 50%;
-	border: 1.5px solid #9687ff;
-	opacity: 0;
-	animation: wn-cursor-wave 7.5s ease-out infinite;
-}
-
-.wn-cursor-arrow {
-	position: absolute;
-	top: -4px;
-	left: -4px;
-	width: 28px;
-	height: 28px;
-	transform-origin: 4px 4px;
-	animation: wn-cursor-tilt 7.5s cubic-bezier(0.32, 0.05, 0.25, 1) infinite;
-}
-
-.wn-cursor-svg {
-	position: absolute;
-	width: 28px;
-	height: 28px;
-	transform-origin: 4px 4px;
-	animation: wn-cursor-press 7.5s ease-out infinite;
-}
-
-.wn-search-bar {
+.searchBar {
 	transform-origin: left center;
 	animation: wn-search-text 7.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-.wn-search-caret {
+.searchCaret {
 	animation: wn-search-caret 7.5s linear infinite;
 }
 
-.wn-toggle-knob {
+.toggleKnob {
 	animation: wn-toggle-knob 7.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-.wn-btn-label {
+.btnLabel {
 	animation: wn-btn-label 7.5s ease-out infinite;
 }
 
-.wn-btn-check {
+.btnCheck {
 	animation: wn-btn-check 7.5s ease-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.wn-cursor,
-	.wn-cursor::before,
-	.wn-cursor-wave,
-	.wn-cursor-arrow,
-	.wn-cursor-svg,
-	.wn-search,
-	.wn-search-bar,
-	.wn-search-caret,
-	.wn-toggle-track,
-	.wn-toggle-knob,
-	.wn-btn,
-	.wn-btn-label,
-	.wn-btn-check {
+	.pointer,
+	.wave,
+	.arrow,
+	.press,
+	.search,
+	.searchBar,
+	.searchCaret,
+	.toggleTrack,
+	.toggleKnob,
+	.btn,
+	.btnLabel,
+	.btnCheck {
 		animation: none;
 	}
 
-	.wn-cursor {
+	.pointer {
 		transform: translate3d(224px, 118px, 0);
 	}
 
-	.wn-search-bar {
+	.searchBar {
 		transform: scaleX(1);
 		opacity: 1;
 	}
 
-	.wn-toggle-track {
+	.toggleTrack {
 		background-color: #8b7cf7;
 	}
 
-	.wn-toggle-knob {
+	.toggleKnob {
 		transform: translateX(16px);
 	}
 }

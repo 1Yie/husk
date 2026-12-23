@@ -1,62 +1,62 @@
 /* Calm native routing mockup for the Orchestrator slide, sharing the
    neutral stage and Husk's #8b7cf7 accent with CursorPreview/BrowserPreview. */
-.wn-orch-node {
+.node {
 	background-color: #fafafa;
 	border: 1px solid rgba(24, 24, 27, 0.08);
 }
 
-.dark .wn-orch-node {
+:global(.dark) .node {
 	background-color: rgba(255, 255, 255, 0.03);
 	border-color: rgba(255, 255, 255, 0.08);
 }
 
-.wn-orch-line {
+.line {
 	stroke: rgba(24, 24, 27, 0.14);
 }
 
-.dark .wn-orch-line {
+:global(.dark) .line {
 	stroke: rgba(255, 255, 255, 0.16);
 }
 
-.wn-orch-line-active {
+.lineActive {
 	stroke: #8b7cf7;
 	stroke-dasharray: 1;
 	stroke-dashoffset: 1;
 }
 
-.wn-orch-line-1 {
+.line1 {
 	animation: wn-orch-trace-1 6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-.wn-orch-line-2 {
+.line2 {
 	animation: wn-orch-trace-2 6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-.wn-orch-line-3 {
+.line3 {
 	animation: wn-orch-trace-3 6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-.wn-orch-node-1 {
+.node1 {
 	animation: wn-orch-node-1 6s ease-out infinite;
 }
 
-.wn-orch-node-2 {
+.node2 {
 	animation: wn-orch-node-2 6s ease-out infinite;
 }
 
-.wn-orch-node-3 {
+.node3 {
 	animation: wn-orch-node-3 6s ease-out infinite;
 }
 
-.wn-orch-dot-1 {
+.dot1 {
 	animation: wn-orch-dot-1 6s ease-out infinite;
 }
 
-.wn-orch-dot-2 {
+.dot2 {
 	animation: wn-orch-dot-2 6s ease-out infinite;
 }
 
-.wn-orch-dot-3 {
+.dot3 {
 	animation: wn-orch-dot-3 6s ease-out infinite;
 }
 
@@ -193,28 +193,28 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.wn-orch-line-1,
-	.wn-orch-line-2,
-	.wn-orch-line-3,
-	.wn-orch-node-1,
-	.wn-orch-node-2,
-	.wn-orch-node-3,
-	.wn-orch-dot-1,
-	.wn-orch-dot-2,
-	.wn-orch-dot-3 {
+	.line1,
+	.line2,
+	.line3,
+	.node1,
+	.node2,
+	.node3,
+	.dot1,
+	.dot2,
+	.dot3 {
 		animation: none;
 	}
 
-	.wn-orch-line-2 {
+	.line2 {
 		stroke-dashoffset: 0;
 		opacity: 1;
 	}
 
-	.wn-orch-node-2 {
+	.node2 {
 		border-color: #8b7cf799;
 	}
 
-	.wn-orch-dot-2 {
+	.dot2 {
 		background-color: #8b7cf7;
 	}
 }

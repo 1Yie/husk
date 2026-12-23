@@ -114,8 +114,7 @@ import {
 	useStartupUpdateCheck,
 	useUpdateStore,
 } from '@/features/update';
-import { WhatsNewDialog } from '@/features/whats-new/whats-new-dialog';
-import { writeLastSeenVersion } from '@/features/whats-new/storage';
+import { WhatsNewDialog, writeLastSeenVersion } from '@/features/whats-new';
 import { WorkspaceLoadingVeil } from '@/features/chat/components/workspace-loading-veil/index';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
