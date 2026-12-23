@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Eraser, Globe, ShieldCheck } from '@keyline-icons/react';
+import { CursorSettings } from './cursor-settings';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
@@ -71,40 +72,43 @@ export function BrowserPane() {
 				<KvList>
 					<KvListContent>
 						{config && (
-							<>
-								<SettingRow
-									icon={<ShieldCheck className="size-4" />}
-									title="允许智能体操作网页"
-									description="允许智能体直接操作当前网页，仍受会话权限约束。关闭后会停止正在执行的网页任务。"
-								>
-									<Switch
-										aria-label="允许智能体操作网页"
-										checked={!config.blockAgent}
-										disabled={locked}
-										onCheckedChange={(value) =>
-											void apply({ ...config, blockAgent: !value })
-										}
-									/>
-								</SettingRow>
-								<SettingRow
-									icon={<Globe className="size-4" />}
-									title="高亮操作的元素"
-									description="在侧栏网页中短暂标出智能体正在操作的控件"
-								>
-									<Switch
-										aria-label="高亮操作的元素"
-										checked={!config.disableHighlight}
-										disabled={locked || config.blockAgent}
-										onCheckedChange={(value) =>
-											void apply({ ...config, disableHighlight: !value })
-										}
-									/>
-								</SettingRow>
-							</>
+							<SettingRow
+								icon={<ShieldCheck className="size-4" />}
+								title="允许智能体操作网页"
+								description="允许智能体直接操作当前网页"
+							>
+								<Switch
+									aria-label="允许智能体操作网页"
+									checked={!config.blockAgent}
+									disabled={locked}
+									onCheckedChange={(value) =>
+										void apply({ ...config, blockAgent: !value })
+									}
+								/>
+							</SettingRow>
 						)}
 					</KvListContent>
 				</KvList>
 			</SettingsSection>
+			<CursorSettings
+				description="在网页内标出智能体的操作位置"
+				options={
+					config && {
+						showCursor: !config.disableCursor,
+						smooth: !config.disableSmooth,
+						clickFeedback: !config.disableClickFeedback,
+					}
+				}
+				disabled={locked || !!config?.blockAgent}
+				onChange={(key, value) => {
+					const field = {
+						showCursor: 'disableCursor',
+						smooth: 'disableSmooth',
+						clickFeedback: 'disableClickFeedback',
+					}[key];
+					if (config) void apply({ ...config, [field]: !value });
+				}}
+			/>
 			{legacy && (
 				<SettingsSection title="旧版数据">
 					<SettingRow

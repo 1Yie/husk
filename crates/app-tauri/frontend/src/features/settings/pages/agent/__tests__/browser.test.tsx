@@ -65,3 +65,23 @@ test('legacy credentials are cleared only after explicit confirmation', async ()
 		)
 	);
 });
+
+test('browser cursor preferences survive switching the cursor off', async () => {
+	const config = { enabled: true };
+	const calls = vi.fn(() => ({ config }));
+	mockCommand('browser_settings', calls);
+	renderWithProviders(<BrowserPane />);
+	const smooth = await screen.findByRole('switch', { name: '平滑移动' });
+	expect(smooth).toBeChecked();
+	fireEvent.click(smooth);
+	await waitFor(() => expect(smooth).not.toBeChecked());
+	const toggle = screen.getByRole('switch', { name: '显示虚拟光标' });
+	fireEvent.click(toggle);
+	await waitFor(() => expect(toggle).not.toBeChecked());
+	expect(smooth).toBeDisabled();
+	expect(screen.getByRole('switch', { name: '点击反馈' })).toBeDisabled();
+	expect(calls).toHaveBeenLastCalledWith({
+		action: 'save',
+		config: { ...config, disableSmooth: true, disableCursor: true },
+	});
+});

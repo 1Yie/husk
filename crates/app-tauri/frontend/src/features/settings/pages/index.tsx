@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
 	ArrowLeft,
 	Globe,
+	CursorSparkles,
 	Bot,
 	Brain,
 	Cpu,
@@ -117,6 +118,11 @@ const NAV_GROUPS: {
 				key: 'browser',
 				label: '浏览器',
 				icon: <Globe className="h-4 w-4 shrink-0" />,
+			},
+			{
+				key: 'computer',
+				label: '电脑控制',
+				icon: <CursorSparkles className="h-4 w-4 shrink-0" />,
 			},
 			{
 				key: 'mcp',

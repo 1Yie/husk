@@ -4,7 +4,9 @@ import { listen } from '@tauri-apps/api/event';
 export interface BrowserConfig {
 	enabled: boolean;
 	blockAgent?: boolean;
-	disableHighlight?: boolean;
+	disableCursor?: boolean;
+	disableSmooth?: boolean;
+	disableClickFeedback?: boolean;
 }
 export interface Target {
 	root: string;
