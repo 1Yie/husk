@@ -148,9 +148,10 @@ export function createStepMeasurements(
 			const height = observedHeight(entry);
 			if (height === record.height || !Number.isFinite(height)) continue;
 			const target = entry.target;
-			// Following the live tail needs only the new height. Don't rescan
-			// the whole growing reply for every token that wraps a line.
-			const trackBlocks = anchoring || !target.hasAttribute('data-step-live');
+			// Skip block-level snapshots whenever anchoring is off (bottom-follow,
+			// smooth navigation). resumeAnchoring() populates them lazily once the
+			// reader leaves the bottom.
+			const trackBlocks = anchoring;
 			const top = trackBlocks ? target.getBoundingClientRect().top : 0;
 			const previousBlocks = record.blocks ?? [];
 			record.blocks = trackBlocks ? readBlocks(target, top) : undefined;
@@ -195,7 +196,9 @@ export function createStepMeasurements(
 			tracked.set(el, {
 				height: previousHeight,
 				onHeight,
-				blocks: readBlocks(el, el.getBoundingClientRect().top),
+				blocks: shouldAnchor()
+					? readBlocks(el, el.getBoundingClientRect().top)
+					: undefined,
 			});
 			observer.observe(el);
 			return () => {
@@ -215,11 +218,19 @@ export function createStepMeasurements(
 		 * those mount deltas again. Only currently mounted steps are scanned. */
 		settle(delta = 0) {
 			scroll.restore(delta);
-			const sizes = [...tracked].map(([el, record]) => ({
-				record,
-				height: stepBoxHeight(el),
-				blocks: readBlocks(el, el.getBoundingClientRect().top),
-			}));
+			const anchoring = shouldAnchor();
+			const sizes = [...tracked].map(([el, record]) => {
+				const rect = el.getBoundingClientRect();
+				const height =
+					rect.height > 0
+						? rect.height
+						: ((el as HTMLElement).offsetHeight ?? 0);
+				return {
+					record,
+					height,
+					blocks: anchoring ? readBlocks(el, rect.top) : undefined,
+				};
+			});
 			for (const { record, height, blocks } of sizes) {
 				record.blocks = blocks;
 				record.height = height;

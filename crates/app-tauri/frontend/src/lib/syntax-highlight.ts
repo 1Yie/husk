@@ -368,8 +368,10 @@ function plainResult(code: string): HighlightResult {
  * Callers treat results as immutable — the streaming plugin copies before
  * appending.
  */
-const CACHE_MAX_ENTRIES = 32;
-const CACHE_MAX_LINES = 20_000;
+const CACHE_MAX_ENTRIES = 256;
+const CACHE_MAX_LINES = 40_000;
+const STREAMING_CACHE_MAX_ENTRIES = 16;
+const STREAMING_CACHE_MAX_LINES = 10_000;
 
 interface LruCache {
 	get<T>(key: string): T | undefined;
@@ -407,19 +409,29 @@ function createCache(maxEntries: number, maxLines: number): LruCache {
 	};
 }
 
-/** Token results for the Streamdown plugins. A streaming block writes a new
- *  entry per delta, so this one churns. */
+/** Token results for settled blocks — kept separate from streaming churn so
+ *  deltas never evict code blocks across the scrolled session. */
 const tokenCache = createCache(CACHE_MAX_ENTRIES, CACHE_MAX_LINES);
+/** Token results for in-flight streaming prefixes. */
+const streamingTokenCache = createCache(
+	STREAMING_CACHE_MAX_ENTRIES,
+	STREAMING_CACHE_MAX_LINES
+);
 /** Per-line HTML for diff cards and tool capsules — kept apart from the
  *  streaming churn above, so a card folded and reopened is still a hit. */
-const lineCache = createCache(64, CACHE_MAX_LINES);
+const lineCache = createCache(CACHE_MAX_ENTRIES, CACHE_MAX_LINES);
 
-function cacheGet<T>(key: string): T | undefined {
-	return tokenCache.get<T>(key);
+function cacheGet<T>(key: string, cache: LruCache = tokenCache): T | undefined {
+	return cache.get<T>(key);
 }
 
-function cachePut<T>(key: string, value: T, lines: number): T {
-	return tokenCache.put(key, value, lines);
+function cachePut<T>(
+	key: string,
+	value: T,
+	lines: number,
+	cache: LruCache = tokenCache
+): T {
+	return cache.put(key, value, lines);
 }
 
 function cacheKey(mode: string, code: string, language: string): string {
@@ -438,13 +450,14 @@ function countLines(code: string): number {
 function tokenizeWith(
 	language: string,
 	tokenizer: Tokenizer,
-	code: string
+	code: string,
+	cache: LruCache = tokenCache
 ): HighlightResult {
 	const key = cacheKey('tokens', code, language);
-	const hit = cacheGet<HighlightResult>(key);
+	const hit = cacheGet<HighlightResult>(key, cache);
 	if (hit) return hit;
 	const result = tokensToResult(tokenizer(code), code);
-	return cachePut(key, result, result.tokens.length);
+	return cachePut(key, result, result.tokens.length, cache);
 }
 
 /**
@@ -534,7 +547,7 @@ export const codeHighlightPluginStreaming: StreamdownCodePlugin = {
 			const head = code.slice(0, cut + 1);
 			const tail = code.slice(cut + 1);
 			const headResult = tokenizer
-				? tokenizeWith(norm, tokenizer, head)
+				? tokenizeWith(norm, tokenizer, head, streamingTokenCache)
 				: plainResult(head);
 			// Copy before appending: `headResult` may be a cache entry, and callers
 			// must never see a mutated cache value.
@@ -549,11 +562,11 @@ export const codeHighlightPluginStreaming: StreamdownCodePlugin = {
 };
 
 function scheduleIdle(fn: () => void) {
-	if (typeof requestIdleCallback === 'function') {
-		requestIdleCallback(() => fn());
-		return;
-	}
-	setTimeout(fn, 0);
+	// Route through the same time-sliced queue used by diff/tool cards so
+	// WebKit (no requestIdleCallback) never fires a burst of setTimeout(0)
+	// tokenizations right inside scrolling frames.
+	highlightQueue.push(fn);
+	scheduleDrain();
 }
 
 /**

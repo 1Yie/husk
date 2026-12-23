@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { expect, test } from 'vitest';
 import { ReasoningBody } from '../reasoning-body';
 import { MemoStreamdown } from '../markdown-stream';
@@ -10,23 +10,17 @@ const fence = (n: number) =>
 		'```',
 	].join('\n');
 
-test('answer fences fold after twenty lines without losing the original code or controls', () => {
+test('answer fences render in full without folding while preserving code controls', () => {
 	const answer = (n: number) => (
 		<MemoStreamdown surface="answer" text={fence(n)} />
 	);
 	const { container, rerender } = render(answer(20));
 	expect(screen.queryByText('展开全部代码')).toBeNull();
 	rerender(answer(21));
-	const toggle = screen.getByRole('button', { name: '展开全部代码' });
+	expect(screen.queryByRole('button', { name: '展开全部代码' })).toBeNull();
 	const block = container.querySelector('[data-streamdown="code-block"]');
 	expect(block).toHaveTextContent('x20');
 	expect(screen.getByRole('button', { name: '复制代码' })).toBeTruthy();
-	expect(toggle).toHaveAttribute('aria-expanded', 'false');
-	fireEvent.click(toggle);
-	expect(toggle).toHaveAttribute('aria-expanded', 'true');
-	expect(container.querySelector('[data-streamdown="code-block"]')).toBe(block);
-	fireEvent.click(toggle);
-	expect(toggle).toHaveAttribute('aria-expanded', 'false');
 });
 
 test('chat shares code controls while table copy remains answer-only', () => {
@@ -39,11 +33,10 @@ test('chat shares code controls while table copy remains answer-only', () => {
 		rerender(<MemoStreamdown key={surface} text={text} surface={surface} />);
 		expect(container.querySelector('table')).toBeTruthy();
 		expect(screen.queryByRole('button', { name: '复制表格' })).toBeNull();
+		expect(screen.queryByText('展开全部代码')).toBeNull();
 		if (surface === 'default') {
-			expect(screen.queryByText('展开全部代码')).toBeNull();
 			expect(container.querySelector('.husk-chat-code')).toBeNull();
 		} else {
-			expect(screen.getByText('展开全部代码')).toBeTruthy();
 			expect(
 				container
 					.querySelector('.husk-chat-code [data-streamdown="code-block-body"]')
@@ -82,9 +75,9 @@ test('the reasoning renderer retains compact prose and themed fences during stre
 			container.querySelector('.husk-thinking.husk-chat-code p')
 		).toHaveTextContent('Script:');
 		expect(screen.getByRole('button', { name: '复制代码' })).toBeTruthy();
-		const toggle = screen.getByRole('button', { name: '展开全部代码' });
-		fireEvent.click(toggle);
-		expect(toggle).toHaveAttribute('aria-expanded', 'true');
-		fireEvent.click(toggle);
+		expect(screen.queryByRole('button', { name: '展开全部代码' })).toBeNull();
+		expect(
+			container.querySelector('[data-streamdown="code-block"]')
+		).toHaveTextContent('x24');
 	}
 });

@@ -1,6 +1,5 @@
 import './markdown.css';
 import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
-import { ChatCodeFence } from './chat-code-fence';
 import { BlockIndex } from './history-state';
 import { answerMarkdownComponents } from './answer-markdown';
 import { OpenUIFence } from '../openui/fence';
@@ -231,7 +230,7 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 		[localLinks, workspaceRoot, linked, userMentions]
 	);
 	const scopedComponents = useMemo(() => {
-		const map = chatCode ? { ...components, pre: ChatCodeFence } : components;
+		const map = components;
 		if (!localLinks) return map;
 		const Link = components.a;
 		return {
@@ -286,7 +285,6 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 			},
 		};
 	}, [
-		chatCode,
 		components,
 		localLinks,
 		workspaceRoot,

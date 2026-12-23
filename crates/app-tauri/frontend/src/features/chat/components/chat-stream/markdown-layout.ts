@@ -1,17 +1,3 @@
-// Keep the initial spacer close to markdown.css until the real measurement
-// takes over. Streamdown trims trailing newlines before building its line rows.
-export const VISIBLE_CODE_LINES = 20;
-
-// Stop after the first hidden line, even for a very large pasted file.
-export function previewLineCount(code: string) {
-	let end = code.length;
-	while (end && code[end - 1] === '\n') end--;
-	let lines = 1;
-	for (let i = 0; i < end && lines <= VISIBLE_CODE_LINES; i++)
-		if (code[i] === '\n') lines++;
-	return lines;
-}
-
 // Approximate only the first spacer, before we have the measured height.
 // Count rendered rows and gaps instead of charging for the raw length of
 // table separators, image URLs and fenced sources. Avoid a Markdown parse
@@ -61,13 +47,7 @@ export function estimateAnswerHeight(text: string, width?: number) {
 			if (language === 'mermaid' || language === 'openui') add(240);
 			else if (language === 'diff' || language === 'patch')
 				add(36 + Math.min(420, count * 20));
-			else
-				add(
-					54 +
-						Math.min(count, VISIBLE_CODE_LINES) * 21 +
-						(count > VISIBLE_CODE_LINES ? 27 : 0),
-					14
-				);
+			else add(54 + count * 21, 14);
 		} else if (
 			line.includes('|') &&
 			lines[i + 1]?.includes('|') &&

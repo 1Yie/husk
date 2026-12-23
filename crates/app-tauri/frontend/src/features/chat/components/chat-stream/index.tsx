@@ -40,11 +40,7 @@ import { useScrollNavigation } from './use-scroll-navigation';
 import { createScrollWindow } from './scroll-window';
 import { createScrollCompensation } from './scroll-compensation';
 import { HistoryAnchor } from './history-anchor';
-import {
-	createHistoryState,
-	StepHistory,
-	useHistoryToggle,
-} from './history-state';
+import { createHistoryState, StepHistory } from './history-state';
 import { estimateAnswerHeight } from './markdown-layout';
 import {
 	ToolChips,
@@ -1103,23 +1099,9 @@ function stepWeight(step: AssistantStep): number {
 	return n;
 }
 
-/** One text block can carry a paste-sized payload and streamdown renders every
- *  block, so a single message can mount tens of thousands of nodes. Cap the rendered
- *  prefix behind an explicit expand — never while streaming. */
-const MAX_TEXT_CHARS = 15000;
-
-function sliceAtBoundary(text: string, max: number): string {
-	let end = text.lastIndexOf('\n', max);
-	if (end < max * 0.5) end = max; // no good boundary nearby — hard slice
-	let head = text.slice(0, end);
-	// Close an unterminated code fence so the tail's fence state doesn't
-	// leak into the preview render.
-	const fences = (head.match(/```/g) || []).length;
-	if (fences % 2 === 1) head += '\n```';
-	return head;
-}
-
-function CappedAssistantText({
+/** Render the full assistant text without truncation; virtualized steps
+ *  handle offscreen DOM cost. */
+function AssistantText({
 	text,
 	animating,
 	workspaceRoot,
@@ -1128,33 +1110,18 @@ function CappedAssistantText({
 	text: string;
 	animating?: boolean;
 }) {
-	const [expanded, setExpanded] = useHistoryToggle('full');
-	const capped = !animating && !expanded && text.length > MAX_TEXT_CHARS;
-	const shown = capped ? sliceAtBoundary(text, MAX_TEXT_CHARS) : text;
 	return (
-		<>
-			{/* The answer is the one surface that opts into the per-word fade:
-          it is what the reader is watching arrive. */}
-			<MemoStreamdown
-				text={shown}
-				surface="answer"
-				animating={animating}
-				streamFx="animate"
-				visualAnswers
-				workspaceRoot={workspaceRoot}
-				onOpenWorkspaceFile={onOpenWorkspaceFile}
-			/>
-			{capped && (
-				<button
-					type="button"
-					onClick={() => setExpanded(true)}
-					className="mt-1 text-[12px] text-neutral-500 select-none
-						hover:text-neutral-600"
-				>
-					… 还有 {text.length - shown.length} 字符，点击展开全部
-				</button>
-			)}
-		</>
+		/* The answer is the one surface that opts into the per-word fade:
+		 * it is what the reader is watching arrive. */
+		<MemoStreamdown
+			text={text}
+			surface="answer"
+			animating={animating}
+			streamFx="animate"
+			visualAnswers
+			workspaceRoot={workspaceRoot}
+			onOpenWorkspaceFile={onOpenWorkspaceFile}
+		/>
 	);
 }
 
@@ -1225,7 +1192,7 @@ const TurnStep = memo(
 							{step.text}
 						</div>
 					) : (
-						<CappedAssistantText
+						<AssistantText
 							text={step.text}
 							animating={isAnimating}
 							workspaceRoot={workspaceRoot}
@@ -1495,12 +1462,7 @@ function DockGlyph({
 function estimateStepHeight(step: AssistantStep, width?: number): number {
 	switch (step.type) {
 		case 'text':
-			return estimateAnswerHeight(
-				step.text.length > MAX_TEXT_CHARS
-					? sliceAtBoundary(step.text, MAX_TEXT_CHARS)
-					: step.text,
-				width
-			);
+			return estimateAnswerHeight(step.text, width);
 		case 'plan':
 			return 104;
 		case 'system':
@@ -1612,7 +1574,7 @@ const VirtualStep = memo(function VirtualStep({
 					window.clearTimeout(unmountTimerRef.current);
 					unmountTimerRef.current = null;
 				}
-				setMounted(true);
+				startTransition(() => setMounted(true));
 				return;
 			}
 			// Hysteresis: a fast scroll must not mount/unmount the same step on
@@ -2348,7 +2310,7 @@ export function ChatStream({
 		// (previously: back-to-back synchronous commits, clicks queued dead).
 		const schedule =
 			window.requestIdleCallback ??
-			((f: () => void) => window.setTimeout(f, 0));
+			((f: () => void) => window.setTimeout(f, 32));
 		const cancel =
 			window.cancelIdleCallback ?? ((id: number) => window.clearTimeout(id));
 		const id = schedule(() =>
@@ -2382,7 +2344,9 @@ export function ChatStream({
 
 	const revealTrimmed = useCallback((to: number) => {
 		setBackfilling(false);
-		setHiddenTop((h) => Math.min(h ?? to, Math.max(0, to)));
+		startTransition(() =>
+			setHiddenTop((h) => Math.min(h ?? to, Math.max(0, to)))
+		);
 	}, []);
 	// The stream must always leave the reader something to scroll with. A column
 	// with no scroll range emits no scroll event at all, and BOTH ways older
@@ -2457,13 +2421,13 @@ export function ChatStream({
 	// The turn the retry/copy footer belongs to. A manual-compaction block is
 	// its own turn at the tail, but retrying is about the last ANSWER — the
 	// button must stay on the previous turn instead of moving onto the card.
-	const lastAnswerIdx = (() => {
+	const lastAnswerIdx = useMemo(() => {
 		for (let i = visibleTurns.length - 1; i >= 0; i--) {
 			const t = visibleTurns[i];
 			if (t.userText || t.steps.some((s) => s.type !== 'compaction')) return i;
 		}
 		return visibleTurns.length - 1;
-	})();
+	}, [visibleTurns]);
 
 	const stage = view.streaming
 		? replyStage(view, visibleTurns.at(-1)?.steps.at(-1))
@@ -2642,9 +2606,10 @@ export function ChatStream({
 	// measurement callbacks stable while their inputs follow the latest render.
 	const marksRef = useRef(marks);
 	marksRef.current = marks;
-	const markTargets = marks
-		.map((mark) => `${mark.id}:${mark.targetId}`)
-		.join('\n');
+	const markTargets = useMemo(
+		() => marks.map((mark) => `${mark.id}:${mark.targetId}`).join('\n'),
+		[marks]
+	);
 	const measureMarks = useCallback(() => {
 		if (isLayoutResizing()) return;
 		const el = scrollRef.current;
@@ -2886,6 +2851,7 @@ export function ChatStream({
 	]);
 
 	const markRafRef = useRef(0);
+	useEffect(() => () => cancelAnimationFrame(markRafRef.current), []);
 	const onScroll = () => {
 		// A split preview expands the frozen viewport and can clamp scrollTop.
 		// That programmatic scroll is not the reader returning to the bottom.

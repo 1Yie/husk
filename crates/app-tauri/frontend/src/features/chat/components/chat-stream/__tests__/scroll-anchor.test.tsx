@@ -350,7 +350,7 @@ test('expansion stays with its step through streaming and virtual unmount, and r
 	expect(container.querySelectorAll('button[aria-expanded]')).toHaveLength(2);
 });
 
-test('identical code fences retain independent heights and expansion after virtual unmount', () => {
+test('identical code fences render in full and retain measured heights after virtual unmount', () => {
 	vi.useFakeTimers();
 	const fence = ['```js', ...Array(32).fill('x();'), '```'].join('\n');
 	const view = viewFromHistory(
@@ -361,7 +361,7 @@ test('identical code fences retain independent heights and expansion after virtu
 		null,
 		0
 	);
-	const { container, rerender } = renderWithProviders(
+	const { container } = renderWithProviders(
 		<ChatStream key="a" view={view} sessionKey="/project:fences" />
 	);
 	const placeholder = () =>
@@ -373,32 +373,18 @@ test('identical code fences retain independent heights and expansion after virtu
 		});
 		return step;
 	};
-	const toggles = () => [
-		...container.querySelectorAll('.chat-code-fence > button'),
-	];
-	// Two separate twenty-line previews already exceed the old 520px cap.
-	expect(parseFloat(placeholder().style.height)).toBeGreaterThan(840);
+	// Two full 32-line fences exceed 1400px in initial placeholder estimation.
+	expect(parseFloat(placeholder().style.height)).toBeGreaterThan(1400);
 	const step = mount();
-	fireEvent.click(toggles()[1]);
-	rects.set(step, { top: -5000, height: 1310.5 });
+	expect(container.querySelectorAll('.chat-code-fence > button')).toHaveLength(
+		0
+	);
+	rects.set(step, { top: -5000, height: 1510.5 });
 	act(() => {
 		for (const io of ManualIntersectionObserver.instances) io.hide(step);
 		vi.advanceTimersByTime(1300);
 	});
-	expect(placeholder().style.height).toBe('1310.5px');
-	mount();
-	expect(toggles().map((el) => el.getAttribute('aria-expanded'))).toEqual([
-		'false',
-		'true',
-	]);
-	rerender(
-		<ChatStream key="b" view={view} sessionKey="/project:other-fences" />
-	);
-	mount();
-	expect(toggles().map((el) => el.getAttribute('aria-expanded'))).toEqual([
-		'false',
-		'false',
-	]);
+	expect(placeholder().style.height).toBe('1510.5px');
 });
 
 test('a turn trimmed by later turns retains its expanded step when revealed', () => {

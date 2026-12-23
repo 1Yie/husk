@@ -39,7 +39,7 @@ export function useScrollNavigation(
 				timer = window.setTimeout(finish, 150);
 			};
 			cleanup.current = stop;
-			el.addEventListener('scroll', progress);
+			el.addEventListener('scroll', progress, { passive: true });
 			el.addEventListener('scrollend', finish);
 			progress();
 			start();
