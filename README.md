@@ -79,22 +79,19 @@ sudo apt-get install -y \
 
 ```bash
 npm ci --prefix crates/app-tauri/frontend
-cd crates/app-tauri && cargo tauri dev      # 开发运行（Vite 1420）
+cd crates/app-tauri && npm run dev:macos   # macOS 开发，签名并通过系统启动 Husk.app
+cd crates/app-tauri && cargo tauri dev      # Vite 热更新（1420），macOS 可能把访问归给终端
 cd crates/app-tauri && cargo tauri build    # 打包（dmg / msi / nsis / deb / rpm）
 ```
 
 独立开发实例加 `-c tauri.dev.conf.json5`；仅前端开发在 `crates/app-tauri/frontend` 运行 `npx vite --config vite.harness.config.ts`。
 
 <details>
-<summary>macOS 系统通知本地验证</summary>
+<summary>macOS 桌面控制与系统通知</summary>
 
-`UNUserNotificationCenter` 需要签名的 `.app`：
+在 `crates/app-tauri` 下运行 `npm run dev:macos`。该命令构建本地签名的 `Husk.app`（`dev.husk.app`），再通过 Launch Services 打开它。它使用打包的前端，修改代码后请退出开发版并重新运行。只构建时使用 `npm run bundle:macos`。
 
-```bash
-cd crates/app-tauri
-cargo tauri build --debug --bundles app -c tauri.dev.conf.json5
-open ../../target/debug/bundle/macos/Husk.app
-```
+`cargo tauri dev` 从终端直接运行调试二进制，macOS 可能把屏幕访问归给终端。验证权限时请先退出该实例。系统可能要求单独授权开发版 Husk，临时签名在重新构建后也可能需要重新授权。
 
 </details>
 
