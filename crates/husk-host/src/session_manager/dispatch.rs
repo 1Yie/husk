@@ -288,8 +288,7 @@ impl Controlled {
         )
     }
 
-    // The HUD may take several seconds to load. A change during that wait
-    // invalidates the dispatch the engine just authorized.
+    // A change during the cursor preview invalidates the approved dispatch.
     pub(crate) fn input_permission(
         &self,
         action: &str,

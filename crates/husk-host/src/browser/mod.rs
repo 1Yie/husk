@@ -3,7 +3,7 @@ mod files;
 mod page;
 mod settings;
 mod tabs;
-pub use agent_browser::{allowed_web_url, PageReply, SCRIPT};
+pub use agent_browser::{allowed_web_url, PageReply, CURSOR_SCRIPT, SCRIPT};
 use agent_kernel::permissions::CallRisk;
 use agent_kernel::tools::registry::{
     Review, ToolClass, ToolCtx, ToolError, ToolRegistry, ToolResult, ToolSpec,
@@ -23,6 +23,7 @@ use std::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
+pub(crate) use settings::agent_enabled;
 use settings::SERVICE;
 pub use settings::{configure, enabled, init, Config};
 
@@ -163,7 +164,7 @@ fn register_specs(registry: &mut ToolRegistry) {
                 }
             }))
         };
-        registry.register(ToolSpec {
+        registry.register(crate::control::guarded(ToolSpec {
             name,
             schema,
             readonly,
@@ -203,7 +204,7 @@ fn register_specs(registry: &mut ToolRegistry) {
                 }
                 .boxed()
             }),
-        })
+        }));
     }
 }
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::checkpoint::TurnCheckpoint;
 use crate::command::UiCommand;
-use agent_capabilities::{DesktopCtx, WorkspaceCtx, WorkspacePaths};
+use agent_capabilities::{DesktopCtx, UiCtx, WorkspaceCtx, WorkspacePaths};
 use agent_coding::tracker::WriteTracker;
 use agent_context::{memory::TurnRecord, MemoryStore, TrackingMode, TurnDistiller};
 use agent_ipc::{AgentState, UiEvent};
@@ -612,8 +612,8 @@ fn host_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
         agent_tools_shell::bg::spec(),
         agent_tools_web::web_fetch::spec(),
         agent_tools_web::web_fetch::spec_alias(),
-        agent_tools_computer::screenshot::spec(),
-        agent_tools_computer::computer::spec(),
+        crate::desktop::screenshot_spec(),
+        crate::control::guarded(agent_tools_computer::computer::spec()),
         agent_coding::skill::spec(),
         prompt::lookup_spec(),
         agent_tools_serena::spec(),
@@ -660,6 +660,7 @@ fn parent_only_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
     vec![
         agent_coding::remember::spec(),
         agent_coding::remember::search_spec(),
+        crate::control::guarded(agent_tools_computer::ui::spec()),
     ]
 }
 
@@ -1540,7 +1541,8 @@ impl SessionActor {
         let mut tool_ctx = ToolCtx::new()
             .with_workspace(&cfg.workspace_root)
             .with_session(session_id)
-            .with_desktop(agent_computer::detect_backend());
+            .with_desktop(agent_computer::detect_backend())
+            .with_ui_backend(agent_computer::ui::detect_backend());
         // The handle the prompt was rendered from. It is `insert_shared`, so a
         // delegated child reaches the same roots, and a later grant lands in
         // every context at once — they share the `Arc`.
@@ -1740,6 +1742,7 @@ impl SessionActor {
         }
         tool_ctx.install_ask(ask_channel);
         tool_ctx.install_ui(channels.event_tx.clone());
+        crate::control::install(&mut tool_ctx);
         let desktop = crate::desktop::DesktopSession::install(
             &mut registry,
             crate::session_manager::Controlled::new(
@@ -2485,7 +2488,12 @@ impl SessionActor {
             .settling
             .store(true, std::sync::atomic::Ordering::Release);
         let desktop_turn = self.desktop.turn();
-        let browser_enabled = self.engine.agent_mode() != "plan";
+        let browser_enabled = self.engine.agent_mode() != "plan"
+            && self
+                .ctx
+                .ext
+                .get::<agent_coding::control::ControlScope>()
+                .is_some_and(|scope| scope.check("browser_open", false).is_ok());
         let browser_task = match &input {
             TurnInput::Prompt(_) if browser_enabled => {
                 crate::browser::begin_page_task(&self.ctx, &self.workspace_root, self.session_id)
@@ -2663,6 +2671,9 @@ impl SessionActor {
             }
         }
         drop(desktop_turn);
+        if let Ok(ui) = self.ctx.ui_backend() {
+            ui.clear();
+        }
         // The turn is done — drop the screenshots it staged. They fed the
         // model this turn; on disk they're just leaked PNGs now (a resumed
         // session would re-shoot rather than trust a stale frame anyway).
@@ -3646,6 +3657,19 @@ impl SessionActor {
             .and_then(|h| h.read().ok().and_then(|g| g.clone()))
             .map(|m| m.commands())
             .unwrap_or_default();
+        let target = crate::control::requested(&text);
+        let continuation = matches!(
+            text.trim(),
+            "继续" | "继续吧" | "接着" | "继续操作" | "continue"
+        );
+        if text.split_whitespace().next() == Some("/browser")
+            && (self.engine.agent_mode() == "plan" || self.session_id <= 0)
+        {
+            let message = "请在支持网页操作的非计划模式对话中使用 /browser。".to_string();
+            let _ = self.io.ui_tx.send(UiEvent::SystemMessage(message.clone()));
+            self.history.push(ChatMessage::notice(message));
+            return;
+        }
         let cmd_result = {
             let linked = self.linked_roots.snapshot();
             let current_permission_mode = self.current_permission_mode();
@@ -3689,6 +3713,13 @@ impl SessionActor {
                 self.forget_after(self.history.len());
             }
             agent_kernel::hooks::HookAction::Continue => {}
+        }
+        if !continuation {
+            self.ctx
+                .ext
+                .get::<agent_coding::control::ControlScope>()
+                .expect("session control scope")
+                .begin(target);
         }
         self.run_prompt(input).await;
     }
@@ -4023,11 +4054,7 @@ impl SessionActor {
                 let _ = self.io.ui_tx.send(UiEvent::Error("审批请求已失效".into()));
             }
             UiCommand::RevokeSessionTool { tool_name } => {
-                // The overlay's "停止" path — the whitelist drops the
-                // entry so the NEXT `computer` dispatch goes back to Ask.
-                // A running call isn't retro-cancelled; the next one
-                // re-prompts, which is exactly what the user asked for
-                // when they clicked stop.
+                // Revocation applies to future calls. Cancellation is handled separately.
                 if let Ok(mut gate) = self.permissions_slot.write() {
                     gate.revoke_grants(&tool_name);
                 }

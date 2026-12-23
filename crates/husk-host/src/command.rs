@@ -98,9 +98,7 @@ pub enum UiCommand {
         tool_name: String,
     },
     /// Drop `tool_name` from the session whitelist — the inverse of
-    /// `ApproveSessionTool`. The computer-use overlay's "停止" button
-    /// sends this so the next `computer` call falls back to Ask (which
-    /// re-pops the approval dialog instead of running silently).
+    /// `ApproveSessionTool`. Future calls follow the current approval policy.
     RevokeSessionTool {
         tool_name: String,
     },

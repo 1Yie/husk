@@ -14,6 +14,7 @@ pub(super) struct Page {
     refresh: bool,
     visible: Option<(String, String, Execute)>,
     task: Option<Task>,
+    cursor_task: Option<u64>,
 }
 
 struct Task {
@@ -36,6 +37,7 @@ impl Drop for PageTask {
         self.2 .0.lock().unwrap().take();
         let mut page = self.0.page.lock().unwrap();
         if page.task.as_ref().is_some_and(|task| task.id == self.1) {
+            page.clear_cursor();
             page.task = None;
             self.0.event("pageIdle", false);
             self.0.changed.notify_waiters();
@@ -54,6 +56,7 @@ pub(crate) fn begin_page_task(ctx: &ToolCtx, root: &Path, id: i64) -> Option<Pag
     let target = page.tabs.active.clone();
     // Only the previous turn could have had a queued action before a hide.
     page.refresh = false;
+    page.clear_cursor();
     page.task = Some(Task {
         id: task,
         pending: None,
@@ -66,12 +69,20 @@ pub(crate) fn begin_page_task(ctx: &ToolCtx, root: &Path, id: i64) -> Option<Pag
     Some(PageTask(slot, task, binding))
 }
 impl Page {
+    pub(super) fn clear_cursor(&mut self) {
+        if let (Some(id), Some((_, _, run))) = (self.cursor_task.take(), &self.visible) {
+            let (tx, _rx) = oneshot::channel();
+            run(json!({"task":id, "step":{"action":"cursor_clear"}}), tx);
+        }
+    }
+
     pub(super) fn valid(&self, id: u64) -> bool {
         self.task.as_ref().is_some_and(|t| {
             t.id == id && !t.cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
         })
     }
     pub(super) fn switch(&mut self, agent: bool) {
+        self.clear_cursor();
         self.mounted = None;
         self.visible = None;
         self.covered = false;
@@ -144,6 +155,7 @@ impl Slot {
     pub fn cover_page(&self, label: &str) {
         let mut p = self.page.lock().unwrap();
         if p.mounted(label) {
+            p.clear_cursor();
             p.covered = true;
             p.refresh = true;
             p.revision += 1;
@@ -176,6 +188,7 @@ impl Slot {
         if page.mounted(label) {
             // Layout and visibility changes may temporarily detach the very same
             // webview. Drop the executor, never retarget a pending action.
+            page.clear_cursor();
             page.mounted = None;
             page.visible = None;
             page.covered = false;
@@ -197,12 +210,15 @@ impl Slot {
         p.revision += 1;
         // The document changed, but the turn and the selected WebView did not.
         // The new main document installs fresh refs and its own origin guard.
+        p.clear_cursor();
         p.visible = None;
         self.changed.notify_waiters();
     }
 
     pub fn cancel_task(&self) {
-        if self.page.lock().unwrap().task.take().is_some() {
+        let mut page = self.page.lock().unwrap();
+        if page.task.take().is_some() {
+            page.clear_cursor();
             self.event("pageIdle", false);
             self.changed.notify_waiters();
         }
@@ -213,6 +229,7 @@ impl Slot {
         if !page.valid(id) {
             return Err("该网页操作已结束".into());
         }
+        page.clear_cursor();
         page.task = None;
         self.event("pageIdle", false);
         self.changed.notify_waiters();
@@ -252,37 +269,70 @@ impl BrowserDriver for Slot {
     }
     async fn invoke_step(&self, id: u64, step: &Value) -> Result<Value, String> {
         let revision = self.page.lock().unwrap().revision;
-        if step.get("target").is_some()
-            && matches!(
-                step["action"].as_str(),
-                Some(
-                    "click" | "fill" | "hover" | "select" | "scroll" | "upload_check" | "download"
+        let config = SERVICE.get().map(|h| h.settings.read().unwrap().clone());
+        if let Some(config) = config.filter(|c| {
+            !c.disable_cursor
+                && step.get("target").is_some()
+                && matches!(
+                    step["action"].as_str(),
+                    Some(
+                        "click"
+                            | "press"
+                            | "submit"
+                            | "fill"
+                            | "hover"
+                            | "select"
+                            | "scroll"
+                            | "upload_check"
+                            | "download"
+                    )
                 )
-            )
-            && SERVICE
-                .get()
-                .is_some_and(|h| !h.settings.read().unwrap().disable_highlight)
-        {
+        }) {
             // Only the host can dispatch the action after the preview, never a page timer.
             let preview = json!({
-                "action":"highlight", "kind":step["action"], "target":step["target"]
+                "action":"highlight", "kind":step["action"], "target":step["target"],
+                "smooth":!config.disable_smooth, "clickFeedback":!config.disable_click_feedback
             });
             let reply = self.page_step(id, &preview, revision).await?;
             if reply["interrupted"] == true || reply["wait"].is_string() {
                 return Ok(reply);
             }
-            if reply["highlighted"] == true {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+            if reply["highlighted"] == true && !config.disable_smooth {
+                let delay = if reply["moving"] == true { 450 } else { 150 };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
         }
         self.page_step(id, step, revision).await
     }
 }
 impl Slot {
+    // Retry only the observation while the next document mounts. User input,
+    // a covered tab or a stopped task ends this attempt immediately.
+    async fn observe_after_navigation(&self, id: u64, receipt: &mut Value) -> Option<()> {
+        let read = json!({"action":"read","waitForPage":true});
+        loop {
+            let revision = self.page.lock().unwrap().revision;
+            let data = self.page_step(id, &read, revision).await.ok()?;
+            if data["wait"] == "load" {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                continue;
+            }
+            let text = data["result"].as_str().filter(|s| s.len() <= 65536)?;
+            let mut page = self.page.lock().unwrap();
+            if !page.ready(id) || page.covered || page.revision != revision {
+                return None;
+            }
+            receipt["tab"] = json!(page.tabs.current()?.reference);
+            receipt["snapshot"] = parsed(text);
+            page.refresh = false;
+            return Some(());
+        }
+    }
+
     async fn page_step(&self, id: u64, step: &Value, revision: u64) -> Result<Value, String> {
         self.check_task(id)?;
         let run = {
-            let page = self.page.lock().unwrap();
+            let mut page = self.page.lock().unwrap();
             if step["waitForPage"] == true && (page.revision != revision || !page.ready(id)) {
                 return Ok(json!({"wait":"load"}));
             }
@@ -294,6 +344,9 @@ impl Slot {
             }
             if page.revision != revision || !page.ready(id) {
                 return Err("Wait for the page to load, then take a fresh snapshot.".into());
+            }
+            if step["action"] == "highlight" {
+                page.cursor_task = Some(id);
             }
             page.visible.as_ref().unwrap().2.clone()
         };
@@ -315,6 +368,12 @@ impl Slot {
                     && data["result"].is_string() && data.get("error").is_none()) =>
                 {
                     return Ok(json!({"clickDispatched":true,"pageChanged":true}));
+                }
+                Some("press" | "submit")
+                    if matches!(&reply, Some(Ok(data)) if data["actionDispatched"] == true
+                    && data["result"].is_string() && data.get("error").is_none()) =>
+                {
+                    return Ok(json!({"actionDispatched":true,"pageChanged":true}));
                 }
                 Some("capture_check" | "capture") => {
                     return Err("Page or permissions changed. Screenshot canceled.".into());
@@ -576,15 +635,31 @@ impl Slot {
                 self.check_task(id)?;
                 return files::download(&self.root, &bytes);
             }
-            Outcome::ClickInterrupted {
+            Outcome::ActionInterrupted {
+                action,
                 completed,
                 discarded,
             } => {
-                let receipt = json!({
-                    "status":"interrupted", "reason":"page_changed_after_click",
+                let mut receipt = json!({
+                    "status":"interrupted", "reason":format!("page_changed_after_{action}"),
                     "completedSteps":completed, "discardedSteps":discarded,
-                    "clickDispatched":true, "result":"Click dispatched. Verify the result before proceeding. Do not resubmit."
+                    "actionDispatched":true,
+                    "result":"Action dispatched. Verify the result. Do not resubmit."
                 });
+                if action == "click" {
+                    receipt["clickDispatched"] = json!(true);
+                }
+                if tokio::time::timeout(
+                    Duration::from_millis(900),
+                    self.observe_after_navigation(id, &mut receipt),
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+                {
+                    receipt["next"] = json!("Use browser_wait for load, then browser_snapshot. Do not repeat the action.");
+                }
                 return Ok(ToolResult::text(receipt.to_string()));
             }
         };

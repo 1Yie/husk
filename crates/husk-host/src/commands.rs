@@ -244,6 +244,26 @@ impl CommandRegistry {
                 })
             }
             "diff" => CommandResult::Reply("请在桌面输入框打开「改动」".into()),
+            "browser" => {
+                if !crate::browser::agent_enabled() {
+                    return CommandResult::Reply(
+                        "请先在「设置 › 浏览器」中启用浏览器并允许智能体操作网页。".into(),
+                    );
+                }
+                if args.is_empty() {
+                    return CommandResult::Reply("用法：/browser <要执行的任务>".into());
+                }
+                CommandResult::FeedToAgent(format!(
+                    "/browser {}",
+                    expand_user_tokens(args, ctx.workspace_root, ctx.linked_roots)
+                ))
+            }
+            "computer" => computer_command(
+                crate::desktop::settings().enabled,
+                args,
+                ctx.workspace_root,
+                ctx.linked_roots,
+            ),
             _ => {
                 // Plugin-declared commands — a manifest's `capabilities.commands`
                 // resolves before the skill fallback: an explicit declaration
@@ -299,6 +319,30 @@ impl CommandRegistry {
             }
         }
     }
+}
+
+/// Build the `/computer` command outcome without touching global settings so
+/// unit tests can cover enabled/disabled states deterministically.
+fn computer_command(
+    enabled: bool,
+    args: &str,
+    workspace_root: &Path,
+    linked_roots: &[agent_capabilities::LinkedRoot],
+) -> CommandResult {
+    if !enabled {
+        return CommandResult::Reply(
+            "电脑控制已在设置中禁用，请先在「设置 › 电脑控制」中启用。".into(),
+        );
+    }
+    let task = args.trim();
+    if task.is_empty() {
+        return CommandResult::Reply("用法：/computer <要执行的任务>".into());
+    }
+    let expanded = expand_user_tokens(task, workspace_root, linked_roots);
+    CommandResult::FeedToAgent(format!(
+        "请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；\
+         先观察当前界面状态再操作，操作后验证结果。\n\n{expanded}"
+    ))
 }
 
 /// Return a backtick fence strictly longer than any backtick run in `text`
@@ -1038,6 +1082,28 @@ mod tests {
                 assert!(p.contains("section-2"));
             }
             _ => panic!("expected FeedToAgent"),
+        }
+    }
+
+    #[test]
+    fn computer_command_guides_agent_and_guards_empty_or_disabled() {
+        let (_d, root) = skill_ws();
+        match computer_command(false, "打开浏览器", &root, &[]) {
+            CommandResult::Reply(msg) => assert!(msg.contains("设置 › 电脑控制")),
+            _ => panic!("expected Reply when disabled"),
+        }
+        match computer_command(true, "   ", &root, &[]) {
+            CommandResult::Reply(msg) => assert!(msg.contains("/computer")),
+            _ => panic!("expected usage Reply when empty"),
+        }
+        match computer_command(true, "打开系统设置", &root, &[]) {
+            CommandResult::FeedToAgent(prompt) => {
+                assert!(prompt.contains("ui_snapshot"));
+                assert!(prompt.contains("screenshot"));
+                assert!(prompt.contains("computer"));
+                assert!(prompt.contains("打开系统设置"));
+            }
+            _ => panic!("expected FeedToAgent with task"),
         }
     }
 }

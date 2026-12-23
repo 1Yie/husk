@@ -9,6 +9,7 @@
 //! Dependency law: agent-coding depends on the kernel, never the reverse.
 
 pub mod computer_policy;
+pub mod control;
 pub mod goal;
 pub mod observe;
 pub mod plan;

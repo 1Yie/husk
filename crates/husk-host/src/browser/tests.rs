@@ -67,6 +67,28 @@ pub(super) async fn actor_navigation(
             .as_deref()
             .is_some_and(|s| s.contains("example.org") && s.contains("document"))
     });
+    if mode == "build" {
+        for (text, sidebar) in [
+            ("用电脑控制打开 Chrome", false),
+            ("/browser 搜索 Chrome", true),
+            ("继续", true),
+            ("/computer 打开浏览器", false),
+            ("打开百度搜索", true),
+        ] {
+            provider.script_text("done");
+            actor.handle(UiCommand::Prompt { text: text.into() }).await;
+            let calls = provider.tool_names.lock().unwrap();
+            let names = calls.last().unwrap();
+            assert_eq!(names.iter().any(|n| n == "browser_act"), sidebar, "{text}");
+            for desktop in ["computer", "screenshot", "ui_snapshot"] {
+                assert_eq!(
+                    names.iter().any(|n| n == desktop),
+                    !sidebar,
+                    "{text} {desktop}"
+                );
+            }
+        }
+    }
     (visible, observed)
 }
 
@@ -257,8 +279,11 @@ async fn shared_browser_lifecycle() {
         ["highlight", "fill", "highlight", "click", "read"]
     );
     let mut config = SERVICE.get().unwrap().settings.read().unwrap().clone();
-    config.disable_highlight = true;
+    let legacy: Config = serde_json::from_value(json!({"disableHighlight":true})).unwrap();
+    assert!(legacy.disable_cursor);
+    config.disable_cursor = true;
     configure("save", config.clone()).await.unwrap();
+    assert_eq!(log.lock().unwrap().last().unwrap(), "cursor_clear");
     log.lock().unwrap().clear();
     let click = run(
         "browser_act",
@@ -266,7 +291,7 @@ async fn shared_browser_lifecycle() {
     );
     assert!(click.await.unwrap().is_ok());
     assert_eq!(*log.lock().unwrap(), ["click", "read"]);
-    config.disable_highlight = false;
+    config.disable_cursor = false;
     configure("save", config).await.unwrap();
     log.lock().unwrap().clear();
     let click = run(
@@ -278,7 +303,7 @@ async fn shared_browser_lifecycle() {
     s.cancel_task();
     assert!(click.await.unwrap().is_err());
     assert!(list(true).await.unwrap().is_err());
-    assert_eq!(*log.lock().unwrap(), ["highlight"]);
+    assert_eq!(*log.lock().unwrap(), ["highlight", "cursor_clear"]);
     drop(batch);
     let batch = begin();
     let png = json!({"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
@@ -319,6 +344,48 @@ async fn shared_browser_lifecycle() {
         root.join(".husk/attachments").read_dir().unwrap().count(),
         1
     );
+    // Navigation after Enter attaches a new executor. Only a read may reach it.
+    let weak = Arc::downgrade(&s);
+    let source = key.clone();
+    s.show_page(
+        key.clone(),
+        "https://example.org".into(),
+        Arc::new(move |args, reply| {
+            let result = match args["step"]["action"].as_str().unwrap() {
+                "highlight" => json!({"highlighted":false}),
+                "cursor_clear" => json!({}),
+                "press" => {
+                    let slot = weak.upgrade().unwrap();
+                    slot.hide_page(&source);
+                    slot.mount(&source).unwrap();
+                    slot.show_page(
+                        source.clone(),
+                        "https://example.org".into(),
+                        Arc::new(|args, reply| {
+                            assert_eq!(args["step"]["action"], "read");
+                            reply.send(Ok(json!({"result":"results page"}))).unwrap();
+                        }),
+                    );
+                    json!({"actionDispatched":true,"result":"Enter dispatched"})
+                }
+                op => panic!("unexpected step {op}"),
+            };
+            reply.send(Ok(result)).unwrap();
+        }),
+    );
+    let enter = run(
+        "browser_act",
+        json!({"steps":[
+            {"action":"press","key":"Enter","target":{"ref":"@r1"}},
+            {"action":"submit","target":{"ref":"@r1"}}
+        ]}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let receipt: Value = serde_json::from_str(&enter.content).unwrap();
+    assert_eq!(receipt["snapshot"], "results page");
+    assert_eq!(receipt["discardedSteps"], 1);
     let source = key.clone();
     let weak = Arc::downgrade(&s);
     let seen = log.clone();
@@ -331,6 +398,7 @@ async fn shared_browser_lifecycle() {
             seen.lock().unwrap().push(action.to_owned());
             let result = match action {
                 "highlight" => json!({"highlighted":true}),
+                "cursor_clear" => json!({}),
                 "click" => {
                     weak.upgrade().unwrap()
                         .open_popup(&source, "https://other.example/next".into())
@@ -351,7 +419,7 @@ async fn shared_browser_lifecycle() {
     )
     .await
     .unwrap();
-    assert_eq!(*log.lock().unwrap(), ["highlight", "click"]);
+    assert_eq!(*log.lock().unwrap(), ["highlight", "click", "cursor_clear"]);
     let receipt: Value = serde_json::from_str(&popup.unwrap().content).unwrap();
     assert_eq!(receipt["status"], "interrupted");
     assert_eq!(receipt["completedSteps"], 1);
@@ -566,4 +634,30 @@ fn browser_mutation_and_upload_require_approval_in_auto_while_screenshot_is_norm
         default.decide("browser_screenshot", Some(shot.class), shot.readonly, shot_review.risk, ""),
         Decision::Ask { .. }
     ));
+}
+
+#[tokio::test]
+async fn desktop_turn_rejects_even_direct_browser_calls() {
+    use agent_coding::control::{ControlScope, Target};
+    let mut ctx = ToolCtx::new();
+    crate::control::install(&mut ctx);
+    ctx.ext
+        .get::<ControlScope>()
+        .unwrap()
+        .begin(Target::Desktop);
+    let ctx = Arc::new(ctx);
+    let mut registry = ToolRegistry::new();
+    register_specs(&mut registry);
+    let spec = registry.spec("browser_open").unwrap();
+    let args = json!({"url":"https://example.org/"});
+    assert!(spec.review.as_ref().unwrap()(&args, &ctx)
+        .deny
+        .unwrap()
+        .contains("desktop"));
+    assert!((spec.exec)(args, ctx)
+        .await
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("desktop"));
 }

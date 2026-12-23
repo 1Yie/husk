@@ -74,6 +74,13 @@ pub struct BrowserAvailable(pub Box<dyn Fn() -> bool + Send + Sync>);
 #[async_trait::async_trait]
 impl TurnPolicy for CodingPolicy {
     fn advertise_tool(&self, ctx: &ToolCtx, name: &str) -> bool {
+        if ctx
+            .ext
+            .get::<crate::control::ControlScope>()
+            .is_some_and(|scope| scope.check(name, false).is_err())
+        {
+            return false;
+        }
         match name {
             _ if name.starts_with("browser_") => {
                 ctx.depth == 0

@@ -42,6 +42,7 @@ async fn registry_lists_the_host_tools() {
         "web_fetch",
         "webfetch",
         "screenshot",
+        "ui_snapshot",
         "computer",
         "delegate",
         "answer_child",
@@ -70,6 +71,7 @@ async fn registry_lists_the_host_tools() {
     assert!(r.is_readonly("todo"));
     // Looking at the screen is an observation; driving it is not.
     assert!(r.is_readonly("screenshot"));
+    assert!(r.is_readonly("ui_snapshot"));
     assert!(!r.is_readonly("computer"));
     assert!(!r.is_readonly("fuzzy_patch"));
     assert!(!r.is_readonly("bash"));

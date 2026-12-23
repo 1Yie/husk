@@ -7,7 +7,11 @@ pub struct Config {
     #[serde(default, alias = "endpoint", skip_serializing_if = "String::is_empty")]
     legacy_account: String,
     pub block_agent: bool,
-    pub disable_highlight: bool,
+    // Preserve the former element-highlight opt-out.
+    #[serde(alias = "disableHighlight")]
+    pub disable_cursor: bool,
+    pub disable_smooth: bool,
+    pub disable_click_feedback: bool,
 }
 pub type Listener = Box<dyn Fn(Value) + Send + Sync>;
 pub(super) struct Service {
@@ -68,10 +72,14 @@ pub async fn configure(action: &str, mut c: Config) -> Result<Value, String> {
     *hub.settings.write().unwrap() = c.clone();
     if !c.enabled {
         shutdown().await
-    } else if c.block_agent {
+    } else if c.block_agent || c.disable_cursor {
         let slots: Vec<_> = hub.slots.lock().unwrap().values().cloned().collect();
         for slot in slots {
-            slot.cancel_task();
+            if c.block_agent {
+                slot.cancel_task();
+            } else {
+                slot.page.lock().unwrap().clear_cursor();
+            }
         }
     }
     (hub.listener)(json!({"settings":true,"enabled":c.enabled}));
@@ -92,7 +100,7 @@ fn persist(hub: &Service, c: &Config) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn agent_enabled() -> bool {
+pub(crate) fn agent_enabled() -> bool {
     SERVICE.get().is_some_and(|s| {
         let settings = s.settings.read().unwrap();
         settings.enabled && !settings.block_agent
