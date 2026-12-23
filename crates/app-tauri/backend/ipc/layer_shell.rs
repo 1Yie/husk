@@ -32,11 +32,14 @@ mod ffi {
     unsafe extern "C" {
         pub fn gtk_layer_is_supported() -> c_int;
         pub fn gtk_layer_init_for_window(window: *mut GtkWindow);
+        pub fn gtk_layer_set_monitor(
+            window: *mut GtkWindow,
+            monitor: *mut gtk::gdk::ffi::GdkMonitor,
+        );
         pub fn gtk_layer_set_namespace(window: *mut GtkWindow, namespace: *const c_char);
         pub fn gtk_layer_set_layer(window: *mut GtkWindow, layer: c_int);
         pub fn gtk_layer_set_exclusive_zone(window: *mut GtkWindow, zone: c_int);
         pub fn gtk_layer_set_anchor(window: *mut GtkWindow, edge: c_int, anchor: c_int);
-        pub fn gtk_layer_set_margin(window: *mut GtkWindow, edge: c_int, margin: c_int);
     }
 }
 
@@ -44,25 +47,6 @@ mod ffi {
 /// Must run on the GTK main thread (Tauri's main thread).
 pub fn available() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some() && unsafe { ffi::gtk_layer_is_supported() != 0 }
-}
-
-/// Anchor `win` to the bottom-right corner of its monitor, `margin` px from
-/// each edge, and reserve no space (`exclusive_zone = 0`).
-pub fn corner_hud(win: &gtk::ApplicationWindow, margin: i32) {
-    let w = win.upcast_ref::<gtk::Window>().as_ptr();
-    unsafe {
-        ffi::gtk_layer_init_for_window(w);
-        ffi::gtk_layer_set_namespace(w, c"husk-computer-hud".as_ptr());
-        ffi::gtk_layer_set_layer(w, ffi::GTK_LAYER_SHELL_LAYER_OVERLAY);
-        ffi::gtk_layer_set_exclusive_zone(w, 0);
-        for edge in [
-            ffi::GTK_LAYER_SHELL_EDGE_BOTTOM,
-            ffi::GTK_LAYER_SHELL_EDGE_RIGHT,
-        ] {
-            ffi::gtk_layer_set_anchor(w, edge, 1);
-            ffi::gtk_layer_set_margin(w, edge, margin);
-        }
-    }
 }
 
 /// Cover the whole monitor: anchor all four edges with zero margins, and
@@ -77,8 +61,14 @@ pub fn full_screen(win: &gtk::ApplicationWindow) {
     gtk::prelude::WidgetExt::set_size_request(win, 1, 1);
     gtk::prelude::GtkWindowExt::set_default_size(win, 1, 1);
     let w = win.upcast_ref::<gtk::Window>().as_ptr();
+    // libei targets logical coordinates relative to (0, 0). Don't let KWin
+    // choose the monitor that happens to contain the user's active window.
+    let monitor = gtk::prelude::WidgetExt::display(win).monitor_at_point(0, 0);
     unsafe {
         ffi::gtk_layer_init_for_window(w);
+        if let Some(monitor) = monitor {
+            ffi::gtk_layer_set_monitor(w, monitor.as_ptr());
+        }
         ffi::gtk_layer_set_namespace(w, c"husk-computer-glow".as_ptr());
         ffi::gtk_layer_set_layer(w, ffi::GTK_LAYER_SHELL_LAYER_OVERLAY);
         ffi::gtk_layer_set_exclusive_zone(w, -1);

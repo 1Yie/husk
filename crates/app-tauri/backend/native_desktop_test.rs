@@ -1,5 +1,5 @@
-//! Opt-in macOS HUD regression. Uses only the wait action and DOM events in
-//! the test's own window. No desktop capture, input injection or model traffic.
+//! Opt-in macOS regression. List apps, then stop a wait.
+//! No desktop capture, input injection or model traffic.
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -20,9 +20,31 @@ async fn exercise(app: tauri::AppHandle) {
         time::Duration,
     };
     use tauri::Manager;
+    let fixture = app.get_webview_window("fixture").unwrap();
+    fixture.set_focus().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !fixture.is_focused().unwrap() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a focused WebView is required to exercise in-process AX callbacks");
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path();
     let provider = Arc::new(agent_testkit::ScriptedProvider::new());
+    provider.push_script(vec![
+        StreamChunk::ToolCallDelta {
+            slot: 0,
+            id: Some("apps".into()),
+            name: Some("ui_snapshot".into()),
+            args_delta: "{}".into(),
+        },
+        StreamChunk::Done {
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+        },
+    ]);
     provider.push_script(vec![
         StreamChunk::ToolCallDelta {
             slot: 0,
@@ -37,7 +59,7 @@ async fn exercise(app: tauri::AppHandle) {
         },
     ]);
     provider.script_text("done");
-    let (mut actor, _channels) = SessionActor::spawn(SessionConfig {
+    let (mut actor, mut channels) = SessionActor::spawn(SessionConfig {
         workspace_root: path.into(),
         paths: agent_paths::AppPaths::new(path.join("cfg"), path.join("data"), ".husk"),
         provider,
@@ -68,46 +90,239 @@ async fn exercise(app: tauri::AppHandle) {
             })
             .await;
     });
-    loop {
-        assert!(
-            !run.is_finished(),
-            "desktop action ended before the HUD became ready"
-        );
-        if let Some(hud) = app.get_webview_window("computer-hud") {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let tx = std::sync::Mutex::new(Some(tx));
-            hud.eval_with_callback(
-                "document.getElementById('action')?.textContent || ''".to_string(),
-                move |s| {
-                    if let Some(tx) = tx.lock().unwrap().take() {
-                        let _ = tx.send(s);
-                    }
-                },
-            )
-            .unwrap();
-            // WKWebView can discard an evaluation while its first page loads.
-            if rx.await.is_ok_and(|text| text.contains("正在等待")) {
-                assert!(!hud.is_focused().unwrap());
-                assert!(app.get_webview_window("computer-glow").is_none());
-                hud.eval("document.getElementById('stop').click()").unwrap();
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::timeout(Duration::from_secs(3), run)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(cancel.load(Ordering::Acquire));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while app.get_webview_window("computer-hud").is_some() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while overlay::active(&app).is_none() || app.get_webview_window("computer-glow").is_none() {
+            assert!(!run.is_finished());
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .unwrap();
-    println!("Native desktop HUD showed the wait, preserved focus and stopped the owning turn");
+    assert!(
+        std::iter::from_fn(|| channels.event_rx.try_recv()).any(|event| {
+            matches!(event, agent_ipc::UiEvent::ToolCallFinished { name, ok: true, content, .. }
+            if name == "ui_snapshot" && content.contains("Running applications"))
+        })
+    );
+    println!("ui_snapshot listed apps in a live Tauri process");
+    assert!(app.get_webview_window("computer-hud").is_none());
+    let stole_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let focused = stole_focus.clone();
+    app.get_webview_window("computer-glow")
+        .unwrap()
+        .on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                focused.store(true, Ordering::Release);
+            }
+        });
+    exercise_cursor(&app, fixture).await;
+    assert!(!stole_focus.load(Ordering::Acquire));
+    overlay::stop_computer_control(app.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(overlay::active(&app).is_none());
+    assert!(app.get_webview_window("computer-glow").is_none());
+    println!("Desktop control stopped without a status panel");
+}
+
+#[cfg(target_os = "macos")]
+async fn exercise_cursor(app: &tauri::AppHandle, fixture: tauri::WebviewWindow) {
+    use husk_host::desktop::{CursorPoint, OverlayEvent};
+    use objc2::{msg_send, runtime::AnyObject};
+    use std::time::Duration;
+    use tauri::Manager;
+    use tokio::sync::oneshot;
+
+    let send = |event| {
+        let handle = app.clone();
+        app.run_on_main_thread(move || overlay::handle_event(&handle, event))
+            .unwrap();
+    };
+    let stop = overlay::active(app).unwrap();
+    let (tx, rx) = oneshot::channel();
+    send(OverlayEvent::Move(
+        stop.clone(),
+        CursorPoint::Normalized([0.5, 0.5]),
+        Some(tx),
+    ));
+    tokio::time::timeout(Duration::from_millis(500), rx)
+        .await
+        .expect("cursor ready timeout")
+        .unwrap()
+        .unwrap();
+    let window = app.get_webview_window("computer-glow").unwrap();
+    let check = async |script: &'static str| {
+        let (tx, rx) = oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        window
+            .eval_with_callback(script, move |value| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(value);
+                }
+            })
+            .unwrap();
+        assert_eq!(rx.await.unwrap(), "true", "{script}");
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    check("!pointer.hidden && Math.abs(pointer.getBoundingClientRect().x - innerWidth/2) < 1")
+        .await;
+    assert!(window.is_visible().unwrap());
+    let (tx, rx) = oneshot::channel();
+    let win = window.clone();
+    app.run_on_main_thread(move || {
+        let ns = win.ns_window().unwrap().cast::<AnyObject>();
+        // SAFETY: NSWindow getters on the main thread while the webview is alive.
+        let ignores: bool = unsafe { msg_send![ns, ignoresMouseEvents] };
+        let opaque: bool = unsafe { msg_send![ns, isOpaque] };
+        let key: bool = unsafe { msg_send![ns, isKeyWindow] };
+        let _ = tx.send((ignores, opaque, key));
+    })
+    .unwrap();
+    assert_eq!(rx.await.unwrap(), (true, false, false));
+    send(OverlayEvent::Click(stop.clone()));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (tx, rx) = oneshot::channel();
+    send(OverlayEvent::Move(
+        stop.clone(),
+        CursorPoint::Normalized([0.1, 0.15]),
+        Some(tx),
+    ));
+    rx.await.unwrap().unwrap();
+    let started = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    check("reduced.matches || (pointer.getBoundingClientRect().x > innerWidth * 0.1 && pointer.getBoundingClientRect().x < innerWidth / 2)").await;
+    tokio::time::sleep_until(started + Duration::from_millis(450)).await;
+    send(OverlayEvent::Click(stop.clone()));
+    check("Math.abs(pointer.getBoundingClientRect().x - innerWidth * 0.1) < 1 && Math.abs(pointer.getBoundingClientRect().y - innerHeight * 0.15) < 1 && (reduced.matches || pointer.classList.contains('pressed'))").await;
+    let (tx, rx) = oneshot::channel();
+    send(OverlayEvent::HideCursor(tx));
+    tokio::time::timeout(Duration::from_millis(500), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    check("getComputedStyle(pointer).visibility === 'hidden'").await;
+    send(OverlayEvent::RestoreCursor);
+    check("getComputedStyle(pointer).visibility === 'visible'").await;
+    let (tx, rx) = oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let id = |label| {
+            let win = handle.get_webview_window(label).unwrap();
+            let ns = win.ns_window().unwrap().cast::<AnyObject>();
+            // SAFETY: query a live NSWindow on the main thread.
+            // Model an external target that does not hide with the host.
+            if label == "behind" {
+                unsafe {
+                    let _: () = msg_send![ns, setCanHide: false];
+                }
+            }
+            let id: isize = unsafe { msg_send![ns, windowNumber] };
+            id as u32
+        };
+        tx.send((id("behind"), id("fixture"), id("computer-glow")))
+            .unwrap();
+    })
+    .unwrap();
+    let (behind, front, overlay) = rx.await.unwrap();
+    let move_on_target = async |target: u32, position, active| {
+        let (tx, rx) = oneshot::channel();
+        let point = CursorPoint::Screen(husk_host::desktop::ScreenPoint {
+            position,
+            window: Some(target.into()),
+            bounds: [100., 100., 320., 160.],
+            active,
+        });
+        send(OverlayEvent::Move(stop.clone(), point, Some(tx)));
+        rx.await.unwrap().unwrap();
+    };
+    move_on_target(behind, [260., 180.], false).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let windows = overlay::visible_windows();
+    let index = |id| windows.iter().position(|&n| n == id).unwrap();
+    assert!(index(front) < index(overlay) && index(overlay) < index(behind));
+    println!("Verified foreground > cursor > background window");
+    println!("Cursor moved, clicked, hid and restored without taking input");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        use objc2::{class, msg_send, runtime::AnyObject};
+        // SAFETY: query AppKit on the main thread. Another app may have
+        // become active while the test was running.
+        unsafe {
+            let ns: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let active: bool = msg_send![ns, isActive];
+            let key: *mut AnyObject = msg_send![ns, keyWindow];
+            tx.send(if active {
+                fixture.is_focused().unwrap()
+            } else {
+                key.is_null()
+            })
+            .unwrap();
+        }
+    })
+    .unwrap();
+    assert!(rx.await.unwrap());
+
+    // Wait past the Cmd+H animation. The WindowServer can still list a
+    // disappearing cursor for several frames after the host starts hiding.
+    app.hide().unwrap();
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let windows = overlay::visible_windows();
+    assert!(!windows.contains(&front));
+    assert!(
+        window.is_visible().unwrap(),
+        "Cmd+H hid the cursor with Husk"
+    );
+    let index = |id| windows.iter().position(|&n| n == id).unwrap();
+    assert!(index(overlay) < index(behind));
+    move_on_target(behind, [180., 140.], true).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    check("!pointer.hidden && Math.abs(pointer.getBoundingClientRect().x - innerWidth / 4) < 1")
+        .await;
+    assert!(!overlay::visible_windows().contains(&front));
+    println!("Hiding the host left the cursor visible and moving");
+
+    // A separate app may promote its own window after an action. Ask it
+    // to do so only after the cursor is in place, without another Move.
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .env("HUSK_CURSOR_TARGET", "1")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let target: u32 = output.next_line().await.unwrap().unwrap().parse().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !overlay::visible_windows().contains(&target) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    move_on_target(target, [260., 180.], true).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"raise\n")
+        .await
+        .unwrap();
+    assert_eq!(output.next_line().await.unwrap().as_deref(), Some("raised"));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let windows = overlay::visible_windows();
+    let index = |id| windows.iter().position(|&n| n == id).unwrap();
+    assert!(index(overlay) < index(target));
+    assert!(!windows.contains(&front));
+    check("!pointer.hidden && Math.abs(pointer.getBoundingClientRect().x - innerWidth / 2) < 1")
+        .await;
+    println!("Cursor followed a raised external window while the host stayed hidden");
 }
 
 #[cfg(target_os = "macos")]
@@ -115,30 +330,69 @@ fn main() {
     if std::env::var_os("HUSK_TEST_NATIVE_DESKTOP").is_none() {
         return;
     }
-    use std::io::{Read, Write};
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/", server.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in server.incoming().flatten() {
-            let mut stream = stream;
-            let _ = stream.read(&mut [0; 4096]);
-            let html = include_str!("../frontend/public/overlay-hud.html");
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(),html);
-        }
-    });
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
-    context.config_mut().build.dev_url = Some(url.parse().unwrap());
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
-            overlay::computer_hud_ready,
-            overlay::stop_computer_control
+            overlay::stop_computer_control,
+            overlay::computer_cursor_ready,
+            overlay::computer_cursor_hidden
         ])
         .setup(move |app| {
-            // Keep the event loop alive after Stop destroys the HUD.
-            tauri::WindowBuilder::new(app, "fixture")
-                .visible(false)
+            if std::env::var_os("HUSK_CURSOR_TARGET").is_some() {
+                use objc2::{msg_send, runtime::AnyObject};
+                let win = tauri::WebviewWindowBuilder::new(
+                    app,
+                    "target",
+                    tauri::WebviewUrl::External("about:blank".parse()?),
+                )
+                .title("Cursor target")
+                .decorations(false)
+                .position(100., 100.)
+                .inner_size(320., 160.)
                 .build()?;
+                win.set_focus()?;
+                let ns = win.ns_window()?.cast::<AnyObject>();
+                // SAFETY: both NSWindow calls run on the main thread with a live webview.
+                let id: isize = unsafe { msg_send![ns, windowNumber] };
+                std::thread::spawn(move || {
+                    let mut command = String::new();
+                    std::io::stdin().read_line(&mut command).unwrap();
+                    if command.trim() != "raise" {
+                        return;
+                    }
+                    let target = win.clone();
+                    win.run_on_main_thread(move || {
+                        let ns = target.ns_window().unwrap().cast::<AnyObject>();
+                        unsafe {
+                            let _: () = msg_send![ns, orderFrontRegardless];
+                        }
+                        println!("raised");
+                    })
+                    .unwrap();
+                });
+                println!("{id}");
+                return Ok(());
+            }
+            tauri::WebviewWindowBuilder::new(
+                app,
+                "behind",
+                tauri::WebviewUrl::External("about:blank".parse()?),
+            )
+            .title("Background target")
+            .position(100., 100.)
+            .inner_size(320., 160.)
+            .build()?;
+            // AXFocusedApplication can call back into the foreground WKWebView.
+            tauri::WebviewWindowBuilder::new(
+                app,
+                "fixture",
+                tauri::WebviewUrl::External("about:blank".parse()?),
+            )
+            .title("Husk accessibility test")
+            .position(100., 100.)
+            .inner_size(320., 160.)
+            .build()?;
             let handle = app.handle().clone();
             overlay::install(&handle);
             tauri::async_runtime::spawn(async move {

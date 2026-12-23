@@ -767,6 +767,7 @@ fn main() {
             // Boot the shared kernel manager, take its event receiver, and
             // forward it to the webview. `event_rx` is `std::sync::mpsc`
             // so it's moved, not cloned — the manager lives in `KernelState`.
+            ipc::computer_settings::init();
             ipc::overlay::install(app.handle());
             let (state, rx) = KernelState::spawn()?;
             let mgr = state.0.clone();
@@ -805,7 +806,9 @@ fn main() {
             ipc::update::install_update,
             ipc::update::cancel_update,
             ipc::update::relaunch_app,
-            ipc::overlay::computer_hud_ready,
+            ipc::computer_settings::computer_settings,
+            ipc::overlay::computer_cursor_ready,
+            ipc::overlay::computer_cursor_hidden,
             ipc::overlay::stop_computer_control,
             ipc::sessions::agent_session,
             ipc::sessions::mcp_probe,

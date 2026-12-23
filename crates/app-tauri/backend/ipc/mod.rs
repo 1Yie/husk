@@ -6,6 +6,7 @@
 
 pub mod browser;
 pub mod commands;
+pub mod computer_settings;
 pub mod cue;
 pub mod forwarder;
 #[cfg(target_os = "linux")]

@@ -13,8 +13,7 @@ pub fn focus_main_window(app: &tauri::AppHandle) {
     }
 }
 
-// Closing parks only the main window. The computer-control HUD must
-// stay visible so the user can stop a running desktop action.
+// Closing parks only the main window.
 pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     if matches!(event, WindowEvent::Destroyed) {
         window
@@ -32,7 +31,7 @@ pub fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
 pub fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
     // Dock clicks reach an already-running app here, not through the
     // single-instance plugin. AppKit can report visible windows even when
-    // main is minimized or only the computer-control HUD is visible.
+    // main is minimized.
     #[cfg(target_os = "macos")]
     if let tauri::RunEvent::Reopen { .. } = event {
         focus_main_window(app);
