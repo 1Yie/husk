@@ -142,6 +142,9 @@ interface AgentStore {
 	 *  `loadView`'s no-overwrite rule would resurrect one if an id ever did
 	 *  collide again. */
 	dropView: (root: string, id: number) => void;
+	/** Drop all cached views, stream cursors, dismissed children and browser
+	 *  restore keys belonging to `root` when a workspace is removed. */
+	dropWorkspaceViews: (root: string) => void;
 	/** Fold a finished subagent's own history onto its card: the body segments,
 	 *  and its tool rows spliced in right behind the card so the stream's fold
 	 *  nests them under it. A missing card or an already replayed one is a
@@ -398,6 +401,10 @@ export const useAgentStore = create<AgentStore>((set) => ({
 	dropView: (root, id) =>
 		set((s) => {
 			const k = viewKey(root, id);
+			streams.drop(k);
+			try {
+				sessionStorage.removeItem('husk.browser.' + JSON.stringify([root, id]));
+			} catch {}
 			// The session's cleared-child set belongs to this session's view and goes
 			// with it. Its keys carry the delegate row's index, so a key still names
 			// one child even when a restarted process reused its id.
@@ -419,6 +426,41 @@ export const useAgentStore = create<AgentStore>((set) => ({
 				views: next,
 				runningKeys: sameKeys(s.runningKeys, keys) ? s.runningKeys : keys,
 				dismissedChildren: dismissed,
+			};
+		}),
+
+	dropWorkspaceViews: (root) =>
+		set((s) => {
+			const prefix = `${root}:`;
+			let nextViews = s.views;
+			let nextDismissed = s.dismissedChildren;
+			for (const k of s.views.keys()) {
+				if (!k.startsWith(prefix)) continue;
+				if (nextViews === s.views) nextViews = new Map(s.views);
+				nextViews.delete(k);
+				streams.drop(k);
+			}
+			for (const k of s.dismissedChildren.keys()) {
+				if (!k.startsWith(prefix)) continue;
+				if (nextDismissed === s.dismissedChildren)
+					nextDismissed = new Map(s.dismissedChildren);
+				nextDismissed.delete(k);
+			}
+			try {
+				const browserPrefix = 'husk.browser.' + JSON.stringify([root]);
+				const rootPrefix = browserPrefix.slice(0, -1) + ',';
+				for (let i = sessionStorage.length - 1; i >= 0; i--) {
+					const key = sessionStorage.key(i);
+					if (key?.startsWith(rootPrefix)) sessionStorage.removeItem(key);
+				}
+			} catch {}
+			if (nextViews === s.views && nextDismissed === s.dismissedChildren)
+				return s;
+			const keys = runningKeysOf(nextViews);
+			return {
+				views: nextViews,
+				runningKeys: sameKeys(s.runningKeys, keys) ? s.runningKeys : keys,
+				dismissedChildren: nextDismissed,
 			};
 		}),
 

@@ -31,7 +31,10 @@ import {
 	resolveDockTab,
 	useDockStore,
 } from '@/features/chat/components/dock/state';
-import { ComposerBar } from '@/features/chat/components/composer-bar';
+import {
+	ComposerBar,
+	type DraftSessionSettings,
+} from '@/features/chat/components/composer-bar';
 import {
 	WorkspaceWelcome,
 	type RecentWorkspace,
@@ -101,6 +104,8 @@ interface ChatPageProps {
 	sessionsEmpty?: boolean;
 	/** The empty state's CTA — creates the workspace's next session. */
 	onNewSession?: () => void;
+	/** Lazily creates the real session on first send while in draft mode. */
+	onEnsureSession?: (draft: DraftSessionSettings) => Promise<number | null>;
 }
 
 export function ChatPage({
@@ -119,6 +124,7 @@ export function ChatPage({
 	workspaceReady = true,
 	sessionsEmpty = false,
 	onNewSession,
+	onEnsureSession,
 }: ChatPageProps) {
 	useRegisterCommand('new-session', () => onNewSession?.());
 	// The conversation's live data comes from the store, not from props: the
@@ -451,6 +457,7 @@ export function ChatPage({
 	}, [view.bgJobs, setDockOpen, setDockTab]);
 
 	const handleCompact = useCallback(() => {
+		if (!sessionId) return;
 		sendPrompt('/compact', { root: workspaceRoot, id: sessionId }).catch(() =>
 			toast.error('压缩失败——会话已不可用')
 		);
@@ -477,9 +484,7 @@ export function ChatPage({
 					label: '打开',
 					onClick: () => {
 						if (prevSessionKeyRef.current === sessionKey)
-							void openPath(a.path).catch((e) =>
-								toast.error(`打开失败：${e}`)
-							);
+							void openPath(a.path).catch((e) => toast.error(`打开失败：${e}`));
 						else toast.error('请先返回生成该文件的会话');
 					},
 				},
@@ -631,6 +636,7 @@ export function ChatPage({
 									sessionKey={sessionKey}
 									officeMode={officeMode}
 									onMentionOpenChange={setMentionOpen}
+									onEnsureSession={onEnsureSession}
 								/>
 							</div>
 						</div>

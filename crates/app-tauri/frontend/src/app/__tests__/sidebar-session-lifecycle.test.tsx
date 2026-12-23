@@ -77,7 +77,17 @@ vi.mock('@/features/chat/components/chat-stream', () => ({
 	),
 }));
 vi.mock('@/features/chat/components/composer-bar', () => ({
-	ComposerBar: () => <button data-testid="composer">send</button>,
+	ComposerBar: ({
+		onEnsureSession,
+	}: {
+		onEnsureSession?: (
+			draft: Record<string, unknown>
+		) => Promise<number | null>;
+	}) => (
+		<button data-testid="composer" onClick={() => void onEnsureSession?.({})}>
+			send
+		</button>
+	),
 }));
 vi.mock('@/features/chat/components/dock', () => ({ SessionDock: () => null }));
 vi.mock('@/features/settings/pages/index', () => ({
@@ -511,26 +521,54 @@ test('leaving an off-page persisted conversation does not delete its cached view
 	expect(useAgentStore.getState().activeId).toBe(70);
 });
 
-test('new-session eviction uses an explicit tombstone and never the same id in another workspace', async () => {
+test('new session stays in draft mode until the first send creates it', async () => {
 	install();
 	useAgentStore.getState().loadView('/a', 2, emptyView());
 	useAgentStore.getState().loadView('/b', 2, emptyView());
-	const exists = vi.fn(() => ({ known_project: true, row: null }));
-	mockCommand('agent_session', exists, 'sidebar_row');
 	render(<App />);
 	await flush();
 	fireEvent.click(screen.getByText('new session'));
+	await flush();
+	expect(tauri.invoke.mock.calls.some(([, args]) => args?.op === 'new')).toBe(
+		false
+	);
+	expect(useAgentStore.getState().activeId).toBe(0);
+	expect(screen.getByTestId('composer')).toBeInTheDocument();
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'false'
+	);
+	expect(useAgentStore.getState().views.has('/a:2')).toBe(true);
+	expect(useAgentStore.getState().views.has('/b:2')).toBe(true);
+
+	fireEvent.click(screen.getByTestId('composer'));
 	await flush();
 	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
 		op: 'new',
 		path: '/a',
 	});
-	expect(exists).toHaveBeenCalledWith(
-		expect.objectContaining({ path: '/a', id: 2 })
-	);
-	expect(useAgentStore.getState().views.has('/a:2')).toBe(false);
-	expect(useAgentStore.getState().views.has('/b:2')).toBe(true);
 	expect(useAgentStore.getState().activeId).toBe(101);
+	expect(useAgentStore.getState().views.has('/a:101')).toBe(true);
+	expect(useAgentStore.getState().views.has('/b:2')).toBe(true);
+});
+
+test('switching sessions while in draft mode discards the draft without creating a session', async () => {
+	const { open } = install();
+	render(<App />);
+	await flush();
+	open.mockClear();
+	fireEvent.click(screen.getByText('new session'));
+	await flush();
+	expect(useAgentStore.getState().activeId).toBe(0);
+	fireEvent.click(screen.getByText('open 70'));
+	await flush();
+	expect(tauri.invoke.mock.calls.some(([, args]) => args?.op === 'new')).toBe(
+		false
+	);
+	expect(open).toHaveBeenLastCalledWith(
+		expect.objectContaining({ path: '/a', id: 70 })
+	);
+	expect(useAgentStore.getState().activeId).toBe(70);
 });
 
 test('archive-only boot resolves to welcome, preserves archive navigation, and new restores a real composer', async () => {
@@ -594,13 +632,23 @@ test('archive-only boot resolves to welcome, preserves archive navigation, and n
 	await act(async () => {
 		await vi.advanceTimersByTimeAsync(80);
 	});
-	expect(useAgentStore.getState().activeId).toBe(101);
+	expect(useAgentStore.getState().activeId).toBe(0);
+	expect(tauri.invoke.mock.calls.some(([, args]) => args?.op === 'new')).toBe(
+		false
+	);
 	expect(screen.getByTestId('composer')).toBeInTheDocument();
 	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
 		'data-loading',
 		'false'
 	);
-	expect(open).not.toHaveBeenCalled(); // A late boot summary cannot reopen over new.
+	expect(open).not.toHaveBeenCalled(); // A late boot summary cannot reopen over draft.
+	fireEvent.click(screen.getByTestId('composer'));
+	await flush();
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'new',
+		path: '/a',
+	});
+	expect(useAgentStore.getState().activeId).toBe(101);
 });
 
 test('a failed startup summary is not mistaken for a successful no-active welcome', async () => {
@@ -1132,4 +1180,118 @@ test('a conflict needs an explicit discard and replaces the stale buffer', async
 		text: 'new history',
 	});
 	expect(screen.queryByText('保留本地副本')).toBeNull();
+});
+
+test('dropView and dropWorkspaceViews clear stream cursors and browser storage keys', () => {
+	const store = useAgentStore.getState();
+	store.loadView('/a', 2, emptyView());
+	store.loadView('/a', 3, emptyView());
+	store.loadView('/ab', 2, emptyView());
+	streams.snapshot('/a:2', {
+		instance: 1,
+		sequence: 5,
+		running: false,
+		conflict: false,
+	});
+	streams.snapshot('/a:3', {
+		instance: 1,
+		sequence: 7,
+		running: false,
+		conflict: false,
+	});
+	streams.snapshot('/ab:2', {
+		instance: 1,
+		sequence: 9,
+		running: false,
+		conflict: false,
+	});
+	sessionStorage.setItem('husk.browser.["/a",2]', 'open');
+	sessionStorage.setItem('husk.browser.["/a",3]', 'open');
+	sessionStorage.setItem('husk.browser.["/ab",2]', 'open');
+
+	store.dropView('/a', 2);
+	expect(useAgentStore.getState().views.has('/a:2')).toBe(false);
+	expect(
+		streams.newer('/a:2', {
+			instance: 1,
+			sequence: 1,
+			running: false,
+			conflict: false,
+		})
+	).toBe(false);
+	expect(sessionStorage.getItem('husk.browser.["/a",2]')).toBeNull();
+	expect(sessionStorage.getItem('husk.browser.["/a",3]')).toBe('open');
+
+	store.dropWorkspaceViews('/a');
+	expect(useAgentStore.getState().views.has('/a:3')).toBe(false);
+	expect(useAgentStore.getState().views.has('/ab:2')).toBe(true);
+	expect(
+		streams.newer('/a:3', {
+			instance: 1,
+			sequence: 1,
+			running: false,
+			conflict: false,
+		})
+	).toBe(false);
+	expect(
+		streams.newer('/ab:2', {
+			instance: 1,
+			sequence: 1,
+			running: false,
+			conflict: false,
+		})
+	).toBe(true);
+	expect(sessionStorage.getItem('husk.browser.["/a",3]')).toBeNull();
+	expect(sessionStorage.getItem('husk.browser.["/ab",2]')).toBe('open');
+	sessionStorage.clear();
+});
+
+test('archiving the active session switches away when the backend returns a replacement', async () => {
+	const { open } = install();
+	mockCommand(
+		'agent_session',
+		() => ({ archived: true, switched: true, active: 70, warnings: [] }),
+		'archive'
+	);
+	render(<App />);
+	await flush();
+	const title = screen
+		.getAllByText('session 2')
+		.find((node) => node.closest('[role="button"]'))!;
+	fireEvent.contextMenu(title);
+	await flush();
+	fireEvent.click(screen.getByRole('menuitem', { name: '归档' }));
+	await flush();
+	fireEvent.click(screen.getByRole('button', { name: '归档' }));
+	await flush();
+	expect(useAgentStore.getState().activeId).toBe(70);
+	expect(open).toHaveBeenLastCalledWith(
+		expect.objectContaining({ path: '/a', id: 70 })
+	);
+});
+
+test('re-clicking new session enters draft mode without reloading or creating on the host', async () => {
+	const { state } = install();
+	const activeChildren = vi.fn(() => ({ children: [], approvals: [] }));
+	mockCommand('agent_session', activeChildren, 'active_children');
+	mockCommand(
+		'agent_session',
+		() => {
+			state.active = 2;
+			return { active: 2 };
+		},
+		'new'
+	);
+	render(<App />);
+	await flush();
+	activeChildren.mockClear();
+	fireEvent.click(screen.getByText('new session'));
+	await flush();
+	fireEvent.click(screen.getByText('new session'));
+	await flush();
+	expect(activeChildren).not.toHaveBeenCalled();
+	expect(tauri.invoke.mock.calls.some(([, args]) => args?.op === 'new')).toBe(
+		false
+	);
+	expect(useAgentStore.getState().activeId).toBe(0);
 });

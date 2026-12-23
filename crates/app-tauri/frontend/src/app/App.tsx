@@ -11,7 +11,10 @@ import { streams } from '@/stores/session-stream';
 import {
 	acknowledgeQueue,
 	streamStatus,
+	newSession as createNewSession,
 	openSession as readSessionView,
+	setFastMode,
+	setOrch,
 	type StreamSnapshot,
 } from '@/lib/agent-ipc/sessions';
 import { useLayoutStore } from '@/app/layout/layout-store';
@@ -40,9 +43,10 @@ import {
 	childrenFromFeed,
 	type RunningChild,
 } from '@/features/chat/hooks/running-children';
-import type {
-	ChildSegment,
-	StreamItem,
+import {
+	emptyView,
+	type ChildSegment,
+	type StreamItem,
 } from '@/features/chat/hooks/stream-view';
 import { loadReset, loadStamp } from '@/lib/load-probe';
 import {
@@ -72,6 +76,10 @@ import {
 	sessionTitle as readSessionTitle,
 	exportSession,
 	historyPage,
+	setAgentMode,
+	setModel,
+	setPermissionMode,
+	setThinkingLevel,
 	changesFeed,
 	toolRowsFeed,
 	subagentTranscript,
@@ -284,6 +292,7 @@ export function App() {
 	const loadView = useAgentStore((s) => s.loadView);
 	const prependItems = useAgentStore((s) => s.prependItems);
 	const dropView = useAgentStore((s) => s.dropView);
+	const dropWorkspaceViews = useAgentStore((s) => s.dropWorkspaceViews);
 	const applyChildTranscript = useAgentStore((s) => s.applyChildTranscript);
 	const seedRunningChildren = useAgentStore((s) => s.seedRunningChildren);
 	const runningKeys = useRunningKeys();
@@ -308,7 +317,6 @@ export function App() {
 		error: sidebarError,
 		refresh,
 		invalidate,
-		newSession,
 		openSession,
 		recents: sidebarRecents,
 		active: sidebarActive,
@@ -341,6 +349,9 @@ export function App() {
 	// Starts true: before the boot load raises it, an unloaded view would paint
 	// the empty-greeting (a greeting flash) for a session that does have turns.
 	const [viewLoading, setViewLoading] = useState(true);
+	// True after clicking「新建会话」and before the first prompt is sent —
+	// the real backend session is created lazily on send.
+	const [draftSession, setDraftSession] = useState(false);
 	// The full-layout switch veil — only workspace/session switches raise it.
 	// Delete, fork and boot keep their in-pane skeleton (boot already has the
 	// home splash), so a small action never blanks the whole window.
@@ -544,17 +555,19 @@ export function App() {
 	// history is additive but irreversible, so it confirms first.
 	const [pendingFork, setPendingFork] = useState<Confirmation | null>(null);
 	const [pendingRemoveWs, setPendingRemoveWs] = useState<
-		(ProjectOverview & { running?: boolean }) | null
+		(ProjectOverview & { running?: boolean; seq: number }) | null
 	>(null);
 	// Rename dialog — the row being renamed (with its workspace) + the draft.
 	const [pendingRename, setPendingRename] = useState<{
 		root: string;
 		row: SessionRow;
+		seq: number;
 	} | null>(null);
 	// Archive confirmation — the row being archived and its workspace.
 	const [pendingArchive, setPendingArchive] = useState<{
 		root: string;
 		row: SessionRow;
+		seq: number;
 	} | null>(null);
 	const [renameDraft, setRenameDraft] = useState('');
 	// Settings is an overlay layer, not a page swap — the workspace stays
@@ -655,7 +668,6 @@ export function App() {
 		root: string;
 		id?: number;
 		veil?: boolean;
-		create?: boolean;
 		mutation?: 'delete' | 'fork';
 		discardConflict?: boolean;
 		confirmation?: Confirmation;
@@ -671,13 +683,23 @@ export function App() {
 		)
 			return Promise.resolve();
 		const seq = ++nav.seq;
+		setDraftSession(false);
 		setPendingDelete(null);
 		setPendingFork(null);
+		setPendingArchive(null);
+		setPendingRename(null);
+		setPendingRemoveWs(null);
 		const current = () => seq === nav.seq;
 		bootLoaded.current = true;
 		invalidate();
-		setViewLoading(true);
-		setSwitchVeil(!!request.veil);
+		const isDeletingOther =
+			request.mutation === 'delete' &&
+			target != null &&
+			target.id !== useAgentStore.getState().activeId;
+		if (!isDeletingOther) {
+			setViewLoading(true);
+			setSwitchVeil(!!request.veil);
+		}
 		const run = async () => {
 			if (!current()) return;
 			const { workspaceRoot: previousRoot, activeId: previousId } =
@@ -702,6 +724,10 @@ export function App() {
 					void refresh({ force: true });
 					if (request.mutation === 'fork' && previousId !== result.active)
 						evictDiscarded(previousRoot, previousId);
+					if (request.mutation === 'delete' && result.active === previousId) {
+						if (!isDeletingOther) releaseLoading();
+						return;
+					}
 					setActiveId(result.active);
 					if ('view_failed' in result && result.view_failed) {
 						releaseLoading();
@@ -726,9 +752,7 @@ export function App() {
 						? request.discardConflict
 							? await readSessionView(selected, id, 'reload_conflict')
 							: await openSession(selected, id)
-						: request.create
-							? { active: (await newSession(selected)).id, history: [] }
-							: switched;
+						: switched;
 				if (!current()) return;
 				if (!result || (id !== undefined && result.active !== id)) {
 					throw new Error('未能打开所选会话');
@@ -764,8 +788,9 @@ export function App() {
 			} catch (e) {
 				if (target) {
 					if (current()) {
+						void refresh();
 						toast.error(String(e));
-						releaseLoading();
+						if (!isDeletingOther) releaseLoading();
 					}
 					return;
 				}
@@ -917,8 +942,62 @@ export function App() {
 		return () => controller.abort();
 	}, [wsReady, sessionsLoaded]);
 
-	const handleNewSession = () =>
-		navigate({ root: workspace.root, create: true });
+	const handleNewSession = useCallback(() => {
+		if (!workspace.root) return Promise.resolve();
+		const nav = navigation.current;
+		nav.seq++;
+		setPendingDelete(null);
+		setPendingFork(null);
+		setPendingArchive(null);
+		setPendingRename(null);
+		setPendingRemoveWs(null);
+		bootLoaded.current = true;
+		setDraftSession(true);
+		setViewLoading(false);
+		setSwitchVeil(false);
+		setActiveId(0);
+		return Promise.resolve();
+	}, [workspace.root, setActiveId]);
+
+	const handleEnsureSession = useCallback(
+		(
+			draft: import('@/features/chat/components/composer-bar').DraftSessionSettings
+		) => {
+			const root = workspace.root;
+			if (!root) return Promise.resolve(null);
+			const nav = navigation.current;
+			const seq = ++nav.seq;
+			const current = () => seq === nav.seq;
+			let created: number | null = null;
+			const run = async () => {
+				if (!current()) return;
+				const id = await createNewSession(root);
+				if (!current()) return;
+				const target = { root, id };
+				const apply = (p: Promise<unknown>) =>
+					p.catch((e) => toast.error(`应用会话设置失败：${String(e)}`));
+				if (draft.provider && draft.model)
+					await apply(setModel(target, draft.provider, draft.model));
+				if (draft.thinkingLevel)
+					await apply(setThinkingLevel(target, draft.thinkingLevel));
+				if (draft.permissionMode)
+					await apply(setPermissionMode(target, draft.permissionMode));
+				if (draft.agentMode) await apply(setAgentMode(target, draft.agentMode));
+				if (draft.fastMode) await apply(setFastMode(draft.fastMode, id, root));
+				if (draft.orch === 'on') await apply(setOrch('on', id, root));
+				if (!current()) return;
+				loadView(root, id, emptyView(), { historyStart: 0 });
+				useAgentStore.setState({ workspaceRoot: root, activeId: id });
+				setDraftSession(false);
+				setViewLoading(false);
+				void refresh({ force: true });
+				created = id;
+			};
+			nav.tail = nav.tail.then(run, run);
+			return nav.tail.then(() => created);
+		},
+		[workspace.root, loadView, refresh]
+	);
 
 	// Leaving an empty session discards it on the backend. Its cached view must
 	// go too, or a later mount of that key would resurface the dropped session.
@@ -1029,14 +1108,16 @@ export function App() {
 		releaseLoading,
 	]);
 
-	const activeSession = sessions.find((s) =>
-		activeId ? s.id === activeId : s.active
-	);
-	const sessionTitle = !activeSession
-		? '' // zero sessions: no phantom "新会话" in the title bar
-		: activeSession?.title === 'new session' || !activeSession?.title
-			? '新会话'
-			: activeSession.title;
+	const activeSession = draftSession
+		? undefined
+		: sessions.find((s) => (activeId ? s.id === activeId : s.active));
+	const sessionTitle = draftSession
+		? '新会话'
+		: !activeSession
+			? '' // zero sessions: no phantom "新会话" in the title bar
+			: activeSession?.title === 'new session' || !activeSession?.title
+				? '新会话'
+				: activeSession.title;
 	const pendingDeleteTitle = !pendingDelete
 		? ''
 		: pendingDelete.title === 'new session' || !pendingDelete.title
@@ -1055,26 +1136,31 @@ export function App() {
 
 	// Removing a project always confirms — the copy says what happens to its
 	// records, and warns louder when a running task would be interrupted.
-	const requestRemoveWorkspace = (p: ProjectOverview) => setPendingRemoveWs(p);
+	const requestRemoveWorkspace = (p: ProjectOverview) =>
+		setPendingRemoveWs({ ...p, seq: navigation.current.seq });
 
 	// Serialize workspace removal through the same `navigation` queue as
 	// switches/opens so a slow `remove_workspace` or `getWorkspaceInfo` can
 	// never overwrite a newer navigation.
-	const doRemoveWorkspace = (root: string) => {
+	const doRemoveWorkspace = (target: { root: string; seq: number }) => {
 		const nav = navigation.current;
+		if (target.seq !== nav.seq) return Promise.resolve();
 		const seq = ++nav.seq;
 		const current = () => seq === nav.seq;
 		invalidate();
 		const run = async () => {
 			if (!current()) return;
-			const res = await removeWorkspace(root).catch((e) => {
+			const res = await removeWorkspace(target.root).catch((e) => {
 				toast.error(`移除项目失败：${String(e)}`);
 				return null;
 			});
+			if (res) dropWorkspaceViews(target.root);
 			if (!current()) return;
 			void refresh({ force: true });
 			if (res?.removed_active) {
-				setActiveId(0);
+				setDraftSession(false);
+				nav.hostRoot = undefined;
+				useAgentStore.setState({ workspaceRoot: '', activeId: 0 });
 			}
 			const ws = await getWorkspaceInfo().catch(() => null);
 			if (!current()) return;
@@ -1100,10 +1186,11 @@ export function App() {
 		rename: (root, row) => {
 			// Sidebar titles are display projections, not editor drafts. Fetch only
 			// this title on demand, so opening/saving cannot silently truncate it.
+			const seq = navigation.current.seq;
 			void readSessionTitle(root, row.id)
 				.then(({ title }) => {
 					setRenameDraft(title === 'new session' ? '' : title);
-					setPendingRename({ root, row });
+					setPendingRename({ root, row, seq });
 				})
 				.catch((e) => toast.error(String(e)));
 		},
@@ -1113,7 +1200,8 @@ export function App() {
 		// Archiving hides the session and drops its pins — confirm first.
 		// Restoring is harmless and runs directly.
 		archive: (root, row, archived) => {
-			if (archived) setPendingArchive({ root, row });
+			if (archived)
+				setPendingArchive({ root, row, seq: navigation.current.seq });
 			else editSession(archiveSession(root, row.id, false));
 		},
 		exportRecord: (root, id) => {
@@ -1133,9 +1221,11 @@ export function App() {
 
 	const submitRename = () => {
 		if (!pendingRename) return;
-		editSession(
-			renameSession(pendingRename.root, pendingRename.row.id, renameDraft)
-		);
+		if (pendingRename.seq === navigation.current.seq) {
+			editSession(
+				renameSession(pendingRename.root, pendingRename.row.id, renameDraft)
+			);
+		}
 		setPendingRename(null);
 	};
 
@@ -1172,7 +1262,11 @@ export function App() {
 	// A missing workspace is also not a welcome until the summary resolves;
 	// a local user-selected pointer always wins over a stale no-active summary.
 	const noActiveSession =
-		sessionsLoaded && !sidebarError && !sidebarActive && !activeId;
+		sessionsLoaded &&
+		!sidebarError &&
+		!sidebarActive &&
+		!activeId &&
+		!draftSession;
 	// Office mode IS a workspace (the `~/.local/share/husk/office`
 	// pseudo-workspace). Prefer the host's canonical `is_office` flag so
 	// symlinked data dirs never split-brain the sidebar and chat pane.
@@ -1192,7 +1286,7 @@ export function App() {
 						error={sidebarError}
 						onRetry={() => void refresh({ force: true })}
 						projectsLoaded={sessionsLoaded}
-						activeId={activeId}
+						activeId={draftSession ? -1 : activeId}
 						hasWorkspace={wsReady && !!workspace.root}
 						onNew={handleNewSession}
 						onOpenSession={handleOpenSession}
@@ -1287,6 +1381,7 @@ export function App() {
 					sessionId={activeId}
 					sessionsEmpty={noActiveSession}
 					onNewSession={handleNewSession}
+					onEnsureSession={draftSession ? handleEnsureSession : undefined}
 					onLoadOlder={handleLoadOlder}
 					onShowRaw={handleShowRaw}
 					onOpenWorkspace={handlePickWorkspace}
@@ -1421,7 +1516,7 @@ export function App() {
 							size="sm"
 							onClick={() => {
 								if (!pendingRemoveWs) return;
-								void doRemoveWorkspace(pendingRemoveWs.root);
+								void doRemoveWorkspace(pendingRemoveWs);
 								setPendingRemoveWs(null);
 							}}
 						>
@@ -1499,14 +1594,28 @@ export function App() {
 							size="sm"
 							onClick={() => {
 								if (!pendingArchive) return;
-								editSession(
-									archiveSession(
-										pendingArchive.root,
-										pendingArchive.row.id,
-										true
-									)
-								);
+								const target = pendingArchive;
 								setPendingArchive(null);
+								if (target.seq !== navigation.current.seq) return;
+								invalidate();
+								void archiveSession(target.root, target.row.id, true)
+									.then((res) => {
+										if (res.warnings) {
+											for (const warning of res.warnings) toast.error(warning);
+										}
+										void refresh({ force: true });
+										if (!res.switched) return;
+										if (target.seq !== navigation.current.seq) return;
+										if (res.active && res.active > 0) {
+											void navigate({ root: target.root, id: res.active });
+										} else {
+											setActiveId(0);
+										}
+									})
+									.catch((e) => {
+										toast.error(String(e));
+										void refresh();
+									});
 							}}
 						>
 							归档
