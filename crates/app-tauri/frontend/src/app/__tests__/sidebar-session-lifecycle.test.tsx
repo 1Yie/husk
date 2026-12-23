@@ -692,6 +692,108 @@ test('even a workspace-less welcome waits for a successful summary instead of fl
 	expect(screen.queryByTestId('composer')).not.toBeInTheDocument();
 });
 
+test('switching back from office without projects returns to welcome without a dialog', async () => {
+	install();
+	let office = false;
+	mockCommand(
+		'agent_session',
+		() => ({
+			root: office ? '/office' : '',
+			name: office ? '工作' : '',
+			office_root: '/office',
+			is_office: office,
+			active: 0,
+			recents: [],
+		}),
+		'workspace_info'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({
+			generation: office ? 'office' : 'welcome',
+			projects: [
+				{
+					root: '/office',
+					name: '工作',
+					current: office,
+					office: true,
+					last_opened: 0,
+					total: 0,
+					archived_total: 0,
+				},
+			],
+			recents: [],
+			active: null,
+		}),
+		'sidebar'
+	);
+	mockCommand(
+		'agent_session',
+		() => {
+			office = true;
+			return { root: '/office', name: '工作', active: 0, history: [] };
+		},
+		'switch_workspace'
+	);
+	mockCommand(
+		'agent_session',
+		() => {
+			office = false;
+		},
+		'leave_office'
+	);
+	render(<App />);
+	await flush();
+	const build = screen.getByRole('button', { name: '切换到编程模式' });
+	expect(build).toHaveAttribute('aria-pressed', 'true');
+	fireEvent.click(screen.getByRole('button', { name: '切换到工作模式' }));
+	await flush();
+	expect(build).toHaveAttribute('aria-pressed', 'false');
+	fireEvent.click(build);
+	await flush();
+	expect(build).toHaveAttribute('aria-pressed', 'true');
+	expect(screen.getByRole('button', { name: '创建项目…' })).toBeVisible();
+	expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	expect(useAgentStore.getState().workspaceRoot).toBe('');
+});
+
+test('removing the last project while drafting restores the workspace picker', async () => {
+	install();
+	render(<App />);
+	await flush();
+	fireEvent.click(screen.getByText('new session'));
+	await flush();
+	expect(screen.getByTestId('composer')).toBeInTheDocument();
+	mockCommand(
+		'agent_session',
+		() => ({ removed_active: true }),
+		'remove_workspace'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({ root: '', name: '', recents: [] }),
+		'workspace_info'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({
+			generation: 'removed',
+			projects: [],
+			recents: [],
+			active: null,
+		}),
+		'sidebar'
+	);
+	fireEvent.contextMenu(screen.getByRole('button', { name: '项目操作' }));
+	await flush();
+	fireEvent.click(screen.getByRole('menuitem', { name: '移除项目' }));
+	await flush();
+	fireEvent.click(screen.getByRole('button', { name: '移除' }));
+	await flush();
+	expect(screen.getByRole('button', { name: '创建项目…' })).toBeVisible();
+	expect(screen.queryByTestId('composer')).not.toBeInTheDocument();
+});
+
 test('a local active pointer is not replaced by an older successful no-active summary', async () => {
 	install();
 	useAgentStore.setState({ activeId: 101 });

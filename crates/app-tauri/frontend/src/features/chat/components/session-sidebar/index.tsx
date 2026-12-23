@@ -232,8 +232,8 @@ interface Props {
 	onSwitchWorkspace?: (path: string) => void;
 	/** The 编程 ↔ 工作 mode switch. Separate from `onSwitchWorkspace` because
 	 * only a mode switch gets the full-window veil; a plain project switch
-	 * stays in the sidebar and the chat pane. */
-	onSwitchMode?: (path: string) => void;
+	 * stays in the sidebar and the chat pane. Null returns to the welcome page. */
+	onSwitchMode?: (path: string | null) => void;
 	onRemoveWorkspace?: (project: ProjectOverview) => void;
 	onOpenSettings?: () => void;
 	onToggleTerminal?: () => void;
@@ -318,11 +318,10 @@ export function SessionSidebar({
 	const officeProject = projects.find((p) => p.office);
 	const projectList = projects.filter((p) => !p.office);
 	const officeMode = officeProject?.current === true;
-	useRegisterCommand('mode-build', () => {
-		const target = projectList[0]?.root;
-		if (target) onSwitchMode?.(target);
-		else onPickWorkspace?.();
-	});
+	const switchToBuild = () => {
+		if (officeMode) onSwitchMode?.(projectList[0]?.root ?? null);
+	};
+	useRegisterCommand('mode-build', switchToBuild);
 	useRegisterCommand('mode-office', () => {
 		if (officeProject) onSwitchMode?.(officeProject.root);
 	});
@@ -611,12 +610,7 @@ export function SessionSidebar({
 										data-nodrag
 										aria-label="切换到编程模式"
 										aria-pressed={!officeMode}
-										onClick={() => {
-											if (!officeMode) return;
-											const target = projectList[0]?.root;
-											if (target) onSwitchMode(target);
-											else onPickWorkspace?.();
-										}}
+										onClick={switchToBuild}
 										className={cn(
 											`relative inline-flex h-[22px] w-12 cursor-pointer
 											items-center justify-center gap-1 rounded px-0 py-0

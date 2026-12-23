@@ -105,29 +105,61 @@ import type { JobsSummary } from '@/lib/bg-jobs';
 import { summarizeChildren } from '@/lib/subagents';
 import type { SessionChild } from '@/features/chat/hooks/running-children';
 import { loadStamp } from '@/lib/load-probe';
-import { timeGreeting } from '@/lib/greeting';
 import { retryTurn, undoLastTurn } from '@/lib/agent-ipc/commands';
+import { EmptyHeading } from '../empty-heading';
 import { PlanCard } from '@/features/chat/components/chat-stream/plan-card';
 import { ThinkingBlock } from '@/features/chat/components/chat-stream/turn-blocks';
 import type { PlanPayload } from '@/types';
 
-/** Empty state for a fresh session — a large centered greeting plus a
- * hint pointing at the composer, replacing the old one-line caption. */
-function EmptyGreeting() {
-	const { label, tail, Icon, tone } = timeGreeting();
+const EMPTY_PROMPTS_WITH_WORKSPACE: readonly [string, string][] = [
+	['今天在 ', ' 做点什么？'],
+	['', ' 已就绪，从哪里开始？'],
+	['在 ', ' 里有什么新想法？'],
+	['准备处理 ', ' 的哪部分？'],
+	['聊聊 ', '，需要我做些什么？'],
+	['一起推进 ', '？'],
+];
+
+const EMPTY_PROMPTS_BARE = [
+	'今天想做点什么？',
+	'从哪里开始？',
+	'有什么需要我帮忙的？',
+	'准备好了，随时开始',
+	'聊聊你的想法吧',
+] as const;
+
+/** Empty state for a fresh session — Husk's geometric block mark above one
+ *  calm, randomized workspace-scoped prompt line. */
+function EmptyGreeting({
+	workspaceName,
+	sessionKey,
+}: {
+	workspaceName?: string;
+	sessionKey?: string;
+}) {
+	const index = useMemo(
+		() => Math.floor(Math.random() * 1000),
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+		[sessionKey, workspaceName]
+	);
+	const wsPrompt =
+		EMPTY_PROMPTS_WITH_WORKSPACE[index % EMPTY_PROMPTS_WITH_WORKSPACE.length];
+	const barePrompt = EMPTY_PROMPTS_BARE[index % EMPTY_PROMPTS_BARE.length];
 	return (
 		<div className="my-auto flex flex-col items-center gap-3 pb-16 select-none">
-			<span
-				className="flex items-center gap-3 text-[26px] leading-snug font-medium
-					tracking-tight text-neutral-800"
-			>
-				<Icon size={24} className={tone} />
-				{label}
-				{tail}
-			</span>
-			<span className="text-[13px] text-neutral-500">
-				在下方输入框发送消息，开始新对话
-			</span>
+			<EmptyHeading sessionKey={sessionKey}>
+				{workspaceName ? (
+					<>
+						{wsPrompt[0]}
+						<span className="font-medium text-neutral-900">
+							{workspaceName}
+						</span>
+						{wsPrompt[1]}
+					</>
+				) : (
+					barePrompt
+				)}
+			</EmptyHeading>
 		</div>
 	);
 }
@@ -1887,6 +1919,13 @@ export function ChatStream({
 	workspaceRoot,
 	onOpenWorkspaceFile,
 }: Props) {
+	const workspaceName = useMemo(() => {
+		const colon = sessionKey ? sessionKey.lastIndexOf(':') : -1;
+		const root =
+			workspaceRoot ||
+			(sessionKey && colon > 0 ? sessionKey.slice(0, colon) : '');
+		return root.split(/[\\/]/).filter(Boolean).pop() || '';
+	}, [workspaceRoot, sessionKey]);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const compensation = useRef<ReturnType<
 		typeof createScrollCompensation
@@ -3355,7 +3394,10 @@ export function ChatStream({
 							) : (
 								<>
 									{view.items.length === 0 && !view.streaming && (
-										<EmptyGreeting />
+										<EmptyGreeting
+											workspaceName={workspaceName}
+											sessionKey={sessionKey}
+										/>
 									)}
 
 									{hasMore && (

@@ -66,6 +66,7 @@ import {
 	setOnboardingState,
 	type WorkspaceLinkDraft,
 	switchWorkspace,
+	leaveOffice,
 	removeWorkspace,
 	forkSession,
 	deleteSession,
@@ -665,7 +666,7 @@ export function App() {
 		false
 	);
 	const navigate = (request: {
-		root: string;
+		root: string | null;
 		id?: number;
 		veil?: boolean;
 		mutation?: 'delete' | 'fork';
@@ -738,6 +739,22 @@ export function App() {
 					else releaseLoading();
 					return;
 				}
+				if (request.root === null) {
+					await leaveOffice();
+					nav.hostRoot = '';
+					if (!current()) return;
+					const ws = await getWorkspaceInfo();
+					if (!current()) return;
+					nav.hostRoot = undefined;
+					useAgentStore.setState({
+						workspaceRoot: ws.root,
+						activeId: ws.active ?? 0,
+					});
+					setWorkspace(ws);
+					await refresh({ force: true });
+					if (current()) releaseLoading();
+					return;
+				}
 				const switched =
 					request.links || (request.root && request.root !== root)
 						? await switchWorkspace(request.root, request.links)
@@ -774,6 +791,7 @@ export function App() {
 						...prev,
 						root: selected,
 						name: switched?.name ?? prev.name,
+						is_office: undefined,
 					}));
 					void getWorkspaceInfo()
 						.then((ws) => {
@@ -912,8 +930,10 @@ export function App() {
 			void handleSwitchWorkspace(workspace.office_root, { veil: true });
 		}
 	};
-	const handleSwitchMode = (path: string) =>
-		handleSwitchWorkspace(path, { veil: true });
+	const handleSwitchMode = (path: string | null) =>
+		path === null
+			? navigate({ root: null, veil: true })
+			: handleSwitchWorkspace(path, { veil: true });
 	const handleOpenSession = (root: string, id: number) => {
 		loadReset();
 		return navigate({ root, id });
@@ -1388,6 +1408,9 @@ export function App() {
 					recents={workspace.recents}
 					onOpenRecent={(path) => void handleSwitchWorkspace(path)}
 					workspaceReady={wsReady && noActiveSession}
+					onRetryWorkspace={
+						sidebarError ? () => void refresh({ force: true }) : undefined
+					}
 				/>
 			</MainLayout>
 

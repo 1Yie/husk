@@ -93,12 +93,13 @@ interface ChatPageProps {
 	onShowRaw?: () => void;
 	/** No workspace open — the welcome page's "打开工作区" button. */
 	onOpenWorkspace?: () => void;
-	/** Recent workspaces for the welcome page's one-click reopen grid. */
+	/** Recent workspaces for the welcome page's one-click reopen list. */
 	recents?: RecentWorkspace[];
 	/** Reopen a recent workspace directly (parked projects keep their state). */
 	onOpenRecent?: (path: string) => void;
 	/** Boot not resolved — keep the skeleton instead of the empty pane. */
 	workspaceReady?: boolean;
+	onRetryWorkspace?: () => void;
 	/** A successful summary confirms no active session (archives may remain) —
 	 *  show welcome instead of a composer that would send to nothing. */
 	sessionsEmpty?: boolean;
@@ -122,6 +123,7 @@ export function ChatPage({
 	recents,
 	onOpenRecent,
 	workspaceReady = true,
+	onRetryWorkspace,
 	sessionsEmpty = false,
 	onNewSession,
 	onEnsureSession,
@@ -536,33 +538,25 @@ export function ChatPage({
 							: undefined
 					}
 				>
-					{!workspaceRoot ? (
-						workspaceReady ? (
-							<WorkspaceWelcome
-								recents={recents ?? []}
-								onOpenWorkspace={() => onOpenWorkspace?.()}
-								onOpenRecent={(path) => onOpenRecent?.(path)}
-							/>
-						) : (
-							<div className="min-h-0 flex-1" />
-						)
-					) : sessionsEmpty ? (
-						// No active session — the welcome layout with its CTA swapped
-						// to 「新建会话」: greeting, activity stats, capability cards and
-						// composer sigils all come along unchanged. Recents stay off —
-						// 「最近打开」belongs to the no-workspace screen; the current
-						// project is already open here.
+					{!workspaceRoot || sessionsEmpty ? (
 						<WorkspaceWelcome
-							recents={[]}
+							recents={workspaceRoot ? [] : (recents ?? [])}
+							loading={!workspaceRoot && !workspaceReady}
+							onRetry={onRetryWorkspace}
+							workspaceName={workspaceRoot.split(/[\\/]/).filter(Boolean).pop()}
 							onOpenWorkspace={() => onOpenWorkspace?.()}
 							onOpenRecent={(path) => onOpenRecent?.(path)}
 							office={officeMode}
-							cta={{
-								Icon: Plus,
-								label: '新建会话',
-								onClick: () => onNewSession?.(),
-								hint: '或从左侧「会话」列表新建',
-							}}
+							cta={
+								workspaceRoot
+									? {
+											Icon: Plus,
+											label: '新建会话',
+											onClick: () => onNewSession?.(),
+											hint: '或从左侧「会话」列表新建',
+										}
+									: undefined
+							}
 						/>
 					) : (
 						// Stream + changes dock side by side below the title bar — the

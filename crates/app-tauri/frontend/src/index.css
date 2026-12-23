@@ -492,17 +492,6 @@ section[data-resizing] > .layout-resize-grip::after {
 	}
 }
 
-.workspace-welcome-content {
-	container: workspace-welcome / inline-size;
-}
-
-/* Keep the 480px heatmap plus card padding and borders readable. */
-@container workspace-welcome (width < 514px) {
-	.workspace-welcome-activity {
-		display: none;
-	}
-}
-
 .chat-workspace-card--inset,
 .chat-workspace-card--activity {
 	container-type: size;
