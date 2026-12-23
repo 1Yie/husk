@@ -4,7 +4,7 @@
 // straight to the host (`bg_logs` / `bg_control`), outside the command pump, so
 // a kill lands while a turn is running. The dock owns the frame.
 
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
 	ChevronDown,
 	ChevronRight,
@@ -134,11 +134,31 @@ const CHIP_TONE: Record<JobTone, DockChipTone> = {
 	stopped: 'amber',
 };
 
-function JobRow({
+/** Isolated ticking clock so running jobs never re-render the whole list or
+ *  expanded log `<pre>` blocks every second. */
+const JobElapsed = memo(function JobElapsed({
+	job,
+	snapshotAt,
+	active,
+	className,
+}: {
+	job: BgJob;
+	snapshotAt: number;
+	active: boolean;
+	className?: string;
+}) {
+	const now = useNow(active);
+	return (
+		<span className={className}>
+			{formatElapsed(jobElapsedMs(job, snapshotAt, now))}
+		</span>
+	);
+});
+
+const JobRow = memo(function JobRow({
 	job,
 	root,
 	session,
-	now,
 	snapshotAt,
 	open,
 	onToggle,
@@ -147,7 +167,6 @@ function JobRow({
 	job: BgJob;
 	root: string;
 	session: number;
-	now: number;
 	snapshotAt: number;
 	open: boolean;
 	onToggle: () => void;
@@ -209,18 +228,30 @@ function JobRow({
 					className="flex flex-none items-center gap-0.5
 						group-focus-within:hidden group-hover:hidden"
 				>
-					<span
-						className={cn(
-							'font-mono text-[10.5px] tabular-nums',
-							tone === 'failed'
-								? 'text-rose-600 dark:text-rose-400'
-								: 'text-text-muted'
-						)}
-					>
-						{live
-							? formatElapsed(jobElapsedMs(job, snapshotAt, now))
-							: jobStateLabel(job)}
-					</span>
+					{live ? (
+						<JobElapsed
+							job={job}
+							snapshotAt={snapshotAt}
+							active={job.state.kind === 'running'}
+							className={cn(
+								'font-mono text-[10.5px] tabular-nums',
+								tone === 'failed'
+									? 'text-rose-600 dark:text-rose-400'
+									: 'text-text-muted'
+							)}
+						/>
+					) : (
+						<span
+							className={cn(
+								'font-mono text-[10.5px] tabular-nums',
+								tone === 'failed'
+									? 'text-rose-600 dark:text-rose-400'
+									: 'text-text-muted'
+							)}
+						>
+							{jobStateLabel(job)}
+						</span>
+					)}
 				</span>
 				<span
 					className="hidden flex-none items-center gap-0.5
@@ -284,11 +315,12 @@ function JobRow({
 							{job.id}
 						</span>
 						<DockChip tone={CHIP_TONE[tone]}>{jobStateLabel(job)}</DockChip>
-						<span
+						<JobElapsed
+							job={job}
+							snapshotAt={snapshotAt}
+							active={job.state.kind === 'running'}
 							className="text-text-muted font-mono text-[10.5px] tabular-nums"
-						>
-							{formatElapsed(jobElapsedMs(job, snapshotAt, now))}
-						</span>
+						/>
 					</div>
 					{!restored && !error && tail === null ? (
 						<div
@@ -325,11 +357,11 @@ function JobRow({
 			)}
 		</div>
 	);
-}
+});
 
 /** The 后台 view's body. `onJobs` takes the list a control call returned, so
  *  the row updates before the next snapshot arrives. */
-export function JobsList({
+export const JobsList = memo(function JobsList({
 	jobs,
 	snapshotAt,
 	root,
@@ -343,7 +375,6 @@ export function JobsList({
 	onJobs: (jobs: BgJob[]) => void;
 }) {
 	const [opened, setOpened] = useState<Set<string>>(new Set());
-	const now = useNow(jobs.some((j) => j.state.kind === 'running'));
 	const running = jobs.filter((j) => j.state.kind === 'running').length;
 	// Newest first: the job that just started is the one being asked about.
 	const ordered = [...jobs].reverse();
@@ -407,7 +438,6 @@ export function JobsList({
 								job={job}
 								root={root}
 								session={session}
-								now={now}
 								snapshotAt={snapshotAt}
 								open={opened.has(job.id)}
 								onToggle={() => toggle(job.id)}
@@ -419,4 +449,4 @@ export function JobsList({
 			</div>
 		</div>
 	);
-}
+});

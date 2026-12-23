@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
 // ArtifactsList — the 产物 tab body of the unified session dock: every file
 // the session produced (office docs, downloaded assets), with open / save-as
@@ -72,7 +73,11 @@ export function ExtIcon({ ext }: { ext: string }) {
 	}
 }
 
-function ArtifactRow({ artifact }: { artifact: Artifact }) {
+const ArtifactRow = memo(function ArtifactRow({
+	artifact,
+}: {
+	artifact: Artifact;
+}) {
 	const { dir, base } = splitPath(artifact.path);
 	const navigation = useWorkspaceNavigation();
 	const open = () =>
@@ -112,10 +117,9 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
 				<span
 					className="border-hairline shadow-sidebar-active absolute top-1/2
 						right-1 hidden -translate-y-1/2 items-center gap-0.5 rounded-lg
-						border p-0.5 backdrop-blur-sm group-focus-within:flex
-						group-hover:flex"
+						border p-0.5 group-focus-within:flex group-hover:flex"
 					style={{
-						background: 'color-mix(in srgb, var(--husk-card) 92%, transparent)',
+						background: 'color-mix(in srgb, var(--husk-card) 96%, transparent)',
 					}}
 				>
 					<DockActionButton label="打开" onClick={external}>
@@ -147,10 +151,14 @@ function ArtifactRow({ artifact }: { artifact: Artifact }) {
 			</div>
 		</div>
 	);
-}
+});
 
 /** The 产物 view's body — one row per file. The dock owns the frame. */
-export function ArtifactsList({ artifacts }: { artifacts: Artifact[] }) {
+export const ArtifactsList = memo(function ArtifactsList({
+	artifacts,
+}: {
+	artifacts: Artifact[];
+}) {
 	return (
 		<div className="flex min-h-0 w-full flex-1 flex-col">
 			<DockToolbar>
@@ -174,4 +182,4 @@ export function ArtifactsList({ artifacts }: { artifacts: Artifact[] }) {
 			</div>
 		</div>
 	);
-}
+});

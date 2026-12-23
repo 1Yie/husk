@@ -153,9 +153,17 @@ export function ScrollShadowsX({
 			}
 		};
 		update();
+		let mutationRaf = 0;
+		const scheduleMutationUpdate = () => {
+			if (mutationRaf) return;
+			mutationRaf = requestAnimationFrame(() => {
+				mutationRaf = 0;
+				update();
+			});
+		};
 		const resize = new ResizeObserver(update);
 		resize.observe(viewport);
-		const mutations = new MutationObserver(update);
+		const mutations = new MutationObserver(scheduleMutationUpdate);
 		mutations.observe(viewport, {
 			childList: true,
 			characterData: true,
@@ -164,6 +172,7 @@ export function ScrollShadowsX({
 		viewport.addEventListener('scroll', update, { passive: true });
 		return () => {
 			viewport.removeEventListener('scroll', update);
+			if (mutationRaf) cancelAnimationFrame(mutationRaf);
 			resize.disconnect();
 			mutations.disconnect();
 		};

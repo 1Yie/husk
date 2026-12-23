@@ -10,12 +10,18 @@ export function isLayoutResizing(): boolean {
 
 export function beginLayoutResize(): () => void {
 	active++;
+	if (active === 1 && typeof document !== 'undefined')
+		document.documentElement.setAttribute('data-layout-resizing', '');
 	let released = false;
 	return () => {
 		if (released) return;
 		released = true;
 		active--;
-		if (active === 0) for (const listener of [...ended]) listener();
+		if (active === 0) {
+			if (typeof document !== 'undefined')
+				document.documentElement.removeAttribute('data-layout-resizing');
+			for (const listener of [...ended]) listener();
+		}
 	};
 }
 

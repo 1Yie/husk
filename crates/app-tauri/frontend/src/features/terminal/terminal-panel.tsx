@@ -108,7 +108,8 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 	const shownHeight = clamp(height);
 	const targetHeight = useRef(shownHeight);
 	targetHeight.current = shownHeight;
-	const preview = useRef<ReturnType<typeof createTerminalResizePreview>>(undefined);
+	const preview =
+		useRef<ReturnType<typeof createTerminalResizePreview>>(undefined);
 	if (!preview.current) {
 		preview.current = createTerminalResizePreview((next) => {
 			if (root.current) root.current.style.height = `${next + PANEL_GAP}px`;

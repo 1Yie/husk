@@ -5,7 +5,7 @@
 // the reader clears the finished ones, which the store remembers per session.
 // The dock owns the frame.
 
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
 	Bot,
 	ChevronDown,
@@ -92,7 +92,7 @@ function glanceOf(row: ToolChipRow): string {
 	return '';
 }
 
-function ChildCard({
+const ChildCard = memo(function ChildCard({
 	child,
 	row,
 	root,
@@ -243,11 +243,11 @@ function ChildCard({
 			)}
 		</div>
 	);
-}
+});
 
 /** The 子代理 view's body: children still out first, in the order they were
  *  sent; the finished ones after them, newest first. */
-export function SubagentsList({
+export const SubagentsList = memo(function SubagentsList({
 	children,
 	childRows,
 	root,
@@ -330,4 +330,4 @@ export function SubagentsList({
 			</div>
 		</div>
 	);
-}
+});

@@ -195,6 +195,17 @@ export function MainLayout({
 	useSidebarGlass(shell);
 	useAppShortcuts();
 	const sidebarOpen = useLayoutStore((state) => state.sidebarOpen);
+	const prevSidebarOpen = useRef(sidebarOpen);
+	useEffect(() => {
+		if (prevSidebarOpen.current === sidebarOpen) return;
+		prevSidebarOpen.current = sidebarOpen;
+		const release = beginLayoutResize();
+		const timer = window.setTimeout(release, 340);
+		return () => {
+			window.clearTimeout(timer);
+			release();
+		};
+	}, [sidebarOpen]);
 	useEffect(() => {
 		const disposeResize = shell.current
 			? installSidebarResize(shell.current)
@@ -216,8 +227,8 @@ export function MainLayout({
 		<div
 			ref={shell}
 			className={cn(
-				`main-layout isolate z-0 flex h-full w-full select-none overflow-hidden
-				bg-white`,
+				`main-layout isolate z-0 flex h-full w-full overflow-hidden bg-white
+				select-none`,
 				className
 			)}
 		>
@@ -255,9 +266,9 @@ export function MainLayout({
 				{main}
 				<div
 					className={cn(
-						`session-navigation-resize layout-resize-grip absolute bottom-0
-						top-9 z-20 w-1.5 cursor-col-resize`,
-						framedShell ? 'left-px' : '-left-[3px]'
+						`session-navigation-resize layout-resize-grip absolute top-9 z-20
+						cursor-col-resize`,
+						framedShell ? 'bottom-2 left-0 w-2' : 'bottom-0 -left-[3px] w-1.5'
 					)}
 					role="separator"
 					aria-label="调整会话侧栏宽度"

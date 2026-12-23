@@ -107,7 +107,9 @@ describe('unified session dock', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 		expect(screen.queryByText('正在读取工作区改动')).not.toBeInTheDocument();
 		expect(screen.queryByText('工作区改动读取失败')).not.toBeInTheDocument();
-		expect(screen.getByRole('button', { name: '查看工作区改动' })).toBeDisabled();
+		expect(
+			screen.getByRole('button', { name: '查看工作区改动' })
+		).toBeDisabled();
 	});
 
 	test('a failed refresh retains file rows with an explicit stale warning', async () => {
@@ -163,7 +165,9 @@ describe('unified session dock', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 		expect(screen.queryByText('retained.ts')).not.toBeInTheDocument();
 		expect(screen.queryByText('工作区改动读取失败')).not.toBeInTheDocument();
-		expect(screen.getByRole('button', { name: '查看工作区改动' })).toBeDisabled();
+		expect(
+			screen.getByRole('button', { name: '查看工作区改动' })
+		).toBeDisabled();
 	});
 
 	test('even a previously empty snapshot is stale, not clean, after a failed refresh', async () => {
@@ -215,7 +219,7 @@ describe('unified session dock', () => {
 		);
 	});
 
-	test('the width handle shares a short neutral grip with hover and drag feedback', () => {
+	test('the width handle shares a continuous neutral edge line with hover and drag feedback', () => {
 		const style = document.createElement('style');
 		const css = readFileSync(
 			new NodeURL('../../../../../index.css', import.meta.url),
@@ -235,19 +239,23 @@ describe('unified session dock', () => {
 							.some((s) => s.trim() === selector)
 				) as CSSStyleRule | undefined;
 			const grip = rule('.layout-resize-grip::after')?.style;
-			expect(grip?.background).toBe('var(--husk-fg-muted)');
-			expect(grip?.width).toBe('3px');
-			expect(grip?.height).toBe('26px');
+			expect(grip?.width).toBe('2px');
+			expect(grip?.top).toBe('8px');
+			expect(grip?.bottom).toBe('8px');
 			expect(grip?.left).toBe('50%');
-			expect(grip?.top).toBe('50%');
 			expect(Number(grip?.opacity)).toBe(0);
 			for (const selector of [
 				'.layout-resize-grip:hover::after',
 				'.layout-resize-grip:focus-visible::after',
-				'.layout-resize-grip[data-resizing]::after',
 			]) {
-				expect(Number(rule(selector)?.style.opacity)).toBe(0.8);
+				expect(Number(rule(selector)?.style.opacity)).toBe(0.7);
 			}
+			expect(
+				Number(rule('.layout-resize-grip[data-resizing]::after')?.style.opacity)
+			).toBe(1);
+			expect(
+				rule('.layout-resize-grip[data-resizing]::after')?.style.background
+			).toBe('var(--husk-fg-muted)');
 		} finally {
 			style.remove();
 		}

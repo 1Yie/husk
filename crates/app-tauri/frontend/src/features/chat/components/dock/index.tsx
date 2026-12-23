@@ -9,12 +9,16 @@
 
 import {
 	lazy,
+	memo,
 	Suspense,
+	useCallback,
 	useEffect,
+	useMemo,
 	useRef,
 	useState,
 	type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { beginLayoutResize } from '@/lib/layout-resize';
 import { useBrowserDock } from './use-browser-dock';
 import { DockTabs } from './dock-tabs';
 import { WorkspaceTools } from './workspace-tools';
@@ -54,7 +58,7 @@ const WorkspaceFiles = lazy(() =>
 	}))
 );
 
-export function SessionDock({
+export const SessionDock = memo(function SessionDock({
 	changes,
 	workspaceChanges,
 	artifacts,
@@ -128,6 +132,7 @@ export function SessionDock({
 		width: number;
 		next: number;
 		frame: number;
+		release: (() => void) | null;
 	} | null>(null);
 	const shownWidth = dragWidth ?? width;
 
@@ -156,6 +161,7 @@ export function SessionDock({
 			dragRef.current = null;
 			if (d) {
 				cancelAnimationFrame(d.frame);
+				d.release?.();
 				setWidth(d.next);
 			}
 			setDragWidth(null);
@@ -172,9 +178,27 @@ export function SessionDock({
 			window.removeEventListener('lostpointercapture', up, true);
 			const d = dragRef.current;
 			dragRef.current = null;
-			if (d) cancelAnimationFrame(d.frame);
+			if (d) {
+				cancelAnimationFrame(d.frame);
+				d.release?.();
+			}
 		};
 	}, [open, resizing, setWidth]);
+
+	// Freeze ChatStream virtual-step / rail measurements during the open/close
+	// width slide, settling once after the animation finishes.
+	const prevOpenRef = useRef(open);
+	useEffect(() => {
+		if (prevOpenRef.current === open) return;
+		prevOpenRef.current = open;
+		if (snap || resizing) return;
+		const release = beginLayoutResize();
+		const timer = window.setTimeout(release, 340);
+		return () => {
+			window.clearTimeout(timer);
+			release();
+		};
+	}, [open, snap, resizing]);
 
 	const startDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
 		e.preventDefault();
@@ -183,21 +207,38 @@ export function SessionDock({
 		} catch {
 			// Synthetic test PointerEvents without an active pointerId throw here.
 		}
-		dragRef.current = { x: e.clientX, width, next: width, frame: 0 };
+		dragRef.current = {
+			x: e.clientX,
+			width,
+			next: width,
+			frame: 0,
+			release: beginLayoutResize(),
+		};
 		setResizing(true);
 	};
 
+	const handleJobs = useCallback((next: BgJob[]) => onJobs?.(next), [onJobs]);
+	const handleReview = useCallback(() => setTab('changes'), [setTab]);
+	const handleFiles = useCallback(() => setTab('files'), [setTab]);
+	const handleBrowser = useCallback(() => setTab('browser'), [setTab]);
+
 	const webTab = useBrowserDock(root, session, open, tab, workspaceCovered);
-	const counts: Record<DockTab, number> = {
-		browser: 0,
-		tools: 0,
-		files: 0,
-		changes: changes.length,
-		artifacts: artifacts.length,
-		jobs: jobs.length,
-		subagents: subagents.length,
-	};
-	const tabs = availableDockTabs(counts, { browserOpen, officeMode, webTab });
+	const counts: Record<DockTab, number> = useMemo(
+		() => ({
+			browser: 0,
+			tools: 0,
+			files: 0,
+			changes: changes.length,
+			artifacts: artifacts.length,
+			jobs: jobs.length,
+			subagents: subagents.length,
+		}),
+		[changes.length, artifacts.length, jobs.length, subagents.length]
+	);
+	const tabs = useMemo(
+		() => availableDockTabs(counts, { browserOpen, officeMode, webTab }),
+		[counts, browserOpen, officeMode, webTab]
+	);
 	// The stored tab can point at the list that just emptied (a new session,
 	// /clear) — fall back to whichever one is on screen.
 	const activeTab = resolveDockTab(tab, counts, {
@@ -211,9 +252,6 @@ export function SessionDock({
 			className={cn(
 				'relative flex-none overflow-hidden',
 				framedShell && 'rounded-lg',
-				// The column eases open rather than snapping: WebKit has no scroll
-				// anchoring, so a one-frame 300px re-flow of the stream threw the
-				// reader's place by however much the text re-wrapped above them.
 				resizing || snap
 					? ''
 					: `transition-[width] duration-300 ease-out
@@ -238,8 +276,8 @@ export function SessionDock({
 				}}
 				className={cn(
 					`workspace-dock__separator layout-resize-grip absolute inset-y-0 z-10
-					w-1.5 cursor-col-resize`,
-					framedShell ? 'left-px' : 'left-0'
+					cursor-col-resize`,
+					framedShell ? 'left-0 w-2' : 'left-0 w-1.5'
 				)}
 			/>
 			<aside
@@ -321,9 +359,9 @@ export function SessionDock({
 										: undefined
 							}
 							officeMode={officeMode}
-							onReview={() => setTab('changes')}
-							onFiles={() => setTab('files')}
-							onBrowser={() => setTab('browser')}
+							onReview={handleReview}
+							onFiles={handleFiles}
+							onBrowser={handleBrowser}
 							onOpenWorkspace={onOpenWorkspace}
 						/>
 					) : activeTab === 'files' ? (
@@ -357,7 +395,7 @@ export function SessionDock({
 							snapshotAt={jobsAt}
 							root={root}
 							session={session}
-							onJobs={(j) => onJobs?.(j)}
+							onJobs={handleJobs}
 						/>
 					) : (
 						<SubagentsList
@@ -371,4 +409,4 @@ export function SessionDock({
 			</aside>
 		</div>
 	);
-}
+});

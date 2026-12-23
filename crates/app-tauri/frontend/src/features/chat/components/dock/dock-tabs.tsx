@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { memo, useLayoutEffect, useRef, useState } from 'react';
 import {
 	Bot,
 	FileDiff,
@@ -86,7 +86,7 @@ function Caption({ tab, count }: { tab: DockTab; count: number }) {
 	);
 }
 
-export function DockTabs({
+export const DockTabs = memo(function DockTabs({
 	tabs,
 	counts,
 	active,
@@ -103,6 +103,8 @@ export function DockTabs({
 	const selectedFromMenu = useRef<DockTab | null>(null);
 	const dismissedByKeyboard = useRef(false);
 	const [visible, setVisible] = useState<DockTab[] | null>(null);
+	const tabsRef = useRef(tabs);
+	tabsRef.current = tabs;
 	const signature = tabs.map((tab) => `${tab}:${counts[tab]}`).join('|');
 
 	useLayoutEffect(() => {
@@ -119,7 +121,7 @@ export function DockTabs({
 				ruler.children,
 				(child) => child.getBoundingClientRect().width
 			);
-			const next = visibleDockTabs(tabs, widths, available, active);
+			const next = visibleDockTabs(tabsRef.current, widths, available, active);
 			setVisible((previous) =>
 				previous?.join('|') === next.join('|') ? previous : next
 			);
@@ -129,7 +131,7 @@ export function DockTabs({
 		observer.observe(host);
 		observer.observe(ruler);
 		return () => observer.disconnect();
-	}, [signature, active, tabs]);
+	}, [signature, active]);
 
 	const shown = tabs.filter((tab) => !visible || visible.includes(tab));
 	const hidden = tabs.filter((tab) => visible && !visible.includes(tab));
@@ -286,4 +288,4 @@ export function DockTabs({
 			</button>
 		</div>
 	);
-}
+});

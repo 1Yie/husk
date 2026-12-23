@@ -1,4 +1,5 @@
 import {
+	memo,
 	useEffect,
 	useMemo,
 	useRef,
@@ -27,10 +28,7 @@ import {
 	SURFACE_OVERLAY_SELECTED,
 } from '@/lib/theme';
 import { cn } from '@/lib/utils';
-import {
-	useWorkspaceNavigation,
-	webAddress,
-} from '@/lib/workspace-navigation';
+import { useWorkspaceNavigation, webAddress } from '@/lib/workspace-navigation';
 import { splitPath } from './panel-ui';
 
 const MAX_RESULTS = 8;
@@ -101,7 +99,7 @@ type OmniboxItem =
 
 /** The dock's launcher: omnibox for files & URLs plus a quiet 4-tile grid
  *  matching Husk's monochrome surface hierarchy. */
-export function WorkspaceTools({
+export const WorkspaceTools = memo(function WorkspaceTools({
 	root,
 	hasChanges,
 	changesCount = 0,
@@ -155,7 +153,8 @@ export function WorkspaceTools({
 
 	const trimmed = query.trim();
 	const urlCandidate = useMemo(() => resolveOmniboxUrl(trimmed), [trimmed]);
-	const explicitUrl = /^https?:\/\//i.test(trimmed) || isLocalAuthority(trimmed);
+	const explicitUrl =
+		/^https?:\/\//i.test(trimmed) || isLocalAuthority(trimmed);
 
 	useEffect(() => {
 		if (!root || !trimmed || explicitUrl) {
@@ -278,7 +277,8 @@ export function WorkspaceTools({
 		trimmed.length > 0 &&
 		searched === trimmed &&
 		results.length === 0;
-	const showDropdown = focused && trimmed.length > 0 && (results.length > 0 || noFileMatch);
+	const showDropdown =
+		focused && trimmed.length > 0 && (results.length > 0 || noFileMatch);
 	const changesStatus = !officeMode ? changesDescription : undefined;
 
 	const tile = cn(
@@ -412,8 +412,9 @@ export function WorkspaceTools({
 												selectResult(item);
 											}}
 											className={cn(
-												`flex w-full cursor-pointer items-center gap-2 rounded-lg
-												px-2.5 py-1.5 text-left text-[12.5px] transition-colors`,
+												`flex w-full cursor-pointer items-center gap-2
+													rounded-lg px-2.5 py-1.5 text-left text-[12.5px]
+													transition-colors`,
 												selected
 													? SURFACE_OVERLAY_SELECTED
 													: SURFACE_OVERLAY_HOVER
@@ -426,10 +427,16 @@ export function WorkspaceTools({
 														className="text-text-secondary shrink-0"
 														aria-hidden="true"
 													/>
-													<span className="text-text-primary min-w-0 flex-1 truncate font-medium">
+													<span
+														className="text-text-primary min-w-0 flex-1 truncate
+															font-medium"
+													>
 														{item.url}
 													</span>
-													<span className="text-text-muted flex shrink-0 items-center gap-0.5 text-[11px]">
+													<span
+														className="text-text-muted flex shrink-0
+															items-center gap-0.5 text-[11px]"
+													>
 														打开网页
 														<ArrowUpRight size={12} aria-hidden="true" />
 													</span>
@@ -440,11 +447,16 @@ export function WorkspaceTools({
 														name={item.file.name}
 														className="shrink-0"
 													/>
-													<span className="text-text-primary shrink-0 font-medium">
+													<span
+														className="text-text-primary shrink-0 font-medium"
+													>
 														{split?.base ?? item.file.name}
 													</span>
 													{split?.dir && (
-														<span className="text-text-muted min-w-0 flex-1 truncate text-[11px]">
+														<span
+															className="text-text-muted min-w-0 flex-1 truncate
+																text-[11px]"
+														>
 															{split.dir.replace(/\/$/, '')}
 														</span>
 													)}
@@ -493,11 +505,7 @@ export function WorkspaceTools({
 							}}
 						>
 							<span className="flex w-full items-center justify-between gap-1">
-								<FolderOpen
-									size={16}
-									className={iconCls}
-									aria-hidden="true"
-								/>
+								<FolderOpen size={16} className={iconCls} aria-hidden="true" />
 								{filesShortcut && <kbd className={kbdCls}>{filesShortcut}</kbd>}
 							</span>
 							<span className={tileLabel}>文件</span>
@@ -526,11 +534,7 @@ export function WorkspaceTools({
 								disabled={!hasChanges}
 							>
 								<span className="flex w-full items-center justify-between gap-1">
-									<FileDiff
-										size={16}
-										className={iconCls}
-										aria-hidden="true"
-									/>
+									<FileDiff size={16} className={iconCls} aria-hidden="true" />
 									{hasChanges && changesCount > 0 && (
 										<span
 											className="text-text-secondary rounded-full
@@ -577,4 +581,4 @@ export function WorkspaceTools({
 			</div>
 		</div>
 	);
-}
+});
