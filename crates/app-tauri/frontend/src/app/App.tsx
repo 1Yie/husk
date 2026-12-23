@@ -106,8 +106,12 @@ import {
 	CreateWorkspaceDialog,
 	type PrimaryDraft,
 } from '@/components/linked-roots';
+import { getVersion } from '@tauri-apps/api/app';
 import { UpdateDialog } from '@/features/update/update-dialog';
 import { useStartupUpdateCheck } from '@/features/update/use-update';
+import { useUpdateStore } from '@/features/update/update-store';
+import { WhatsNewDialog } from '@/features/whats-new/whats-new-dialog';
+import { writeLastSeenVersion } from '@/features/whats-new/storage';
 import { WorkspaceLoadingVeil } from '@/features/chat/components/workspace-loading-veil/index';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -609,6 +613,7 @@ export function App() {
 	// `useDockStore` (see `features/chat/components/dock/state.ts`) — the page
 	// reads it directly, so there is nothing to lift into the shell. The veil
 	// and settings layers still sit above it here.
+	const updateOpen = useUpdateStore((s) => s.open);
 	// Silent startup update check — starts only once the sessions are on screen,
 	// so the network call never competes with first load or onboarding.
 	useStartupUpdateCheck(sessionsLoaded && !onboardingOpen);
@@ -918,12 +923,20 @@ export function App() {
 		setOnboardingShouldShow(false);
 		if (!onboardingManual) {
 			void setOnboardingState('skipped').catch(() => {});
+			void getVersion()
+				.then(writeLastSeenVersion)
+				.catch(() => {});
 		}
 	}, [onboardingManual]);
 	const handleOnboardingFinish = (action: OnboardingFinishAction) => {
 		setOnboardingOpen(false);
 		setOnboardingShouldShow(false);
 		void setOnboardingState('completed').catch(() => {});
+		if (!onboardingManual) {
+			void getVersion()
+				.then(writeLastSeenVersion)
+				.catch(() => {});
+		}
 		if (action === 'workspace') {
 			setWorkspaceSetup(true);
 		} else if (action === 'office' && workspace.office_root) {
@@ -1450,6 +1463,17 @@ export function App() {
 			)}
 
 			<UpdateDialog />
+			<WhatsNewDialog
+				enabled={
+					sessionsLoaded &&
+					wsReady &&
+					!onboardingOpen &&
+					!onboardingShouldShow &&
+					!settingsOpen &&
+					!updateOpen
+				}
+				onNewSession={workspace.root ? handleNewSession : undefined}
+			/>
 			{workspaceSetup && (
 				<CreateWorkspaceDialog
 					initial={

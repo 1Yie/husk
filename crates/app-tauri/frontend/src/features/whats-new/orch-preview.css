@@ -1,0 +1,220 @@
+/* Calm native routing mockup for the Orchestrator slide, sharing the
+   neutral stage and Husk's #8b7cf7 accent with CursorPreview/BrowserPreview. */
+.wn-orch-node {
+	background-color: #fafafa;
+	border: 1px solid rgba(24, 24, 27, 0.08);
+}
+
+.dark .wn-orch-node {
+	background-color: rgba(255, 255, 255, 0.03);
+	border-color: rgba(255, 255, 255, 0.08);
+}
+
+.wn-orch-line {
+	stroke: rgba(24, 24, 27, 0.14);
+}
+
+.dark .wn-orch-line {
+	stroke: rgba(255, 255, 255, 0.16);
+}
+
+.wn-orch-line-active {
+	stroke: #8b7cf7;
+	stroke-dasharray: 1;
+	stroke-dashoffset: 1;
+}
+
+.wn-orch-line-1 {
+	animation: wn-orch-trace-1 6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.wn-orch-line-2 {
+	animation: wn-orch-trace-2 6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.wn-orch-line-3 {
+	animation: wn-orch-trace-3 6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.wn-orch-node-1 {
+	animation: wn-orch-node-1 6s ease-out infinite;
+}
+
+.wn-orch-node-2 {
+	animation: wn-orch-node-2 6s ease-out infinite;
+}
+
+.wn-orch-node-3 {
+	animation: wn-orch-node-3 6s ease-out infinite;
+}
+
+.wn-orch-dot-1 {
+	animation: wn-orch-dot-1 6s ease-out infinite;
+}
+
+.wn-orch-dot-2 {
+	animation: wn-orch-dot-2 6s ease-out infinite;
+}
+
+.wn-orch-dot-3 {
+	animation: wn-orch-dot-3 6s ease-out infinite;
+}
+
+@keyframes wn-orch-trace-1 {
+	0%,
+	4% {
+		stroke-dashoffset: 1;
+		opacity: 0;
+	}
+	12%,
+	28% {
+		stroke-dashoffset: 0;
+		opacity: 1;
+	}
+	36%,
+	100% {
+		stroke-dashoffset: 0;
+		opacity: 0;
+	}
+}
+
+@keyframes wn-orch-trace-2 {
+	0%,
+	34% {
+		stroke-dashoffset: 1;
+		opacity: 0;
+	}
+	42%,
+	58% {
+		stroke-dashoffset: 0;
+		opacity: 1;
+	}
+	66%,
+	100% {
+		stroke-dashoffset: 0;
+		opacity: 0;
+	}
+}
+
+@keyframes wn-orch-trace-3 {
+	0%,
+	64% {
+		stroke-dashoffset: 1;
+		opacity: 0;
+	}
+	72%,
+	88% {
+		stroke-dashoffset: 0;
+		opacity: 1;
+	}
+	96%,
+	100% {
+		stroke-dashoffset: 0;
+		opacity: 0;
+	}
+}
+
+@keyframes wn-orch-node-1 {
+	0%,
+	8%,
+	34%,
+	100% {
+		border-color: rgba(24, 24, 27, 0.08);
+	}
+	14%,
+	28% {
+		border-color: #8b7cf799;
+	}
+}
+
+@keyframes wn-orch-node-2 {
+	0%,
+	38%,
+	64%,
+	100% {
+		border-color: rgba(24, 24, 27, 0.08);
+	}
+	44%,
+	58% {
+		border-color: #8b7cf799;
+	}
+}
+
+@keyframes wn-orch-node-3 {
+	0%,
+	68%,
+	94%,
+	100% {
+		border-color: rgba(24, 24, 27, 0.08);
+	}
+	74%,
+	88% {
+		border-color: #8b7cf799;
+	}
+}
+
+@keyframes wn-orch-dot-1 {
+	0%,
+	8%,
+	34%,
+	100% {
+		background-color: rgba(24, 24, 27, 0.16);
+	}
+	14%,
+	28% {
+		background-color: #8b7cf7;
+	}
+}
+
+@keyframes wn-orch-dot-2 {
+	0%,
+	38%,
+	64%,
+	100% {
+		background-color: rgba(24, 24, 27, 0.16);
+	}
+	44%,
+	58% {
+		background-color: #8b7cf7;
+	}
+}
+
+@keyframes wn-orch-dot-3 {
+	0%,
+	68%,
+	94%,
+	100% {
+		background-color: rgba(24, 24, 27, 0.16);
+	}
+	74%,
+	88% {
+		background-color: #8b7cf7;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.wn-orch-line-1,
+	.wn-orch-line-2,
+	.wn-orch-line-3,
+	.wn-orch-node-1,
+	.wn-orch-node-2,
+	.wn-orch-node-3,
+	.wn-orch-dot-1,
+	.wn-orch-dot-2,
+	.wn-orch-dot-3 {
+		animation: none;
+	}
+
+	.wn-orch-line-2 {
+		stroke-dashoffset: 0;
+		opacity: 1;
+	}
+
+	.wn-orch-node-2 {
+		border-color: #8b7cf799;
+	}
+
+	.wn-orch-dot-2 {
+		background-color: #8b7cf7;
+	}
+}

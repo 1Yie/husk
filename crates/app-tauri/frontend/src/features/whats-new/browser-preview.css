@@ -1,0 +1,428 @@
+/* Calm miniature built-in browser pipeline mockup sharing CursorPreview's
+   neutral stage and Husk's real virtual cursor (#8b7cf7 / #9687ff). */
+.wn-browser-url {
+	background-color: #f4f4f6;
+	border: 1px solid rgba(24, 24, 27, 0.08);
+}
+
+.dark .wn-browser-url {
+	background-color: rgba(255, 255, 255, 0.05);
+	border-color: rgba(255, 255, 255, 0.08);
+}
+
+.wn-browser-step {
+	background-color: #fafafa;
+	border: 1px solid rgba(24, 24, 27, 0.07);
+}
+
+.dark .wn-browser-step {
+	background-color: rgba(255, 255, 255, 0.03);
+	border-color: rgba(255, 255, 255, 0.07);
+}
+
+.wn-browser-progress {
+	transform-origin: left center;
+	background-color: #8b7cf7;
+	animation: wn-browser-progress 7.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.wn-browser-dot-1 {
+	animation: wn-browser-dot-1 7.5s ease-out infinite;
+}
+
+.wn-browser-dot-2 {
+	animation: wn-browser-dot-2 7.5s ease-out infinite;
+}
+
+.wn-browser-dot-3 {
+	animation: wn-browser-dot-3 7.5s ease-out infinite;
+}
+
+.wn-browser-check-1 {
+	animation: wn-browser-check-1 7.5s ease-out infinite;
+}
+
+.wn-browser-check-2 {
+	animation: wn-browser-check-2 7.5s ease-out infinite;
+}
+
+.wn-browser-check-3 {
+	animation: wn-browser-check-3 7.5s ease-out infinite;
+}
+
+.wn-browser-step-1 {
+	animation: wn-browser-step-1 7.5s ease-out infinite;
+}
+
+.wn-browser-step-2 {
+	animation: wn-browser-step-2 7.5s ease-out infinite;
+}
+
+.wn-browser-step-3 {
+	animation: wn-browser-step-3 7.5s ease-out infinite;
+}
+
+.wn-browser-cursor {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 0;
+	height: 0;
+	pointer-events: none;
+	z-index: 10;
+	will-change: transform;
+	animation: wn-browser-cursor-move 7.5s cubic-bezier(0.32, 0.05, 0.25, 1)
+		infinite;
+}
+
+.wn-browser-cursor::before {
+	content: '';
+	position: absolute;
+	inset: -42px;
+	border-radius: 50%;
+	background: radial-gradient(
+		circle,
+		#8b7cf77a,
+		#5884ff38 44%,
+		transparent 70%
+	);
+	animation: wn-cursor-breathe 2s ease-in-out infinite alternate;
+}
+
+.wn-browser-cursor-wave {
+	position: absolute;
+	inset: -9px;
+	border-radius: 50%;
+	border: 1.5px solid #9687ff;
+	opacity: 0;
+	animation: wn-browser-cursor-wave 7.5s ease-out infinite;
+}
+
+.wn-browser-cursor-arrow {
+	position: absolute;
+	top: -4px;
+	left: -4px;
+	width: 28px;
+	height: 28px;
+	transform-origin: 4px 4px;
+	animation: wn-browser-cursor-tilt 7.5s cubic-bezier(0.32, 0.05, 0.25, 1)
+		infinite;
+}
+
+.wn-browser-cursor-svg {
+	position: absolute;
+	width: 28px;
+	height: 28px;
+	transform-origin: 4px 4px;
+	animation: wn-browser-cursor-press 7.5s ease-out infinite;
+}
+
+/* 7.5s pipeline sequence inside 268 x 214 browser frame:
+   Step 1: x=212, y=72  (click at 16%)
+   Step 2: x=212, y=122 (click at 44%)
+   Step 3: x=212, y=172 (click at 72%)
+*/
+@keyframes wn-browser-cursor-move {
+	0% {
+		transform: translate3d(52px, 168px, 0);
+	}
+	12%,
+	24% {
+		transform: translate3d(212px, 72px, 0);
+	}
+	40%,
+	52% {
+		transform: translate3d(212px, 122px, 0);
+	}
+	68%,
+	86% {
+		transform: translate3d(212px, 172px, 0);
+	}
+	100% {
+		transform: translate3d(52px, 168px, 0);
+	}
+}
+
+@keyframes wn-browser-cursor-tilt {
+	0%,
+	12%,
+	24%,
+	40%,
+	52%,
+	68%,
+	86%,
+	100% {
+		transform: rotate(0deg);
+	}
+	6% {
+		transform: rotate(10deg);
+	}
+	93% {
+		transform: rotate(-10deg);
+	}
+}
+
+@keyframes wn-browser-cursor-press {
+	0%,
+	15.2%,
+	18.2%,
+	43.2%,
+	46.2%,
+	71.2%,
+	74.2%,
+	100% {
+		transform: scale(1);
+	}
+	16.2%,
+	44.2%,
+	72.2% {
+		transform: scale(0.8);
+	}
+	17.4%,
+	45.4%,
+	73.4% {
+		transform: scale(1.055);
+	}
+}
+
+@keyframes wn-browser-cursor-wave {
+	0%,
+	15.5% {
+		opacity: 0;
+		transform: scale(0.55);
+	}
+	15.8% {
+		opacity: 0.95;
+		transform: scale(0.55);
+	}
+	22% {
+		opacity: 0;
+		transform: scale(3.4);
+	}
+	43.5% {
+		opacity: 0;
+		transform: scale(0.55);
+	}
+	43.8% {
+		opacity: 0.95;
+		transform: scale(0.55);
+	}
+	50% {
+		opacity: 0;
+		transform: scale(3.4);
+	}
+	71.5% {
+		opacity: 0;
+		transform: scale(0.55);
+	}
+	71.8% {
+		opacity: 0.95;
+		transform: scale(0.55);
+	}
+	78%,
+	100% {
+		opacity: 0;
+		transform: scale(3.4);
+	}
+}
+
+@keyframes wn-browser-progress {
+	0%,
+	8% {
+		transform: scaleX(0.08);
+		opacity: 0.8;
+	}
+	20%,
+	38% {
+		transform: scaleX(0.36);
+		opacity: 1;
+	}
+	48%,
+	66% {
+		transform: scaleX(0.68);
+		opacity: 1;
+	}
+	76%,
+	92% {
+		transform: scaleX(1);
+		opacity: 1;
+	}
+	98%,
+	100% {
+		transform: scaleX(0);
+		opacity: 0;
+	}
+}
+
+@keyframes wn-browser-step-1 {
+	0%,
+	15%,
+	95%,
+	100% {
+		border-color: rgba(24, 24, 27, 0.07);
+	}
+	18%,
+	34% {
+		border-color: #8b7cf780;
+	}
+	38%,
+	92% {
+		border-color: rgba(24, 24, 27, 0.09);
+	}
+}
+
+@keyframes wn-browser-step-2 {
+	0%,
+	43%,
+	95%,
+	100% {
+		border-color: rgba(24, 24, 27, 0.07);
+	}
+	46%,
+	62% {
+		border-color: #8b7cf780;
+	}
+	66%,
+	92% {
+		border-color: rgba(24, 24, 27, 0.09);
+	}
+}
+
+@keyframes wn-browser-step-3 {
+	0%,
+	71%,
+	95%,
+	100% {
+		border-color: rgba(24, 24, 27, 0.07);
+	}
+	74%,
+	92% {
+		border-color: #8b7cf780;
+	}
+}
+
+@keyframes wn-browser-dot-1 {
+	0%,
+	17%,
+	95%,
+	100% {
+		background-color: rgba(24, 24, 27, 0.14);
+	}
+	20%,
+	92% {
+		background-color: #8b7cf7;
+	}
+}
+
+@keyframes wn-browser-dot-2 {
+	0%,
+	45%,
+	95%,
+	100% {
+		background-color: rgba(24, 24, 27, 0.14);
+	}
+	48%,
+	92% {
+		background-color: #8b7cf7;
+	}
+}
+
+@keyframes wn-browser-dot-3 {
+	0%,
+	73%,
+	95%,
+	100% {
+		background-color: rgba(24, 24, 27, 0.14);
+	}
+	76%,
+	92% {
+		background-color: #8b7cf7;
+	}
+}
+
+@keyframes wn-browser-check-1 {
+	0%,
+	18%,
+	95%,
+	100% {
+		opacity: 0;
+		transform: scale(0.7);
+	}
+	21%,
+	92% {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
+@keyframes wn-browser-check-2 {
+	0%,
+	46%,
+	95%,
+	100% {
+		opacity: 0;
+		transform: scale(0.7);
+	}
+	49%,
+	92% {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
+@keyframes wn-browser-check-3 {
+	0%,
+	74%,
+	95%,
+	100% {
+		opacity: 0;
+		transform: scale(0.7);
+	}
+	77%,
+	92% {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.wn-browser-cursor,
+	.wn-browser-cursor::before,
+	.wn-browser-cursor-wave,
+	.wn-browser-cursor-arrow,
+	.wn-browser-cursor-svg,
+	.wn-browser-progress,
+	.wn-browser-step-1,
+	.wn-browser-step-2,
+	.wn-browser-step-3,
+	.wn-browser-dot-1,
+	.wn-browser-dot-2,
+	.wn-browser-dot-3,
+	.wn-browser-check-1,
+	.wn-browser-check-2,
+	.wn-browser-check-3 {
+		animation: none;
+	}
+
+	.wn-browser-cursor {
+		transform: translate3d(212px, 122px, 0);
+	}
+
+	.wn-browser-progress {
+		transform: scaleX(1);
+		opacity: 1;
+	}
+
+	.wn-browser-dot-1,
+	.wn-browser-dot-2,
+	.wn-browser-dot-3 {
+		background-color: #8b7cf7;
+	}
+
+	.wn-browser-check-1,
+	.wn-browser-check-2,
+	.wn-browser-check-3 {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
