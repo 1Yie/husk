@@ -319,10 +319,40 @@ fn session_operation(
         if !ok {
             return Err("session not found".into());
         }
-        {
+        let archived_flag = op == "archive"
+            && payload
+                .as_ref()
+                .and_then(|p| p.get("archived"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if archived_flag {
+            if let Err(error) = store.clear_last_active(id) {
+                tracing::warn!(%error, session = id, "failed to clear last_active on archive");
+            }
+        }
+        let switched = {
             let mut mgr = state.lock().map_err(|e| e.to_string())?;
             mgr.refresh_active_metas(&store);
+            let moved = if archived_flag
+                && mgr.workspace_active
+                && workspace_paths_match(&root, &mgr.workspace_root)
+                && mgr.active_id == id
+            {
+                let warnings = mgr.switch_away_if_active(id);
+                Some((mgr.active_id, warnings))
+            } else {
+                None
+            };
             mutation.bump_now();
+            moved
+        };
+        if let Some((active, warnings)) = switched {
+            return Ok(serde_json::json!({
+                key: ok,
+                "active": active,
+                "switched": true,
+                "warnings": warnings,
+            }));
         }
         return Ok(serde_json::json!({ key: ok }));
     }
@@ -1250,6 +1280,11 @@ fn agent_session_inner(
             let was_active = mgr.remove_workspace(&p);
             sidebar_mutation.bump_now();
             Ok(serde_json::json!({ "removed_active": was_active }))
+        }
+        "leave_office" => {
+            mgr.leave_office().map_err(|e| e.to_string())?;
+            sidebar_mutation.bump_now();
+            Ok(serde_json::Value::Null)
         }
         "switch_workspace" => {
             let p = path.ok_or("switch_workspace needs path")?;

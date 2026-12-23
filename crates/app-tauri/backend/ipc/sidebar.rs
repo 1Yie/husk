@@ -43,6 +43,7 @@ impl Mutation {
                 | "pin_global"
                 | "archive"
                 | "rename"
+                | "leave_office"
                 | "switch_workspace"
                 | "pick_workspace"
                 | "remove_workspace"
@@ -1124,12 +1125,13 @@ mod tests {
             "pin_global",
             "archive",
             "rename",
+            "leave_office",
             "switch_workspace",
             "pick_workspace",
             "remove_workspace",
         ] {
             drop(Mutation::for_op(op));
         }
-        assert_eq!(REVISION.load(Ordering::SeqCst), before + 11);
+        assert_eq!(REVISION.load(Ordering::SeqCst), before + 12);
     }
 }

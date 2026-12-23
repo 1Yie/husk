@@ -1025,6 +1025,13 @@ impl SessionStore {
     pub fn set_last_active(&self, id: i64) -> std::io::Result<()> {
         self.workspace_update(|r| r.last_active = Some(id))
     }
+    pub fn clear_last_active(&self, id: i64) -> std::io::Result<()> {
+        self.workspace_update(|r| {
+            if r.last_active == Some(id) {
+                r.last_active = None;
+            }
+        })
+    }
     pub fn ever_used(&self) -> bool {
         self.workspace_row()
             .ok()

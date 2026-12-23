@@ -415,7 +415,12 @@ export async function archiveSession(
 	id: number,
 	archived: boolean
 ) {
-	return invoke<{ archived: boolean }>('agent_session', {
+	return invoke<{
+		archived: boolean;
+		active?: number;
+		switched?: boolean;
+		warnings?: string[];
+	}>('agent_session', {
 		op: 'archive',
 		id,
 		path: root,
@@ -571,6 +576,10 @@ export interface WorkspaceLinkDraft {
 	name?: string;
 	before: LinkedRoot[];
 	after: LinkedRoot[];
+}
+
+export function leaveOffice() {
+	return invoke<void>('agent_session', { op: 'leave_office' });
 }
 
 export function switchWorkspace(path: string, links?: WorkspaceLinkDraft) {

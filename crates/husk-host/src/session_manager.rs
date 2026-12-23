@@ -1160,6 +1160,50 @@ impl SessionManager {
         Ok((mgr, event_rx))
     }
 
+    fn park_for_switch(&mut self, canon: std::path::PathBuf) {
+        // Park the outgoing workspace's handles keyed by its canonical
+        // root — its actors keep running their turns (events stay tagged
+        // with that root) and their command/approval endpoints stay live,
+        // so switching back reconnects the still-running session instead
+        // of respawning from the last snapshot. `handles.clear()` here
+        // used to orphan every actor mid-turn: the stream kept flowing
+        // but cancel/steer/approve became unreachable forever.
+        let was_active = std::mem::replace(&mut self.workspace_active, true);
+        crate::browser::deactivate(&self.workspace_root, self.active_id);
+        let old_root = std::mem::replace(&mut self.workspace_root, canon);
+        if old_root != self.workspace_root {
+            if let Some(h) = self.active() {
+                h.lifecycle.park();
+            }
+        }
+        let old_handles = std::mem::take(&mut self.handles);
+        if was_active && !old_handles.is_empty() {
+            self.parked
+                .insert(old_root.to_string_lossy().into_owned(), old_handles);
+            if let Some(runtime) = self.plugins.take() {
+                self.parked_plugins.insert(old_root, runtime);
+            }
+        }
+    }
+
+    /// Return to the coding welcome page without closing live office sessions.
+    pub fn leave_office(&mut self) -> std::io::Result<()> {
+        if !self.workspace_active {
+            return Ok(());
+        }
+        if !crate::office::is_office_root(&self.workspace_root) {
+            return Err(std::io::Error::other("当前工作区已切换"));
+        }
+        self.discard_if_empty(self.active_id);
+        self.park_for_switch(std::path::PathBuf::new());
+        self.workspace_active = false;
+        self.active_id = 0;
+        self.metas.clear();
+        self.plugins = None;
+        self.agent_mode = "build".into();
+        Ok(())
+    }
+
     /// Switch to another workspace directory: opens that workspace's session store,
     /// sets active workspace, records in recents, and loads or creates its session.
     pub fn switch_workspace(&mut self, new_root: std::path::PathBuf) -> std::io::Result<()> {
@@ -1181,7 +1225,7 @@ impl SessionManager {
         let mut metas = store.list();
         let first = store
             .last_active()
-            .filter(|id| metas.iter().any(|m| m.id == *id))
+            .filter(|id| metas.iter().any(|m| m.id == *id && !m.archived))
             .or_else(|| metas.iter().find(|m| !m.archived).map(|m| m.id));
         let first = match first {
             Some(id) => {
@@ -1237,29 +1281,7 @@ impl SessionManager {
             self.discard_if_empty(self.active_id);
         }
 
-        // Park the outgoing workspace's handles keyed by its canonical
-        // root — its actors keep running their turns (events stay tagged
-        // with that root) and their command/approval endpoints stay live,
-        // so switching back reconnects the still-running session instead
-        // of respawning from the last snapshot. `handles.clear()` here
-        // used to orphan every actor mid-turn: the stream kept flowing
-        // but cancel/steer/approve became unreachable forever.
-        let was_active = std::mem::replace(&mut self.workspace_active, true);
-        crate::browser::deactivate(&self.workspace_root, self.active_id);
-        let old_root = std::mem::replace(&mut self.workspace_root, canon);
-        if old_root != self.workspace_root {
-            if let Some(h) = self.active() {
-                h.lifecycle.park();
-            }
-        }
-        let old_handles = std::mem::take(&mut self.handles);
-        if was_active && !old_handles.is_empty() {
-            self.parked
-                .insert(old_root.to_string_lossy().into_owned(), old_handles);
-            if let Some(runtime) = self.plugins.take() {
-                self.parked_plugins.insert(old_root, runtime);
-            }
-        }
+        self.park_for_switch(canon);
         self.plugins = Some(match self.parked_plugins.remove(&self.workspace_root) {
             Some(runtime) => {
                 // Global configuration may have changed while this workspace was parked.
@@ -1331,6 +1353,7 @@ impl SessionManager {
             .unwrap_or_else(|_| self.workspace_root.clone());
         let was_active = self.workspace_active && active_canon == canon;
         if was_active {
+            self.discard_if_empty(self.active_id);
             let handles = std::mem::take(&mut self.handles);
             self.close_workspace(&canon, handles);
             self.metas.clear();
@@ -1530,7 +1553,10 @@ impl SessionManager {
             queued_prompts: Vec::new(),
             ..Default::default()
         })?;
-        store.set_last_active(id)?;
+        if let Err(error) = store.set_last_active(id) {
+            let _ = store.remove(id);
+            return Err(error);
+        }
         Ok(id)
     }
 
@@ -1847,20 +1873,38 @@ impl SessionManager {
     /// If it was active, switch to the most recent remaining session —
     /// when none are left the workspace stays empty (`active_id = 0`)
     /// until the user creates one.
+    /// Move `active_id` off `id` to the first openable non-archived session
+    /// (or `0` when none can be opened).
+    pub fn switch_away_if_active(&mut self, id: i64) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.active_id != id {
+            return warnings;
+        }
+        self.active_id = 0;
+        let candidates: Vec<i64> = self
+            .metas
+            .iter()
+            .filter(|m| m.id != id && !m.archived)
+            .map(|m| m.id)
+            .collect();
+        for next in candidates {
+            match self.open_session(next) {
+                Ok(()) => break,
+                Err(error) => {
+                    warnings.push(format!("打开下一会话失败: {error}"));
+                }
+            }
+        }
+        warnings
+    }
+
     pub fn delete_session(&mut self, id: i64) -> std::io::Result<Vec<String>> {
         if !self.workspace_active {
             return Err(std::io::Error::other("no active workspace"));
         }
         Self::require_session(&self.store, id)?;
         let mut warnings = self.remove_session(id)?;
-        if self.active_id == id {
-            self.active_id = 0;
-            if let Some(next) = self.metas.iter().find(|m| !m.archived).map(|m| m.id) {
-                if let Err(error) = self.open_session(next) {
-                    warnings.push(format!("打开下一会话失败: {error}"));
-                }
-            }
-        }
+        warnings.extend(self.switch_away_if_active(id));
         Ok(warnings)
     }
 
@@ -1919,49 +1963,56 @@ impl SessionManager {
                 .ok_or_else(|| std::io::Error::other("session has no history to fork yet"))?,
         };
         let new_id = self.store.next_id()?;
-        for (row, record) in self.store.display_records(id, &hist) {
-            if let Some(replay) = record? {
-                self.store.save_script_replay(new_id, row, &replay)?;
+        let write_fork = || -> std::io::Result<()> {
+            for (row, record) in self.store.display_records(id, &hist) {
+                if let Some(replay) = record? {
+                    self.store.save_script_replay(new_id, row, &replay)?;
+                }
             }
+            let fast_mode = crate::session::read_fast_mode(&self.store, id);
+            crate::session::write_fast_mode(&self.store, new_id, fast_mode)?;
+            crate::orch::write(&self.store, new_id, crate::orch::read(&self.store, id))?;
+            let (runs, tasks) = crate::session::history_counts(&hist);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            self.store.commit_turn(
+                &hist,
+                SessionMeta {
+                    id: new_id,
+                    title: format!("{} · 副本", src.title),
+                    preview: src.preview,
+                    updated_at: now,
+                    // Pins, archive and the custom-title flag stay with the source —
+                    // a fork is a new conversation, not a duplicate of its placement.
+                    // The fork inherits the source's meter — its first prompt
+                    // re-samples the same history, so the number is a fair stand-in
+                    // until that turn's real `Usage` lands.
+                    usage: src.usage,
+                    model: src.model,
+                    provider: src.provider,
+                    // The fork inherits the source's composer settings too — a copy
+                    // should run under the same model/mode/level its source was using.
+                    permission_mode: src.permission_mode,
+                    agent_mode: src.agent_mode,
+                    thinking_level: src.thinking_level,
+                    // The fork copies history, not pending intent — parked prompts
+                    // stay with the source session. Run/task counts describe that
+                    // copied history.
+                    queued_prompts: Vec::new(),
+                    runs: Some(runs),
+                    tasks: Some(tasks),
+                    ..Default::default()
+                },
+            )?;
+            self.open_session(new_id)?;
+            Ok(())
+        };
+        if let Err(error) = write_fork() {
+            let _ = self.remove_session(new_id);
+            return Err(error);
         }
-        let fast_mode = crate::session::read_fast_mode(&self.store, id);
-        crate::session::write_fast_mode(&self.store, new_id, fast_mode)?;
-        crate::orch::write(&self.store, new_id, crate::orch::read(&self.store, id))?;
-        let (runs, tasks) = crate::session::history_counts(&hist);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.store.commit_turn(
-            &hist,
-            SessionMeta {
-                id: new_id,
-                title: format!("{} · 副本", src.title),
-                preview: src.preview,
-                updated_at: now,
-                // Pins, archive and the custom-title flag stay with the source —
-                // a fork is a new conversation, not a duplicate of its placement.
-                // The fork inherits the source's meter — its first prompt
-                // re-samples the same history, so the number is a fair stand-in
-                // until that turn's real `Usage` lands.
-                usage: src.usage,
-                model: src.model,
-                provider: src.provider,
-                // The fork inherits the source's composer settings too — a copy
-                // should run under the same model/mode/level its source was using.
-                permission_mode: src.permission_mode,
-                agent_mode: src.agent_mode,
-                thinking_level: src.thinking_level,
-                // The fork copies history, not pending intent — parked prompts
-                // stay with the source session. Run/task counts describe that
-                // copied history.
-                queued_prompts: Vec::new(),
-                runs: Some(runs),
-                tasks: Some(tasks),
-                ..Default::default()
-            },
-        )?;
-        self.open_session(new_id)?;
         Ok(new_id)
     }
 
@@ -3548,8 +3599,8 @@ fn resolve_agent_mode(
 /// `office` (工作) opens the office pseudo-workspace; `build` (编程) the most
 /// recent real project, skipping office (a mode, not a project — booting
 /// into it records it as the newest recent, so taking the head verbatim
-/// would ignore the setting); `last` (上次使用) the MRU head as-is, which is
-/// what an untouched install has always done. `None` → empty state.
+/// would ignore the setting). With no real project left, the default
+/// `last` mode shows the welcome screen even if office remains in recents.
 fn boot_workspace(
     defaults: Option<&crate::prefs::DefaultPreferences>,
     recents: &[crate::prefs::RecentWorkspace],
@@ -3564,7 +3615,16 @@ fn boot_workspace(
             .iter()
             .map(|w| w.path.clone())
             .find(|p| p.is_dir() && !crate::office::is_office_root(p)),
-        _ => recents.iter().map(|w| w.path.clone()).find(|p| p.is_dir()),
+        _ => {
+            let mut available = recents.iter().map(|w| &w.path).filter(|p| p.is_dir());
+            let first = available.next()?;
+            if crate::office::is_office_root(first)
+                && !available.any(|p| !crate::office::is_office_root(p))
+            {
+                return None;
+            }
+            Some(first.clone())
+        }
     }
 }
 
@@ -5397,6 +5457,11 @@ max = "max"
         );
         // An untouched install stores nothing: same as 上次使用.
         assert_eq!(boot_workspace(None, &recents), Some(office));
+        // Removing the last project can leave the built-in office entry behind.
+        assert_eq!(boot_workspace(None, &recents[..1]), None);
+        assert_eq!(boot_workspace(Some(&prefs("last")), &recents[..1]), None);
+        std::fs::remove_dir(&project).unwrap();
+        assert_eq!(boot_workspace(None, &recents), None);
         // Nothing to open → empty state.
         assert_eq!(boot_workspace(None, &[]), None);
         assert_eq!(boot_workspace(Some(&prefs("build")), &[]), None);
@@ -5591,6 +5656,86 @@ max = "max"
         assert_ne!(mgr.active_id, archived_id);
         assert!(mgr.store.meta(renamed_id).is_some());
         assert!(mgr.store.meta(archived_id).is_some());
+    }
+
+    #[test]
+    fn switch_workspace_skips_archived_last_active_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _rx) =
+            SessionManager::spawn_at(Some(dir.path().to_path_buf()), test_paths()).unwrap();
+        let kept = mgr.active_id;
+        mgr.store
+            .snapshot(kept, &[agent_llm::types::ChatMessage::user("keep")])
+            .unwrap();
+        mgr.new_session().unwrap();
+        let archived = mgr.active_id;
+        mgr.store
+            .snapshot(archived, &[agent_llm::types::ChatMessage::user("old")])
+            .unwrap();
+        mgr.store.set_archived(archived, true).unwrap();
+        mgr.store.set_last_active(archived).unwrap();
+
+        mgr.switch_workspace(dir.path().to_path_buf()).unwrap();
+        assert_eq!(mgr.active_id, kept);
+    }
+
+    #[test]
+    fn leave_office_parks_live_sessions_and_clears_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _rx) =
+            SessionManager::spawn_at(Some(dir.path().to_path_buf()), test_paths()).unwrap();
+        assert!(mgr.leave_office().is_err());
+        // Keep the test store isolated while exercising the office identity.
+        let office = crate::office::office_root().unwrap();
+        mgr.workspace_root = office.clone();
+        let id = mgr.active_id;
+        mgr.store
+            .snapshot(id, &[agent_llm::types::ChatMessage::user("keep")])
+            .unwrap();
+        mgr.leave_office().unwrap();
+        assert!(!mgr.workspace_active);
+        assert!(mgr.workspace_root.as_os_str().is_empty());
+        assert_eq!(mgr.active_id, 0);
+        assert!(mgr.active_store().is_none());
+        assert!(mgr.parked[office.to_string_lossy().as_ref()].contains_key(&id));
+    }
+
+    #[test]
+    fn remove_workspace_discards_an_empty_active_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _rx) =
+            SessionManager::spawn_at(Some(dir.path().to_path_buf()), test_paths()).unwrap();
+        let empty = mgr.active_id;
+        assert!(mgr.is_discardable(empty));
+        let root = mgr.workspace_root.to_string_lossy().into_owned();
+        let store = mgr.store.clone();
+        assert!(mgr.remove_workspace(&root));
+        assert!(store.meta(empty).is_none());
+    }
+
+    #[test]
+    fn delete_session_skips_archived_sessions_when_switching_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut mgr, _rx) =
+            SessionManager::spawn_at(Some(dir.path().to_path_buf()), test_paths()).unwrap();
+        let first = mgr.active_id;
+        mgr.store
+            .snapshot(first, &[agent_llm::types::ChatMessage::user("first")])
+            .unwrap();
+        mgr.new_session().unwrap();
+        let archived = mgr.active_id;
+        mgr.store
+            .snapshot(archived, &[agent_llm::types::ChatMessage::user("archived")])
+            .unwrap();
+        mgr.store.set_archived(archived, true).unwrap();
+        mgr.new_session().unwrap();
+        let deleting = mgr.active_id;
+        mgr.store
+            .snapshot(deleting, &[agent_llm::types::ChatMessage::user("deleting")])
+            .unwrap();
+
+        mgr.delete_session(deleting).unwrap();
+        assert_eq!(mgr.active_id, first);
     }
 }
 
