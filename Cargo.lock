@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "agent-capabilities"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-computer",
  "agent-paths",
@@ -54,7 +54,7 @@ dependencies = [
 [[package]]
 name = "agent-code-mode"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-tool",
  "async-trait",
@@ -92,7 +92,7 @@ dependencies = [
 [[package]]
 name = "agent-computer"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -100,8 +100,10 @@ dependencies = [
  "computer-use-rs",
  "core-foundation",
  "core-graphics",
+ "foreign-types",
  "futures-util",
  "image",
+ "libc",
  "reis",
  "tokio",
  "tracing",
@@ -205,7 +207,7 @@ dependencies = [
 [[package]]
 name = "agent-paths"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "dirs",
 ]
@@ -213,7 +215,7 @@ dependencies = [
 [[package]]
 name = "agent-plugin"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-llm-core",
  "agent-paths",
@@ -240,7 +242,7 @@ dependencies = [
 [[package]]
 name = "agent-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -257,7 +259,7 @@ dependencies = [
 [[package]]
 name = "agent-skills"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "dirs",
  "serde_json",
@@ -306,7 +308,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-computer"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-capabilities",
  "agent-computer",
@@ -325,7 +327,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-fs"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-capabilities",
  "agent-tool",
@@ -353,7 +355,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-office"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -370,7 +372,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-serena"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -386,7 +388,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-shell"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -402,7 +404,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-web"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b#7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b"
 dependencies = [
  "agent-capabilities",
  "agent-llm-core",
