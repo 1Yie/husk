@@ -110,6 +110,15 @@ pub(crate) fn screenshot_spec() -> ToolSpec {
                 return exec(args, ctx).await;
             };
             let _lock = CURSOR.lock().await;
+            // macOS captures a single WindowServer ID. The overlay is a
+            // separate window and its animation frames may be suspended.
+            #[cfg(target_os = "macos")]
+            if args["app"].is_string() {
+                if !settings().enabled {
+                    return Err(ToolError::Failed(DISABLED.into()));
+                }
+                return exec(args, ctx).await;
+            }
             let (tx, rx) = oneshot::channel();
             let _restore = RestoreCursor;
             send(OverlayEvent::HideCursor(tx));
