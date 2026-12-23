@@ -7,7 +7,13 @@ mod actions;
 pub use actions::{execute, BrowserDriver, Outcome};
 mod tools;
 pub use tools::{catalog, steps};
-pub const SCRIPT: &str = include_str!("scripts/page.js");
+pub const CURSOR_SCRIPT: &str = include_str!("scripts/cursor.js");
+pub const SCRIPT: &str = concat!(
+    "(() => {\n",
+    include_str!("scripts/cursor.js"),
+    include_str!("scripts/page.js"),
+    "\n})();"
+);
 pub type PageReply = tokio::sync::oneshot::Sender<Result<Value, String>>;
 pub type PageExecutor = Arc<dyn Fn(Value, PageReply) + Send + Sync>;
 

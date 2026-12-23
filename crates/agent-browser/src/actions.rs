@@ -13,7 +13,11 @@ pub enum Outcome {
     Text(String),
     Navigate(Value),
     Download(String),
-    ClickInterrupted { completed: usize, discarded: usize },
+    ActionInterrupted {
+        action: &'static str,
+        completed: usize,
+        discarded: usize,
+    },
 }
 
 pub async fn execute(
@@ -26,7 +30,7 @@ pub async fn execute(
     let mut output = String::new();
     let mut paused = false;
     let mut discarded = None;
-    let mut click_dispatched = false;
+    let mut dispatched = None;
     for (done, mut step) in steps.into_iter().enumerate() {
         let wait_until = tokio::time::Instant::now()
             + Duration::from_millis(step["timeoutMs"].as_u64().unwrap_or(10000));
@@ -34,17 +38,28 @@ pub async fn execute(
         loop {
             let data = match driver.invoke_step(id, &step).await {
                 Ok(data) => data,
-                Err(_) if click_dispatched && done == count && step["action"] == "read" => {
-                    return Ok(Outcome::ClickInterrupted {
-                        completed: done,
-                        discarded: 0,
-                    });
+                Err(error) => {
+                    if done == count && step["action"] == "read" {
+                        if let Some(action) = dispatched {
+                            return Ok(Outcome::ActionInterrupted {
+                                action,
+                                completed: done,
+                                discarded: 0,
+                            });
+                        }
+                    }
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
             };
-            click_dispatched = step["action"] == "click" && data["clickDispatched"] == true;
-            if click_dispatched && data["pageChanged"] == true {
-                return Ok(Outcome::ClickInterrupted {
+            dispatched = match step["action"].as_str() {
+                Some("click") if data["clickDispatched"] == true => Some("click"),
+                Some("press") if data["actionDispatched"] == true => Some("press"),
+                Some("submit") if data["actionDispatched"] == true => Some("submit"),
+                _ => None,
+            };
+            if let Some(action) = dispatched.filter(|_| data["pageChanged"] == true) {
+                return Ok(Outcome::ActionInterrupted {
+                    action,
                     completed: done + 1,
                     discarded: count.saturating_sub(done + 1),
                 });
@@ -143,6 +158,7 @@ mod tests {
                 "click" if step["target"] == "@r1" => {
                     Ok(json!({"clickDispatched":true,"result":"Click dispatched"}))
                 }
+                "press" | "submit" => Ok(json!({"actionDispatched":true,"pageChanged":true})),
                 "click" => Err("outcome_unknown".into()),
                 "fill" => Ok(json!({"wait":"private"})),
                 "read" if self.0.lock().unwrap().first().is_some_and(|x| x == "click") => {
@@ -169,12 +185,34 @@ mod tests {
         .unwrap();
         assert!(matches!(
             result,
-            Outcome::ClickInterrupted {
+            Outcome::ActionInterrupted {
+                action: "click",
                 completed: 1,
                 discarded: 0
             }
         ));
         assert_eq!(*driver.0.lock().unwrap(), ["click", "read"]);
+    }
+    #[tokio::test]
+    async fn navigation_discards_remaining_writes() {
+        for op in ["press", "submit"] {
+            let driver = Driver::default();
+            let outcome = execute(
+                &driver,
+                1,
+                vec![
+                    json!({"action":op}),
+                    json!({"action":"click"}),
+                    json!({"action":"read"}),
+                ],
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, Outcome::ActionInterrupted {action, completed:1, discarded:1} if action == op)
+            );
+            assert_eq!(*driver.0.lock().unwrap(), [op]);
+        }
     }
     #[tokio::test]
     async fn a_lost_write_reply_is_never_retried() {

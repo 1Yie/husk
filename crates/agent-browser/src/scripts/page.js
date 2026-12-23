@@ -13,11 +13,52 @@
   let revision = 0,
     cursor,
     transfer;
+  let surface, pointer, feedback;
+  function clearPointer() {
+    feedback = undefined;
+    pointer?.clear();
+    surface?.remove();
+  }
+  window.addEventListener("pagehide", clearPointer);
+  function preview(el, args, ref) {
+    try {
+      if (!pointer) {
+        surface = document.createElement("div");
+        surface.setAttribute("aria-hidden", "true");
+        pointer = createHuskCursor(surface);
+      }
+      if (!surface.isConnected) document.documentElement.append(surface);
+      const rect = el.getBoundingClientRect();
+      const left = Math.max(0, rect.left);
+      const right = Math.min(innerWidth, rect.right);
+      const top = Math.max(0, rect.top);
+      const bottom = Math.min(innerHeight, rect.bottom);
+      if (left >= right || top >= bottom) {
+        clearPointer();
+        return { highlighted: false };
+      }
+      const moving = pointer.move(
+        (left + right) / (2 * innerWidth),
+        (top + bottom) / (2 * innerHeight),
+        args.smooth !== false,
+      );
+      feedback = args.clickFeedback !== false ? ref : undefined;
+      return { highlighted: true, moving };
+    } catch {
+      // A page that prevents drawing must not break the underlying action.
+      return { highlighted: false };
+    }
+  }
   const changed = () => {
     revision++;
     cursor = undefined;
   };
-  new MutationObserver(changed).observe(document, {
+  // Mounting or clearing the pointer must not invalidate a pagination token.
+  new MutationObserver((records) => {
+    if (records.some((r) => !surface || r.type !== "childList" ||
+      r.addedNodes.length + r.removedNodes.length !== 1 ||
+      (r.addedNodes[0] ?? r.removedNodes[0]) !== surface)) changed();
+  }).observe(document, {
     subtree: true,
     attributes: true,
     childList: true,
@@ -98,7 +139,9 @@
     }
   }
   const fields = "input,textarea,select,[contenteditable=true]";
+  const searchButton = ".search-btn,.search-button,.nav-search-btn,[class$='-search-button']";
   const controls =
+    searchButton + ",[role=searchbox]," +
     "a[href],button,[role=button],[role=link],[role=checkbox],[role=combobox],[role=option],[role=tab],summary," +
     fields;
   const ordinary = new Set([
@@ -137,6 +180,7 @@
     if (e.type === "pointerdown") dragging = true;
     if (["pointerup", "pointercancel", "dragend"].includes(e.type))
       dragging = false;
+    clearPointer();
     lastInput = performance.now();
     changed();
     interrupted = true;
@@ -164,21 +208,31 @@
   const label = (el) =>
     (
       el.getAttribute("aria-label") ||
+      el.getAttribute("aria-labelledby")?.split(/\s+/)
+        .map((id) => document.getElementById(id)?.innerText || "").join(" ").trim() ||
       el.placeholder ||
       el.title ||
       el.labels?.[0]?.innerText ||
-      (el.matches(fields) ? "" : el.innerText) ||
+      (el.matches("input[type=submit],input[type=button]") ? el.value : "") ||
+      (el.matches(fields) ? "" : el.innerText?.trim()) ||
+      el.querySelector("svg[aria-label]")?.getAttribute("aria-label") ||
+      el.querySelector("svg title")?.textContent ||
+      el.querySelector("img[alt]")?.alt ||
+      (el.matches(searchButton) ? "搜索" : "") ||
       ""
     )
       .trim()
       .slice(0, 160);
   const isSearch = (el) =>
     el.matches('input[type="search"],[role="searchbox"]') ||
-    (el.matches("input,textarea") &&
-      (el.name === "q" || !!el.closest('[role="search"],search')));
+    (el.matches("input:not([type]),input[type=text],textarea") &&
+      (el.name === "q" ||
+        /search|搜索|检索/i.test([el.name, el.id, el.className, el.enterKeyHint, label(el)].join(" ")) ||
+        !!el.closest('[role="search"],search,form[action*="search"],.nav-search,[class*="search-box"],[class*="search-form"]')));
   const role = (el) =>
     (el.matches("input[type=file]") ? "file" : el.getAttribute("role")) ||
     (isSearch(el) && "searchbox") ||
+    (el.matches("input[type=submit],input[type=button]," + searchButton) && "button") ||
     (el.matches("a")
       ? "link"
       : el.matches("input,textarea")
@@ -203,12 +257,18 @@
           (target.role === "searchbox" && isSearch(el))) &&
         (!target.name || name.includes(target.name.toLowerCase()))
       );
-    return name.includes((target.text || target.label || "").toLowerCase());
+    const query = (target.text || target.label || "").toLowerCase();
+    return name.includes(query) || (["搜索", "检索", "search"].includes(query) && isSearch(el));
   };
   function run(origin, id, args) {
     if (location.origin !== origin) return { error: "Page origin changed" };
+    if (args.action === "cursor_clear") {
+      if (task === id) clearPointer();
+      return {};
+    }
     const firstStep = task !== id;
     if (firstStep) {
+      clearPointer();
       task = id;
       changed();
       transfer = undefined;
@@ -255,6 +315,7 @@
     )
       return { interrupted: true };
     if (action === "capture_check") {
+      clearPointer();
       if (
         sensitiveEditor() ||
         [...document.querySelectorAll("input")].some(
@@ -372,7 +433,7 @@
         const n = bytes(JSON.stringify(item)) + 1;
         if (elements.length >= 120 || size + n > 20000) break;
         size += n;
-        refs.set(key, { el, name, href: el.href });
+        refs.set(key, { el, name, href: el.href, form: el.form, action: el.form?.action, formAction: el.formAction });
         elements.push(item);
       }
       const body =
@@ -439,20 +500,7 @@
         inline: "nearest",
         behavior: "instant",
       });
-      // WebKit suppresses box-shadow on native form controls.
-      const style = getComputedStyle(el);
-      const native = style.appearance !== "none" && style.filter === "none";
-      const ring = {
-        outline: "3px solid #478aff",
-        outlineOffset: "2px",
-        boxShadow: "inset 0 0 0 3px #478aff, 0 0 0 2px white",
-        ...(native && {
-          filter: "drop-shadow(0 0 2px #478aff) drop-shadow(0 0 1px #478aff)",
-        }),
-      };
-      // A fixed effect leaves page styles and mutation-based cursors untouched.
-      el.animate([ring, ring], 650);
-      return { highlighted: true };
+      return preview(el, args, ref);
     }
     if (action === "upload_check") {
       if (!el.matches("input[type=file]"))
@@ -508,6 +556,44 @@
         );
       return { result: "Hover dispatched. Verify the effect." };
     }
+    if (action === "press") {
+      const codes = new Map([["Enter", 13], ["Escape", 27], ["Tab", 9], ["ArrowUp", 38], ["ArrowDown", 40]]);
+      const key = args.key;
+      if (!codes.has(key) || el.matches("input[type=file],a[download],a[href]"))
+        return { error: "Unsupported page key or control" };
+      const focusedPage = document.hasFocus();
+      if (focusedPage) el.focus({ preventScroll: true });
+      const current = () =>
+        (!focusedPage || document.activeElement === el) &&
+        refs.get(ref) === entry && usable(el) && entry.name === label(el) &&
+        !el.matches("input[type=file]");
+      if (!current()) return { interrupted: true };
+      // DOM events only. Never follow Enter with an implicit submit or native input.
+      const send = (type) => el.dispatchEvent(new KeyboardEvent(type, {
+        bubbles: true, cancelable: true, key, code: key,
+        keyCode: codes.get(key), which: codes.get(key),
+      }));
+      if (send("keydown") && key === "Enter" && current()) send("keypress");
+      if (current()) send("keyup");
+      return { actionDispatched: true, result: "DOM key dispatched. Verify the page before proceeding." };
+    }
+    if (action === "submit") {
+      const form = el.form;
+      if (entry.form !== form || entry.action !== form?.action || entry.formAction !== el.formAction)
+        return { interrupted: true };
+      const button = el.type === "submit" ? el : undefined;
+      if (!(form instanceof HTMLFormElement) || !el.matches("input,textarea,button,select") ||
+          el.matches("button:not([type=submit])[type],input[type=button],input[type=reset]") ||
+          Array.from(form.elements).some((field) => field.matches("input[type=file]") ||
+            (!field.matches("input[type=hidden]") && privateField(field))))
+        return { error: "Expected a non-sensitive form. Ask the user to handle protected inputs." };
+      const url = button?.hasAttribute("formaction") ? button.formAction : form.action;
+      if (typeof url !== "string" || !/^https?:\/\//i.test(url) ||
+          button?.formNoValidate || form.noValidate)
+        return { error: "Unsupported form submission" };
+      HTMLFormElement.prototype.requestSubmit.call(form, button);
+      return { actionDispatched: true, result: "Submission requested. Verify validation and outcome. Do not resubmit." };
+    }
     if (action === "click") {
       if (el.matches("input[type=file],a[download]"))
         return { error: "Use browser_upload or browser_download instead." };
@@ -533,6 +619,7 @@
           return { interrupted: true };
       }
       el.click();
+      if (feedback === ref) pointer.click();
       return {
         clickDispatched: true,
         result: "Click dispatched. Verify before proceeding.",
@@ -560,6 +647,7 @@
     } else return { error: "Ask the user to operate this control." };
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
+    if (action === "select" && feedback === ref) pointer.click();
     return { result: "Updated" };
   }
   Object.defineProperty(window, "__huskPageStep", { value: run });

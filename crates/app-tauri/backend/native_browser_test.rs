@@ -208,15 +208,19 @@ async fn exercise(app: tauri::AppHandle, url: String) {
     assert_eq!(
         eval(
             &view,
-            "getComputedStyle(document.querySelector('input')).outlineStyle"
+            "(() => {const surface = document.documentElement.lastElementChild; return surface.getAttribute('aria-hidden') === 'true' && getComputedStyle(surface).pointerEvents === 'none' && surface.getBoundingClientRect().width === innerWidth})()"
         )
         .await,
-        "solid"
+        true
     );
     let fill = format!(
         "window.__huskPageStep(location.origin,1,{{action:'fill',target:{input},value:'first'}})"
     );
     assert_eq!(eval(&view, &fill).await["result"], "Updated");
+    let enter = format!(
+        "(() => {{const box = document.querySelector('input'); box.onkeydown = e => box.dataset.key = e.key; window.__huskPageStep(location.origin,1,{{action:'press',key:'Enter',target:{input}}}); return box.dataset.key}})()"
+    );
+    assert_eq!(eval(&view, &enter).await, "Enter");
     native::hide(&main, root, 1, &first).unwrap();
     let second = create();
     show(&second);

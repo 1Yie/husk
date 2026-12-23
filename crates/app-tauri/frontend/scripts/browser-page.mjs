@@ -1,16 +1,26 @@
 // Run the exact WebView initialization script in two real engines without external network access.
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { chromium, webkit } from 'playwright';
 
 for (const engine of [webkit, chromium]) {
 	const browser = await engine.launch();
 	try {
 		const page = await browser.newPage();
+		const script = (name) =>
+			readFileSync(new URL(`../../../agent-browser/src/scripts/${name}.js`, import.meta.url), 'utf8');
+		// Observe the closed shadow tree from the test harness only.
 		await page.addInitScript({
-			path: fileURLToPath(
-				new URL('../../../agent-browser/src/scripts/page.js', import.meta.url)
-			),
+			content: `(() => {
+				const attach = Element.prototype.attachShadow;
+				Element.prototype.attachShadow = function(options) {
+					const root = attach.call(this, options);
+					window.testRoot = root;
+					return root;
+				};
+				${script('cursor')}
+				${script('page')}
+			})();`,
 		});
 		let downloads = 0;
 		await page.route('**/*', (route) =>
@@ -54,11 +64,16 @@ for (const engine of [webkit, chromium]) {
 		assert.equal(
 			await field.evaluate((el) => {
 				const rect = el.getBoundingClientRect();
-				const style = getComputedStyle(el);
+				const tip = window.testRoot.getElementById('pointer');
+				const { x, y } = tip.getBoundingClientRect();
 				return (
 					rect.top >= 0 &&
 					rect.bottom <= innerHeight &&
-					(style.boxShadow.includes('inset') || style.filter.includes('drop-shadow')) &&
+					!tip.hidden &&
+					Math.abs(x - (rect.left + rect.width / 2)) < 1 &&
+					Math.abs(y - (rect.top + rect.height / 2)) < 1 &&
+					document.elementFromPoint(x, y) === el &&
+					window.testRoot.host.shadowRoot === null &&
 					document.activeElement !== el
 				);
 			}),
@@ -72,11 +87,36 @@ for (const engine of [webkit, chromium]) {
 		assert.equal(await field.evaluate((el) => getComputedStyle(el).filter), 'none');
 		await field.evaluate((el) => el.removeAttribute('style'));
 		await page.emulateMedia({ reducedMotion: 'no-preference' });
+		await page.waitForFunction(() => !matchMedia('(prefers-reduced-motion: reduce)').matches);
+		await page.evaluate(() => new Promise((resolve) =>
+			requestAnimationFrame(() => requestAnimationFrame(resolve))
+		));
 		assert.equal(
 			(await run({ action: 'fill', target: input, value: '合同一' })).result,
 			'Updated'
 		);
+		const pointer = () => page.evaluate(() => {
+			const tip = window.testRoot.getElementById('pointer');
+			return {
+				x: tip.getBoundingClientRect().x,
+				pressed: tip.classList.contains('pressed'),
+				hidden: tip.hidden,
+			};
+		});
+		const preview = (target, options = {}) => run({action:'highlight',target,...options});
+		await preview(input, { smooth: false });
+		const start = await pointer();
+		assert.equal((await preview(select)).moving, true);
+		await page.waitForTimeout(120);
+		const mid = await pointer();
+		await page.waitForTimeout(350);
+		const end = await pointer();
+		assert.ok(start.x < mid.x && mid.x < end.x, JSON.stringify({ start, mid, end }));
 		await run({ action: 'select', target: select, options: 'b' });
+		assert.ok((await pointer()).pressed);
+		await preview(query, {smooth:false, clickFeedback:false});
+		await run({action:'cursor_clear'}, 2);
+		assert.equal((await pointer()).hidden, false);
 		assert.equal(await page.locator('select').inputValue(), 'b');
 		for (const mismatch of [{ name: '删除' }, { role: 'link' }]) {
 			assert.equal(
@@ -90,9 +130,17 @@ for (const engine of [webkit, chromium]) {
 			(await run({ action: 'wait_for', target: { text: '已查询' } })).result,
 			'Matched'
 		);
+		assert.equal((await pointer()).pressed, false);
+		await preview(remove, {smooth:false});
 		await run({ action: 'click', target: remove });
+		assert.equal((await pointer()).pressed, true);
+		await run({action:'cursor_clear'});
+		assert.ok((await pointer()).hidden);
 		assert.equal(await page.getByText('已删除', { exact: true }).count(), 1);
+		await preview(input, { smooth: false });
+		assert.equal((await pointer()).hidden, false);
 		await page.locator('#name').click();
+		assert.equal((await pointer()).hidden, true);
 		await page.keyboard.type('Extra');
 		assert.equal((await run({ action: 'click', target: query })).wait, 'user');
 		assert.equal((await run({ action: 'capture_check' })).wait, 'user');
@@ -120,6 +168,10 @@ for (const engine of [webkit, chromium]) {
 			true
 		);
 		assert.match(await page.locator('#name').inputValue(), /Extra/);
+		await preview(fresh.elements[0].ref, { smooth: false });
+		assert.ok((await run({ action: 'capture_check' })).stamp);
+		assert.ok((await pointer()).hidden);
+		assert.equal(await page.evaluate(() => window.testRoot.host.isConnected), false);
 		await page.locator('[type=password]').focus();
 		assert.equal((await run({ action: 'read' })).wait, 'private');
 		assert.equal((await run({ action: 'capture_check' })).wait, 'private');
@@ -277,6 +329,48 @@ for (const engine of [webkit, chromium]) {
 		});
 		const replaced = (await read()).elements[0].ref;
 		assert.equal((await run({ action: 'click', target: replaced })).interrupted, true);
+		await page.evaluate(() => {
+			document.body.innerHTML = `
+				<form class="nav-search"><input placeholder="今日热门" required>
+				<div class="nav-search-btn"><svg><title>搜索视频</title></svg></div>
+				<button aria-labelledby="send"><svg></svg></button></form>
+				<span id="send">提交查询</span><output></output>`;
+			const form = document.querySelector('form');
+			const output = document.querySelector('output');
+			form.onkeydown = (event) => {
+				if (event.key === 'Enter') output.textContent += 'Enter';
+			};
+			form.onsubmit = (event) => {
+				event.preventDefault();
+				output.textContent += 'submit';
+			};
+		});
+		const controls = JSON.parse((await run({ action: 'find', target: { text: '搜索' } })).result);
+		assert.deepEqual(controls.elements.map((e) => e.role), ['searchbox', 'button']);
+		assert.equal(controls.elements[1].name, '搜索视频');
+		const form = await read();
+		assert.equal(form.elements[2].name, '提交查询');
+		const target = form.elements[0].ref;
+		const output = page.locator('output');
+		await run({ action: 'submit', target });
+		assert.equal(await output.textContent(), '');
+		await run({ action: 'fill', target, value: 'test' });
+		assert.equal((await run({ action: 'press', key: 'Enter', target })).actionDispatched, true);
+		assert.equal(await output.textContent(), 'Enter');
+		assert.ok((await run({ action: 'press', key: 'Meta', target })).error);
+		assert.equal((await run({ action: 'submit', target })).actionDispatched, true);
+		assert.equal(await output.textContent(), 'Entersubmit');
+		await page.evaluate(() => document.querySelector('form').setAttribute('action', '/other'));
+		assert.ok((await run({ action: 'submit', target })).interrupted);
+		await page.evaluate(() => {
+			const form = document.querySelector('form');
+			form.removeAttribute('action');
+			form.insertAdjacentHTML('beforeend', '<input type=password>');
+		});
+		assert.ok((await run({ action: 'submit', target })).error);
+		await read();
+		assert.ok((await run({ action: 'press', key: 'Enter', target })).interrupted);
+		assert.equal(await output.textContent(), 'Entersubmit');
 		console.log(engine.name(), 'passed');
 	} finally {
 		await browser.close();
