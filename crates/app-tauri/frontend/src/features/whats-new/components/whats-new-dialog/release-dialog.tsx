@@ -26,7 +26,7 @@ export function ReleaseDialog({
 	const { slides } = release;
 	const [{ slideIndex, direction }, setPosition] = useState({
 		slideIndex: 0,
-		direction: 1,
+		direction: 0,
 	});
 	const [open, setOpen] = useState(true);
 	const skipCloseFocusRef = useRef(false);
@@ -116,21 +116,16 @@ export function ReleaseDialog({
 						/>
 					</div>
 
-					<div className="relative min-h-0 flex-1 overflow-x-clip">
-						<AnimatePresence initial={false} mode="wait" custom={direction}>
-							<motion.div
-								key={slideIndex}
-								custom={direction}
-								variants={reduced ? REDUCED_VARIANTS : COPY_VARIANTS}
-								initial="enter"
-								animate="center"
-								exit="exit"
-								className="flex flex-col"
-							>
-								<SlideContent slide={current} />
-							</motion.div>
-						</AnimatePresence>
-					</div>
+					{/* Replace copy immediately so the title and action always match. */}
+					<motion.div
+						key={slideIndex}
+						initial={direction && !reduced ? 'enter' : false}
+						animate="center"
+						variants={COPY_VARIANTS}
+						className="flex min-h-0 flex-1 flex-col"
+					>
+						<SlideContent slide={current} />
+					</motion.div>
 
 					<div className="mt-auto flex flex-col gap-2 pt-7">
 						<button

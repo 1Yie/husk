@@ -130,6 +130,19 @@ describe('WhatsNewDialog', () => {
 		).toBeInTheDocument();
 	});
 
+	test('keeps a single current heading in sync with the action on rapid navigation', async () => {
+		mockedGetVersion.mockResolvedValue(RELEASE_VERSION);
+		render(<WhatsNewDialog enabled />);
+		const next = await screen.findByRole('button', { name: '下一项' });
+		fireEvent.click(next);
+		expect(screen.getByRole('heading')).toHaveTextContent('内置智能浏览器');
+		fireEvent.click(next);
+		expect(screen.getByRole('heading')).toHaveTextContent('智能编排器');
+		expect(screen.getByRole('button', { name: '前往设置' })).toBeVisible();
+		fireEvent.keyDown(next, { key: 'ArrowRight' });
+		expect(screen.getByRole('heading')).toHaveTextContent('直接操控桌面应用');
+	});
+
 	test('primary actions launch a new session with /computer prefill or open the browser dock', async () => {
 		const onNewSession = vi.fn();
 		const prefilled: string[] = [];
