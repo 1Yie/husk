@@ -69,6 +69,7 @@ const NAMED: Record<string, string> = {
 	image_search: '搜索图片',
 	view_image: '查看图片',
 	screenshot: '截图',
+	ui_snapshot: '读取界面',
 	computer: '操作桌面',
 	// Coding-mode tools.
 	skill: '加载技能',

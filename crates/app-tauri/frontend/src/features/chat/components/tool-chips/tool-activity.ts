@@ -23,7 +23,7 @@ import {
 	MessageQuestion as MessageCircleQuestion,
 	Reply as MessageSquareReply,
 	Minus,
-	Monitor,
+	CursorSparkles,
 	Move,
 	Network,
 	OctagonAlert,
@@ -91,7 +91,8 @@ const actions: Record<string, Action> = {
 	web_download: [Download, '正在下载', '已下载'],
 	view_image: [Eye, '正在查看图片', '已查看图片'],
 	screenshot: [Camera, '正在截图', '已截图'],
-	computer: [Monitor, '正在操作桌面', '已操作桌面'],
+	ui_snapshot: [Eye, '正在读取界面', '已读取界面'],
+	computer: [CursorSparkles, '正在操作桌面', '已操作桌面'],
 	// Kernel session tools.
 	ask_question: ask,
 	ask_parent: [MessageCircleQuestion, '正在向父代理提问', '已向父代理提问'],
@@ -369,6 +370,48 @@ export function summarizeActivity(
 	return { mode: 'tools_done', label, detail, failed: failed > 0 } as const;
 }
 
+const desktopActions: Record<string, string> = {
+	left_click: '左键单击',
+	right_click: '右键单击',
+	middle_click: '中键单击',
+	double_click: '双击',
+	mouse_move: '移动光标',
+	left_click_drag: '拖拽',
+	type: '输入文字',
+	key: '按键',
+	hold_key: '长按按键',
+	scroll: '滚动',
+	wait: '等待',
+	cursor_position: '查看光标位置',
+	launch: '启动应用',
+	set_value: '设置控件值',
+	select_text: '选择文本',
+	invoke: '执行控件操作',
+};
+
+function desktopDetail(label: string, chip: string): string {
+	let args: unknown = chip;
+	try {
+		args = JSON.parse(chip);
+	} catch {
+		// Older activity previews can contain just the action or app name.
+	}
+	if (typeof args === 'string') {
+		if (label === 'ui_snapshot') return args;
+		args = { action: args };
+	}
+	if (!args || typeof args !== 'object') return '';
+	const { app, action, list_windows } = args as Record<string, unknown>;
+	const target = typeof app === 'string' ? app : '';
+	if (label === 'ui_snapshot') {
+		if (!target) return '应用列表';
+		return list_windows === true ? target + ' · 窗口列表' : target;
+	}
+	const key = typeof action === 'string' ? action.trim().toLowerCase() : '';
+	const verb = Object.hasOwn(desktopActions, key) ? desktopActions[key] : '';
+	return [verb, target].filter(Boolean).join(' · ');
+}
+
 export function formatChipArgs(row: ToolChipRow): string {
 	const { label, chip, children } = row;
 	// Never infer calls from source. Replayed scripts may have no child events.
@@ -384,6 +427,9 @@ export function formatChipArgs(row: ToolChipRow): string {
 			: children?.length
 				? `${children.length} 项`
 				: '';
+	}
+	if (label === 'ui_snapshot' || label === 'computer') {
+		return desktopDetail(label, chip || '{}');
 	}
 	if (!chip) return '';
 	let text = chip;
