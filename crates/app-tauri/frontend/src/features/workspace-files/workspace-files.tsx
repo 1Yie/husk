@@ -222,12 +222,15 @@ function SourcePreview({
 		highlight?.code === text && highlight.language === language
 			? highlight
 			: null;
-	const lines: HighlightToken[][] =
-		ready?.result?.tokens ?? text.split('\n').map((content) => [{ content }]);
+	const lines: HighlightToken[][] = useMemo(
+		() =>
+			ready?.result?.tokens ?? text.split('\n').map((content) => [{ content }]),
+		[ready, text]
+	);
 	const scroller = useRef<HTMLDivElement>(null);
 	useScrollEdges(scroller, large && ready ? 'shadow' : false);
-	const sourceLines = source.split('\n');
-	const visibleLines = text.split('\n');
+	const sourceLines = useMemo(() => source.split('\n'), [source]);
+	const visibleLines = useMemo(() => text.split('\n'), [text]);
 	const line = location?.line;
 	const column = location?.column;
 	let notice = '';
@@ -300,25 +303,32 @@ function SourcePreview({
 							} as CSSProperties
 						}
 					>
-						<pre>
-							<code>
-								{lines.map((tokens, index) => {
-									let offset = 0;
-									const selected = located && line === index + 1;
-									return (
-										<span
-											className="workspace-files-code-line"
-											key={index}
-											data-line={index + 1}
-											aria-current={selected ? 'location' : undefined}
-										>
+						<div className="workspace-files-code-layout">
+							<div className="workspace-files-gutter" aria-hidden="true">
+								{lines.map((_, index) => (
+									<span
+										key={index}
+										className="workspace-files-line-number"
+										data-selected={
+											located && line === index + 1 ? '' : undefined
+										}
+									>
+										{index + 1}
+									</span>
+								))}
+							</div>
+							<pre>
+								<code>
+									{lines.map((tokens, index) => {
+										let offset = 0;
+										const selected = located && line === index + 1;
+										return (
 											<span
-												className="workspace-files-line-number"
-												aria-hidden="true"
+												className="workspace-files-code-line"
+												key={index}
+												data-line={index + 1}
+												aria-current={selected ? 'location' : undefined}
 											>
-												{index + 1}
-											</span>
-											<span>
 												{tokens.map((token, i) => {
 													const at =
 														column === undefined ? -1 : column - 1 - offset;
@@ -353,11 +363,11 @@ function SourcePreview({
 													)}
 												{'\n'}
 											</span>
-										</span>
-									);
-								})}
-							</code>
-						</pre>
+										);
+									})}
+								</code>
+							</pre>
+						</div>
 					</div>
 				</div>
 			) : (
@@ -366,7 +376,7 @@ function SourcePreview({
 			<PreviewStatus
 				file={file}
 				language={language || 'text'}
-				lines={source.split('\n').length}
+				lines={sourceLines.length}
 			/>
 		</>
 	);
@@ -789,47 +799,48 @@ function WorkspaceBrowser({
 			>
 				{preview.file &&
 					(preview.file.kind === 'text' || preview.file.kind === 'image') && (
-					<Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-						<TooltipSimple content="展开预览">
-							<DialogTrigger asChild>
-								<button
-									type="button"
-									className={DOCK_ICON_BUTTON}
-									aria-label="展开预览"
-								>
-									<Maximize2 size={14} aria-hidden="true" />
-								</button>
-							</DialogTrigger>
-						</TooltipSimple>
-						<DialogContent
-							className="workspace-files-dialog"
-							aria-describedby={undefined}
-						>
-							{dialogOpen && (
-								<PreviewBody
-									header={(tabs) => (
-										<div
-											className="flex min-w-0 shrink-0 items-center gap-3 pr-8"
-										>
-											<DialogTitle
-												className="min-w-0 flex-1 truncate text-sm"
-												title={path}
+						<Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+							<TooltipSimple content="展开预览">
+								<DialogTrigger asChild>
+									<button
+										type="button"
+										className={DOCK_ICON_BUTTON}
+										aria-label="展开预览"
+									>
+										<Maximize2 size={14} aria-hidden="true" />
+									</button>
+								</DialogTrigger>
+							</TooltipSimple>
+							<DialogContent
+								className="workspace-files-dialog"
+								aria-describedby={undefined}
+							>
+								{dialogOpen && (
+									<PreviewBody
+										header={(tabs) => (
+											<div
+												className="flex min-w-0 shrink-0 items-center gap-3
+													pr-8"
 											>
-												{path}
-											</DialogTitle>
-											{tabs}
-										</div>
-									)}
-									file={preview.file}
-									large
-									location={preview.location}
-									root={root}
-									onNavigate={navigate}
-								/>
-							)}
-						</DialogContent>
-					</Dialog>
-				)}
+												<DialogTitle
+													className="min-w-0 flex-1 truncate text-sm"
+													title={path}
+												>
+													{path}
+												</DialogTitle>
+												{tabs}
+											</div>
+										)}
+										file={preview.file}
+										large
+										location={preview.location}
+										root={root}
+										onNavigate={navigate}
+									/>
+								)}
+							</DialogContent>
+						</Dialog>
+					)}
 			</WorkspaceFilesHeader>
 		);
 	}

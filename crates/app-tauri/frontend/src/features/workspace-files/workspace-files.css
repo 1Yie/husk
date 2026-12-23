@@ -150,24 +150,46 @@
 	color: var(--husk-fg);
 	user-select: text;
 }
-.workspace-files-code-scroll pre {
-	margin: 0;
-	padding: 12px 0;
+.workspace-files-code-layout {
+	display: flex;
 	min-width: max-content;
+	padding: 12px 0;
 	font: 13px/20px
 		var(--husk-code-font, ui-monospace, SFMono-Regular, Consolas, monospace);
 	tab-size: 4;
+}
+.workspace-files-gutter {
+	position: sticky;
+	left: 0;
+	z-index: 1;
+	display: flex;
+	flex-direction: column;
+	flex-shrink: 0;
+	background: var(--husk-bg);
+	user-select: none;
+}
+.workspace-files-code-scroll pre {
+	margin: 0;
+	padding: 0;
+	flex: 1;
+	min-width: max-content;
+	font: inherit;
+	tab-size: inherit;
 }
 .workspace-files-code-scroll pre > code {
 	font-family: inherit;
 }
 .workspace-files-code-line {
-	display: flex;
+	display: block;
 	white-space: pre;
 	padding-right: 16px;
 	min-height: 20px;
+	line-height: 20px;
 }
 .workspace-files-code-line[aria-current='location'] {
+	background: var(--husk-hover);
+}
+.workspace-files-line-number[data-selected] {
 	background: var(--husk-hover);
 	box-shadow: inset 2px 0 var(--husk-accent);
 }
@@ -176,10 +198,9 @@
 	color: var(--husk-accent-fg, var(--husk-bg));
 }
 .workspace-files-line-number {
-	position: sticky;
-	left: 0;
-	user-select: none;
-	flex-shrink: 0;
+	display: block;
+	height: 20px;
+	line-height: 20px;
 	width: var(--workspace-gutter, 4em);
 	padding: 0 12px 0 8px;
 	text-align: right;

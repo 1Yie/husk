@@ -118,13 +118,12 @@ test("apply_patch's a/file placeholder is not a filename", () => {
 	expect(screen.getByText('src/real.ts')).toBeInTheDocument();
 });
 
-test('a huge diff mounts only the first 200 rows until expanded', () => {
+test('a huge diff renders all rows without a truncation button', () => {
 	const big = [
 		'@@ -1 +1,220 @@',
 		...Array.from({ length: 220 }, (_, i) => `+line-${i}`),
 	].join('\n');
 	render(<DiffView diff={big} />);
-	expect(screen.queryByText('line-219')).not.toBeInTheDocument();
-	// 220 additions plus their hunk header — 200 rows fit, 21 wait behind the button.
-	expect(screen.getByText('… 还有 21 行，点击展开全部')).toBeInTheDocument();
+	expect(screen.getByText('line-219')).toBeInTheDocument();
+	expect(screen.queryByText(/点击展开全部/)).not.toBeInTheDocument();
 });

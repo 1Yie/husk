@@ -14,7 +14,6 @@ import {
 	useRef,
 	useState,
 } from 'react';
-import { useAnswerToggle } from '../chat-stream/history-state';
 import { cn } from '@/lib/utils';
 import { ScrollShadowsX } from '@/components/ui/scroll-edges';
 import {
@@ -65,41 +64,11 @@ export const DiffView = memo(function DiffView({
 	file,
 	variant = 'card',
 }: Props) {
-	const [expanded, setExpanded] = useAnswerToggle('diff');
 	const sections = useMemo(() => parseDiff(diff), [diff]);
 	const totalRows = useMemo(
 		() => sections.reduce((n, section) => n + section.rows.length, 0),
 		[sections]
 	);
-	// A giant diff must not mount tens of thousands of nodes: the scroll box
-	// clips the visual height, the cap clips the DOM. Explicit click-to-expand.
-	const capped = !expanded && totalRows > MAX_DIFF_LINES;
-	const shown = useMemo(() => {
-		if (!capped) return sections;
-		let budget = MAX_DIFF_LINES;
-		const out: Section[] = [];
-		for (const section of sections) {
-			if (budget <= 0) break;
-			if (section.rows.length <= budget) {
-				out.push(section);
-				budget -= section.rows.length;
-			} else {
-				const rows = section.rows.slice(0, budget);
-				// `row.code` indexes `code`: a 5k-line file must not be tokenized in
-				// full to paint its first 200 rows, so cut the highlighter's input at
-				// the last visible line.
-				let lastCode = -1;
-				for (const row of rows) if (row.code !== undefined) lastCode = row.code;
-				out.push({
-					...section,
-					rows,
-					code: section.code.slice(0, lastCode + 1),
-				});
-				budget = 0;
-			}
-		}
-		return out;
-	}, [capped, sections]);
 
 	if (sections.length === 0 || totalRows === 0) return null;
 
@@ -110,7 +79,7 @@ export const DiffView = memo(function DiffView({
           a shared vertical box, a tall card's bar was at its far end — out of
           reach until the box was scrolled down past the whole file. */}
 			<div className="flex w-full min-w-0 flex-col gap-2">
-				{shown.map((section, i) => (
+				{sections.map((section, i) => (
 					<FileDiffCard
 						key={`${section.path ?? ''}-${i}`}
 						section={section}
@@ -120,21 +89,9 @@ export const DiffView = memo(function DiffView({
 					/>
 				))}
 			</div>
-			{capped && (
-				<button
-					type="button"
-					onClick={() => setExpanded(true)}
-					className="w-full select-none py-1.5 text-center font-mono text-[11px]
-						text-neutral-500 hover:text-neutral-600"
-				>
-					… 还有 {totalRows - MAX_DIFF_LINES} 行，点击展开全部
-				</button>
-			)}
 		</div>
 	);
 });
-
-const MAX_DIFF_LINES = 200;
 
 const FileDiffCard = memo(function FileDiffCard({
 	section,
@@ -363,9 +320,8 @@ const DiffRow = memo(function DiffRow({
 	if (row.kind === 'hunk') {
 		return (
 			<div
-				className="select-none whitespace-pre
-					bg-[color-mix(in_srgb,var(--husk-n100)_70%,transparent)] px-3 py-px
-					text-[11px] text-neutral-500"
+				className="bg-[color-mix(in_srgb,var(--husk-n100)_70%,transparent)] px-3
+					py-px text-[11px] whitespace-pre text-neutral-500 select-none"
 			>
 				<span className="sticky left-3 inline-block">{row.text}</span>
 			</div>
@@ -375,8 +331,8 @@ const DiffRow = memo(function DiffRow({
 	if (row.kind === 'meta') {
 		return (
 			<div
-				className="select-none whitespace-pre px-3 text-[11px] italic
-					text-neutral-500"
+				className="px-3 text-[11px] whitespace-pre text-neutral-500 italic
+					select-none"
 			>
 				<span className="sticky left-3 inline-block">{row.text}</span>
 			</div>
