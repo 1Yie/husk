@@ -3,7 +3,7 @@
 use crate::control::guarded;
 use crate::session_manager::Controlled;
 use agent_capabilities::{DesktopCtx, UiCtx};
-pub use agent_computer::ui::ScreenPoint;
+pub use agent_computer::{ui::ScreenPoint, ScrollDir};
 use agent_kernel::tools::{
     registry::{ToolError, ToolSpec},
     ToolCtx, ToolRegistry,
@@ -70,11 +70,14 @@ static CURSOR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub enum CursorPoint {
     Normalized([f64; 2]),
     Screen(ScreenPoint),
+    /// Desktop coordinates before a screenshot, or the current system pointer.
+    Desktop(Option<[i32; 2]>),
 }
 
 pub enum OverlayEvent {
     Move(StopHandle, CursorPoint, Option<Ack>),
     Click(StopHandle),
+    Scroll(StopHandle, ScrollDir),
     HideCursor(Ack),
     RestoreCursor,
     Show(StopHandle),
@@ -140,12 +143,31 @@ struct Preview {
 }
 
 impl Preview {
-    fn new(action: PointerAction, ctx: &ToolCtx) -> Option<Self> {
+    fn new(args: &serde_json::Value, ctx: &ToolCtx, scroll: bool) -> Option<Self> {
+        let action = match pointer_action(args) {
+            Some(action) => action,
+            // Global scroll accepts no coordinate. Never substitute the system
+            // pointer for an unresolved application snapshot.
+            None if scroll
+                && args["coordinate"].is_null()
+                && args["app"].is_null()
+                && args["snapshot_id"].is_null()
+                && args["element"].is_null() =>
+            {
+                return Some(Self {
+                    point: CursorPoint::Desktop(None),
+                    end: None,
+                    click: false,
+                });
+            }
+            None => return None,
+        };
         let normalize = |at| {
             ctx.desktop()
                 .ok()?
                 .normalize(at)
                 .map(CursorPoint::Normalized)
+                .or_else(|| scroll.then_some(CursorPoint::Desktop(Some(at))))
         };
         let (at, end, click) = match action {
             PointerAction::Move(at) => (at, None, false),
@@ -248,16 +270,27 @@ impl DesktopSession {
                     .input_permission(&action)
                     .ok_or_else(|| ToolError::Failed("desktop control no longer allowed".into()))?;
                 let stop = controller.acquire()?;
+                let direction = if action == "scroll" {
+                    match args["scroll_direction"].as_str().map(str::trim) {
+                        Some("down") => Some(ScrollDir::Down),
+                        Some("up") => Some(ScrollDir::Up),
+                        Some("left") => Some(ScrollDir::Left),
+                        Some("right") => Some(ScrollDir::Right),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let pointer = OVERLAY
                     .get()
                     .filter(|_| settings().show_cursor)
-                    .and_then(|_| pointer_action(&args));
+                    .and_then(|_| Preview::new(&args, &ctx, direction.is_some()));
                 let _cursor = if pointer.is_some() {
                     Some(CURSOR.lock().await)
                 } else {
                     None
                 };
-                let preview = match pointer.and_then(|p| Preview::new(p, &ctx)) {
+                let preview = match pointer {
                     Some(p) if p.show(&stop).await => Some(p),
                     _ => None,
                 };
@@ -275,6 +308,9 @@ impl DesktopSession {
                     (OVERLAY.get(), preview.as_ref().and_then(|p| p.end))
                 {
                     send(OverlayEvent::Move(stop.clone(), end, None));
+                }
+                if let (Some(send), Some(dir), Some(_)) = (OVERLAY.get(), direction, &preview) {
+                    send(OverlayEvent::Scroll(stop.clone(), dir));
                 }
                 let result = exec(args, ctx).await;
                 if let Some(send) = OVERLAY.get() {
@@ -382,7 +418,7 @@ mod tests {
         }
 
         async fn scroll(&self, _dir: ScrollDir, _amount: i32, _at: Option<[i32; 2]>) -> Result<()> {
-            unreachable!()
+            Ok(())
         }
 
         async fn cursor_position(&self) -> Result<[i32; 2]> {
@@ -481,6 +517,30 @@ mod tests {
         capture.abort();
         assert!(capture.await.unwrap_err().is_cancelled());
         assert!(matches!(rx.recv().await, Some(OverlayEvent::RestoreCursor)));
+        let scroll = tokio::spawn(exec(
+            serde_json::json!({"action":"scroll","scroll_direction":"down"}),
+            Arc::new(ToolCtx::new().with_desktop(pointer.clone())),
+        ));
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("missing scroll cursor");
+        let Some(OverlayEvent::Move(_, CursorPoint::Desktop(None), Some(ack))) = event else {
+            panic!()
+        };
+        ack.send(Ok(())).unwrap();
+        scroll.await.unwrap().unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OverlayEvent::Scroll(_, ScrollDir::Down))
+        ));
+        let raw =
+            serde_json::json!({"action":"scroll","scroll_direction":"down","coordinate":[80,60]});
+        assert_eq!(
+            Preview::new(&raw, &ctx, true).unwrap().point,
+            CursorPoint::Desktop(Some([80, 60]))
+        );
+        let scoped = serde_json::json!({"action":"scroll","scroll_direction":"down","app":"Editor","snapshot_id":12,"element":2});
+        assert!(Preview::new(&scoped, &ctx, true).is_none());
         let click = |x| {
             tokio::spawn(exec(
                 serde_json::json!({"action":"left_click","coordinate":[x,25]}),

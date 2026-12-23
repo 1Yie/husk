@@ -36,6 +36,33 @@ function createHuskCursor(host) {
       );
       animation: breathe 2s ease-in-out infinite alternate;
     }
+    #pointer.scrolling::after {
+      content: "";
+      position: absolute;
+      left: 22px;
+      top: 4px;
+      width: 8px;
+      height: 8px;
+      border: solid #7967ef;
+      border-width: 0 3px 3px 0;
+      border-radius: 1px;
+      filter: drop-shadow(0 0 1.5px white);
+      animation: wheel 620ms ease-out both;
+    }
+    @keyframes wheel {
+      from { transform: rotate(var(--direction)) translateY(-4px) rotate(45deg); }
+      55% { opacity: 1; }
+      to { opacity: 0; transform: rotate(var(--direction)) translateY(9px) rotate(45deg); }
+    }
+    @keyframes wheel-static {
+      to { opacity: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #pointer.scrolling::after {
+        transform: rotate(calc(var(--direction) + 45deg));
+        animation: wheel-static 620ms step-end both;
+      }
+    }
     #arrow,
     svg {
       position: absolute;
@@ -170,13 +197,13 @@ function createHuskCursor(host) {
       cancelAnimationFrame(frame);
       target = undefined;
       pointer.hidden = true;
-      pointer.classList.remove("pressed");
+      pointer.classList.remove("pressed", "scrolling");
       vx = vy = 0;
     },
     move(a, b, smooth) {
       target = [a, b];
       cancelAnimationFrame(frame);
-      pointer.classList.remove("pressed");
+      pointer.classList.remove("pressed", "scrolling");
       if (!smooth || pointer.hidden || document.hidden || reduced.matches) {
         settle();
         pointer.hidden = false;
@@ -188,16 +215,24 @@ function createHuskCursor(host) {
       frame = requestAnimationFrame(tick);
       return true;
     },
+    scroll(angle) {
+      if (pointer.hidden) return;
+      settle();
+      pointer.classList.remove("pressed", "scrolling");
+      pointer.style.setProperty("--direction", angle + "deg");
+      void pointer.offsetWidth;
+      pointer.classList.add("scrolling");
+    },
     click() {
       if (reduced.matches || pointer.hidden) return;
       settle();
-      pointer.classList.remove("pressed");
+      pointer.classList.remove("pressed", "scrolling");
       void pointer.offsetWidth;
       pointer.classList.add("pressed");
     },
     hide() {
       pointer.style.visibility = "hidden";
-      pointer.classList.remove("pressed");
+      pointer.classList.remove("pressed", "scrolling");
     },
     restore() {
       pointer.style.visibility = "";

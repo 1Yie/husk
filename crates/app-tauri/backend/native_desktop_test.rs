@@ -208,6 +208,28 @@ async fn exercise_cursor(app: &tauri::AppHandle, fixture: tauri::WebviewWindow) 
     send(OverlayEvent::RestoreCursor);
     check("getComputedStyle(pointer).visibility === 'visible'").await;
     let (tx, rx) = oneshot::channel();
+    send(OverlayEvent::Move(
+        stop.clone(),
+        CursorPoint::Desktop(None),
+        Some(tx),
+    ));
+    rx.await.unwrap().unwrap();
+    send(OverlayEvent::Scroll(
+        stop.clone(),
+        husk_host::desktop::ScrollDir::Down,
+    ));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    check("!pointer.hidden && pointer.classList.contains('scrolling') && getComputedStyle(pointer, '::after').opacity > 0").await;
+    let (tx, rx) = oneshot::channel();
+    send(OverlayEvent::Move(
+        stop.clone(),
+        CursorPoint::Desktop(Some([160, 120])),
+        Some(tx),
+    ));
+    rx.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    check("!pointer.hidden && !pointer.classList.contains('scrolling') && Math.abs(pointer.getBoundingClientRect().x - 160) < 1").await;
+    let (tx, rx) = oneshot::channel();
     let handle = app.clone();
     app.run_on_main_thread(move || {
         let id = |label| {

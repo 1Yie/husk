@@ -1,5 +1,5 @@
 //! Decorative cursor only. The chat stop command remains independent of this window.
-use husk_host::desktop::{settings, CursorPoint, OverlayEvent, StopHandle};
+use husk_host::desktop::{settings, CursorPoint, OverlayEvent, ScrollDir, StopHandle};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 fn close_cursor(app: &AppHandle) {
@@ -288,6 +288,27 @@ fn normalized(app: &AppHandle, point: CursorPoint) -> Option<[f64; 2]> {
         let screen: NSRect = msg_send![primary, frame];
         let (frame, p, target) = match point {
             CursorPoint::Normalized(p) => (screen, p, None),
+            CursorPoint::Desktop(at) => {
+                // NSEvent uses AppKit points with a bottom-left origin. The
+                // desktop backend uses top-left points relative to display 0.
+                let pos: NSPoint = match at {
+                    Some([x, y]) => NSPoint::new(x.into(), screen.size.height - f64::from(y)),
+                    None => msg_send![class!(NSEvent), mouseLocation],
+                };
+                let count: usize = msg_send![screens, count];
+                let mut found = None;
+                for i in 0..count {
+                    let display: *mut AnyObject = msg_send![screens, objectAtIndex: i];
+                    let frame: NSRect = msg_send![display, frame];
+                    let x = (pos.x - frame.origin.x) / frame.size.width;
+                    let y = 1. - (pos.y - frame.origin.y) / frame.size.height;
+                    if (0.0..1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+                        found = Some((frame, [x, y], None));
+                        break;
+                    }
+                }
+                found?
+            }
             CursorPoint::Screen(at) => {
                 let id = u32::try_from(at.window?).ok()?;
                 let [x, y, w, h] = at.bounds;
@@ -328,6 +349,16 @@ fn normalized(app: &AppHandle, point: CursorPoint) -> Option<[f64; 2]> {
 fn normalized(app: &AppHandle, point: CursorPoint) -> Option<[f64; 2]> {
     let [x, y] = match point {
         CursorPoint::Normalized(p) => return Some(p),
+        CursorPoint::Desktop(Some([x, y])) => [x.into(), y.into()],
+        CursorPoint::Desktop(None) => {
+            let pos = app.cursor_position().ok()?;
+            let size = app.get_webview_window("computer-glow")?.inner_size().ok()?;
+            let p = [
+                pos.x / f64::from(size.width),
+                pos.y / f64::from(size.height),
+            ];
+            return p.iter().all(|v| (0.0..=1.0).contains(v)).then_some(p);
+        }
         CursorPoint::Screen(at) => {
             #[cfg(target_os = "windows")]
             {
@@ -517,15 +548,24 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
                 }
             }
         }
-        OverlayEvent::Click(stop) => {
-            if settings().click_feedback
-                && settings().show_cursor
+        OverlayEvent::Click(ref stop) | OverlayEvent::Scroll(ref stop, _) => {
+            let config = settings();
+            if config.enabled
+                && config.show_cursor
                 && state.0.lock().is_ok_and(|slot| {
                     slot.as_ref()
-                        .is_some_and(|o| o.stop.same(&stop) && stop.active() && o.cursor_ready)
+                        .is_some_and(|o| o.stop.same(stop) && stop.active() && o.cursor_ready)
                 })
             {
-                let _ = cursor(app, "window.cursor.click()".into());
+                let script = match event {
+                    OverlayEvent::Click(_) if config.click_feedback => "window.cursor.click()",
+                    OverlayEvent::Scroll(_, ScrollDir::Down) => "window.cursor.scroll(0)",
+                    OverlayEvent::Scroll(_, ScrollDir::Left) => "window.cursor.scroll(90)",
+                    OverlayEvent::Scroll(_, ScrollDir::Up) => "window.cursor.scroll(180)",
+                    OverlayEvent::Scroll(_, ScrollDir::Right) => "window.cursor.scroll(270)",
+                    _ => return,
+                };
+                let _ = cursor(app, script.into());
             }
         }
         OverlayEvent::HideCursor(tx) => {
