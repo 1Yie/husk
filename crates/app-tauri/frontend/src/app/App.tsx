@@ -99,8 +99,10 @@ import {
 import { MainLayout } from '@/app/layout/main-layout/index';
 import { ChatPage } from '@/features/chat/pages/chat/index';
 import { SettingsPage } from '@/features/settings/pages/index';
-import { OnboardingOverlay } from '@/features/onboarding/index';
-import type { OnboardingFinishAction } from '@/features/onboarding/step-ready';
+import {
+	OnboardingOverlay,
+	type OnboardingFinishAction,
+} from '@/features/onboarding';
 import { RawHistoryDialog } from '@/features/chat/components/raw-history-dialog/index';
 import {
 	CreateWorkspaceDialog,
