@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { EmptyAsciiLogo } from './chat-stream/empty-ascii-logo';
+import { EmptyAsciiLogo } from './empty-ascii-logo';
 
 export function EmptyHeading({
 	sessionKey,
