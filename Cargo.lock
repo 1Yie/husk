@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "agent-capabilities"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-computer",
  "agent-paths",
@@ -54,7 +54,7 @@ dependencies = [
 [[package]]
 name = "agent-code-mode"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-tool",
  "async-trait",
@@ -92,11 +92,12 @@ dependencies = [
 [[package]]
 name = "agent-computer"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "anyhow",
  "ashpd",
  "async-trait",
+ "computer-use-rs",
  "core-foundation",
  "core-graphics",
  "futures-util",
@@ -204,7 +205,7 @@ dependencies = [
 [[package]]
 name = "agent-paths"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "dirs",
 ]
@@ -212,7 +213,7 @@ dependencies = [
 [[package]]
 name = "agent-plugin"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-llm-core",
  "agent-paths",
@@ -239,7 +240,7 @@ dependencies = [
 [[package]]
 name = "agent-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -256,7 +257,7 @@ dependencies = [
 [[package]]
 name = "agent-skills"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "dirs",
  "serde_json",
@@ -305,7 +306,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-computer"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-capabilities",
  "agent-computer",
@@ -324,7 +325,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-fs"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-capabilities",
  "agent-tool",
@@ -352,7 +353,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-office"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -369,7 +370,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-serena"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -385,7 +386,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-shell"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -401,7 +402,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-web"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1#12212c59d84f2e1c6d9eeb5d535d5b157da8c6b1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=435b2dd37a1c183668fa0cb99ddba816f78a6a2a#435b2dd37a1c183668fa0cb99ddba816f78a6a2a"
 dependencies = [
  "agent-capabilities",
  "agent-llm-core",
@@ -509,7 +510,7 @@ dependencies = [
  "percent-encoding",
  "windows-sys 0.61.2",
  "wl-clipboard-rs",
- "x11rb",
+ "x11rb 0.13.2",
 ]
 
 [[package]]
@@ -716,6 +717,43 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
+name = "atspi"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bf601cccedfffec598ec2db1f9d6745885458bccc0e8916d7023f017c94b3d0"
+dependencies = [
+ "atspi-common",
+ "atspi-proxies",
+]
+
+[[package]]
+name = "atspi-common"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8a79bed3f5b408ce3152f36e07327a845e6ed5d7e2821a89264037dbcc11daf"
+dependencies = [
+ "enumflags2",
+ "serde",
+ "static_assertions",
+ "zbus 5.19.0",
+ "zbus-lockstep",
+ "zbus-lockstep-macros",
+ "zbus_names",
+ "zvariant",
+]
+
+[[package]]
+name = "atspi-proxies"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53403acd3ab2fdb5914f6558da22e540fc07656fce5510f8c02be0e6ef68413e"
+dependencies = [
+ "atspi-common",
+ "serde",
+ "zbus 5.19.0",
+]
 
 [[package]]
 name = "autocfg"
@@ -1171,6 +1209,30 @@ dependencies = [
  "ryu",
  "serde",
  "static_assertions",
+]
+
+[[package]]
+name = "computer-use-rs"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "302f2a75e5a4f48e946366745cbb1fa4b800cd7590433194e64d8d3d2af70e3a"
+dependencies = [
+ "atspi",
+ "bitflags 2.13.2",
+ "block2",
+ "image",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-application-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
+ "x11rb 0.14.0",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -5134,12 +5196,24 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-quartz-core",
  "objc2-uniform-type-identifiers",
+]
+
+[[package]]
+name = "objc2-application-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69282c2b5bc58fba07cb9de2113619532eb551e98efe3d8d695509ef45fbd53b"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -5182,6 +5256,7 @@ checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
  "bitflags 2.13.2",
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-io-surface",
@@ -5267,6 +5342,19 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2",
  "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-screen-capture-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74b7c5390f477482f001bc354d6571a70db7e4f8d5288e860c45521fbce11394"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation",
 ]
 
@@ -9614,7 +9702,18 @@ checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
 dependencies = [
  "gethostname",
  "rustix",
- "x11rb-protocol",
+ "x11rb-protocol 0.13.2",
+]
+
+[[package]]
+name = "x11rb"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8885a854a8bfdf87a301e53e41b17c5f8f33639903131338b997b1eb614f44"
+dependencies = [
+ "gethostname",
+ "rustix",
+ "x11rb-protocol 0.14.0",
 ]
 
 [[package]]
@@ -9622,6 +9721,12 @@ name = "x11rb-protocol"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
+
+[[package]]
+name = "x11rb-protocol"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acf4d1bc32aa46eec18caa634ec3cf4c05bfa151f12b93b510b15190f69a1ca8"
 
 [[package]]
 name = "xxhash-rust"
@@ -9716,6 +9821,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "zbus-lockstep"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6998de05217a084b7578728a9443d04ea4cd80f2a0839b8d78770b76ccd45863"
+dependencies = [
+ "zbus_xml",
+ "zvariant",
+]
+
+[[package]]
+name = "zbus-lockstep-macros"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10da05367f3a7b7553c8cdf8fa91aee6b64afebe32b51c95177957efc47ca3a0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "zbus-lockstep",
+ "zbus_xml",
+ "zvariant",
+]
+
+[[package]]
 name = "zbus-secret-service-keyring-store"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9775,6 +9904,18 @@ dependencies = [
  "serde",
  "syn 3.0.10",
  "winnow",
+]
+
+[[package]]
+name = "zbus_xml"
+version = "5.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1586c021a01ca0a9216dcd874e546382e156a5cbab5fab6cb5f10087e22682a"
+dependencies = [
+ "serde",
+ "winnow",
+ "zbus_names",
+ "zvariant",
 ]
 
 [[package]]
