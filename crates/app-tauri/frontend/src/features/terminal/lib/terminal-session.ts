@@ -3,7 +3,7 @@ import { Terminal, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { isMac } from '@/lib/platform';
-import type { TerminalCursorStyle } from './preferences';
+import type { TerminalCursorStyle } from '../stores/preferences';
 import { isLayoutResizing } from '@/lib/layout-resize';
 import { queueTerminalWork } from './render-queue';
 

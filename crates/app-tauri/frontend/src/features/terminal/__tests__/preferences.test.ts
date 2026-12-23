@@ -5,7 +5,7 @@ import {
 	resolveTerminalPalette,
 	sanitizeTerminalPrefs,
 	useTerminalPrefs,
-} from '../preferences';
+} from '../stores/preferences';
 
 beforeEach(() => {
 	localStorage.clear();

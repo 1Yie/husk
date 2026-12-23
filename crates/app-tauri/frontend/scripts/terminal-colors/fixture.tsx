@@ -1,10 +1,10 @@
 import {
 	TerminalSession,
 	type TerminalAppearance,
-} from '../../src/features/terminal/terminal-session';
+} from '../../src/features/terminal/lib/terminal-session';
 import { probeHidden, setShellTheme, shell } from './tauri';
 import '../../src/index.css';
-import '../../src/features/terminal/terminal.css';
+import '../../src/features/terminal/components/terminal-view/terminal-view.css';
 
 const light = new URLSearchParams(location.search).get('theme') === 'light';
 document.documentElement.classList.toggle('dark', !light);

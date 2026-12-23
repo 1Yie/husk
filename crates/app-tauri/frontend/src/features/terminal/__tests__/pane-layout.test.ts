@@ -6,7 +6,7 @@ import {
 	resizeSplit,
 	splitPane,
 	type PaneLayout,
-} from '../pane-layout';
+} from '../lib/pane-layout';
 
 function leaf(key: number, cwd?: string): PaneLayout {
 	return Object.freeze({

@@ -1,0 +1,32 @@
+.terminal-panel__tabs {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	min-width: 0;
+	flex: 1;
+	overflow-x: auto;
+	overflow-y: hidden;
+	overscroll-behavior-x: contain;
+	scrollbar-width: none;
+}
+.terminal-panel__tab-strip {
+	display: flex;
+	flex: 0 1 auto;
+	min-width: 0;
+	max-width: 70%;
+	align-items: center;
+}
+.terminal-panel__tab-navigation {
+	display: flex;
+	flex: none;
+}
+.terminal-panel__tab-navigation .terminal-panel__icon {
+	width: 24px;
+}
+.terminal-panel__tabs::-webkit-scrollbar {
+	display: none;
+}
+.terminal-panel__tabs[data-dragging='true'],
+.terminal-panel__tabs[data-dragging='true'] button {
+	cursor: grabbing;
+}

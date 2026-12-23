@@ -1,4 +1,4 @@
-import { useSshProjects } from '@/features/terminal/ssh-projects';
+import { useSshProjects } from '@/features/terminal/stores/ssh-projects';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ShortcutHint, TerminalToggle } from '@/components/layout-controls';
 import iconUrl from '@/assets/husk-icon.png';

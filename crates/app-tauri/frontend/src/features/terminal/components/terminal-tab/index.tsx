@@ -21,9 +21,10 @@ import {
 	ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { openSettings } from '@/lib/settings-bus';
-import type { SplitDirection } from './pane-layout';
+import type { SplitDirection } from '../../lib/pane-layout';
 
 import { INK_OVERLAY_DESTRUCTIVE } from '@/lib/theme';
+import './terminal-tab.css';
 
 const ITEM = 'gap-2 text-xs cursor-pointer';
 const DANGER = `${ITEM} ${INK_OVERLAY_DESTRUCTIVE}`;

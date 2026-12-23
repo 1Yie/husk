@@ -3,7 +3,7 @@ import {
 	TerminalSession,
 	type SessionState,
 	type TerminalAppearance,
-} from '../terminal-session';
+} from '../lib/terminal-session';
 import { beginLayoutResize } from '../../../lib/layout-resize';
 
 const mocks = vi.hoisted(() => ({

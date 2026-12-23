@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { createTerminalResizePreview } from '../resize-preview';
+import { createTerminalResizePreview } from '../lib/resize-preview';
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());

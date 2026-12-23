@@ -34,11 +34,11 @@ import {
 	type TerminalCursorStyle,
 	type TerminalPalette,
 	type TerminalSchemeId,
-} from '@/features/terminal/preferences';
+} from '@/features/terminal/stores/preferences';
 import {
 	terminalFontOptions,
 	useSystemTerminalFonts,
-} from '@/features/terminal/fonts';
+} from '@/features/terminal/lib/fonts';
 
 const CURSORS: { value: TerminalCursorStyle; label: string }[] = [
 	{ value: 'block', label: '方块' },

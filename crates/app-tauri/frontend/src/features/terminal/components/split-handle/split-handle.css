@@ -1,0 +1,16 @@
+.terminal-panel__splitter {
+	position: absolute;
+	z-index: 4;
+	touch-action: none;
+	outline: none;
+}
+.terminal-panel__splitter[data-direction='columns'] {
+	width: 6px;
+	transform: translateX(-50%);
+	cursor: col-resize;
+}
+.terminal-panel__splitter[data-direction='rows'] {
+	height: 6px;
+	transform: translateY(-50%);
+	cursor: row-resize;
+}

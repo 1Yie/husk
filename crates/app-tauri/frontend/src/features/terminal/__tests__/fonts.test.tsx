@@ -15,13 +15,13 @@ import {
 	terminalFontOptions,
 	useSystemTerminalFonts,
 	type SystemTerminalFont,
-} from '../fonts';
+} from '../lib/fonts';
 import {
 	DEFAULT_TERMINAL_PREFS,
 	resolveTerminalFont,
 	sanitizeTerminalPrefs,
 	useTerminalPrefs,
-} from '../preferences';
+} from '../stores/preferences';
 
 beforeEach(() => {
 	useTerminalPrefs.setState(DEFAULT_TERMINAL_PREFS);

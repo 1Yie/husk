@@ -21,7 +21,7 @@ import { useLayoutStore } from '@/app/layout/layout-store';
 import { Toaster } from '@/components/ui/notch-toaster';
 import { toast } from '@/lib/toast';
 
-import { TerminalDock } from '@/features/terminal/terminal-dock';
+import { TerminalDock } from '@/features/terminal/components/terminal-dock';
 import {
 	activeViewNow,
 	isRunningNow,

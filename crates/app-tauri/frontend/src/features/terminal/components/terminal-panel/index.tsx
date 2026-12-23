@@ -8,18 +8,18 @@ import {
 } from 'react';
 import { beginLayoutResize } from '@/lib/layout-resize';
 import { framedShell } from '@/lib/platform';
-import type { TerminalAppearance } from './terminal-session';
+import type { TerminalAppearance } from '../../lib/terminal-session';
 import {
 	isAppDark,
 	resolveTerminalFont,
 	resolveTerminalPalette,
 	useTerminalPrefs,
 	type TerminalPrefs,
-} from './preferences';
-import { afterTerminalReveal } from './reveal';
-import { createTerminalResizePreview } from './resize-preview';
-import { TerminalWorkspace } from './terminal-workspace';
-import './terminal.css';
+} from '../../stores/preferences';
+import { afterTerminalReveal } from '../../lib/reveal';
+import { createTerminalResizePreview } from '../../lib/resize-preview';
+import { TerminalWorkspace } from '../terminal-workspace';
+import './terminal-panel.css';
 
 export interface TerminalPanelProps {
 	open: boolean;

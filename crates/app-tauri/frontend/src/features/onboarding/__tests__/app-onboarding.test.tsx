@@ -12,7 +12,7 @@ await vi.hoisted(async () => {
 	installDomMocks();
 });
 
-vi.mock('@/features/terminal/terminal-dock', () => ({
+vi.mock('@/features/terminal/components/terminal-dock', () => ({
 	TerminalDock: () => null,
 }));
 vi.mock('@/app/layout/main-layout/index', () => ({

@@ -1,0 +1,91 @@
+@reference '../../../../index.css';
+
+/* The screen takes the terminal scheme's own colours (`--terminal-bg/fg`, set
+   on the panel from 设置 › 终端); the chrome around it stays the app's. */
+.terminal-panel {
+	position: relative;
+	flex: none;
+	min-height: 0;
+	/* Above the composer's z-40, but confined to MainLayout's stacking context
+    so settings/dialog overlays still win. The main column clips the slide. */
+	z-index: 41;
+	overflow: hidden;
+	color: var(--husk-fg);
+	transition: height 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.terminal-panel[data-open='false'] {
+	pointer-events: none;
+}
+.terminal-panel__surface {
+	position: absolute;
+	inset: 0;
+	top: var(--terminal-gap, 0px);
+	display: flex;
+	min-height: 0;
+	contain: layout paint;
+	overflow: hidden;
+	background: var(--husk-bg);
+}
+.terminal-panel[data-resizing] {
+	transition: none;
+}
+.terminal-panel__inner {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-height: 0;
+	min-width: 0;
+	border-top: 1px solid var(--husk-border);
+}
+.terminal-panel__separator {
+	position: absolute;
+	top: 0;
+	left: 0;
+	right: 0;
+	z-index: 3;
+	height: 4px;
+	cursor: ns-resize;
+	touch-action: none;
+}
+.terminal-panel--inset,
+.terminal-panel--inset .terminal-panel__surface {
+	@apply rounded-lg;
+}
+.terminal-panel--inset .terminal-panel__inner {
+	@apply border-hairline rounded-lg border;
+}
+.terminal-panel--inset .terminal-panel__separator {
+	top: 0;
+	height: var(--terminal-gap);
+}
+.terminal-panel__icon {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	border-radius: 6px;
+	color: var(--husk-fg-muted);
+	transition:
+		background-color 120ms,
+		color 120ms;
+}
+.terminal-panel__icon:hover {
+	background: var(--husk-hover);
+	color: var(--husk-fg);
+}
+.terminal-panel__icon:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+.terminal-panel button:focus-visible {
+	outline: 2px solid var(--husk-focus);
+	outline-offset: -2px;
+}
+@media (prefers-reduced-motion: reduce) {
+	.terminal-panel,
+	.terminal-panel__separator::after {
+		transition: none;
+	}
+}

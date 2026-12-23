@@ -2,7 +2,7 @@ import { lazy, Suspense } from 'react';
 import { useLayoutStore } from '@/app/layout/layout-store';
 
 const TerminalPanel = lazy(() =>
-	import('./terminal-panel').then((module) => ({
+	import('../terminal-panel').then((module) => ({
 		default: module.TerminalPanel,
 	}))
 );

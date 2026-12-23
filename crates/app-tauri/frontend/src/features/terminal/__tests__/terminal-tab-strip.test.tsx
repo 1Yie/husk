@@ -3,8 +3,8 @@ import { act, createEvent, fireEvent, screen } from '@testing-library/react';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { renderWithProviders as render } from '@/test/render';
 import { TestResizeObserver } from '@/test/dom';
-import { TerminalTabStrip } from '../terminal-tab-strip';
-import { TerminalTab } from '../terminal-tab';
+import { TerminalTabStrip } from '../components/terminal-tab-strip';
+import { TerminalTab } from '../components/terminal-tab';
 
 let width: number;
 const close = vi.fn();

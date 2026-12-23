@@ -4,8 +4,8 @@ import { useLayoutStore } from '@/app/layout/layout-store';
 import {
 	quoteFontFamily,
 	BUNDLED_TERMINAL_FONT,
-} from '@/features/terminal/fonts';
-import { useTerminalPrefs } from '@/features/terminal/preferences';
+} from '@/features/terminal/lib/fonts';
+import { useTerminalPrefs } from '@/features/terminal/stores/preferences';
 
 const assert = (value: unknown, message: string) => {
 	if (!value) throw new Error(message);

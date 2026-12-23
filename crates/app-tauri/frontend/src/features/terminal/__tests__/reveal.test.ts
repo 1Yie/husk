@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { afterTerminalReveal } from '../reveal';
+import { afterTerminalReveal } from '../lib/reveal';
 
 let frames: Map<number, FrameRequestCallback>;
 let nextId: number;

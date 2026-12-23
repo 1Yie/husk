@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { beginLayoutResize } from '@/lib/layout-resize';
-import { queueTerminalWork } from '../render-queue';
+import { queueTerminalWork } from '../lib/render-queue';
 
 let cancellations: (() => void)[];
 beforeEach(() => {

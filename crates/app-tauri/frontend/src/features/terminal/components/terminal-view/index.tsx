@@ -29,11 +29,12 @@ import {
 	TerminalSession,
 	type SessionState,
 	type TerminalAppearance,
-} from './terminal-session';
-import type { TerminalPane } from './pane-layout';
-import { queueTerminalWork } from './render-queue';
+} from '../../lib/terminal-session';
+import type { TerminalPane } from '../../lib/pane-layout';
+import { queueTerminalWork } from '../../lib/render-queue';
 import { Skeleton } from '@/components/ui/skeleton';
 import { INK_OVERLAY_DESTRUCTIVE } from '@/lib/theme';
+import './terminal-view.css';
 
 const COPY_KEYS = shortcutLabel(isMac ? ['mod', 'c'] : ['mod', 'shift', 'c']);
 const PASTE_KEYS = shortcutLabel(isMac ? ['mod', 'v'] : ['mod', 'shift', 'v']);

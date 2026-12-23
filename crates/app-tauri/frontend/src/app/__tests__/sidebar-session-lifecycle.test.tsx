@@ -9,7 +9,7 @@ import {
 } from '@testing-library/react';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { useSshProjects } from '@/features/terminal/ssh-projects';
+import { useSshProjects } from '@/features/terminal/stores/ssh-projects';
 import { App } from '../App';
 import { streams } from '@/stores/session-stream';
 import { useAgentStore } from '@/stores/agent-store';
@@ -19,7 +19,7 @@ import type { ProjectSessionRow, SidebarSummary } from '@/types';
 
 // Keep the real App, session hook, view store and Tauri boundary. Only replace
 // heavy rendering surfaces; these tests exercise boot/navigation/eviction.
-vi.mock('@/features/terminal/terminal-dock', () => ({
+vi.mock('@/features/terminal/components/terminal-dock', () => ({
 	TerminalDock: () => null,
 }));
 vi.mock('@/app/layout/main-layout/index', () => ({

@@ -6,6 +6,7 @@ import {
 	type ReactNode,
 } from 'react';
 import { ChevronLeft, ChevronRight } from '@keyline-icons/react';
+import './terminal-tab-strip.css';
 
 type Drag = {
 	pointer: number;

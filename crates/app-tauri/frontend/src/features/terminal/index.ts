@@ -1,2 +1,2 @@
-export { TerminalPanel } from './terminal-panel';
-export type { TerminalPanelProps } from './terminal-panel';
+export { TerminalPanel } from './components/terminal-panel';
+export type { TerminalPanelProps } from './components/terminal-panel';

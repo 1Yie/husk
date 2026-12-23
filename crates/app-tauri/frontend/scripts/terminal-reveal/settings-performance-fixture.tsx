@@ -1,8 +1,8 @@
 import { createRoot } from 'react-dom/client';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { TerminalSettings } from '@/features/settings/pages/terminal';
-import { TerminalPanel } from '@/features/terminal/terminal-panel';
-import { TerminalSession } from '@/features/terminal/terminal-session';
+import { TerminalPanel } from '@/features/terminal/components/terminal-panel';
+import { TerminalSession } from '@/features/terminal/lib/terminal-session';
 import '../../src/index.css';
 
 const metrics = { applications: [] as number[], fits: 0 };

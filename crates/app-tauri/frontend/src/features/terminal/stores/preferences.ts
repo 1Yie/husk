@@ -4,7 +4,10 @@
 // pulling the renderer into its chunk.
 
 import { create } from 'zustand';
-import { BUNDLED_TERMINAL_FONT_STACK, normalizeTerminalFont } from './fonts';
+import {
+	BUNDLED_TERMINAL_FONT_STACK,
+	normalizeTerminalFont,
+} from '../lib/fonts';
 
 const STORAGE_KEY = 'husk.terminal.v1';
 

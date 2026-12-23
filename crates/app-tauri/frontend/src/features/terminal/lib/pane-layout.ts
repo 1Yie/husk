@@ -1,3 +1,6 @@
+export const MIN_PANE_WIDTH = 120;
+export const MIN_PANE_HEIGHT = 70;
+
 export type TerminalPane = { key: number; cwd?: string; ssh?: string };
 
 export type SplitDirection = 'columns' | 'rows';

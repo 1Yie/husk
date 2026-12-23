@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { TerminalPanel } from '@/features/terminal/terminal-panel';
+import { TerminalPanel } from '@/features/terminal/components/terminal-panel';
 import '../../src/index.css';
 
 function Fixture() {

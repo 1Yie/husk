@@ -4,12 +4,12 @@ import '../../src/index.css';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useLayoutStore } from '@/app/layout/layout-store';
 import { SessionSidebar } from '@/features/chat/components/session-sidebar';
-import { TerminalDock } from '@/features/terminal/terminal-dock';
-import { TerminalSession } from '@/features/terminal/terminal-session';
+import { TerminalDock } from '@/features/terminal/components/terminal-dock';
+import { TerminalSession } from '@/features/terminal/lib/terminal-session';
 import {
 	DEFAULT_TERMINAL_PREFS,
 	useTerminalPrefs,
-} from '@/features/terminal/preferences';
+} from '@/features/terminal/stores/preferences';
 import { MainLayout } from '@/app/layout/main-layout';
 import { ChatPage } from '@/features/chat/pages/chat';
 import { useAgentStore } from '@/stores/agent-store';

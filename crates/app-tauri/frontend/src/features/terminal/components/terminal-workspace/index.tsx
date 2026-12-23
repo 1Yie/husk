@@ -13,121 +13,37 @@ import {
 	SlidersHorizontal as Settings2,
 } from '@keyline-icons/react';
 import { toast } from '@/lib/toast';
-import { useSshProjects, type SshProject } from './ssh-projects';
+import { useSshProjects, type SshProject } from '../../stores/ssh-projects';
 import { openSettings } from '@/lib/settings-bus';
 import { TerminalVisibilityTooltip } from '@/components/layout-controls';
-import { TerminalTabStrip } from './terminal-tab-strip';
-import {
-	beginLayoutResize,
-	isLayoutResizing,
-	onLayoutResizeEnd,
-} from '@/lib/layout-resize';
-import { useTerminalPrefs } from './preferences';
-import type { SessionState, TerminalAppearance } from './terminal-session';
+import { TerminalTabStrip } from '../terminal-tab-strip';
+import { isLayoutResizing, onLayoutResizeEnd } from '@/lib/layout-resize';
+import { useTerminalPrefs } from '../../stores/preferences';
+import type {
+	SessionState,
+	TerminalAppearance,
+} from '../../lib/terminal-session';
 import {
 	layoutRectangles,
 	listPanes,
-	removePane,
 	resizeSplit,
 	splitPane,
-	type PaneLayout,
 	type SplitDirection,
-} from './pane-layout';
-import { MIN_PANE_HEIGHT, MIN_PANE_WIDTH, SplitHandle } from './split-handle';
-import { paneLabel, TerminalView } from './terminal-view';
-import { TerminalTab } from './terminal-tab';
+} from '../../lib/pane-layout';
+import { SplitHandle } from '../split-handle';
+import { paneLabel, TerminalView } from '../terminal-view';
+import { TerminalTab } from '../terminal-tab';
 
-const MAX_TERMINALS = 8;
-type Group = {
-	key: number;
-	layout: PaneLayout;
-	focused: number;
-	name?: string;
-};
-type Workspace = {
-	groups: Group[];
-	active: number;
-	states: Record<number, SessionState>;
-};
-function countPanes(groups: Group[]) {
-	return groups.reduce((sum, group) => sum + listPanes(group.layout).length, 0);
-}
-function hasSplitSpace(
-	rect: { width: number; height: number } | undefined,
-	bounds: { width: number; height: number },
-	direction: SplitDirection
-) {
-	return (
-		!!rect &&
-		rect.width * bounds.width >=
-			MIN_PANE_WIDTH * (direction === 'columns' ? 2 : 1) &&
-		rect.height * bounds.height >=
-			MIN_PANE_HEIGHT * (direction === 'rows' ? 2 : 1)
-	);
-}
-function withoutGroup(state: Workspace, key: number): Workspace {
-	const index = state.groups.findIndex((group) => group.key === key);
-	if (index < 0) return state;
-	const states = { ...state.states };
-	for (const pane of listPanes(state.groups[index].layout))
-		delete states[pane.key];
-	const groups = state.groups.filter((group) => group.key !== key);
-	return {
-		groups,
-		states,
-		active:
-			state.active === key
-				? (groups[Math.min(index, groups.length - 1)]?.key ?? 0)
-				: state.active,
-	};
-}
-function withoutPane(state: Workspace, key: number): Workspace {
-	const group = state.groups.find((group) =>
-		listPanes(group.layout).some((pane) => pane.key === key)
-	);
-	if (!group) return state;
-	const layout = removePane(group.layout, key);
-	if (!layout) return withoutGroup(state, group.key);
-	const focused =
-		group.focused === key ? listPanes(layout)[0].key : group.focused;
-	const states = { ...state.states };
-	delete states[key];
-	return {
-		...state,
-		states,
-		groups: state.groups.map((item) =>
-			item === group ? { ...group, layout, focused } : item
-		),
-	};
-}
-
-/** Suspend costly terminal fits until React has committed and painted new
- * pane rectangles. The views themselves remain mounted throughout. */
-function useLayoutCommit() {
-	const pending = useRef(new Set<{ frame: number; release: () => void }>());
-	useEffect(
-		() => () => {
-			for (const item of pending.current) {
-				cancelAnimationFrame(item.frame);
-				item.release();
-			}
-			pending.current.clear();
-		},
-		[]
-	);
-	return useCallback((update: () => void, after?: () => void) => {
-		const ticket = { frame: 0, release: beginLayoutResize() };
-		pending.current.add(ticket);
-		update();
-		ticket.frame = requestAnimationFrame(() => {
-			ticket.frame = requestAnimationFrame(() => {
-				pending.current.delete(ticket);
-				ticket.release();
-				after?.();
-			});
-		});
-	}, []);
-}
+import { useLayoutCommit } from '../../hooks/use-layout-commit';
+import {
+	MAX_TERMINALS,
+	type Workspace,
+	countPanes,
+	hasSplitSpace,
+	withoutGroup,
+	withoutPane,
+} from '../../lib/workspace';
+import './terminal-workspace.css';
 
 export function TerminalWorkspace({
 	id,

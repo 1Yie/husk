@@ -1,0 +1,117 @@
+.terminal-panel__view {
+	position: absolute;
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	min-width: 0;
+	overflow: hidden;
+	background: var(--terminal-bg, var(--husk-bg));
+}
+.terminal-panel__view[data-split] {
+	border: 1px solid var(--husk-border);
+}
+.terminal-panel__view[data-split][data-focused='true'] {
+	border-color: var(--husk-accent);
+}
+.terminal-panel__pane-heading {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex: none;
+	height: 24px;
+	padding: 0 4px 0 8px;
+	background: var(--husk-bg);
+	color: var(--husk-fg-muted);
+	font-size: 11px;
+}
+.terminal-panel__pane-close {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: none;
+	width: 20px;
+	height: 20px;
+	margin-left: auto;
+	border-radius: 4px;
+}
+.terminal-panel__pane-close::before {
+	content: '';
+	position: absolute;
+	inset: -2px;
+}
+.terminal-panel__pane-close:hover {
+	background: var(--husk-hover);
+	color: var(--husk-fg);
+}
+.terminal-panel__view[hidden] {
+	display: none;
+}
+.terminal-panel__screen {
+	flex: 1;
+	min-width: 0;
+	min-height: 0;
+	padding: 4px 4px 4px 12px;
+	overflow: hidden;
+}
+.terminal-panel__screen .xterm {
+	height: 100%;
+}
+.terminal-panel__screen .xterm-viewport {
+	overscroll-behavior: contain;
+	background-color: transparent !important;
+}
+.terminal-panel__loading {
+	position: absolute;
+	inset: 0;
+	overflow: hidden;
+	padding: 14px 12px;
+	pointer-events: none;
+	background: var(--terminal-bg);
+}
+.terminal-panel__view[data-split] .terminal-panel__loading {
+	top: 24px;
+}
+.terminal-panel__loading .terminal-panel__skeleton-line {
+	height: 10px;
+	border-radius: 3px;
+	background: color-mix(in srgb, var(--terminal-fg) 12%, var(--terminal-bg));
+}
+.terminal-panel__status {
+	position: absolute;
+	right: 12px;
+	bottom: 10px;
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	max-width: min(480px, calc(100% - 24px));
+	padding: 5px 6px 5px 10px;
+	border: 1px solid var(--husk-border);
+	border-radius: 8px;
+	background: var(--husk-card);
+	color: var(--husk-fg-secondary);
+	font-size: 12px;
+	box-shadow: 0 2px 8px rgb(0 0 0 / 0.08);
+}
+.terminal-panel__status[data-tone='error'] {
+	color: var(--husk-fg);
+}
+.terminal-panel__status > span {
+	margin-right: 4px;
+	max-height: 72px;
+	overflow: auto;
+	overflow-wrap: anywhere;
+}
+.terminal-panel__status button {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	gap: 4px;
+	height: 24px;
+	padding: 0 8px;
+	border-radius: 6px;
+	color: var(--husk-fg);
+}
+.terminal-panel__status button:hover {
+	background: var(--husk-hover);
+}

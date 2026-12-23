@@ -11,7 +11,7 @@ import {
 	ChevronDown,
 	RotateCcw,
 } from '@keyline-icons/react';
-import { useSshProjects } from '@/features/terminal/ssh-projects';
+import { useSshProjects } from '@/features/terminal/stores/ssh-projects';
 import { toast } from '@/lib/toast';
 import { useLinkedRoots } from '@/lib/linked-roots';
 import { Button } from '@/components/ui/button';

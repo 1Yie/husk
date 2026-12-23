@@ -2,15 +2,15 @@ import { useCallback, useEffect, useRef } from 'react';
 import { beginLayoutResize } from '@/lib/layout-resize';
 import {
 	layoutRectangles,
+	MIN_PANE_WIDTH,
+	MIN_PANE_HEIGHT,
 	resizeSplit,
 	type PaneLayout,
 	type SplitDirection,
-} from './pane-layout';
+} from '../../lib/pane-layout';
+import './split-handle.css';
 
 type SplitRect = ReturnType<typeof layoutRectangles>['splits'][number];
-export const MIN_PANE_WIDTH = 120;
-export const MIN_PANE_HEIGHT = 70;
-
 function paneBox(rect: {
 	x: number;
 	y: number;

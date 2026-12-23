@@ -8,15 +8,18 @@ import {
 import userEvent from '@testing-library/user-event';
 import { Profiler, useState } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { useSshProjects } from '../ssh-projects';
-import { TerminalPanel } from '../terminal-panel';
-import { TerminalDock } from '../terminal-dock';
+import { useSshProjects } from '../stores/ssh-projects';
+import { TerminalPanel } from '../components/terminal-panel';
+import { TerminalDock } from '../components/terminal-dock';
 import { renderWithProviders as render } from '@/test/render';
 import { TerminalToggle } from '@/components/layout-controls';
 import { useLayoutStore } from '@/app/layout/layout-store';
 import { isLayoutResizing } from '@/lib/layout-resize';
-import { DEFAULT_TERMINAL_PREFS, useTerminalPrefs } from '../preferences';
-import type { SessionState, TerminalAppearance } from '../terminal-session';
+import {
+	DEFAULT_TERMINAL_PREFS,
+	useTerminalPrefs,
+} from '../stores/preferences';
+import type { SessionState, TerminalAppearance } from '../lib/terminal-session';
 
 type FakeSession = {
 	ssh?: string;
@@ -30,7 +33,7 @@ type FakeSession = {
 };
 const sessions = vi.hoisted(() => [] as FakeSession[]);
 let paintedHeight: number | undefined;
-vi.mock('../terminal-session', () => ({
+vi.mock('../lib/terminal-session', () => ({
 	TerminalSession: class {
 		setVisible = vi.fn();
 		focus = vi.fn();

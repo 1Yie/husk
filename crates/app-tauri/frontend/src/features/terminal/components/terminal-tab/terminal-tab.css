@@ -1,0 +1,122 @@
+.terminal-panel__tab {
+	position: relative;
+	display: flex;
+	flex: none;
+	max-width: 100%;
+	align-items: center;
+	height: 24px;
+	border-radius: 6px;
+	color: var(--husk-fg-muted);
+	transition:
+		background-color 120ms,
+		color 120ms;
+}
+.terminal-panel__tab[data-dragging='true'] {
+	opacity: 0.55;
+}
+.terminal-panel__tab[data-drop-before]::before,
+.terminal-panel__tab[data-drop-after]::after {
+	content: '';
+	position: absolute;
+	z-index: 1;
+	top: 2px;
+	bottom: 2px;
+	width: 2px;
+	border-radius: 1px;
+	background: var(--husk-accent);
+	pointer-events: none;
+}
+.terminal-panel__tab[data-drop-before]::before {
+	left: 0;
+}
+.terminal-panel__tab[data-drop-after]::after {
+	right: 0;
+}
+.terminal-panel__tab:hover {
+	color: var(--husk-fg);
+}
+.terminal-panel__tab[data-active='true'] {
+	background: var(--husk-hover);
+	color: var(--husk-fg);
+}
+.terminal-panel__tab[data-state='open'] {
+	background: var(--husk-hover);
+}
+.terminal-panel__tab-rename {
+	width: 160px;
+	max-width: 180px;
+	height: 22px;
+	padding: 0 5px;
+	border: 1px solid var(--husk-focus);
+	border-radius: 4px;
+	outline: none;
+	background: var(--husk-bg);
+	color: var(--husk-fg);
+	font-size: 12px;
+	line-height: 16px;
+}
+.terminal-panel__tab > button[role='tab'] {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	height: 100%;
+	max-width: 180px;
+	min-width: 0;
+	touch-action: none;
+	padding: 0 2px 0 8px;
+	font-size: 12px;
+	white-space: nowrap;
+}
+.terminal-panel__tab > button[role='tab'] > svg {
+	flex: none;
+	opacity: 0.7;
+}
+.terminal-panel__tab-label {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.terminal-panel__tab-state {
+	flex: none;
+	font-size: 11px;
+	color: var(--husk-fg-muted);
+}
+.terminal-panel__tab[data-ended] .terminal-panel__tab-label {
+	opacity: 0.65;
+}
+.terminal-panel__tab-close {
+	position: relative;
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 18px;
+	margin-right: 3px;
+	border-radius: 4px;
+	color: var(--husk-fg-muted);
+	opacity: 0;
+	transition:
+		opacity 120ms,
+		background-color 120ms;
+}
+.terminal-panel__tab-close::before {
+	content: '';
+	position: absolute;
+	inset: -3px;
+}
+.terminal-panel__tab:hover .terminal-panel__tab-close,
+.terminal-panel__tab[data-active='true'] .terminal-panel__tab-close,
+.terminal-panel__tab-close:focus-visible {
+	opacity: 1;
+}
+.terminal-panel__tab-close:hover {
+	background: color-mix(in srgb, var(--husk-black) 8%, transparent);
+	color: var(--husk-fg);
+}
+@media (prefers-reduced-motion: reduce) {
+	.terminal-panel__tab,
+	.terminal-panel__tab-close {
+		transition: none;
+	}
+}
