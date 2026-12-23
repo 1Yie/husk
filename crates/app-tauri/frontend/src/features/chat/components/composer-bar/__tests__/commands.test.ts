@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 import {
 	BUILTIN_COMMANDS,
 	commandDesc,
+	commandError,
 	findCommand,
 	localCommandOf,
 } from '@/features/chat/components/composer-bar/commands';
@@ -10,6 +11,21 @@ describe('builtin command catalog', () => {
 	test('no command is listed twice', () => {
 		const names = BUILTIN_COMMANDS.map((cmd) => cmd.name);
 		expect(new Set(names).size).toBe(names.length);
+	});
+
+	test('both control environments are advertised in the desktop slash popup', () => {
+		expect(BUILTIN_COMMANDS.filter((c) => c.listed).map((c) => c.name)).toEqual(
+			['computer', 'browser']
+		);
+	});
+
+	test('/computer requires a task and allows attachments', () => {
+		expect(commandError('/browser', false)).toBe('请输入要执行的任务');
+		expect(commandError('/browser 搜索', true)).toBeUndefined();
+		expect(commandError('/computer', false)).toBe('请输入要执行的任务');
+		expect(commandError('/computer   ', false)).toBe('请输入要执行的任务');
+		expect(commandError('/computer 打开浏览器', false)).toBeUndefined();
+		expect(commandError('/computer 点击这个按钮', true)).toBeUndefined();
 	});
 
 	test('the desktop-local set is exactly the four UI actions', () => {

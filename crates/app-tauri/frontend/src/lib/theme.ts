@@ -84,7 +84,7 @@ export const FOCUS_RING =
 
 /** Shared mention/command/skill token styles for composer mirror & user bubble. */
 export const TOKEN_MIRROR_HIGHLIGHT =
-	'rounded-[5px] bg-[var(--husk-token-bg)] text-[var(--husk-token-fg)] ring-1 ring-[var(--husk-token-bg)] box-decoration-clone';
+	'rounded-[4px] bg-[var(--husk-token-bg)] py-[1px] text-[var(--husk-token-fg)] shadow-[0_0_0_1.5px_var(--husk-token-bg),0_0_0_2.5px_var(--husk-token-ring)] box-decoration-clone';
 export const TOKEN_CHIP_SURFACE =
 	'bg-[var(--husk-token-chip-bg)] text-[var(--husk-token-fg)] ring-1 ring-[var(--husk-token-ring)] ring-inset hover:bg-[var(--husk-token-chip-hover)]';
 

@@ -86,9 +86,9 @@
 		var(--husk-fg) 34%,
 		transparent
 	);
-	--husk-token-bg: #e7f1fa;
+	--husk-token-bg: #eef4fa;
 	--husk-token-fg: #235681;
-	--husk-token-ring: rgba(40, 95, 148, 0.14);
+	--husk-token-ring: rgba(35, 86, 129, 0.16);
 	--husk-token-chip-bg: rgba(255, 255, 255, 0.65);
 	--husk-token-chip-hover: #ffffff;
 	--husk-diff-add: #16a34a;
@@ -168,9 +168,9 @@
 	--husk-fg-secondary: #b4b4be;
 	--husk-fg-muted: #9a9aa4;
 	--husk-fg-dim: #8c8c97;
-	--husk-token-bg: #263e54;
+	--husk-token-bg: rgba(187, 220, 255, 0.11);
 	--husk-token-fg: #bbdcff;
-	--husk-token-ring: rgba(187, 220, 255, 0.16);
+	--husk-token-ring: rgba(187, 220, 255, 0.22);
 	--husk-token-chip-bg: rgba(255, 255, 255, 0.1);
 	--husk-token-chip-hover: rgba(255, 255, 255, 0.16);
 	--husk-diff-add: #34d399;

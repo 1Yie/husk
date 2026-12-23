@@ -17,6 +17,12 @@ test.each([
 		'/compact /remember\n@README.md\n$check-list',
 		['/compact', '/remember', '@README.md', '$check-list'],
 	],
+	[
+		'@Applications/IntelliJ IDEA.app/Contents/CodeResources',
+		['@Applications/IntelliJ IDEA.app/Contents/CodeResources'],
+	],
+	['看看 @README.md 支持 iOS/Android', ['@README.md']],
+	['看看 @src/foo.ts 和 a/b', ['@src/foo.ts']],
 ] as const)(
 	'mirrors the editable text without widening tokens: %s',
 	(value, tokens) => {
@@ -28,6 +34,22 @@ test.each([
 		).toEqual(tokens);
 	}
 );
+
+test('highlights picked @file mentions containing spaces exactly', () => {
+	const value = '检查 @My Folder/report final.pdf 然后总结';
+	const ref = createRef<HTMLDivElement>();
+	render(
+		<TokenMirror
+			value={value}
+			mirrorRef={ref}
+			knownMentions={['@My Folder/report final.pdf']}
+		/>
+	);
+	expect(ref.current?.textContent).toBe(value + '\u200b');
+	expect(
+		Array.from(ref.current!.querySelectorAll('span'), (el) => el.textContent)
+	).toEqual(['@My Folder/report final.pdf']);
+});
 
 test('paths and punctuation do not keep unrelated pickers open', () => {
 	expect(isMentionQuery('/', 'usr/local')).toBe(false);

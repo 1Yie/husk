@@ -1,5 +1,11 @@
 import { memo, useEffect, useMemo, useState } from 'react';
-import { FileCode, Terminal, Sparkles } from '@keyline-icons/react';
+import {
+	CursorSparkles,
+	Globe,
+	FileCode,
+	Sparkles,
+	Terminal,
+} from '@keyline-icons/react';
 import { ImageLightbox } from '../image-lightbox';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { TOKEN_CHIP_SURFACE } from '@/lib/theme';
@@ -10,7 +16,7 @@ import {
 	getCachedAttachmentImage,
 	setCachedAttachmentImage,
 } from '@/lib/attachment-cache';
-import { commandDesc } from '../composer-bar/commands';
+import { commandDesc, commandLabel } from '../composer-bar/commands';
 import { chatMarkdownComponents, InlineCodePill } from './markdown-components';
 import { MemoStreamdown } from './markdown-stream';
 
@@ -136,9 +142,20 @@ function UserTokenChip({ token }: { token: string }) {
 	const file = token.startsWith('@');
 	const command = token.startsWith('/');
 	const value = token.slice(1);
-	const Icon = file ? FileCode : command ? Terminal : Sparkles;
-	const label = file ? basename(value) : token;
-	const desc = command ? commandDesc(value.split(/\s/)[0]) : undefined;
+	const Icon = file
+		? FileCode
+		: token === '/computer'
+			? CursorSparkles
+			: token === '/browser'
+				? Globe
+				: command
+					? Terminal
+					: Sparkles;
+	const cmdName = command ? value.split(/\s/)[0] : '';
+	const label = file
+		? basename(value)
+		: (command && commandLabel(cmdName)) || token;
+	const desc = command ? commandDesc(cmdName) : undefined;
 	return (
 		<TooltipSimple
 			content={
@@ -149,7 +166,13 @@ function UserTokenChip({ token }: { token: string }) {
 					{file && /\.(png|jpe?g|gif|webp|bmp)$/i.test(value) && (
 						<MentionPreview path={value} />
 					)}
-					<span>{file ? value : `${command ? '指令' : '技能'} ${token}`}</span>
+					<span>
+						{file
+							? value
+							: command
+								? `${commandLabel(cmdName) ?? token}`
+								: `技能 ${token}`}
+					</span>
 					{desc && <span>{desc}</span>}
 				</span>
 			}
@@ -158,7 +181,7 @@ function UserTokenChip({ token }: { token: string }) {
 				tabIndex={0}
 				className={cn(
 					`inline-flex max-w-[min(19rem,90%)] items-center gap-1 rounded-md
-					px-1.5 align-[-0.25em] text-[13px] leading-5 font-medium
+					px-1.5 align-[-1px] text-[13px] leading-5 font-medium
 					transition-colors`,
 					TOKEN_CHIP_SURFACE
 				)}
@@ -204,6 +227,51 @@ const ATTACHMENT =
 	/^\s*?(?:<attached-image path="([^"]+)"(?:\s+name="([^"]*)")?\s*\/>|\[attached (image|text|any|binary): ([^\]]+?)(?: — [^\]]+)?\])[ \t]*$/gm;
 const SKILL_PROMPT_RE =
 	/^The user invoked the `([/$][^\s`]+)` skill\. Follow its instructions exactly\.\n\n---\n[\s\S]*$/;
+const COMPUTER_PROMPT_RE =
+	/^请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作，操作后验证结果。\n\n([\s\S]+)$/;
+
+export function cleanCopyText(md: string, workspaceRoot?: string): string {
+	const root = workspaceRoot?.replaceAll('\\', '/').replace(/\/$/, '');
+	const computer = COMPUTER_PROMPT_RE.exec(md);
+	if (computer) {
+		md = computer[1].trim();
+	}
+	const skill = SKILL_PROMPT_RE.exec(md);
+	if (skill) {
+		const args = /Skill arguments: ([\s\S]+)$/.exec(md)?.[1]?.trim();
+		md = args ?? '';
+	}
+	const file = (_match: string, path: string) => ` @${path} `;
+	const cleaned = md
+		.replace(
+			ATTACHMENT,
+			(_match, image: string, _name: string, kind: string, ref: string) => {
+				const path = image || ref;
+				const normalized = path.replaceAll('\\', '/');
+				if (
+					(image || kind === 'image') &&
+					root !== undefined &&
+					root !== '' &&
+					normalized.startsWith(root + '/') &&
+					!normalized.split('/').includes('..')
+				) {
+					return '';
+				}
+				return ` @${path} `;
+			}
+		)
+		.replace(WORKSPACE_FILE_BLOCK, file)
+		.replace(ATTACHED_FILE_BLOCK, file)
+		.trim();
+	// Strip a raw leading slash command or `$skill` token when followed by user
+	// task text so copying never drags command syntax along.
+	const leading =
+		/^(?:\/(?:computer|browser|compact|clear|undo|remember)|\$[A-Za-z_][\w.-]*)\s+([\s\S]+)$/.exec(
+			cleaned
+		);
+	if (leading) return leading[1].trim();
+	return cleaned;
+}
 
 export function parseSentMessage(md: string, workspaceRoot?: string) {
 	const images: Picture[] = [];
@@ -212,6 +280,10 @@ export function parseSentMessage(md: string, workspaceRoot?: string) {
 	if (skill) {
 		const args = /Skill arguments: ([\s\S]+)$/.exec(md)?.[1]?.trim();
 		md = `\`${skill[1]}\`${args ? ` ${args}` : ''}`;
+	}
+	const computer = COMPUTER_PROMPT_RE.exec(md);
+	if (computer) {
+		md = `\`/computer\` ${computer[1].trim()}`;
 	}
 	const file = (_match: string, path: string) => ` \`@${path}\` `;
 	const res = md

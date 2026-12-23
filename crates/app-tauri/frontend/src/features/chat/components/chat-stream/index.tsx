@@ -63,7 +63,7 @@ import {
 	RotateCcw,
 	GitReturn,
 } from '@keyline-icons/react';
-import { SentMessage, parseSentMessage } from './sent-message';
+import { SentMessage, cleanCopyText, parseSentMessage } from './sent-message';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import {
 	ChatTurnRail,
@@ -1802,7 +1802,11 @@ const ChatTurn = memo(function ChatTurn({
 				>
 					<SentMessage text={turn.userText} workspaceRoot={target.root} />
 					{turn.ts != null && (
-						<TurnFooter align="end" ts={turn.ts} copyText={turn.userText} />
+						<TurnFooter
+							align="end"
+							ts={turn.ts}
+							copyText={cleanCopyText(turn.userText, target.root)}
+						/>
 					)}
 				</div>
 			)}
