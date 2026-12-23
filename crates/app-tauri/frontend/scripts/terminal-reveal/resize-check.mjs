@@ -39,6 +39,9 @@ export async function checkResizeGrip(page, handle, name) {
 			neutral.style.color = 'var(--husk-fg-muted)';
 			el.append(neutral);
 			const color = getComputedStyle(neutral).color;
+			neutral.style.color =
+				'color-mix(in srgb, var(--husk-fg-muted) 65%, transparent)';
+			const muted = getComputedStyle(neutral).color;
 			neutral.remove();
 			const panel = el.closest('.terminal-panel').getBoundingClientRect();
 			return {
@@ -49,6 +52,8 @@ export async function checkResizeGrip(page, handle, name) {
 				opacity: Number(css.opacity),
 				color: css.backgroundColor,
 				neutral: color,
+				muted,
+				track: [r.width, r.height],
 				background: getComputedStyle(el).backgroundColor,
 				transition: css.transitionDuration,
 				centerError: [
@@ -116,9 +121,11 @@ export async function checkResizeGrip(page, handle, name) {
 		assert.equal(idle.opacity, 0, `${name}: idle is hidden`);
 		assert.deepEqual(
 			[idle.width, idle.height],
-			idle.orientation === 'vertical' ? [3, 26] : [26, 3]
+			idle.orientation === 'vertical'
+				? [2, idle.track[1] - 16]
+				: [idle.track[0] - 16, 2]
 		);
-		assert.equal(idle.color, idle.neutral);
+		assert.equal(idle.color, idle.muted);
 		assert.equal(
 			idle.background,
 			'rgba(0, 0, 0, 0)',
@@ -131,11 +138,11 @@ export async function checkResizeGrip(page, handle, name) {
 		assert.equal(
 			idle.clipped,
 			false,
-			'the entire pill is inside the clipped panel'
+			'the entire grip is inside the clipped panel'
 		);
 		await handle.hover();
 		await page.waitForTimeout(180);
-		assert.equal((await sample()).opacity, 0.8);
+		assert.equal((await sample()).opacity, 0.7);
 		await page.screenshot({
 			path: `${output}terminal-grip-${platform}-${name}-${theme}-hover.png`,
 		});
@@ -154,8 +161,8 @@ export async function checkResizeGrip(page, handle, name) {
 		await page.waitForTimeout(180);
 		assert.equal(
 			(await sample()).opacity,
-			0.8,
-			'real keyboard focus shows the pill'
+			0.7,
+			'real keyboard focus shows the grip'
 		);
 		const before = Number(await handle.getAttribute('aria-valuenow'));
 		await page.keyboard.press(name === 'columns' ? 'ArrowRight' : 'ArrowUp');
@@ -188,8 +195,10 @@ export async function checkResizeGrip(page, handle, name) {
 			p.y + (name === 'columns' ? 0 : -18)
 		);
 		await page.waitForTimeout(180);
-		assert.equal((await sample()).dragging, true);
-		assert.equal((await sample()).opacity, 0.8);
+		const dragging = await sample();
+		assert.equal(dragging.dragging, true);
+		assert.equal(dragging.opacity, 1);
+		assert.equal(dragging.color, dragging.neutral);
 		const held = await page.evaluate(() => ({
 			fits: window.__terminalMetrics.fits.filter(
 				(call) => call.at >= window.__gripStart
@@ -217,7 +226,7 @@ export async function checkResizeGrip(page, handle, name) {
 		assert.equal(
 			released.opacity,
 			0,
-			'release and mouse leave hide the pill without artificial blur'
+			'release and mouse leave hide the grip without artificial blur'
 		);
 		const settled = await page.evaluate(() => {
 			const nodes = [
