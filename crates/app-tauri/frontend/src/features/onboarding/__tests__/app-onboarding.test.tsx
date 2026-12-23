@@ -41,10 +41,10 @@ vi.mock('@/features/chat/components/dock', () => ({
 vi.mock('@/features/settings/pages/index', () => ({
 	SettingsPage: () => null,
 }));
-vi.mock('@/features/update/use-update', () => ({
+vi.mock('@/features/update/hooks/use-update', () => ({
 	useStartupUpdateCheck: () => {},
 }));
-vi.mock('@/features/update/update-dialog', () => ({
+vi.mock('@/features/update/components/update-dialog', () => ({
 	UpdateDialog: () => null,
 }));
 

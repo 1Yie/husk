@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { listenUpdateProgress, useUpdateStore } from './update-store';
+import { listenUpdateProgress, useUpdateStore } from '../stores/update-store';
 
 /** Let the first screen finish loading before the (silent) network check. */
 const STARTUP_DELAY_MS = 4000;

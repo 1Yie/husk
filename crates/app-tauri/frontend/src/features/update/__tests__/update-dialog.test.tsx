@@ -12,8 +12,8 @@ vi.mock('@/lib/agent-ipc/sessions', () => ({
 	cancelUpdate: vi.fn(async () => {}),
 }));
 
-import { UpdateDialog } from '../update-dialog';
-import { useUpdateStore, type UpdateState } from '../update-store';
+import { UpdateDialog } from '../components/update-dialog';
+import { useUpdateStore, type UpdateState } from '../stores/update-store';
 import type { UpdateCheck } from '@/lib/agent-ipc/sessions';
 
 const INFO: UpdateCheck = {

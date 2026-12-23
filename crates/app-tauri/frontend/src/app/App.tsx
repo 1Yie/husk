@@ -109,9 +109,11 @@ import {
 	type PrimaryDraft,
 } from '@/components/linked-roots';
 import { getVersion } from '@tauri-apps/api/app';
-import { UpdateDialog } from '@/features/update/update-dialog';
-import { useStartupUpdateCheck } from '@/features/update/use-update';
-import { useUpdateStore } from '@/features/update/update-store';
+import {
+	UpdateDialog,
+	useStartupUpdateCheck,
+	useUpdateStore,
+} from '@/features/update';
 import { WhatsNewDialog } from '@/features/whats-new/whats-new-dialog';
 import { writeLastSeenVersion } from '@/features/whats-new/storage';
 import { WorkspaceLoadingVeil } from '@/features/chat/components/workspace-loading-veil/index';

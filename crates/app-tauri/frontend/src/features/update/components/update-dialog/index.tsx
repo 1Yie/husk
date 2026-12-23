@@ -12,7 +12,11 @@ import {
 } from '@/components/ui/dialog';
 import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-stream';
 import { openUrl } from '@/lib/agent-ipc/sessions';
-import { canInstall, useUpdateStore, type UpdatePhase } from './update-store';
+import {
+	canInstall,
+	useUpdateStore,
+	type UpdatePhase,
+} from '../../stores/update-store';
 
 const PHASE_LABEL: Record<UpdatePhase, string> = {
 	download: '正在下载',

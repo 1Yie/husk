@@ -18,7 +18,7 @@ import {
 	type InstallMode,
 	type UpdateCheck,
 } from '@/lib/agent-ipc/sessions';
-import { canInstall, useUpdateStore } from '../update-store';
+import { canInstall, useUpdateStore } from '../stores/update-store';
 
 const NEWER: UpdateCheck = {
 	current: '0.3.0',
@@ -328,7 +328,7 @@ describe('update store', () => {
 	it('progress events only apply while installing', async () => {
 		await store().check({ silent: true });
 		const { listen } = await import('@tauri-apps/api/event');
-		const { listenUpdateProgress } = await import('../update-store');
+		const { listenUpdateProgress } = await import('../stores/update-store');
 		listenUpdateProgress();
 		const handler = vi.mocked(listen).mock.calls[0]?.[1] as
 			((e: { payload: unknown }) => void) | undefined;

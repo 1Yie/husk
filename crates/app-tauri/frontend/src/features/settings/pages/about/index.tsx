@@ -17,7 +17,7 @@ import { Button } from '@/components/ui/button';
 import { ItemIcon, SettingsSection, Tag } from '@/features/settings/components';
 import { openUrl } from '@/lib/agent-ipc/sessions';
 import { openOnboarding } from '@/lib/settings-bus';
-import { useUpdateStore } from '@/features/update/update-store';
+import { useUpdateStore } from '@/features/update/stores/update-store';
 import { cn } from '@/lib/utils';
 import { toast } from '@/lib/toast';
 import iconUrl from '@/assets/husk-icon.png';

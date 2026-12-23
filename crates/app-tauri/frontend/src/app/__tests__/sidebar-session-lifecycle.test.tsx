@@ -93,10 +93,10 @@ vi.mock('@/features/chat/components/dock', () => ({ SessionDock: () => null }));
 vi.mock('@/features/settings/pages/index', () => ({
 	SettingsPage: () => null,
 }));
-vi.mock('@/features/update/use-update', () => ({
+vi.mock('@/features/update/hooks/use-update', () => ({
 	useStartupUpdateCheck: () => {},
 }));
-vi.mock('@/features/update/update-dialog', () => ({
+vi.mock('@/features/update/components/update-dialog', () => ({
 	UpdateDialog: () => null,
 }));
 vi.mock('@/features/chat/components/workspace-loading-veil/index', () => ({
