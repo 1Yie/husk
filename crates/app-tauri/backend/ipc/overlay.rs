@@ -1,4 +1,4 @@
-//! Decorative cursor only. The chat stop command remains independent of this window.
+//! Click-through cursor and keyboard feedback. The chat stop command remains independent of this window.
 use husk_host::desktop::{settings, CursorPoint, OverlayEvent, ScrollDir, StopHandle};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -11,7 +11,7 @@ fn close_cursor(app: &AppHandle) {
     }
 }
 
-/// The fullscreen click-through frame — paints only the virtual cursor.
+/// The fullscreen click-through frame for cursor and key feedback.
 /// Click-through is the whole point: a normal window would eat every
 /// click the agent (and the user) tried to make.
 fn spawn_glow(app: &AppHandle) -> Result<(), String> {
@@ -150,6 +150,7 @@ struct Overlay {
     #[cfg(target_os = "macos")]
     following: bool,
     pending_move: Option<(CursorPoint, Ack)>,
+    pending_keys: Option<(Vec<String>, bool)>,
     hidden: Option<(u32, Ack)>,
 }
 
@@ -402,6 +403,7 @@ pub(super) fn clear_cursor(app: &AppHandle) {
     let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(o) = slot.as_mut() {
         o.pending_move = None;
+        o.pending_keys = None;
         #[cfg(target_os = "macos")]
         {
             o.target = None;
@@ -450,6 +452,30 @@ fn move_cursor(app: &AppHandle, _overlay: &mut Overlay, point: CursorPoint, ack:
     }
 }
 
+fn show_keys(app: &AppHandle, overlay: &mut Overlay, caps: Vec<String>) {
+    let config = settings();
+    if !config.enabled || !config.show_cursor || !overlay.stop.active() {
+        return;
+    }
+    if !overlay.cursor_ready {
+        overlay.pending_keys = Some((caps, false));
+        return;
+    }
+    // A shortcut has no pointer target. Stop tracking an earlier background
+    // window and use the display-sized, non-activating overlay.
+    #[cfg(target_os = "macos")]
+    {
+        overlay.target = None;
+        if normalized(app, CursorPoint::Normalized([0.5, 0.5])).is_none() {
+            return;
+        }
+    }
+    let _ = cursor(
+        app,
+        format!("window.cursor.keys({})", serde_json::json!(caps)),
+    );
+}
+
 #[tauri::command]
 pub fn computer_cursor_ready(window: tauri::WebviewWindow) {
     if window.label() != "computer-glow" {
@@ -462,6 +488,12 @@ pub fn computer_cursor_ready(window: tauri::WebviewWindow) {
         overlay.cursor_ready = true;
         if let Some((point, tx)) = overlay.pending_move.take() {
             move_cursor(app, overlay, point, Some(tx));
+        }
+        if let Some((caps, released)) = overlay.pending_keys.take() {
+            show_keys(app, overlay, caps);
+            if released {
+                let _ = cursor(app, "window.cursor.keysUp()".into());
+            }
         }
     }
 }
@@ -519,6 +551,7 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
                 #[cfg(target_os = "macos")]
                 following: false,
                 pending_move: None,
+                pending_keys: None,
                 hidden: None,
             });
             drop(slot);
@@ -530,6 +563,22 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
                 close_cursor(app);
             }
         }
+        OverlayEvent::Keys(stop, caps) => {
+            let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(o) = slot.as_mut().filter(|o| o.stop.same(&stop)) {
+                show_keys(app, o, caps);
+            }
+        }
+        OverlayEvent::KeysUp(stop) => {
+            let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(o) = slot.as_mut().filter(|o| o.stop.same(&stop)) {
+                if let Some((_, released)) = &mut o.pending_keys {
+                    *released = true;
+                } else if o.cursor_ready {
+                    let _ = cursor(app, "window.cursor.keysUp()".into());
+                }
+            }
+        }
         OverlayEvent::Move(stop, point, ack) => {
             let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
             let Some(o) = slot
@@ -538,6 +587,7 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
             else {
                 return;
             };
+            o.pending_keys = None;
             if o.cursor_ready {
                 move_cursor(app, o, point, ack);
             } else if let Some(tx) = ack {

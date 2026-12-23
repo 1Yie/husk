@@ -78,6 +78,8 @@ pub enum OverlayEvent {
     Move(StopHandle, CursorPoint, Option<Ack>),
     Click(StopHandle),
     Scroll(StopHandle, ScrollDir),
+    Keys(StopHandle, Vec<String>),
+    KeysUp(StopHandle),
     HideCursor(Ack),
     RestoreCursor,
     Show(StopHandle),
@@ -90,6 +92,16 @@ async fn cursor_ack(rx: oneshot::Receiver<Result<(), String>>) -> bool {
         result => {
             tracing::warn!(?result, "desktop cursor unavailable");
             false
+        }
+    }
+}
+
+// A cancelled hold must release its visual state as well.
+struct ReleaseKeys(StopHandle);
+impl Drop for ReleaseKeys {
+    fn drop(&mut self) {
+        if let Some(send) = OVERLAY.get() {
+            send(OverlayEvent::KeysUp(self.0.clone()));
         }
     }
 }
@@ -134,6 +146,47 @@ pub(crate) fn screenshot_spec() -> ToolSpec {
         .boxed()
     });
     guarded(spec)
+}
+
+// Never forward type/set_value text or a bare printable character to the HUD.
+fn key_caps(action: &str, args: &serde_json::Value) -> Option<Vec<String>> {
+    if !matches!(action, "key" | "hold_key") {
+        return None;
+    }
+    let text = args["text"].as_str()?.trim();
+    if text.is_empty() || text.len() > 64 {
+        return None;
+    }
+    let mut caps = Vec::new();
+    for token in text.split('+').map(str::trim) {
+        if caps.len() == 6 || token.is_empty() || token.chars().any(char::is_control) {
+            return None;
+        }
+        let lower = token.to_ascii_lowercase();
+        let label = match lower.as_str() {
+            "cmd" | "command" => "⌘",
+            "shift" => "⇧",
+            "ctrl" | "control" => "Ctrl",
+            "alt" | "option" if cfg!(target_os = "macos") => "⌥",
+            "alt" => "Alt",
+            "pageup" | "page_up" | "prior" => "Page Up",
+            "pagedown" | "page_down" | "next" => "Page Down",
+            "return" | "enter" => "Enter",
+            "escape" | "esc" => "Esc",
+            "left" => "←",
+            "right" => "→",
+            "up" => "↑",
+            "down" => "↓",
+            _ if token.chars().count() == 1 && caps.is_empty() => "•",
+            _ => token,
+        };
+        caps.push(if label.len() == 1 {
+            label.to_ascii_uppercase()
+        } else {
+            label.to_owned()
+        });
+    }
+    Some(caps)
 }
 
 struct Preview {
@@ -285,7 +338,11 @@ impl DesktopSession {
                     .get()
                     .filter(|_| settings().show_cursor)
                     .and_then(|_| Preview::new(&args, &ctx, direction.is_some()));
-                let _cursor = if pointer.is_some() {
+                let mut keys = OVERLAY
+                    .get()
+                    .filter(|_| settings().show_cursor)
+                    .and_then(|_| key_caps(&action, &args));
+                let _cursor = if pointer.is_some() || keys.is_some() {
                     Some(CURSOR.lock().await)
                 } else {
                     None
@@ -312,10 +369,25 @@ impl DesktopSession {
                 if let (Some(send), Some(dir), Some(_)) = (OVERLAY.get(), direction, &preview) {
                     send(OverlayEvent::Scroll(stop.clone(), dir));
                 }
+                // Hold feedback spans the backend call. A short key tap is
+                // animated only after the backend accepts the shortcut.
+                let _hold = if action == "hold_key" {
+                    keys.take().zip(OVERLAY.get()).map(|(caps, send)| {
+                        send(OverlayEvent::Keys(stop.clone(), caps));
+                        ReleaseKeys(stop.clone())
+                    })
+                } else {
+                    None
+                };
                 let result = exec(args, ctx).await;
                 if let Some(send) = OVERLAY.get() {
-                    if result.is_ok() && preview.is_some_and(|p| p.click) && stop.active() {
-                        send(OverlayEvent::Click(stop.clone()));
+                    if result.is_ok() && stop.active() {
+                        if let Some(caps) = keys {
+                            send(OverlayEvent::Keys(stop.clone(), caps));
+                            send(OverlayEvent::KeysUp(stop.clone()));
+                        } else if preview.is_some_and(|p| p.click) {
+                            send(OverlayEvent::Click(stop.clone()));
+                        }
                     }
                 }
                 result
@@ -413,8 +485,12 @@ mod tests {
             unreachable!()
         }
 
-        async fn key(&self, _combo: &str, _hold_ms: Option<u64>) -> Result<()> {
-            unreachable!()
+        async fn key(&self, combo: &str, hold_ms: Option<u64>) -> Result<()> {
+            if let Some(ms) = hold_ms {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            anyhow::ensure!(combo == "PageDown");
+            Ok(())
         }
 
         async fn scroll(&self, _dir: ScrollDir, _amount: i32, _at: Option<[i32; 2]>) -> Result<()> {
@@ -438,6 +514,16 @@ mod tests {
         let mut registry = ToolRegistry::default();
         let control = DesktopSession::install(&mut registry, target);
         (control, registry, cancel)
+    }
+
+    #[test]
+    fn only_key_actions_show_caps() {
+        let caps = |action, text| key_caps(action, &serde_json::json!({"text": text}));
+        assert_eq!(caps("key", "PageDown").unwrap(), ["Page Down"]);
+        assert_eq!(caps("hold_key", "cmd+shift+t").unwrap(), ["⌘", "⇧", "T"]);
+        assert_eq!(caps("key", "7").unwrap(), ["•"]);
+        assert!(caps("type", "private").is_none());
+        assert!(caps("set_value", "private").is_none());
     }
 
     #[tokio::test]
@@ -517,6 +603,31 @@ mod tests {
         capture.abort();
         assert!(capture.await.unwrap_err().is_cancelled());
         assert!(matches!(rx.recv().await, Some(OverlayEvent::RestoreCursor)));
+        for key in ["PageDown", "invalid"] {
+            let result = exec(
+                serde_json::json!({"action":"key", "text":key}),
+                Arc::new(ToolCtx::new().with_desktop(pointer.clone())),
+            )
+            .await;
+            if key == "PageDown" {
+                result.unwrap();
+                assert!(
+                    matches!(rx.try_recv(), Ok(OverlayEvent::Keys(_, caps)) if caps == ["Page Down"])
+                );
+                assert!(matches!(rx.try_recv(), Ok(OverlayEvent::KeysUp(_))));
+            } else {
+                assert!(result.is_err() && rx.try_recv().is_err());
+            }
+        }
+        let holding = tokio::spawn(exec(
+            serde_json::json!({"action":"hold_key","text":"PageDown","duration_ms":3000}),
+            Arc::new(ToolCtx::new().with_desktop(pointer.clone())),
+        ));
+        assert!(matches!(rx.recv().await, Some(OverlayEvent::Keys(_, _))));
+        assert!(!holding.is_finished());
+        holding.abort();
+        assert!(holding.await.unwrap_err().is_cancelled());
+        assert!(matches!(rx.try_recv(), Ok(OverlayEvent::KeysUp(_))));
         let scroll = tokio::spawn(exec(
             serde_json::json!({"action":"scroll","scroll_direction":"down"}),
             Arc::new(ToolCtx::new().with_desktop(pointer.clone())),

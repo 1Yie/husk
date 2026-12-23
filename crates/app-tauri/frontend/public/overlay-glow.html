@@ -12,19 +12,111 @@
 				pointer-events: none;
 				user-select: none;
 			}
+			#keys:not([hidden]) {
+				position: fixed;
+				bottom: max(54px, 9vh);
+				left: 50%;
+				transform: translateX(-50%);
+				display: flex;
+				align-items: center;
+				gap: 7px;
+				animation: appear 130ms ease-out both;
+			}
+			kbd {
+				box-sizing: border-box;
+				min-width: 46px;
+				padding: 0 14px;
+				text-align: center;
+				font: 600 18px/42px system-ui, sans-serif;
+				color: #5140a6;
+				background: linear-gradient(#fff, #eeebff);
+				border: 2px solid white;
+				border-radius: 13px;
+				box-shadow: 0 3px 0 #b7acf7, 0 5px 14px #5345ac47, 0 0 25px #8b7cf773;
+				white-space: nowrap;
+				transition: transform 180ms cubic-bezier(.2, 1.5, .4, 1), box-shadow 160ms;
+			}
+			#keys.down kbd {
+				transform: translateY(3px) scale(.95);
+				box-shadow: 0 1px 0 #a597f5, 0 0 22px #8b7cf794, inset 0 2px 8px #8b7cf738;
+				animation: press 110ms ease-out;
+			}
+			#keys.leaving:not([hidden]) {
+				animation: disappear 230ms ease-in both;
+			}
+			@keyframes press {
+				from { transform: none; }
+			}
+			@keyframes appear {
+				from { opacity: 0; }
+				to { opacity: 1; }
+			}
+			@keyframes disappear {
+				from { opacity: 1; }
+				to { opacity: 0; }
+			}
+			@media (prefers-reduced-motion: reduce) {
+				#keys.down kbd, kbd { animation: none; transition: none; transform: none; }
+			}
 		</style>
 	</head>
 	<body>
 		<div id="surface"></div>
+		<div id="keys" hidden></div>
 		<script>
 			const invoke = window.__TAURI__.core.invoke;
 			const cursor = window.__huskCreateCursor(
 				document.getElementById('surface')
 			);
 			const { pointer, reduced } = cursor;
+			const keys = document.getElementById('keys');
+			let timer, pressedAt;
+			function clearKeys() {
+				clearTimeout(timer);
+				keys.hidden = true;
+				keys.classList.remove('down', 'leaving');
+				keys.replaceChildren();
+			}
 			window.cursor = {
 				...cursor,
+				keys(caps) {
+					cursor.clear();
+					clearKeys();
+					for (const label of caps) {
+						const key = document.createElement('kbd');
+						key.textContent = label;
+						keys.append(key);
+					}
+					void keys.offsetWidth;
+					keys.classList.add('down');
+					keys.hidden = false;
+					pressedAt = performance.now();
+				},
+				keysUp() {
+					if (keys.hidden) return;
+					clearTimeout(timer);
+					timer = setTimeout(() => {
+						keys.classList.remove('down');
+						timer = setTimeout(() => {
+							keys.classList.add('leaving');
+							timer = setTimeout(clearKeys, 240);
+						}, 800);
+					}, Math.max(0, 170 - (performance.now() - pressedAt)));
+				},
+				move(...args) {
+					clearKeys();
+					return cursor.move(...args);
+				},
+				clear() {
+					clearKeys();
+					cursor.clear();
+				},
+				restore() {
+					keys.style.visibility = '';
+					cursor.restore();
+				},
 				hide(id) {
+					keys.style.visibility = 'hidden';
 					cursor.hide();
 					requestAnimationFrame(() =>
 						requestAnimationFrame(() =>

@@ -170,6 +170,28 @@ async fn exercise_cursor(app: &tauri::AppHandle, fixture: tauri::WebviewWindow) 
     check("!pointer.hidden && Math.abs(pointer.getBoundingClientRect().x - innerWidth/2) < 1")
         .await;
     assert!(window.is_visible().unwrap());
+    send(OverlayEvent::Keys(stop.clone(), vec!["Page Down".into()]));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    check("pointer.hidden && !keys.hidden && keys.textContent === 'Page Down' && keys.getBoundingClientRect().top > innerHeight * .7 && Math.abs(keys.getBoundingClientRect().x + keys.offsetWidth/2 - innerWidth/2) < 1").await;
+    send(OverlayEvent::Keys(
+        stop.clone(),
+        vec!["⌘".into(), "T".into()],
+    ));
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    check("!keys.hidden && keys.querySelectorAll('kbd').length === 2 && !keys.querySelector('svg') && pointer.hidden && keys.classList.contains('down') && keys.textContent === '⌘T'").await;
+    send(OverlayEvent::KeysUp(stop.clone()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    check("!keys.hidden && !keys.classList.contains('down') && pointer.hidden").await;
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    check("keys.hidden && !keys.childElementCount").await;
+    println!("Verified bottom-center key feedback, replacement and dismissal");
+    let (tx, rx) = oneshot::channel();
+    send(OverlayEvent::Move(
+        stop.clone(),
+        CursorPoint::Normalized([0.5, 0.5]),
+        Some(tx),
+    ));
+    rx.await.unwrap().unwrap();
     let (tx, rx) = oneshot::channel();
     let win = window.clone();
     app.run_on_main_thread(move || {
