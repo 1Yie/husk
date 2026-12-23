@@ -50,6 +50,8 @@ import { summarizeActivity } from '../tool-chips/tool-activity';
 import { codeModeTerminal } from '@/features/chat/components/tool-chips/code-mode-trace';
 import {
 	Check,
+	ChevronUp,
+	LoaderCircle,
 	CircleCheck,
 	CircleX,
 	Copy,
@@ -3402,13 +3404,23 @@ export function ChatStream({
 
 									{hasMore && (
 										<div
+											role="status"
+											aria-label={
+												fetching
+													? '正在加载更早的消息'
+													: '继续上滑加载更早的消息'
+											}
 											className="text-muted-foreground/60 flex h-6 shrink-0
-												items-center justify-center text-[11px]"
-											aria-live="polite"
+												items-center justify-center"
 										>
-											{fetching
-												? '正在加载更早的消息…'
-												: '继续上滑加载更早的消息'}
+											{fetching ? (
+												<LoaderCircle
+													aria-hidden
+													className="size-4 motion-safe:animate-spin"
+												/>
+											) : (
+												<ChevronUp aria-hidden className="size-4" />
+											)}
 										</div>
 									)}
 									<HistoryAnchor

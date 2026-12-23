@@ -242,7 +242,7 @@ async function checkSplitTurn(page, url, kind) {
 	await page.waitForTimeout(600);
 	// Reveal locally trimmed turns before triggering the pending page load.
 	const top = kind === 'mixed' ? 220 : kind === 'long' ? 395 : 95;
-	const loading = page.getByText('正在加载更早的消息…');
+	const loading = page.getByRole('status', { name: '正在加载更早的消息' });
 	for (let i = 0; i < 6 && !(await loading.isVisible()); i++) {
 		await page.locator('.stream-scroll').evaluate((root, top) => {
 			root.dispatchEvent(
@@ -253,6 +253,8 @@ async function checkSplitTurn(page, url, kind) {
 		await page.waitForTimeout(350);
 	}
 	await loading.waitFor({ timeout: 4000 });
+	assert.equal(await loading.innerText(), '');
+	assert.ok(await loading.locator('svg').isVisible());
 	await page.waitForTimeout(1300);
 	// Identify the same prose by its contents, independently of the anchor
 	// implementation. Both its turn and its step id can change in the merge.
