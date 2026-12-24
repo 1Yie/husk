@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { expect, test } from 'vitest';
 import { DiffView } from '../index';
 
@@ -68,13 +68,13 @@ test('every card of a multi-file patch caps and scrolls itself', () => {
 	].join('\n');
 	const { container } = render(<DiffView diff={patch} maxHeight={300} />);
 	const cards = [
-		...container.querySelectorAll<HTMLElement>('.rounded-\\[12px\\]'),
+		...container.querySelectorAll<HTMLElement>('[data-diff-card]'),
 	];
 	expect(cards).toHaveLength(2);
 	for (const card of cards) expect(card.style.maxHeight).toBe('300px');
 	// No ancestor between the cards and the caller scrolls on its own.
 	expect(
-		container.querySelector('.overflow-y-auto')?.closest('.rounded-\\[12px\\]')
+		container.querySelector('.overflow-y-auto')?.closest('[data-diff-card]')
 	).toBeTruthy();
 });
 
@@ -118,6 +118,28 @@ test("apply_patch's a/file placeholder is not a filename", () => {
 	expect(screen.getByText('src/real.ts')).toBeInTheDocument();
 });
 
+test('hideHeader omits a single-section card header while keeping multi-file headers', () => {
+	const { rerender } = render(
+		<DiffView diff={diff} file="src/auth.ts" hideHeader />
+	);
+	expect(screen.queryByTitle('src/auth.ts')).not.toBeInTheDocument();
+	expect(screen.queryByText('+3')).not.toBeInTheDocument();
+
+	const multi = [
+		'diff --git a/a.ts b/a.ts',
+		'@@ -1 +1 @@',
+		'-one',
+		'+two',
+		'diff --git a/b.ts b/b.ts',
+		'@@ -1 +1 @@',
+		'-three',
+		'+four',
+	].join('\n');
+	rerender(<DiffView diff={multi} hideHeader />);
+	expect(screen.getByText('a.ts')).toBeInTheDocument();
+	expect(screen.getByText('b.ts')).toBeInTheDocument();
+});
+
 test('a huge diff renders all rows without a truncation button', () => {
 	const big = [
 		'@@ -1 +1,220 @@',
@@ -126,4 +148,46 @@ test('a huge diff renders all rows without a truncation button', () => {
 	render(<DiffView diff={big} />);
 	expect(screen.getByText('line-219')).toBeInTheDocument();
 	expect(screen.queryByText(/点击展开全部/)).not.toBeInTheDocument();
+});
+
+test('a tall diff windows its rows once the viewport has height', () => {
+	const original = Object.getOwnPropertyDescriptor(
+		HTMLElement.prototype,
+		'clientHeight'
+	);
+	Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+		configurable: true,
+		get() {
+			return this.classList.contains('overflow-y-auto') ? 300 : 0;
+		},
+	});
+	try {
+		const big = [
+			'@@ -1 +1,500 @@',
+			...Array.from({ length: 500 }, (_, i) =>
+				i === 400 ? `+very-wide-line-${'x'.repeat(120)}` : `+line-${i}`
+			),
+		].join('\n');
+		const { container } = render(<DiffView diff={big} maxHeight={340} />);
+		const scroller = container.querySelector('.overflow-y-auto') as HTMLElement;
+		// Only the opening window mounts — not all 501 rows.
+		expect(screen.getByText('line-0')).toBeInTheDocument();
+		expect(screen.queryByText('line-499')).not.toBeInTheDocument();
+		// A zero-height phantom preserves the off-screen widest line's width.
+		const phantom = container.querySelector('[aria-hidden="true"].h-0');
+		expect(phantom?.textContent).toContain('very-wide-line-');
+		// Scrolling to the bottom mounts the tail and unmounts the opening row.
+		Object.defineProperty(scroller, 'scrollTop', {
+			configurable: true,
+			value: 501 * 20,
+		});
+		fireEvent.scroll(scroller);
+		expect(screen.queryByText('line-0')).not.toBeInTheDocument();
+		expect(screen.getByText('line-499')).toBeInTheDocument();
+	} finally {
+		if (original)
+			Object.defineProperty(HTMLElement.prototype, 'clientHeight', original);
+		else
+			delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+	}
 });
