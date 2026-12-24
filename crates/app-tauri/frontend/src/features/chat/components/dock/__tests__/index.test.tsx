@@ -567,12 +567,15 @@ describe('unified session dock', () => {
 		expect(frame.style.width).toBe(`${DOCK_DEFAULT_WIDTH}px`);
 		expect(frame.className).not.toMatch(/transition/);
 		expect(aside.className).not.toMatch(/transition/);
-		// Without the snap the same change keeps its animation.
+		// Without the snap the column eases its width while the inner panel
+		// stays untransformed — animating transform alongside width stalls
+		// WebKit when large diffs are expanded.
 		rerender(
 			<SessionDock changes={[change('a.ts')]} artifacts={[]} open={false} />
 		);
 		expect(frame.className).toMatch(/transition-\[width\]/);
-		expect(aside.className).toMatch(/transition-transform/);
+		expect(aside.className).not.toMatch(/transition/);
+		expect(aside.className).not.toMatch(/translate-x-full/);
 	});
 
 	test('background jobs get their own 后台 view', () => {

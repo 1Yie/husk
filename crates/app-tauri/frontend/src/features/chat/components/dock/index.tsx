@@ -293,19 +293,15 @@ export const SessionDock = memo(function SessionDock({
 							}
 						: {}),
 				}}
+				// Slide strictly via the outer frame's width + overflow clip —
+				// pairing a transform transition on <aside> triggers multi-hundred-ms
+				// WebKit repaints when large diffs are expanded.
 				className={cn(
 					`border-hairline relative flex h-full flex-none flex-col
 					overflow-hidden select-none`,
 					framedShell
 						? 'rounded-lg border'
-						: 'border-l bg-[color-mix(in_srgb,var(--husk-n50)_70%,transparent)]',
-					activeTab !== 'browser' && [
-						!resizing &&
-							!snap &&
-							`transition-transform duration-300 ease-out
-							motion-reduce:transition-none`,
-						open ? 'translate-x-0' : 'translate-x-full',
-					]
+						: 'border-l bg-[color-mix(in_srgb,var(--husk-n50)_70%,transparent)]'
 				)}
 			>
 				{tabs.length > 0 && (
