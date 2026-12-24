@@ -27,6 +27,8 @@ import {
 	tauri,
 } from '@/test/tauri';
 import { clearAll, notificationsNow } from '@/lib/notifications';
+import { toast } from '@/lib/toast';
+import { streams } from '../session-stream';
 import { CONFIG_CHANGED_EVENT, type ModelInfo } from '@/lib/agent-ipc/sessions';
 import type { UiEvent } from '@/types';
 
@@ -57,6 +59,7 @@ describe('kernel event to active view', () => {
 	test('only a successful switch in the foreground refreshes the model picker', async () => {
 		start();
 		const refresh = vi.fn();
+		const toastError = vi.spyOn(toast, 'error').mockReturnValue('err');
 		window.addEventListener(CONFIG_CHANGED_EVENT, refresh);
 		try {
 			const event = {
@@ -68,10 +71,34 @@ describe('kernel event to active view', () => {
 			emit(event, 2);
 			emit(event, 1, '/other');
 			expect(refresh).not.toHaveBeenCalled();
+			emit({
+				Custom: {
+					kind: 'husk:model_changed',
+					payload: { provider: 'test', model: 'a', error: 'provider offline' },
+				},
+			});
+			expect(refresh).not.toHaveBeenCalled();
+			expect(toastError).toHaveBeenCalledWith('切换模型失败：provider offline');
 			emit(event);
 			expect(refresh).toHaveBeenCalledTimes(1);
+			// A snapshot race must not drop a confirmed model/orch change either.
+			streams.snapshot('/project:1', {
+				instance: 1,
+				sequence: 5,
+				running: false,
+				conflict: false,
+			});
+			emitAgentEvent({
+				root: '/project',
+				session: 1,
+				instance: 1,
+				session_seq: 5,
+				event,
+			});
+			expect(refresh).toHaveBeenCalledTimes(2);
 			await flush();
 		} finally {
+			toastError.mockRestore();
 			window.removeEventListener(CONFIG_CHANGED_EVENT, refresh);
 		}
 	});
@@ -682,6 +709,7 @@ describe('a subagent still running when the webview reloaded', () => {
 			{
 				kind: 'tool',
 				parent: 'delegate',
+				hi: 42,
 				childId: 7,
 				name: 'worker',
 				args: 'test',
@@ -697,6 +725,7 @@ describe('a subagent still running when the webview reloaded', () => {
 				])
 		);
 		const view = viewNow('/project', 1)!;
+		expect(hasRunningChildren(view)).toBe(true);
 		expect(view.items[0]).toMatchObject({
 			callId: 'child:7',
 			background: true,

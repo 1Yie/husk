@@ -3885,14 +3885,8 @@ impl SessionActor {
             UiCommand::SetModel { provider, model } => {
                 info!(%provider, %model, "hot-swap requested");
                 let result = self.switch_model(&provider, &model, true);
-                match &result {
-                    Ok(()) => self.persist_settings(),
-                    Err(reason) => {
-                        let _ = self
-                            .io
-                            .ui_tx
-                            .send(UiEvent::SystemMessage(format!("切换模型失败：{reason}")));
-                    }
+                if result.is_ok() {
+                    self.persist_settings();
                 }
                 let _ = self.io.ui_tx.send(UiEvent::Custom {
                     kind: "husk:model_changed".into(),

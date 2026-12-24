@@ -12,6 +12,7 @@ import {
 	acknowledgeQueue,
 	streamStatus,
 	newSession as createNewSession,
+	notifyConfigChanged,
 	openSession as readSessionView,
 	setFastMode,
 	setOrch,
@@ -895,7 +896,10 @@ export function App() {
 				)
 					return;
 				await mountLoadedView(root, id, page, seq, true);
-				if (current()) refreshAgentChips();
+				if (current()) {
+					notifyConfigChanged();
+					refreshAgentChips();
+				}
 			} catch (error) {
 				if (current()) console.warn('Session refresh failed', error);
 			} finally {
@@ -1012,7 +1016,7 @@ export function App() {
 				const target = { root, id };
 				const apply = (p: Promise<unknown>) =>
 					p.catch((e) => toast.error(`应用会话设置失败：${String(e)}`));
-				if (draft.provider && draft.model)
+				if (draft.orch !== 'on' && draft.provider && draft.model)
 					await apply(setModel(target, draft.provider, draft.model));
 				if (draft.thinkingLevel)
 					await apply(setThinkingLevel(target, draft.thinkingLevel));

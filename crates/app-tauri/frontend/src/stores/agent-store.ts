@@ -32,6 +32,7 @@ import {
 import { markSessionRead, notifyForEvent } from '@/lib/notifications';
 import { streams } from './session-stream';
 import { isAppInFront, onAppFront } from '@/lib/desktop-notify';
+import { toast } from '@/lib/toast';
 
 /** Composite view key — workspace root + per-workspace session id. Internal:
  *  callers go through the selectors below, which own that lookup. */
@@ -982,26 +983,45 @@ export function initAgentStore(): () => void {
 				console.error('Invalid agent event skipped');
 				return;
 			}
-			if (!streams.accept(viewKey(env.root ?? '', env.session), env)) return;
-			if (typeof env.event !== 'object' || !('SystemMessage' in env.event)) {
+			const s = useAgentStore.getState();
+			const modelChanged =
+				typeof env.event === 'object' &&
+				'Custom' in env.event &&
+				env.event.Custom.kind === 'husk:model_changed' &&
+				(env.root ?? '') === s.workspaceRoot &&
+				env.session === s.activeId
+					? env.event.Custom
+					: null;
+			const accepted = streams.accept(
+				viewKey(env.root ?? '', env.session),
+				env
+			);
+			// Control events reflect confirmed actor state: a snapshot race must
+			// not hide a model/orch change or its failure.
+			if (!accepted && !modelChanged) return;
+			if (
+				accepted &&
+				(typeof env.event !== 'object' || !('SystemMessage' in env.event))
+			) {
 				queue.push(env);
 			}
 			try {
 				// The notification rule reads the pointer NOW rather than from the batch
 				// below — "can the user see this" is about this instant, and a background
 				// session finishing is exactly what the bell exists for.
-				const s = useAgentStore.getState();
-				if (
-					typeof env.event === 'object' &&
-					'Custom' in env.event &&
-					env.event.Custom.kind === 'husk:model_changed' &&
-					(env.root ?? '') === s.workspaceRoot &&
-					env.session === s.activeId
-				) {
-					agent.notifyConfigChanged();
-					refreshAgentChips();
+				if (modelChanged) {
+					const payload = modelChanged.payload as
+						{ error?: unknown } | undefined;
+					if (typeof payload?.error === 'string' && payload.error.trim()) {
+						toast.error(`切换模型失败：${payload.error}`);
+					} else {
+						agent.notifyConfigChanged();
+						refreshAgentChips();
+					}
 				}
-				notifyForEvent(env, { root: s.workspaceRoot, id: s.activeId });
+				if (accepted) {
+					notifyForEvent(env, { root: s.workspaceRoot, id: s.activeId });
+				}
 			} catch (error) {
 				console.error('agent event notification failed:', error);
 			} finally {
