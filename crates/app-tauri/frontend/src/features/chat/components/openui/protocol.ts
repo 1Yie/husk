@@ -5,6 +5,7 @@ export type Kind = keyof typeof catalog;
 export { catalog };
 export type Cell = string | number;
 export interface Card {
+	fallbackReason?: string;
 	kind: Kind;
 	title: string;
 	rows: Cell[][];
@@ -40,7 +41,11 @@ function completeRows(args: string) {
 	return end ? args.slice(0, end) + (depth > 0 ? ']' : '') : null;
 }
 
-export function parseCard(source: string, streaming = false): Card | null {
+export function parseCard(
+	source: string,
+	streaming = false,
+	recover = false
+): Card | null {
 	if (source.length > 32768) return null;
 	const match = /^\s*root\s*=\s*([A-Za-z]+)\s*\(([\s\S]*)$/.exec(source);
 	if (!match || !Object.hasOwn(catalog, match[1])) return null;
@@ -68,11 +73,12 @@ export function parseCard(source: string, streaming = false): Card | null {
 			typeof unit !== 'string' ||
 			unit.length > 32 ||
 			!Array.isArray(rows) ||
-			rows.length < (['Table', 'Options', 'Share'].includes(kind) ? 2 : 1) ||
-			rows.length > spec.maxRows
+			!rows.length ||
+			rows.length >
+				(kind === 'Table' ? catalog.Table.maxRows : catalog.Table.maxRows - 1)
 		)
 			return null;
-		const width = spec.columns || rows[0]?.length;
+		const width = rows[0]?.length;
 		if (!width || width > 8) return null;
 		for (const row of rows) {
 			if (
@@ -85,30 +91,8 @@ export function parseCard(source: string, streaming = false): Card | null {
 				)
 			)
 				return null;
-			if (
-				spec.chart &&
-				row.slice(1).some((value: Cell) => typeof value !== 'number')
-			)
-				return null;
-			if (
-				['Options', 'Timeline'].includes(kind) &&
-				row.some((v: Cell) => typeof v !== 'string' || !v.trim())
-			)
-				return null;
-			if (
-				kind === 'Targets' &&
-				(row[1] < 0 || row[2] <= 0 || !Number.isFinite((row[1] / row[2]) * 100))
-			)
-				return null;
-			if (
-				(kind === 'Compare' || kind === 'Share') &&
-				row.slice(1).some((n: number) => n < 0)
-			)
-				return null;
 		}
-		if (kind === 'Share' && !rows.some((row: Cell[]) => Number(row[1]) > 0))
-			return null;
-		return {
+		const card: Card = {
 			kind,
 			title,
 			rows,
@@ -116,6 +100,50 @@ export function parseCard(source: string, streaming = false): Card | null {
 			source: sourceLabel.trim(),
 			note: note.trim(),
 		};
+		// Recover only rectangular literal data, never partial or executable inputs.
+		function table(fallbackReason: string): Card | null {
+			if (!recover || !complete || streaming || kind === 'Table') return null;
+			const header =
+				spec.columns === width
+					? asTable({ ...card, rows: [], unit: '' })[0].slice(0, width)
+					: Array.from({ length: width }, (_, i) => `列 ${i + 1}`);
+			return {
+				...card,
+				kind: 'Table',
+				rows: [header, ...rows],
+				fallbackReason,
+			};
+		}
+		if (spec.columns && width !== spec.columns) return table('column count');
+		if (rows.length < (['Table', 'Options', 'Share'].includes(kind) ? 2 : 1))
+			return table('too few rows');
+		if (rows.length > spec.maxRows && !(recover && kind === 'Share'))
+			return table('too many rows');
+		for (const row of rows) {
+			if (
+				spec.chart &&
+				row.slice(1).some((value: Cell) => typeof value !== 'number')
+			)
+				return table('non-numeric value');
+			if (
+				['Options', 'Timeline'].includes(kind) &&
+				row.some((v: Cell) => typeof v !== 'string' || !v.trim())
+			)
+				return table('empty or non-text field');
+			if (
+				kind === 'Targets' &&
+				(row[1] < 0 || row[2] <= 0 || !Number.isFinite((row[1] / row[2]) * 100))
+			)
+				return table('invalid target');
+			if (
+				(kind === 'Compare' || kind === 'Share') &&
+				row.slice(1).some((n: number) => n < 0)
+			)
+				return table('negative amount');
+		}
+		if (kind === 'Share' && !rows.some((row: Cell[]) => Number(row[1]) > 0))
+			return table('zero total');
+		return card;
 	} catch {
 		return null;
 	}
@@ -237,7 +265,11 @@ export function copyAnswer(text: string) {
 			/^(?:`+|~+)$/.test(lines[i].trim())
 		) {
 			if (ui) {
-				const card = parseCard(lines.slice(start + 1, i).join('\n'));
+				const card = parseCard(
+					lines.slice(start + 1, i).join('\n'),
+					false,
+					true
+				);
 				if (card) {
 					lines.splice(start, i - start + 1, asMarkdown(card));
 					i = start;

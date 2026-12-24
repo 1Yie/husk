@@ -289,7 +289,18 @@ const palette = [
 ];
 function Share({ card }: { card: Card }) {
 	const total = totalAmount(card.rows);
-	const rows = asTable(card).slice(1);
+	// Aggregate only the ring and legend. Data view and copy retain every row.
+	const limit = catalog.Share.maxRows;
+	let parts = card.rows;
+	if (parts.length > limit) {
+		const ranked = [...parts].sort((a, b) => Number(b[1]) - Number(a[1]));
+		const rest = ranked.slice(limit - 1);
+		parts = [
+			...ranked.slice(0, limit - 1),
+			[`其他（${rest.length} 项）`, totalAmount(rest)],
+		];
+	}
+	const rows = asTable({ ...card, rows: parts }).slice(1);
 	let offset = 0;
 	const segments = rows.map(([, value], i) => {
 		const start = offset;

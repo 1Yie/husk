@@ -2,6 +2,7 @@ import {
 	Component,
 	lazy,
 	Suspense,
+	useEffect,
 	useSyncExternalStore,
 	type ReactNode,
 } from 'react';
@@ -208,21 +209,34 @@ export function OpenUIFence({ code, isIncomplete }: CustomRendererProps) {
 		() => document.documentElement.dataset.replyDisplay === 'markdown',
 		() => false
 	);
-	const card = parseCard(code, isIncomplete);
+	const card = parseCard(code, isIncomplete, true);
+	const reason = card
+		? card.fallbackReason
+		: isIncomplete
+			? undefined
+			: 'invalid or unsupported literal';
+	useEffect(() => {
+		if (import.meta.env.DEV && reason) console.debug('[OpenUI]', reason);
+	}, [reason]);
 	const loading = <CardSkeleton code={code} plain={plain} />;
 	if (!card && isIncomplete && code.length <= 32768) return loading;
 	if (!card)
 		return (
-			<pre
-				className="my-2 max-h-80 overflow-auto rounded-xl border
-					border-neutral-200 p-3 text-xs break-words whitespace-pre-wrap
-					text-neutral-700"
-			>
-				{code}
-			</pre>
+			<details className="text-text-muted my-2 text-xs">
+				<summary className="hover:text-text-primary cursor-pointer">
+					无法显示内容 · 查看原文
+				</summary>
+				<pre
+					className="my-2 max-h-80 overflow-auto rounded-xl border
+						border-neutral-200 p-3 text-xs break-words whitespace-pre-wrap
+						text-neutral-700"
+				>
+					{code}
+				</pre>
+			</details>
 		);
 	const fallback = <PlainTable card={card} />;
-	if (plain) return fallback;
+	if (plain || card.fallbackReason) return fallback;
 	return (
 		<CardBoundary fallback={fallback}>
 			<Suspense fallback={loading}>

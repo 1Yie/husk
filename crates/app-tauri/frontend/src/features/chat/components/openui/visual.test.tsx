@@ -67,7 +67,46 @@ test('shows fallback text in Markdown mode or for malformed source', () => {
 			isIncomplete={false}
 		/>
 	);
-	expect(screen.getByText(/Mutation/)).toBeTruthy();
+	const details = screen.getByText(/Mutation/).closest('details');
+	expect(details?.open).toBe(false);
+	fireEvent.click(screen.getByText(/查看原文/));
+	expect(details?.open).toBe(true);
+});
+
+test('groups only small Share slices and keeps original data for copy and replay', async () => {
+	const code =
+		'root = Share("上下文占用分布",[["对话",26],["工具定义",10584],["固定契约与各类指令",1944],["实时状态",1177],["工作区",1081],["工具结果",1291],["工具调用",108],["记忆召回",56]],"tok","发送前估算")';
+	render(<OpenUIFence code={code} language="openui" isIncomplete={false} />);
+	const region = within(
+		await screen.findByRole('region', { name: '上下文占用分布' })
+	);
+	expect(region.getByText('其他（3 项）')).toBeTruthy();
+	expect(region.getByText('190')).toBeTruthy();
+	fireEvent.click(region.getByText('数据'));
+	expect(region.getByText('对话')).toBeTruthy();
+	expect(region.getByText('记忆召回')).toBeTruthy();
+	const copied = copyAnswer(['```openui', code, '```'].join('\n'));
+	expect(copied).toContain('| 对话 | 26 |');
+	expect(copied).toContain('来源：发送前估算');
+	expect(copied).not.toContain('其他（');
+});
+
+test('falls back to raw table values without deriving misleading rates', () => {
+	const code = 'root = Share("分布",[["A",-1],["B",1]],"kg")';
+	render(<OpenUIFence code={code} language="openui" isIncomplete={false} />);
+	expect(screen.getByText('-1')).toBeTruthy();
+	expect(screen.queryByText('占比')).toBeNull();
+	expect(copyAnswer(['```openui', code, '```'].join('\n'))).toContain(
+		'| A | -1 |'
+	);
+	for (const rows of [
+		'[["A",{}]]',
+		'[["A",1],["B"]]',
+		'[["A",call()]]',
+		JSON.stringify(Array(51).fill(['A', 1])),
+	]) {
+		expect(parseCard(`root = Share("x",${rows})`, false, true)).toBeNull();
+	}
 });
 
 test('paired changes use the original baseline and keep source and methodology across copy and replay', async () => {
