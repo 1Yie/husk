@@ -194,14 +194,30 @@ jobs:
           # runtime package. Extract-and-run below avoids needing it at all.
           sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
 
+      # A manual retry builds the tagged sources, but uses the workflow's signing fixes.
+      - name: Stage macOS signing helper
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ $(git rev-parse HEAD) != "$WORKFLOW_SHA" ]]; then
+            git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          fi
+          git show "$WORKFLOW_SHA:scripts/macos-release-signing.sh" > "$RUNNER_TEMP/signing.sh"
+          bash -n "$RUNNER_TEMP/signing.sh"
+
       - name: Prepare pinned macOS signing identity
+        id: signing
+        timeout-minutes: 3
         if: runner.os == 'macOS'
         shell: bash
         env:
           SIGNING_RUNNER: ${{ runner.environment }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-        run: bash scripts/macos-release-signing.sh prepare
+        run: bash "$RUNNER_TEMP/signing.sh" prepare
 
       - name: Build and attach artifacts to the draft release
         uses: tauri-apps/tauri-action@v0
@@ -217,13 +233,6 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: --target ${{ matrix.target }} ${{ matrix.tauri_args }}
-
-      - name: Remove macOS signing keychain and trust
-        if: always() && runner.os == 'macOS'
-        shell: bash
-        env:
-          SIGNING_RUNNER: ${{ runner.environment }}
-        run: bash scripts/macos-release-signing.sh cleanup
 
       - name: Verify OfficeCLI sidecar
         if: runner.os != 'macOS'
@@ -259,7 +268,7 @@ jobs:
           sdk_major=${sdk%%.*}
           [[ $sdk_major =~ ^[0-9]+$ ]]
           [[ $sdk_major -ge ${{ matrix.minimum_sdk }} ]]
-          bash scripts/macos-release-signing.sh verify "$app"
+          bash "$RUNNER_TEMP/signing.sh" verify "$app"
 
       # tauri-action has already attached the bundle to the draft release, so a
       # failure here flags a bad Intel build rather than preventing the upload:
@@ -286,6 +295,14 @@ jobs:
           codesign --verify --deep --strict "$app"
           archs=$(lipo -archs "$bin")
           [[ $archs == x86_64 ]]
+
+      - name: Remove macOS signing keychain and trust
+        if: always() && runner.os == 'macOS' && steps.signing.outcome != 'skipped'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          SIGNING_RUNNER: ${{ runner.environment }}
+        run: bash "$RUNNER_TEMP/signing.sh" cleanup
 
   release:
     name: Publish release

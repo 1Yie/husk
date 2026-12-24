@@ -45,7 +45,7 @@ case ${1:-} in
     actual=$(openssl x509 -in "$dir/cert.pem" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')
     [[ $actual == "$fingerprint" ]] || { echo 'Unexpected signing certificate' >&2; exit 1; }
     # Trust the pinned public certificate only for code signing, never TLS.
-    sudo security add-trusted-cert -d -r trustRoot -p codeSign -k "$system" "$dir/cert.pem"
+    sudo -n security add-trusted-cert -d -r trustRoot -p codeSign -k "$system" "$dir/cert.pem"
     touch "$dir/trusted"
     security list-keychains -d user -s "$kc"
     security find-identity -v -p codesigning "$kc" | grep -F "$fingerprint"
@@ -53,17 +53,30 @@ case ${1:-} in
     ;;
   cleanup)
     [[ -d $dir ]] || exit 0
-    status=0
+    # macOS security can wait for a GUI prompt even with noninteractive sudo.
+    bounded_cleanup() {
+      echo "Cleaning up: $*"
+      python3 - "$@" <<'PY'
+import subprocess, sys
+try:
+    subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, timeout=15, check=True)
+except (subprocess.SubprocessError, OSError) as error:
+    print(f"::warning::Signing cleanup: {error}", flush=True)
+    sys.exit(1)
+PY
+    }
     rm -f "$config" "$dir/signing.p12"
     if [[ -f $kc ]]; then
-      security delete-keychain "$kc" || status=1
+      bounded_cleanup security delete-keychain "$kc" || echo 'Removing temporary keychain files directly'
     fi
+    # Private material must be gone before best-effort public trust cleanup.
+    rm -f "$kc" "$kc"-wal "$kc"-shm "$kc"-journal
+    [[ ! -e $kc && ! -e $dir/signing.p12 ]]
     if [[ -f $dir/trusted ]]; then
-      sudo security remove-trusted-cert -d "$dir/cert.pem" || status=1
-      sudo security delete-certificate -Z "$fingerprint" "$system" || status=1
+      bounded_cleanup sudo -n security remove-trusted-cert -d "$dir/cert.pem" || :
+      bounded_cleanup sudo -n security delete-certificate -Z "$fingerprint" "$system" || :
     fi
     rm -f "$dir/cert.pem" "$dir/trusted"
-    exit "$status"
     ;;
   *) echo 'Expected prepare, verify APP or cleanup' >&2; exit 2 ;;
 esac
