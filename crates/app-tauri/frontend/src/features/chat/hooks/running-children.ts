@@ -1,6 +1,7 @@
 import {
 	childIdentity,
 	type SessionView,
+	type StreamItem,
 } from '@/features/chat/hooks/stream-view';
 import {
 	answerChildId,
@@ -21,15 +22,25 @@ export interface RunningChild {
 	background?: boolean;
 }
 
-/** Subagents still running in this session — the ones a mid-run steer can reach.
- * A card is running until its report lands (`content` unset). */
+/** An older page can contain a background start without its later report.
+ * Only live events (no history index) or cards bound to the live registry
+ * by seedRunningChildren (callId) can receive a command. */
+function isRunningChild(
+	item: StreamItem
+): item is Extract<StreamItem, { kind: 'tool' }> & { childId: number } {
+	return (
+		item.kind === 'tool' &&
+		item.parent === 'delegate' &&
+		item.childId != null &&
+		item.content === undefined &&
+		(item.hi == null || item.callId != null)
+	);
+}
+
 export function extractRunningChildren(view: SessionView): RunningChild[] {
-	if (!view || !view.items) return [];
+	if (!view?.items) return [];
 	return view.items.flatMap((it) =>
-		it.kind === 'tool' &&
-		it.parent === 'delegate' &&
-		it.childId != null &&
-		it.content === undefined
+		isRunningChild(it)
 			? [
 					{
 						childId: it.childId,
@@ -43,17 +54,8 @@ export function extractRunningChildren(view: SessionView): RunningChild[] {
 	);
 }
 
-/** The same question as a boolean — a sidebar row only switches glyphs, and
- *  must not allocate a list per store batch. */
 export function hasRunningChildren(view: SessionView): boolean {
-	if (!view || !view.items) return false;
-	return view.items.some(
-		(it) =>
-			it.kind === 'tool' &&
-			it.parent === 'delegate' &&
-			it.childId != null &&
-			it.content === undefined
-	);
+	return view?.items?.some(isRunningChild) ?? false;
 }
 
 /** Where a delegated child stands. `aborted` is a cancel; `failed` is a child

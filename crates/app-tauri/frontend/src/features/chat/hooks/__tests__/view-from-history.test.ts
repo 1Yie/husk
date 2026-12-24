@@ -9,7 +9,11 @@ import {
 	viewFromHistoryChunked,
 } from '../view-from-history';
 import { SUMMARY_TOOLS } from '../apply-event';
-import { extractChildren } from '../running-children';
+import {
+	extractChildren,
+	extractRunningChildren,
+	hasRunningChildren,
+} from '../running-children';
 import type { ChatMessage } from '@/types';
 
 const history: ChatMessage[] = [
@@ -810,6 +814,13 @@ describe("a parallel delegation's detached children", () => {
 			{ childId: 6 },
 		]);
 		expect(items[1].content).toBeUndefined();
+	});
+
+	test('an older page alone cannot enable child controls', async () => {
+		const page = await viewFromHistoryChunked(delegation, undefined, 12);
+		expect(cardOf(page, 6)).toBeDefined();
+		expect(hasRunningChildren(page)).toBe(false);
+		expect(extractRunningChildren(page)).toEqual([]);
 	});
 
 	test("a host notice settles the running child's card in place", () => {
