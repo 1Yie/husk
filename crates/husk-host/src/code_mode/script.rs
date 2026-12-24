@@ -111,6 +111,8 @@ impl HostCodeModeHandler {
             cause: Mutex::new(None),
             accepting: AtomicBool::new(true),
         };
+        // Includes early returns during projection validation and persistence.
+        let mut cleanup = ScriptCleanup(Some(&observer));
         let io = EngineIo {
             ui_tx: ctx.io.ui_tx.clone(),
             cancel: observer.cancel.clone(),
@@ -210,7 +212,11 @@ impl HostCodeModeHandler {
             }
         };
         observer.accepting.store(false, Ordering::Release);
-        observer.cancel();
+        // An awaited delegate may have returned a question, not a final report.
+        // Only cancel outstanding work on early exit; on success the turn owns it.
+        if !jobs.is_empty() || response.error.is_some() || ctx.io.cancel.load(Ordering::Acquire) {
+            observer.cancel();
+        }
         rx.close();
         // Do not orphan a mutation, or let a late cancellation overwrite a refusal.
         while let Some((outcome, _)) = jobs.next().await {
@@ -275,6 +281,49 @@ impl HostCodeModeHandler {
             }
             self.store.write_state(self.session_id, STORE, &bytes)?;
         }
+        cleanup.0 = None;
+        forward_turn_cancel(&ctx.io.cancel, &observer.cancel);
         Ok(observed)
     }
+}
+
+struct ScriptCleanup<'a>(Option<&'a StopObserver>);
+impl Drop for ScriptCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.0 {
+            observer.cancel();
+        }
+    }
+}
+
+fn forward_turn_cancel(parent: &Arc<AtomicBool>, script: &Arc<AtomicBool>) {
+    let parent = Arc::downgrade(parent);
+    let script = Arc::downgrade(script);
+    tokio::spawn(async move {
+        while let Some(flag) = script.upgrade() {
+            if flag.load(Ordering::Acquire) {
+                break;
+            }
+            if parent.upgrade().is_none_or(|p| p.load(Ordering::Acquire)) {
+                flag.store(true, Ordering::Release);
+                break;
+            }
+            drop(flag);
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn handed_off_question_lives_until_turn_cancel() {
+    let parent = Arc::new(AtomicBool::new(false));
+    let child = Arc::new(AtomicBool::new(false));
+    forward_turn_cancel(&parent, &child);
+    tokio::task::yield_now().await;
+    assert!(!child.load(Ordering::Acquire));
+    parent.store(true, Ordering::Release);
+    tokio::time::timeout(std::time::Duration::from_secs(2), wait_cancel(Some(child)))
+        .await
+        .unwrap();
 }
