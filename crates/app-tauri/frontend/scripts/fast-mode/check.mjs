@@ -107,7 +107,85 @@ try {
 			'--disable-background-networking',
 		],
 	});
-	if (process.argv.includes('--motion')) {
+	if (process.argv.includes('--models')) {
+		for (const theme of ['light', 'dark']) {
+			const page = await browser.newPage({
+				viewport: { width: 360, height: 500 },
+				deviceScaleFactor: 2,
+				reducedMotion: 'no-preference',
+			});
+			page.setDefaultTimeout(4500);
+			await navigate(
+				page,
+				`${server.resolvedUrls.local[0]}fast-mode?providers&theme=${theme}`
+			);
+			await page.getByRole('button', { name: /^当前模型:/ }).click();
+			await page.getByRole('menuitem', { name: /^模型/ }).click();
+			const menu = page.getByRole('menu');
+			const search = menu.getByRole('textbox', { name: '搜索模型' });
+			await search.click();
+			await page.waitForTimeout(360);
+			const checkRing = async () => {
+				assert.equal((await menu.boundingBox()).width, 240);
+				assert.equal(
+					(
+						await menu
+							.getByRole('button', { name: '返回' })
+							.locator('..')
+							.boundingBox()
+					).height,
+					28
+				);
+				const room = await search.evaluate((el) => {
+					const r = el.getBoundingClientRect();
+					let room = Infinity;
+					for (
+						let parent = el.parentElement;
+						parent;
+						parent = parent.parentElement
+					) {
+						if (getComputedStyle(parent).overflow === 'visible') continue;
+						const b = parent.getBoundingClientRect();
+						room = Math.min(
+							room,
+							r.top - b.top,
+							b.bottom - r.bottom,
+							r.left - b.left,
+							b.right - r.right
+						);
+					}
+					return room;
+				});
+				assert.ok(room >= 4, 'search focus ring needs clearance: ' + room);
+				console.log(theme, 'focus clearance', room);
+			};
+			await checkRing();
+			await menu.screenshot({
+				path: path.join(output, theme + '-models-focus.png'),
+			});
+			assert.equal(await menu.locator('[aria-current=true]').count(), 1);
+			await search.fill('command V4.1');
+			await page.waitForTimeout(300);
+			await checkRing();
+			assert.equal(await menu.getByRole('menuitem').count(), 1);
+			await menu.screenshot({
+				path: path.join(output, theme + '-models-filtered.png'),
+			});
+			await search.fill('no-such-model');
+			await menu.getByText('没有匹配的模型').waitFor();
+			await menu.getByRole('button', { name: '清除搜索' }).click();
+			await search.fill('gpt-6-luna');
+			await search.press('ArrowDown');
+			assert.ok(
+				await menu
+					.getByRole('menuitem', { name: /GPT 6 Luna/ })
+					.evaluate((el) => document.activeElement === el)
+			);
+			await page.keyboard.press('Enter');
+			await page.getByRole('menuitem', { name: /^思考/ }).waitFor();
+			await page.close();
+		}
+	} else if (process.argv.includes('--motion')) {
 		const page = await browser.newPage({
 			viewport: { width: 720, height: 500 },
 			reducedMotion: 'no-preference',
@@ -125,21 +203,17 @@ try {
 		const menuWidth = () =>
 			menu.evaluate(async (node) => {
 				await new Promise(requestAnimationFrame);
-				await Promise.all(node.getAnimations().map((a) => a.finished));
+				await Promise.all(
+					node
+						.getAnimations({ subtree: true })
+						.filter((a) => a.effect.getTiming().iterations !== Infinity)
+						.map((a) => a.finished.catch(() => {}))
+				);
+				await new Promise(requestAnimationFrame);
 				return node.offsetWidth;
 			});
-		const rootWidth = await menuWidth();
-		await menu.evaluate((node) =>
-			node.addEventListener('transitionend', (e) => {
-				if (e.target === node && e.propertyName === 'width')
-					node.dataset.resized = 'true';
-			})
-		);
-		await page.getByRole('menuitem', { name: '模型' }).click();
 		const manualWidth = await menuWidth();
-		assert.ok(manualWidth > rootWidth);
-		assert.equal(await menu.getAttribute('data-resized'), 'true');
-		await page.getByRole('menuitem', { name: /^模型 / }).press('Enter');
+		await page.getByRole('menuitem', { name: /^模型/ }).click();
 		const list = menu.getByRole('group');
 		assert.equal(await menuWidth(), manualWidth);
 		await list.getByRole('menuitem').first().press('End');
@@ -157,163 +231,201 @@ try {
 		await page.getByRole('menuitem', { name: /^思考/ }).click();
 		assert.ok((await menuWidth()) > manualWidth);
 		const fast = page.getByRole('switch', { name: 'Fast 模式' });
-		const fill = page.locator('[data-fast-fill]');
-		const offset = () =>
-			fill.evaluate(
-				(node) => new DOMMatrix(getComputedStyle(node).transform).m41
-			);
-		const originalGradient = await fill
-			.locator('..')
-			.evaluate((node) => getComputedStyle(node).backgroundImage);
-		const tier = await page.getByRole('slider').getAttribute('aria-valuenow');
-		await fast.click();
-		const start = await offset();
-		await page.waitForTimeout(180);
-		const middle = await offset();
-		assert.ok(
-			start > middle && middle > 0,
-			`purple front advances right to left: ${start} -> ${middle}`
-		);
-		assert.ok(
-			await page.locator('[data-fast-front]').isVisible(),
-			'front sparkles follow the transition edge'
-		);
-		assert.equal(
-			await page.locator('[data-fast-points]').count(),
-			0,
-			'background points wait for the actual reveal end'
-		);
-		assert.equal(
-			await page.locator('[data-fast-ambient]').count(),
-			0,
-			'meteors cannot start during the reveal'
-		);
-		assert.equal(
-			await fill
-				.locator('..')
-				.evaluate((node) => getComputedStyle(node).backgroundImage),
-			originalGradient,
-			'the original blue gradient is unchanged'
-		);
-		await page
-			.getByRole('menu')
-			.screenshot({ path: path.join(output, 'transition-mid.png') });
-		await page.waitForFunction(() => {
-			const node = document.querySelector('[data-fast-fill]');
-			return (
-				node &&
-				new DOMMatrix(getComputedStyle(node).transform).m41 < 0.5 &&
-				!document.querySelector('[data-fast-front]') &&
-				document.querySelector('[data-fast-points]')
-			);
-		});
-		assert.equal(
-			await page.getByRole('slider').getAttribute('aria-valuenow'),
-			tier
-		);
 		const slider = page.getByRole('slider');
-		const thumb = page.locator('[data-effort-thumb]');
-		const sliderBox = await slider.boundingBox();
-		const thumbX = () =>
-			thumb.evaluate((node) => Number.parseFloat(getComputedStyle(node).left));
-		const beforeClickX = await thumbX();
-		const samples = await page.evaluate(
-			async ({ x, y }) => {
-				const el = document.querySelector('[role="slider"]');
-				const thumbEl = document.querySelector('[data-effort-thumb]');
-				const read = () => Number.parseFloat(getComputedStyle(thumbEl).left);
-				const trace = [read()];
+		const wave = slider.locator('[data-effort-wave]');
+		const thumb = slider.locator('[data-effort-thumb]');
+		const initialTier = await slider.getAttribute('aria-valuenow');
+		const capture = async (name) => {
+			await menu.screenshot({ path: path.join(output, name + '.png') });
+		};
+		await capture('effort-max');
+		const frames = new Set();
+		for (let i = 0; i < 12; i++) {
+			frames.add(await wave.textContent());
+			await page.waitForTimeout(100);
+		}
+		assert.ok(frames.size > 1);
+		const samples = await slider.evaluate(async (el) => {
+			const thumb = el.querySelector('[data-effort-thumb]');
+			const read = () => thumb.getBoundingClientRect().x;
+			const frames = [read()];
+			for (const type of ['pointerdown', 'pointerup']) {
 				el.dispatchEvent(
-					new PointerEvent('pointerdown', {
+					new PointerEvent(type, {
 						bubbles: true,
 						button: 0,
-						clientX: x,
-						clientY: y,
-						pointerId: 1,
+						pointerId: 3,
+						clientX: el.getBoundingClientRect().left + 12,
 					})
 				);
-				el.dispatchEvent(
-					new PointerEvent('pointerup', {
-						bubbles: true,
-						button: 0,
-						clientX: x,
-						clientY: y,
-						pointerId: 1,
-					})
-				);
-				for (let i = 0; i < 25; i++) {
-					await new Promise(requestAnimationFrame);
-					trace.push(read());
-				}
-				return trace;
-			},
-			{ x: sliderBox.x + 16, y: sliderBox.y + sliderBox.height / 2 }
-		);
-		const afterClickX = samples.at(-1);
+			}
+			for (let i = 0; i < 24; i++) {
+				await new Promise(requestAnimationFrame);
+				frames.push(read());
+			}
+			return frames;
+		});
+		assert.ok(samples[0] - samples.at(-1) > 150);
 		assert.ok(
-			afterClickX < beforeClickX - 100,
-			`clicking Low moves thumb across the rail: ${beforeClickX} -> ${afterClickX}`
+			samples.some((x) => x < samples[0] - 5 && x > samples.at(-1) + 5)
 		);
-		assert.ok(
-			samples.some((x) => x < beforeClickX - 5 && x > afterClickX + 5),
-			`direct click glides across intermediate frames instead of teleporting: ${JSON.stringify(samples.slice(0, 10))}`
-		);
-		const point = page.locator('[data-fast-points] > span').first();
-		const pointBefore = await point.boundingBox();
+		assert.equal(await slider.getAttribute('aria-valuenow'), '0');
+		await capture('effort-low');
+		await slider.press('ArrowRight');
+		await page.waitForTimeout(320);
+		assert.equal((await menu.boundingBox()).width, 288);
+		assert.equal(await slider.locator('[data-stop=true]').count(), 4);
+		await page.waitForTimeout(300);
+		await capture('effort-medium');
+		// Move in both directions without releasing. Only the trailing side grows.
+		const bounds = await slider.boundingBox();
+		const at = async (ratio) =>
+			page.mouse.move(
+				bounds.x + bounds.width * ratio,
+				bounds.y + bounds.height / 2
+			);
+		await at(0.36);
+		await page.mouse.down();
+		for (const [ratio, right] of [
+			[0.84, false],
+			[0.24, true],
+			[0.7, false],
+		]) {
+			await at(ratio);
+			await page.waitForFunction(
+				(right) => {
+					const tails = document.querySelectorAll('[data-effort-wave] > span');
+					return (
+						tails[Number(right)].dataset.moving === 'true' &&
+						parseFloat(tails[Number(right)].style.width) > 0 &&
+						parseFloat(tails[Number(!right)].style.width) === 0
+					);
+				},
+				right,
+				{ timeout: 1800 }
+			);
+		}
+		await page.mouse.up();
+		assert.equal(await slider.getAttribute('aria-valuenow'), '2');
+		await page.waitForTimeout(650);
+		await capture('effort-high');
+		const background = () =>
+			slider.evaluate((el) => {
+				const style = getComputedStyle(el);
+				return [
+					style.backgroundColor,
+					style.backgroundImage,
+					style.boxShadow,
+					style.borderWidth,
+				];
+			});
+		const normal = await background();
+		assert.deepEqual(normal, ['rgba(0, 0, 0, 0)', 'none', 'none', '0px']);
+		const trailColor = () =>
+			wave
+				.locator('span')
+				.first()
+				.evaluate((el) => getComputedStyle(el).color);
+		const beforeFast = await trailColor();
+		await fast.click();
+		const meteor = slider.locator('[data-speed-sweep] > span').first();
+		await meteor.waitFor({ state: 'attached' });
+		const xBefore = (await meteor.boundingBox()).x;
+		await page.waitForTimeout(170);
+		const xAfter = (await meteor.boundingBox()).x;
+		assert.ok(xBefore - xAfter > 30, 'meteor heads travel right to left');
+		await page.screenshot({
+			path: path.join(output, 'effort-sweep.png'),
+			clip: await menu.boundingBox(),
+		});
+		await meteor.waitFor({ state: 'detached', timeout: 1800 });
+		assert.deepEqual(await background(), normal);
+		assert.notEqual(await trailColor(), beforeFast);
+		assert.equal(await slider.getAttribute('aria-valuenow'), '2');
+		await capture('effort-high-fast');
 		await slider.press('End');
-		await page.waitForTimeout(250);
-		const pointAfter = await point.boundingBox();
-		assert.equal(
-			pointAfter.width,
-			pointBefore.width,
-			'points keep a constant pixel size'
-		);
-		assert.equal(
-			pointAfter.x,
-			pointBefore.x,
-			'points stay fixed to the track, not the changing fill width'
-		);
-		assert.equal(
-			await point.evaluate((node) => getComputedStyle(node).transform),
-			'none',
-			'background points do not scale'
-		);
-		await page
-			.locator('[data-fast-ambient]')
-			.first()
-			.waitFor({ state: 'attached' });
-		await page
-			.getByRole('menu')
-			.screenshot({ path: path.join(output, 'transition-complete.png') });
-		await fast.click();
+		await page.waitForTimeout(650);
+		assert.equal(await slider.getAttribute('aria-valuenow'), initialTier);
+		await capture('effort-fast');
 		await page.emulateMedia({ reducedMotion: 'reduce' });
+		await slider.press('Home');
+		const still = await wave.textContent();
+		assert.equal(await thumb.evaluate((el) => el.style.left), '0%');
+		await page.waitForTimeout(350);
+		assert.equal(await wave.textContent(), still);
+		// Compare the painted scale with and without the glyphs. A wider
+		// clipping box alone must not count as a longer trail.
+		const spans = [];
+		for (let tier = 0; tier < 4; tier++) {
+			if (tier) await slider.press('ArrowRight');
+			const shown = await slider.screenshot();
+			const bare = await slider.screenshot({
+				style: '[data-effort-wave] { visibility:hidden !important }',
+			});
+			spans.push(
+				await page.evaluate(
+					async ([a, b]) => {
+						const pixels = async (src) => {
+							const img = new Image();
+							img.src = 'data:image/png;base64,' + src;
+							await img.decode();
+							const canvas = document.createElement('canvas');
+							canvas.width = img.width;
+							canvas.height = img.height;
+							const ctx = canvas.getContext('2d');
+							ctx.drawImage(img, 0, 0);
+							return ctx.getImageData(0, 0, img.width, img.height);
+						};
+						const { data, width } = await pixels(a);
+						const other = (await pixels(b)).data;
+						let left = width,
+							right = -1;
+						for (let i = 0; i < data.length; i += 4) {
+							if (
+								Math.max(
+									...[0, 1, 2].map((c) => Math.abs(data[i + c] - other[i + c]))
+								) < 36
+							)
+								continue;
+							const x = (i / 4) % width;
+							left = Math.min(left, x);
+							right = Math.max(right, x);
+						}
+						return Math.max(0, right - left + 1);
+					},
+					[shown.toString('base64'), bare.toString('base64')]
+				)
+			);
+		}
+		console.log('Visible trail widths (px):', spans);
+		for (let i = 1; i < spans.length; i++)
+			assert.ok(
+				spans[i] - spans[i - 1] >= 28,
+				'each level visibly extends the trail'
+			);
+		await page.evaluate(() => document.documentElement.classList.add('dark'));
+		await slider.press('End');
+		await capture('effort-dark');
+		await slider.press('ArrowLeft');
+		await capture('effort-dark-high-fast');
 		await fast.click();
-		assert.equal(
-			await page.locator('[data-fast-front]').count(),
-			0,
-			'reduced motion skips front particles'
+		assert.equal(await slider.locator('[data-speed-sweep]').count(), 0);
+		await capture('effort-dark-high');
+		await page.keyboard.press('Escape');
+		await menu.waitFor({ state: 'hidden' });
+		const trigger = page.getByRole('button', { name: /^当前模型:/ });
+		await trigger.screenshot({
+			path: path.join(output, 'trigger-high-dark.png'),
+		});
+		await page.evaluate(() =>
+			document.documentElement.classList.remove('dark')
 		);
-		assert.equal(
-			await page.locator('[data-fast-points]').count(),
-			0,
-			'reduced motion skips background effects'
-		);
-		assert.equal(
-			await page.locator('[data-fast-ambient]').count(),
-			0,
-			'reduced motion skips meteors'
-		);
-		assert.equal(
-			await fill.evaluate((node) => getComputedStyle(node).transitionDuration),
-			'0s'
-		);
-		assert.ok(
-			(await offset()) < 0.5,
-			'reduced motion changes the palette immediately'
-		);
-		console.log(
-			`Fast motion passed: right-to-left purple overlay, unchanged blue gradient, temporary sparkles, unchanged tier, reduced-motion fallback. Screenshots: ${output}`
-		);
+		await trigger.click();
+		await page.getByRole('menuitem', { name: /^思考/ }).click();
+		await slider.press('End');
+		await page.keyboard.press('Escape');
+		await menu.waitFor({ state: 'hidden' });
+		await trigger.screenshot({ path: path.join(output, 'trigger-xhigh.png') });
 		await page.close();
 
 		const ultraPage = await browser.newPage({
@@ -325,22 +437,26 @@ try {
 			`${server.resolvedUrls.local[0]}fast-mode?ultra&room`
 		);
 		await ultraPage.getByRole('button', { name: /^当前模型:/ }).click();
-		await ultraPage
-			.getByRole('menuitem', { name: '模型', exact: true })
-			.click();
 		await ultraPage.getByRole('menuitem', { name: /^思考/ }).click();
 		const parentMenu = ultraPage.getByRole('menu', { name: /^当前模型:/ });
 		await parentMenu.evaluate(async (node) => {
 			await new Promise(requestAnimationFrame);
-			await Promise.all(node.getAnimations().map((a) => a.finished));
+			await Promise.all(
+				node
+					.getAnimations({ subtree: true })
+					.filter((a) => a.effect.getTiming().iterations !== Infinity)
+					.map((a) => a.finished.catch(() => {}))
+			);
+			await new Promise(requestAnimationFrame);
 		});
 		await ultraPage
 			.getByRole('menuitem', { name: '加速模式，当前默认' })
 			.click();
 		const speedMenu = ultraPage.getByRole('menu', { name: /^加速模式/ });
 		await speedMenu.waitFor({ state: 'visible' });
+		// Wait for Radix placement to enable the entry animation before measuring.
+		await speedMenu.click({ trial: true });
 		await speedMenu.evaluate(async (node) => {
-			await new Promise(requestAnimationFrame);
 			await Promise.all(node.getAnimations().map((a) => a.finished));
 		});
 		const parentBox = await parentMenu.boundingBox();
@@ -353,78 +469,21 @@ try {
 			Math.abs(speedBox.y - parentBox.y) <= 1,
 			`side-by-side secondary popup aligns top edge with thinking card: parent=${parentBox.y} speed=${speedBox.y}`
 		);
-		const fastLayer = ultraPage.locator('[data-fast-fill]');
-		const ultraLayer = ultraPage.locator('[data-ultra-fill]');
-		const offsetOf = (locator) =>
-			locator.evaluate(
-				(node) => new DOMMatrix(getComputedStyle(node).transform).m41
+		const ink = ultraPage.locator('[data-effort-wave] > span').last();
+		const colors = [];
+		for (const name of ['Fast', 'Ultra Fast', 'Fast']) {
+			await speedMenu.getByRole('menuitemradio', { name, exact: true }).click();
+			await ultraPage.waitForTimeout(320);
+			colors.push(await ink.evaluate((node) => getComputedStyle(node).color));
+			assert.equal(
+				await ultraPage.getByRole('slider').getAttribute('aria-valuenow'),
+				initialTier
 			);
-		const fastBg = await fastLayer.evaluate(
-			(node) => getComputedStyle(node).backgroundImage
-		);
-		const ultraBg = await ultraLayer.evaluate(
-			(node) => getComputedStyle(node).backgroundImage
-		);
-		assert.notEqual(
-			ultraBg,
-			fastBg,
-			'Ultra Fast uses a deeper purple gradient distinct from Fast'
-		);
-
-		await speedMenu
-			.getByRole('menuitemradio', { name: 'Fast', exact: true })
-			.click();
-		await ultraPage.waitForFunction(() => {
-			const node = document.querySelector('[data-fast-fill]');
-			return (
-				node &&
-				new DOMMatrix(getComputedStyle(node).transform).m41 < 0.5 &&
-				!document.querySelector('[data-fast-front]') &&
-				document.querySelector('[data-fast-points]')
-			);
-		});
-		await ultraPage.screenshot({
-			path: path.join(output, 'fast-right-complete.png'),
-		});
-
-		await speedMenu.getByRole('menuitemradio', { name: 'Ultra Fast' }).click();
-		const ultraStart = await offsetOf(ultraLayer);
-		await ultraPage.waitForTimeout(180);
-		const ultraMid = await offsetOf(ultraLayer);
-		assert.ok(
-			ultraStart > ultraMid && ultraMid > 0,
-			`Fast -> Ultra Fast sweeps deeper purple across the visible slider: ${ultraStart} -> ${ultraMid}`
-		);
-		assert.ok(
-			await ultraPage
-				.locator('[data-ultra-fill] [data-fast-front]')
-				.isVisible(),
-			'front sparkles ride the deeper Ultra Fast sweep'
-		);
-		await ultraPage.screenshot({
-			path: path.join(output, 'fast-to-ultra-mid.png'),
-		});
-		await ultraPage.waitForFunction(() => {
-			const node = document.querySelector('[data-ultra-fill]');
-			return (
-				node &&
-				new DOMMatrix(getComputedStyle(node).transform).m41 < 0.5 &&
-				!document.querySelector('[data-fast-front]') &&
-				document.querySelector('[data-fast-points]')
-			);
-		});
-		await ultraPage.screenshot({
-			path: path.join(output, 'ultra-right-complete.png'),
-		});
-
-		await speedMenu
-			.getByRole('menuitemradio', { name: 'Fast', exact: true })
-			.click();
-		await ultraPage.waitForTimeout(180);
-		const retreatMid = await offsetOf(ultraLayer);
-		assert.ok(
-			retreatMid > 0,
-			`Ultra Fast -> Fast sweeps the deeper layer smoothly back out: ${retreatMid}`
+		}
+		assert.notEqual(colors[0], colors[1]);
+		assert.equal(colors[0], colors[2]);
+		console.log(
+			'ASCII wave, tier glide, reduced motion and speed palettes passed.'
 		);
 		await ultraPage.close();
 	} else if (process.argv.includes('--settings')) {

@@ -20,7 +20,7 @@ const levels = noReasoning
 			{ value: 'low', token: 'Low' },
 			{ value: 'medium', token: 'Med' },
 			{ value: 'high', token: 'High' },
-			{ value: 'xhigh', token: 'Max' },
+			{ value: 'xhigh', token: 'Xhigh' },
 		];
 
 function Fixture() {
@@ -38,23 +38,48 @@ function Fixture() {
 			>
 				<ModelPicker
 					activeModel="model-a"
-					activeProvider="test"
-					models={[
-						{
-							provider: 'test',
-							model: 'model-a',
-							name: query.has('long')
-								? '用户配置的很长的快速推理模型名称 / A long custom model name'
-								: 'GPT 6 Astra',
-							supports_fast_mode: !query.has('ultra-only'),
-							supports_ultra_fast_mode:
-								query.has('ultra') || query.has('ultra-only'),
-						},
-						...Array.from({ length: query.has('many') ? 30 : 0 }, (_, i) => ({
-							provider: 'test',
-							model: 'sample-' + i,
-						})),
-					]}
+					activeProvider={query.has('providers') ? 'OpenAI' : 'test'}
+					models={
+						query.has('providers')
+							? [
+									{
+										provider: 'Command Code',
+										name: 'DeepSeek V4.1 Flash',
+										model: 'deepseek/deepseek-v4.1-flash',
+									},
+									{ provider: 'Hezubus', model: 'gpt-6.2-sol' },
+									{ provider: 'OpenAI', name: 'GPT 6 Astra', model: 'model-a' },
+									{
+										provider: 'OpenAI',
+										name: 'GPT 6 Luna',
+										model: 'gpt-6-luna',
+									},
+									{
+										provider: 'OpenAI',
+										name: 'Long context / extended reasoning model preview',
+										model: 'long-context-reasoning-preview-extended',
+									},
+								]
+							: [
+									{
+										provider: 'test',
+										model: 'model-a',
+										name: query.has('long')
+											? '用户配置的很长的快速推理模型名称 / A long custom model name'
+											: 'GPT 6 Astra',
+										supports_fast_mode: !query.has('ultra-only'),
+										supports_ultra_fast_mode:
+											query.has('ultra') || query.has('ultra-only'),
+									},
+									...Array.from(
+										{ length: query.has('many') ? 30 : 0 },
+										(_, i) => ({
+											provider: 'test',
+											model: 'sample-' + i,
+										})
+									),
+								]
+					}
 					orch={{
 						mode,
 						configured: true,
