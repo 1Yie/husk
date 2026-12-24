@@ -1,10 +1,9 @@
 /** Shared settings list, filter, icon and empty-state components. */
 import * as React from 'react';
 import type { ReactNode } from 'react';
-import { ChevronRight, Search, X } from '@keyline-icons/react';
+import { ChevronRight } from '@keyline-icons/react';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { EmptyState } from '@/components/ui/empty-state';
-import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { TruncatedText } from '@/components/ui/truncated-text';
 import { FOCUS_RING } from '@/lib/theme';
@@ -119,55 +118,7 @@ export function ScopeTabs<T extends string>({
 	);
 }
 
-export function SearchBox({
-	value,
-	onChange,
-	placeholder = '搜索名称或描述',
-}: {
-	value: string;
-	onChange: (v: string) => void;
-	placeholder?: string;
-}) {
-	return (
-		<div className="relative ml-auto w-full min-w-0 sm:w-56">
-			<Search
-				aria-hidden="true"
-				className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5
-					-translate-y-1/2 text-neutral-400"
-			/>
-			<Input
-				value={value}
-				onChange={(e) => onChange(e.target.value)}
-				placeholder={placeholder}
-				className="h-7 rounded-lg pr-7 pl-8 text-xs"
-			/>
-			{value && (
-				<button
-					type="button"
-					aria-label="清除搜索"
-					onClick={() => onChange('')}
-					className={cn(
-						`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2
-						cursor-pointer items-center justify-center rounded-md
-						text-neutral-400 transition-colors hover:text-neutral-700`,
-						FOCUS_RING
-					)}
-				>
-					<X className="h-3 w-3" aria-hidden="true" />
-				</button>
-			)}
-		</div>
-	);
-}
-
-/** Case-insensitive substring match over any of `fields`. */
-export function matchQuery(
-	query: string,
-	...fields: (string | undefined | null)[]
-) {
-	const q = query.trim().toLowerCase();
-	return !q || fields.some((f) => !!f && f.toLowerCase().includes(q));
-}
+export { SearchBox, matchQuery } from '@/components/ui/search-box';
 
 /* ----------------------------- rows ------------------------------ */
 
