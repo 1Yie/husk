@@ -623,6 +623,7 @@ export function ChatPage({
 									running={view.streaming}
 								/>
 								<ComposerBar
+									viewLoading={loading}
 									view={view}
 									hasChanges={changes.length > 0}
 									showTodos={!sidebarActivity}

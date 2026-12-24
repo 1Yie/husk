@@ -34,7 +34,8 @@ import {
 	X,
 	Map as MapIcon,
 	GripVertical,
-	CirclePen,
+	ListOrdered,
+	PenLine,
 	ListPlus,
 	MessagesSquare,
 	Monitor,
@@ -179,6 +180,7 @@ export const ComposerBar = memo(
 	(previous, next) =>
 		previous.workspaceRoot === next.workspaceRoot &&
 		previous.sessionKey === next.sessionKey &&
+		previous.viewLoading === next.viewLoading &&
 		previous.hasChanges === next.hasChanges &&
 		previous.officeMode === next.officeMode &&
 		previous.showTodos === next.showTodos &&
@@ -188,6 +190,7 @@ export const ComposerBar = memo(
 
 function ComposerBarContent({
 	view,
+	viewLoading = false,
 	hasChanges = view.changes.length > 0,
 	showTodos = true,
 	workspaceRoot,
@@ -197,6 +200,7 @@ function ComposerBarContent({
 	onEnsureSession,
 }: {
 	view: SessionView;
+	viewLoading?: boolean;
 	hasChanges?: boolean;
 	showTodos?: boolean;
 	workspaceRoot?: string;
@@ -308,12 +312,14 @@ function ComposerBarContent({
 	// Unknown until the first `model_info` lands — assumed configured so a slow
 	// read never flashes "设置模型" over a working model.
 	const [modelConfigured, setModelConfigured] = useState(true);
+	const [modelInfoLoaded, setModelInfoLoaded] = useState(false);
 	const [activeProvider, setActiveProvider] = useState<string>('');
 	const [models, setModels] = useState<agent.ModelItem[]>([]);
 	const [activeThinkingLevel, setActiveThinkingLevel] = useState<string>('off');
 	const [orchMode, setOrchMode] = useState<agent.OrchMode>('off');
 	const [orchConfigured, setOrchConfigured] = useState(false);
 	const [orchPending, setOrchPending] = useState(false);
+	const [animateOrch, setAnimateOrch] = useState(false);
 	const orchSeq = useRef(0);
 	const [activeFastMode, setActiveFastMode] = useState<agent.FastTier>('off');
 	const [animateFastMode, setAnimateFastMode] = useState(false);
@@ -367,7 +373,10 @@ function ComposerBarContent({
 	// the newest issued fetch able to write state.
 	const fetchSeq = useRef(0);
 
-	const fetchModels = async (forSession?: string) => {
+	const fetchModels = async (
+		forSession?: string,
+		opts?: { preserveOrchAnim?: boolean }
+	) => {
 		const seq = ++fetchSeq.current;
 		const isDraft = draftModeRef.current;
 		try {
@@ -379,8 +388,10 @@ function ComposerBarContent({
 			if (seq !== fetchSeq.current) return;
 			if (forSession !== undefined && forSession !== sessionKeyRef.current)
 				return;
+			setModelInfoLoaded(true);
 			if (info) {
 				const draft = isDraft ? draftSettingsRef.current : {};
+				if (!opts?.preserveOrchAnim) setAnimateOrch(false);
 				setOrchMode(
 					info.orch_configured
 						? (draft.orch ?? info.active_orch ?? 'off')
@@ -418,10 +429,19 @@ function ComposerBarContent({
 			}
 		} catch (err) {
 			if (
+				forSession === undefined ||
+				(seq === fetchSeq.current && forSession === sessionKeyRef.current)
+			) {
+				setModelInfoLoaded(true);
+			}
+			if (
 				forSession !== undefined &&
 				seq === fetchSeq.current &&
 				forSession === sessionKeyRef.current
 			) {
+				setOrchConfigured(false);
+				setOrchMode('off');
+				setAnimateOrch(false);
 				setAnimateFastMode(false);
 				setActiveFastMode('off');
 			}
@@ -433,10 +453,10 @@ function ComposerBarContent({
 		++fastModeSeq.current;
 		++orchSeq.current;
 		draftSettingsRef.current = {};
-		setOrchConfigured(false);
+		// Keep the displayed model/orchestrator state steady until the new session
+		// resolves, avoiding a flash of the outgoing model before `编排器`.
 		setOrchPending(false);
-		setOrchMode('off');
-		// Keep the indicator with the displayed model until the new session resolves.
+		setAnimateOrch(false);
 		setAnimateFastMode(false);
 		setFastModePending(false);
 		void fetchModels(sessionKey);
@@ -477,6 +497,7 @@ function ComposerBarContent({
 	const selectOrch = async (mode: agent.OrchMode) => {
 		if (draftMode) {
 			draftSettingsRef.current = { ...draftSettingsRef.current, orch: mode };
+			setAnimateOrch(true);
 			setOrchMode(mode);
 			return;
 		}
@@ -492,8 +513,9 @@ function ComposerBarContent({
 			);
 			if (key === sessionKeyRef.current && seq === orchSeq.current) {
 				++fetchSeq.current;
+				setAnimateOrch(true);
 				setOrchMode(result.mode);
-				void fetchModels(key);
+				void fetchModels(key, { preserveOrchAnim: true });
 				refreshAgentChips();
 			}
 		} catch (error) {
@@ -855,7 +877,7 @@ function ComposerBarContent({
 
 	const streaming = view.streaming;
 	const stopChildren =
-		!streaming && hasRunningChildren(view)
+		!viewLoading && !streaming && hasRunningChildren(view)
 			? () =>
 					void agent
 						.stopChildren(steerSession)
@@ -1657,6 +1679,47 @@ function ComposerBarContent({
 		el?.focus();
 	};
 
+	const hasTray =
+		planReady ||
+		(pending && !isComputerApproval) ||
+		question ||
+		hasActiveTodos ||
+		queued.length > 0 ||
+		pendingSteers.length > 0;
+
+	const editingBanner = editing ? (
+		/* The edited prompt lives inside the composer card itself rather than
+       staying attached to the queue list above. */
+		<div
+			data-editing-banner=""
+			className={cn(
+				`border-hairline text-text-secondary -mx-3 -mt-3 mb-0.5 flex
+					items-center gap-2 border-b
+					bg-[color-mix(in_srgb,var(--husk-panel)_60%,transparent)] px-3 py-1.5
+					text-[11.5px] select-none`,
+				hasTray ? 'rounded-t-[17px]' : 'rounded-t-[21px]'
+			)}
+		>
+			<PenLine
+				aria-hidden="true"
+				className="text-text-muted size-3.5 shrink-0"
+			/>
+			<span className="min-w-0 flex-1 truncate">
+				正在编辑第 {editing.index + 1} 条排队消息
+			</span>
+			<Button
+				type="button"
+				variant="ghost"
+				size="sm"
+				className="text-text-secondary hover:text-text-primary h-6 shrink-0
+					cursor-pointer px-2 text-[11px]"
+				onClick={cancelEdit}
+			>
+				取消编辑
+			</Button>
+		</div>
+	) : null;
+
 	return (
 		<TooltipProvider delayDuration={300}>
 			<ConfirmDialog
@@ -1687,13 +1750,7 @@ function ComposerBarContent({
 					className="pointer-events-auto mx-auto flex w-full max-w-3xl flex-col
 						gap-2"
 				>
-					{planReady ||
-					(pending && !isComputerApproval) ||
-					question ||
-					hasActiveTodos ||
-					queued.length > 0 ||
-					pendingSteers.length > 0 ||
-					editing ? (
+					{hasTray ? (
 						/* Keep session controls and queued messages attached to the prompt. */
 						<div
 							className="bg-panel flex w-full flex-col gap-2 rounded-[24px]
@@ -2036,27 +2093,29 @@ function ComposerBarContent({
 								</div>
 							) : null}
 
-							{pendingSteers.length > 0 || shown.length > 0 || editing ? (
-								/* Steers in flight, the queued follow-ups and the edit banner —
-                   one stack of small rows. The list scrolls past a few items so
-                   a long queue cannot push the composer off screen. */
+							{pendingSteers.length > 0 || shown.length > 0 ? (
+								/* Steers in flight and the queued follow-ups — one stack of
+                   small rows. The list scrolls past a few items so a long queue
+                   cannot push the composer off screen. */
 								<div className="flex flex-col gap-1.5 px-3 pt-0.5">
 									{shown.length > 0 ? (
 										<div className="flex items-center gap-2 select-none">
-											<span className="text-xs font-medium text-neutral-800">
+											<ListOrdered
+												aria-hidden="true"
+												className="text-text-muted size-3.5 shrink-0"
+											/>
+											<span className="text-text-primary text-xs font-medium">
 												排队消息
 											</span>
 											<span
-												className="rounded-full
-													bg-[color-mix(in_srgb,var(--husk-black)_6%,transparent)]
-													px-1.5 font-mono text-[10.5px] leading-4
-													text-neutral-600 tabular-nums"
+												className="border-hairline bg-card text-text-secondary
+													rounded-full border px-1.5 font-mono text-[10.5px]
+													leading-4 tabular-nums"
 											>
 												{shown.length}
 											</span>
 											<span
-												className="min-w-0 truncate text-[11px]
-													text-neutral-400"
+												className="text-text-muted min-w-0 truncate text-[11px]"
 											>
 												回合结束后依次发送
 											</span>
@@ -2065,8 +2124,8 @@ function ComposerBarContent({
 													type="button"
 													variant="ghost"
 													size="sm"
-													className="ml-auto h-6 cursor-pointer px-2 text-[11px]
-														text-neutral-500 hover:text-neutral-800"
+													className="text-text-secondary hover:text-text-primary
+														ml-auto h-6 cursor-pointer px-2 text-[11px]"
 													onClick={clearQueued}
 												>
 													全部清空
@@ -2074,52 +2133,24 @@ function ComposerBarContent({
 											) : null}
 										</div>
 									) : null}
-									{editing ? (
-										/* The edited prompt lives in the composer below; this row
-                       names it and offers the way back to its old slot. */
-										<div
-											className="flex items-center gap-2 rounded-lg border
-												border-dashed
-												border-[color-mix(in_srgb,var(--husk-black)_18%,transparent)]
-												bg-[color-mix(in_srgb,var(--husk-black)_3%,transparent)]
-												px-2.5 py-1 text-[12px] text-neutral-700 select-none"
-										>
-											<CirclePen
-												className="h-3.5 w-3.5 shrink-0 text-neutral-500"
-											/>
-											<span className="min-w-0 flex-1 truncate">
-												正在编辑第 {editing.index + 1} 条排队消息
-											</span>
-											<Button
-												type="button"
-												variant="ghost"
-												size="sm"
-												className="h-7 shrink-0 cursor-pointer px-2.5 text-xs
-													text-neutral-600 hover:text-neutral-800"
-												onClick={cancelEdit}
-											>
-												取消编辑
-											</Button>
-										</div>
-									) : null}
 									{pendingSteers.map((q, i) => (
 										/* Sent, waiting for the host to find it a home — a status
                        row only: no edit, no drag, no send, no delete. */
 										<div
 											key={`pending-steer-${i}`}
-											className="flex items-center gap-2.5 rounded-lg border
-												border-[color-mix(in_srgb,var(--husk-black)_6%,transparent)]
-												bg-[color-mix(in_srgb,var(--husk-black)_2%,transparent)]
-												px-2.5 py-1.5 text-[12px] text-neutral-500 select-none"
+											className="border-hairline bg-card text-text-secondary
+												flex items-center gap-2 rounded-md border px-2.5 py-1.5
+												text-[12px] select-none"
 										>
 											<span
-												className="h-1.5 w-1.5 shrink-0 animate-pulse
-													rounded-full bg-neutral-400"
+												aria-hidden="true"
+												className="bg-text-muted h-1.5 w-1.5 shrink-0
+													animate-pulse rounded-full motion-reduce:animate-none"
 											/>
 											<span title={q} className="min-w-0 flex-1 truncate">
 												{q.split('\n')[0]}
 											</span>
-											<span className="shrink-0 text-[11px] text-neutral-400">
+											<span className="text-text-muted shrink-0 text-[11px]">
 												等待插入
 											</span>
 										</div>
@@ -2138,13 +2169,13 @@ function ComposerBarContent({
 															else rowRefs.current.delete(i);
 														}}
 														className={cn(
-															`group relative flex min-h-8 items-center gap-2
-																rounded-lg border
-																border-[color-mix(in_srgb,var(--husk-black)_7%,transparent)]
-																bg-[color-mix(in_srgb,var(--husk-black)_2%,transparent)]
-																py-1 pr-1 pl-1.5 text-[12px]
+															`group border-hairline bg-card
+																shadow-sidebar-active relative flex min-h-9
+																items-center gap-2 rounded-md border py-1.5 pr-2
+																pl-2 text-[12px]
 																transition-[opacity,border-color]
-																hover:border-[color-mix(in_srgb,var(--husk-black)_14%,transparent)]`,
+																hover:border-neutral-300
+																motion-reduce:transition-none`,
 															dragIdx === i && 'opacity-40'
 														)}
 													>
@@ -2156,7 +2187,7 @@ function ComposerBarContent({
 														>
 															<span
 																className={cn(
-																	`font-mono text-[10.5px] text-neutral-400
+																	`text-text-muted font-mono text-[11px]
 																		tabular-nums group-hover:hidden`,
 																	dragIdx === i && 'hidden'
 																)}
@@ -2164,6 +2195,7 @@ function ComposerBarContent({
 																{i + 1}
 															</span>
 															<GripVertical
+																aria-hidden="true"
 																onPointerDown={(e) => {
 																	if (activeDrag || e.button !== 0) return;
 																	e.preventDefault();
@@ -2176,9 +2208,9 @@ function ComposerBarContent({
 																	});
 																}}
 																className={cn(
-																	`absolute inset-0 m-auto hidden h-3.5 w-3.5
-																		cursor-grab touch-none text-neutral-400
-																		group-hover:block hover:text-neutral-600
+																	`text-text-muted hover:text-text-primary
+																		absolute inset-0 m-auto hidden size-3.5
+																		cursor-grab touch-none group-hover:block
 																		active:cursor-grabbing`,
 																	dragIdx === i && 'block'
 																)}
@@ -2186,55 +2218,71 @@ function ComposerBarContent({
 														</span>
 														<span
 															title={q}
-															className="min-w-0 flex-1 truncate
-																text-neutral-800"
+															className="text-text-primary min-w-0 flex-1
+																truncate"
 														>
 															{preview.head || '仅附件'}
 														</span>
 														{preview.moreLines > 0 ? (
 															<span
-																className="shrink-0 text-[10.5px]
-																	text-neutral-400"
+																className="text-text-muted shrink-0 font-mono
+																	text-[10.5px] tabular-nums"
 															>
 																+{preview.moreLines} 行
 															</span>
 														) : null}
 														{preview.paths.length > 0 ? (
 															<span
-																className="flex shrink-0 items-center gap-1
-																	text-[11px] text-neutral-500"
+																className="text-text-secondary flex shrink-0
+																	items-center gap-1 text-[10.5px]"
 															>
 																{preview.paths.slice(0, 2).map((p) => (
 																	<span
 																		key={p.path}
 																		title={p.path}
-																		className="inline-flex max-w-[96px]
-																			items-center gap-1 rounded
-																			bg-[color-mix(in_srgb,var(--husk-black)_5%,transparent)]
-																			px-1 py-px"
+																		className="border-hairline bg-panel
+																			inline-flex max-w-[104px] items-center
+																			gap-1 rounded-sm border px-1.5 py-0.5"
 																	>
 																		{p.kind === 'image' ? (
-																			<Image className="h-3 w-3 shrink-0" />
+																			<Image
+																				aria-hidden="true"
+																				className="size-3 shrink-0"
+																			/>
 																		) : (
-																			<Paperclip className="h-3 w-3 shrink-0" />
+																			<Paperclip
+																				aria-hidden="true"
+																				className="size-3 shrink-0"
+																			/>
 																		)}
 																		<span className="truncate">{p.name}</span>
 																	</span>
 																))}
 																{preview.paths.length > 2 ? (
-																	<span>+{preview.paths.length - 2}</span>
+																	<span className="text-text-muted tabular-nums">
+																		+{preview.paths.length - 2}
+																	</span>
 																) : null}
 															</span>
 														) : null}
+														{/* Floating action capsule matching ArtifactsList so
+                                text keeps full width at rest and buttons never
+                                paint a mismatched gradient across the row. */}
 														<div
-															className="pointer-events-none absolute inset-y-0
-																right-0 flex items-center gap-0.5 rounded-r-lg
-																bg-[linear-gradient(to_right,transparent,color-mix(in_srgb,var(--husk-black)_2%,var(--husk-panel))_1.5rem)]
-																pr-1 pl-6 opacity-0 transition-opacity
+															className="border-hairline shadow-sidebar-active
+																pointer-events-none absolute top-1/2 right-1
+																flex -translate-y-1/2 items-center gap-0.5
+																rounded-lg border p-0.5 opacity-0
+																transition-opacity
+																group-focus-within:pointer-events-auto
+																group-focus-within:opacity-100
 																group-hover:pointer-events-auto
 																group-hover:opacity-100
-																focus-within:pointer-events-auto
-																focus-within:opacity-100"
+																motion-reduce:transition-none"
+															style={{
+																background:
+																	'color-mix(in srgb, var(--husk-card) 96%, transparent)',
+															}}
 														>
 															<TooltipSimple
 																content={
@@ -2249,11 +2297,15 @@ function ComposerBarContent({
 																	size="icon-sm"
 																	aria-label="立即发送"
 																	disabled={!canSteer(q)}
-																	className="h-7 w-7 cursor-pointer rounded-md
-																		text-neutral-500 hover:text-neutral-800"
+																	className="text-text-secondary
+																		hover:text-text-primary size-6
+																		cursor-pointer"
 																	onClick={() => void steerNow(i)}
 																>
-																	<CornerDownRight className="h-3.5 w-3.5" />
+																	<CornerDownRight
+																		aria-hidden="true"
+																		className="size-3.5"
+																	/>
 																</Button>
 															</TooltipSimple>
 															<TooltipSimple
@@ -2270,11 +2322,15 @@ function ComposerBarContent({
 																		size="icon-sm"
 																		aria-label="编辑"
 																		disabled={editing !== null}
-																		className="h-7 w-7 cursor-pointer rounded-md
-																			text-neutral-500 hover:text-neutral-800"
+																		className="text-text-secondary
+																			hover:text-text-primary size-6
+																			cursor-pointer"
 																		onClick={() => beginEditQueued(i)}
 																	>
-																		<CirclePen className="h-3.5 w-3.5" />
+																		<PenLine
+																			aria-hidden="true"
+																			className="size-3.5"
+																		/>
 																	</Button>
 																</span>
 															</TooltipSimple>
@@ -2284,11 +2340,12 @@ function ComposerBarContent({
 																	variant="ghost"
 																	size="icon-sm"
 																	aria-label="移除"
-																	className="h-7 w-7 cursor-pointer rounded-md
-																		text-neutral-500 hover:text-neutral-800"
+																	className="text-text-secondary
+																		hover:text-text-primary size-6
+																		cursor-pointer"
 																	onClick={() => removeQueued(i)}
 																>
-																	<X className="h-4 w-4" />
+																	<X aria-hidden="true" className="size-3.5" />
 																</Button>
 															</TooltipSimple>
 														</div>
@@ -2305,6 +2362,7 @@ function ComposerBarContent({
 									rounded-[18px] border bg-white p-3
 									shadow-[0_2px_8px_rgba(0,0,0,0.02)]"
 							>
+								{editingBanner}
 								<AttachmentChips
 									items={attachments}
 									onRemove={(path) =>
@@ -2359,6 +2417,7 @@ function ComposerBarContent({
 										mode: orchMode,
 										configured: orchConfigured,
 										pending: orchPending,
+										animate: animateOrch,
 										select: selectOrch,
 									}}
 									onSelectFastMode={handleSelectFastMode}
@@ -2366,6 +2425,7 @@ function ComposerBarContent({
 									effectiveThinkingLevels={effectiveThinkingLevels}
 									onSelectThinkingLevel={handleSelectThinkingLevel}
 									modelConfigured={modelConfigured}
+									modelInfoLoading={!modelInfoLoaded}
 									streaming={streaming}
 									text={text}
 									hasAttachments={attachments.length > 0}
@@ -2382,6 +2442,7 @@ function ComposerBarContent({
 								rounded-[22px] border bg-white p-3
 								shadow-[0_2px_12px_rgba(0,0,0,0.025)] hover:border-neutral-300"
 						>
+							{editingBanner}
 							<AttachmentChips
 								items={attachments}
 								onRemove={(path) =>
@@ -2434,6 +2495,7 @@ function ComposerBarContent({
 									mode: orchMode,
 									configured: orchConfigured,
 									pending: orchPending,
+									animate: animateOrch,
 									select: selectOrch,
 								}}
 								onSelectFastMode={handleSelectFastMode}
@@ -2441,6 +2503,7 @@ function ComposerBarContent({
 								effectiveThinkingLevels={effectiveThinkingLevels}
 								onSelectThinkingLevel={handleSelectThinkingLevel}
 								modelConfigured={modelConfigured}
+								modelInfoLoading={!modelInfoLoaded}
 								streaming={streaming}
 								text={text}
 								hasAttachments={attachments.length > 0}
@@ -3378,6 +3441,7 @@ function ComposerToolbar({
 	effectiveThinkingLevels,
 	onSelectThinkingLevel,
 	modelConfigured,
+	modelInfoLoading,
 	stopChildren,
 	streaming,
 	text,
@@ -3414,6 +3478,7 @@ function ComposerToolbar({
 	onSelectThinkingLevel: (level: string) => Promise<void>;
 	/** False when no provider is configured — the picker asks for one instead. */
 	modelConfigured: boolean;
+	modelInfoLoading?: boolean;
 	stopChildren?: () => void;
 	streaming: boolean;
 	text: string;
@@ -3535,6 +3600,7 @@ function ComposerToolbar({
 					onSelectThinkingLevel={onSelectThinkingLevel}
 					density={density}
 					configured={modelConfigured}
+					loading={modelInfoLoading}
 					onConfigureModel={openSettings}
 				/>
 

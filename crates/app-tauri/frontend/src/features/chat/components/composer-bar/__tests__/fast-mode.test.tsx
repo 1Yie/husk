@@ -98,16 +98,8 @@ describe('Fast mode', () => {
 			});
 			expect(screen.getByRole('slider', { name: '思考等级' })).toBe(slider);
 			expect(effortRoot).toHaveAttribute('data-accent', accent);
-			if (tier === 'fast') {
-				expect(
-					effortRoot.querySelector('[data-fast-fill] [data-fast-front]')
-				).toBeInTheDocument();
-			}
-			if (tier === 'ultra_fast') {
-				expect(
-					effortRoot.querySelector('[data-ultra-fill] [data-fast-front]')
-				).toBeInTheDocument();
-			}
+			expect(effortRoot.querySelector('[data-effort-wave]')).toBeVisible();
+			expect(slider).toHaveAttribute('aria-valuenow', '1');
 		}
 		await user.keyboard('{Escape}');
 		expect(

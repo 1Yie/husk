@@ -1,7 +1,6 @@
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, test, vi } from 'vitest';
-import { CONFIG_CHANGED_EVENT } from '@/lib/agent-ipc/sessions';
 import { ComposerBar } from '../index';
 import { emptyView } from '@/features/chat/hooks/stream-view';
 import { applyEvents } from '@/features/chat/hooks/apply-event';
@@ -11,9 +10,9 @@ import {
 } from '@/features/chat/hooks/view-from-history';
 import { usageCost } from '@/stores/agent-store';
 import { renderWithProviders as render } from '@/test/render';
-import { mockCommand, modelInfo, tauri } from '@/test/tauri';
+import { deferred, mockCommand, modelInfo, tauri } from '@/test/tauri';
 
-test('Orch is scoped to the current session, and selecting a model pins it', async () => {
+test('Orch switch toggles routing on and off for the current session', async () => {
 	let enabled = false;
 	mockCommand(
 		'agent_session',
@@ -31,9 +30,10 @@ test('Orch is scoped to the current session, and selecting a model pins it', asy
 	);
 	mockCommand(
 		'agent_session',
-		() => {
-			enabled = true;
-			return { mode: 'on' };
+		(args) => {
+			const mode = (args?.payload as { mode: 'on' | 'off' }).mode;
+			enabled = mode === 'on';
+			return { mode };
 		},
 		'set_orch'
 	);
@@ -45,15 +45,21 @@ test('Orch is scoped to the current session, and selecting a model pins it', asy
 		/>
 	);
 	const user = userEvent.setup();
-	await user.click(
-		await screen.findByRole('button', { name: /当前模型: Model A/ })
+	const initialTrigger = await screen.findByRole('button', {
+		name: /当前模型: Model A/,
+	});
+	await user.click(initialTrigger);
+	const orchSwitch = screen.getByRole('switch', { name: '编排器' });
+	expect(orchSwitch).toHaveAttribute('aria-checked', 'false');
+	expect(screen.getByRole('menuitem', { name: /^模型\s*\S/ })).toBeVisible();
+	expect(screen.getByRole('menuitem', { name: /^思考/ })).toHaveTextContent(
+		'Low'
 	);
-	const choices = screen.getAllByRole('menuitem');
-	expect(choices).toHaveLength(2);
-	expect(choices[0]).toHaveTextContent(/^编排器$/);
-	expect(choices[1]).toHaveTextContent(/^模型$/);
-	expect(screen.getByRole('img', { name: 'Fast 已开启' })).toBeInTheDocument();
-	await user.click(choices[0]);
+	expect(
+		within(initialTrigger).getByRole('img', { name: 'Fast 已开启' })
+	).toBeInTheDocument();
+
+	await user.click(orchSwitch);
 	await waitFor(() =>
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
 			op: 'set_orch',
@@ -65,30 +71,42 @@ test('Orch is scoped to the current session, and selecting a model pins it', asy
 	const trigger = await screen.findByRole('button', {
 		name: '当前模型: 编排器',
 	});
-	expect(trigger).toHaveTextContent(/^编排器$/);
-	expect(screen.queryByRole('button', { name: /^思考强度/ })).toBeNull();
-	expect(screen.queryByRole('img', { name: 'Fast 已开启' })).toBeNull();
-	await user.click(trigger);
-	expect(screen.getAllByRole('menuitem')).toHaveLength(2);
-	expect(screen.getByRole('menuitem', { name: '编排器' })).toHaveAttribute(
-		'aria-current',
+	await waitFor(() => expect(trigger).toHaveTextContent(/^编排器$/));
+	expect(
+		within(trigger).queryByRole('img', { name: 'Fast 已开启' })
+	).toBeNull();
+	expect(screen.getByRole('switch', { name: '编排器' })).toHaveAttribute(
+		'aria-checked',
 		'true'
 	);
-	await user.click(screen.getByRole('menuitem', { name: '模型' }));
-	expect(screen.getByText('模型与思考')).toBeInTheDocument();
-	expect(screen.getByRole('menuitem', { name: /^思考/ })).toHaveTextContent(
-		'Low'
-	);
-	await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
-	await user.click(screen.getByRole('menuitem', { name: /Model A/ }));
+	expect(screen.queryByRole('menuitem', { name: /^模型\s*\S/ })).toBeNull();
+	expect(screen.queryByRole('menuitem', { name: /^思考/ })).toBeNull();
 	expect(
-		screen.getByRole('button', { name: '当前模型: 编排器' })
+		screen.getByRole('status', { name: '编排器已启用，按角色自动调度模型' })
 	).toBeVisible();
-	enabled = false;
-	window.dispatchEvent(new Event(CONFIG_CHANGED_EVENT));
+
+	await user.click(screen.getByRole('switch', { name: '编排器' }));
+	await waitFor(() =>
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+			op: 'set_orch',
+			id: 1,
+			path: '/repo',
+			payload: { mode: 'off' },
+		})
+	);
 	expect(
 		await screen.findByRole('button', { name: /当前模型: Model A/ })
 	).toHaveTextContent('Low');
+	expect(screen.getByRole('switch', { name: '编排器' })).toHaveAttribute(
+		'aria-checked',
+		'false'
+	);
+	expect(
+		screen.getByRole('menuitem', { name: /^模型\s*\S/ })
+	).not.toHaveAttribute('data-disabled');
+	expect(screen.getByRole('menuitem', { name: /^思考/ })).not.toHaveAttribute(
+		'data-disabled'
+	);
 });
 
 test('parent and child routing stay out of the transcript and preserve real errors', () => {
@@ -252,7 +270,7 @@ test('unconfigured orchestrator stays off and opens directly on 模型与思考'
 	).toBe(false);
 });
 
-test('in draft mode, selecting a model after 编排器 switches off 编排器 and keeps it off on send', async () => {
+test('in draft mode, toggling 编排器 off restores manual model selection and keeps it off on send', async () => {
 	mockCommand(
 		'agent_session',
 		() => ({
@@ -275,21 +293,29 @@ test('in draft mode, selecting a model after 编排器 switches off 编排器 an
 	await user.click(
 		await screen.findByRole('button', { name: /当前模型: Model A/ })
 	);
-	await user.click(screen.getByRole('menuitem', { name: '编排器' }));
-	const trigger = await screen.findByRole('button', {
-		name: '当前模型: 编排器',
-	});
-	await user.click(trigger);
-	await user.click(screen.getByRole('menuitem', { name: '模型' }));
+	await user.click(screen.getByRole('switch', { name: '编排器' }));
+	expect(
+		await screen.findByRole('button', { name: '当前模型: 编排器' })
+	).toBeVisible();
+	expect(screen.getByRole('switch', { name: '编排器' })).toHaveAttribute(
+		'aria-checked',
+		'true'
+	);
+	await user.click(screen.getByRole('switch', { name: '编排器' }));
+	expect(
+		await screen.findByRole('button', { name: /当前模型: Model A/ })
+	).toBeVisible();
 	await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
 	await user.click(screen.getByRole('menuitem', { name: /Model B/ }));
 
-	// Returns to 模型与思考 instead of dismissing the picker.
-	expect(await screen.findByText('模型与思考')).toBeInTheDocument();
+	// Returns to the top menu with the switch off and Model B selected.
 	expect(
 		await screen.findByRole('button', { name: /当前模型: Model B/ })
 	).toBeVisible();
-	expect(screen.queryByRole('button', { name: '当前模型: 编排器' })).toBeNull();
+	expect(screen.getByRole('switch', { name: '编排器' })).toHaveAttribute(
+		'aria-checked',
+		'false'
+	);
 	await user.keyboard('{Escape}');
 
 	await user.type(screen.getByRole('textbox'), 'hello{Enter}');
@@ -300,5 +326,76 @@ test('in draft mode, selecting a model after 编排器 switches off 编排器 an
 			model: 'model-b',
 			orch: 'off',
 		})
+	);
+});
+
+test('orch switch avoids data-disabled flash while pending and stays steady across session switch and cold load', async () => {
+	const initial = deferred<ReturnType<typeof modelInfo>>();
+	mockCommand('agent_session', () => initial.promise, 'model_info');
+	const { rerender } = render(
+		<ComposerBar
+			view={emptyView()}
+			workspaceRoot="/repo"
+			sessionKey="/repo::1"
+		/>
+	);
+	// Cold mount never flashes a placeholder or model name before model_info resolves.
+	expect(
+		screen.getByRole('button', { name: '当前模型: 正在加载' })
+	).toHaveAttribute('aria-busy', 'true');
+
+	initial.resolve({
+		...modelInfo(),
+		orch_configured: true,
+		active_orch: 'on',
+	});
+	expect(
+		await screen.findByRole('button', { name: '当前模型: 编排器' })
+	).toBeVisible();
+
+	// Switching sessions keeps `编排器` steady until the next session resolves.
+	const nextSession = deferred<ReturnType<typeof modelInfo>>();
+	mockCommand('agent_session', () => nextSession.promise, 'model_info');
+	rerender(
+		<ComposerBar
+			view={emptyView()}
+			workspaceRoot="/repo"
+			sessionKey="/repo::2"
+		/>
+	);
+	expect(
+		screen.getByRole('button', { name: '当前模型: 编排器' })
+	).toBeVisible();
+
+	nextSession.resolve({
+		...modelInfo(),
+		orch_configured: true,
+		active_orch: 'on',
+	});
+	const trigger = await screen.findByRole('button', {
+		name: '当前模型: 编排器',
+	});
+
+	// Pending toggle sets aria-disabled/aria-busy without data-disabled opacity dimming.
+	const toggle = deferred<{ mode: 'on' | 'off' }>();
+	mockCommand('agent_session', () => toggle.promise, 'set_orch');
+	const user = userEvent.setup();
+	await user.click(trigger);
+	const orchSwitch = screen.getByRole('switch', { name: '编排器' });
+	await user.click(orchSwitch);
+	expect(orchSwitch).toHaveAttribute('aria-disabled', 'true');
+	expect(orchSwitch).toHaveAttribute('aria-busy', 'true');
+	expect(orchSwitch).not.toHaveAttribute('data-disabled');
+
+	mockCommand(
+		'agent_session',
+		() => ({ ...modelInfo(), orch_configured: true, active_orch: 'off' }),
+		'model_info'
+	);
+	toggle.resolve({ mode: 'off' });
+	await waitFor(() =>
+		expect(
+			screen.getByRole('button', { name: /当前模型: Model A/ })
+		).toBeVisible()
 	);
 });

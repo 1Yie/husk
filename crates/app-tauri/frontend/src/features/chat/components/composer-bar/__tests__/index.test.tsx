@@ -1,7 +1,8 @@
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { ComposerBar } from '../index';
+import { thinkingTone } from '@/lib/thinking';
 import { buildPayload } from '../queued-payload';
 import { applyEvents } from '@/features/chat/hooks/apply-event';
 import {
@@ -105,7 +106,9 @@ describe('composer model and thinking controls', () => {
 		);
 		window.dispatchEvent(new Event(CONFIG_CHANGED_EVENT));
 		await waitFor(() => expect(modelButton()).toHaveTextContent('Model B'));
-		expect(modelButton()).toHaveTextContent('Med');
+		expect(within(modelButton()).getByText('Med').style.color).toBe(
+			thinkingTone('medium')
+		);
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SetModel: { provider: 'test', model: 'model-b' } },
 			target: { root: '/ws', id: 1 },
@@ -128,7 +131,7 @@ describe('composer model and thinking controls', () => {
 		});
 	});
 
-	test('manual effort is under model selection and Back retraces both levels when orchestrator is configured', async () => {
+	test('orchestrator switch sits above manual model and effort rows and Back returns to it', async () => {
 		const user = userEvent.setup();
 		mockCommand(
 			'agent_session',
@@ -138,8 +141,10 @@ describe('composer model and thinking controls', () => {
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
 		await user.click(modelButton());
-		await user.click(screen.getByRole('menuitem', { name: '模型' }));
-		expect(screen.getByText('模型与思考')).toBeInTheDocument();
+		expect(screen.getByRole('switch', { name: '编排器' })).toHaveAttribute(
+			'aria-checked',
+			'false'
+		);
 		expect(screen.getAllByRole('menuitem')).toHaveLength(2);
 		expect(
 			screen.getByRole('menuitem', { name: /^模型\s*\S/ })
@@ -158,12 +163,7 @@ describe('composer model and thinking controls', () => {
 		expect(rail).toHaveAttribute('aria-valuemax', '3');
 
 		await user.click(screen.getByRole('button', { name: '返回' }));
-		expect(screen.getByText('模型与思考')).toBeInTheDocument();
-		await user.click(screen.getByRole('button', { name: '返回' }));
-		expect(
-			screen.getByRole('menuitem', { name: /^编排器/ })
-		).toBeInTheDocument();
-		await user.click(screen.getByRole('menuitem', { name: '模型' }));
+		expect(screen.getByRole('switch', { name: '编排器' })).toBeInTheDocument();
 
 		// Keyboard moves one stop at a time.
 		await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
@@ -216,7 +216,9 @@ describe('composer model and thinking controls', () => {
 		await screen.findByRole('button', { name: /当前模型: Model B/ });
 		await act(async () => old.resolve(modelInfo()));
 		expect(modelButton()).toHaveTextContent('Model B');
-		expect(modelButton()).toHaveTextContent('Xhigh');
+		expect(within(modelButton()).getByText('Xhigh').style.color).toBe(
+			thinkingTone('xhigh')
+		);
 	});
 
 	test("same model id from a different provider uses that provider's capabilities", async () => {
@@ -1459,7 +1461,13 @@ describe('queued prompt editing', () => {
 			items: ['先看这个', '第三条'],
 		});
 		expect(screen.getByRole('textbox')).toHaveValue('第二条');
-		expect(screen.getByText('正在编辑第 2 条排队消息')).toBeInTheDocument();
+		const banner = screen.getByText('正在编辑第 2 条排队消息');
+		expect(banner).toBeInTheDocument();
+		// Edit indicator belongs to the composer input card, not the queue tray.
+		expect(
+			banner.closest('[data-editing-banner]')?.parentElement
+		).toContainElement(screen.getByRole('textbox'));
+		expect(screen.getByText('排队消息')).not.toContainElement(banner);
 	});
 
 	test('编辑 re-reads attachments by path and shows their chips', async () => {
@@ -1622,6 +1630,31 @@ describe('composer with no model configured', () => {
 			window.removeEventListener('husk:open-settings', onSettings);
 		}
 	});
+});
+
+test('stop-all stays hidden while a cached session loads', async () => {
+	const view = applyEvents(emptyView(), [
+		{
+			ToolCallStarted: {
+				name: 'worker',
+				args_preview: 'a',
+				child_id: 3,
+				parent: 'delegate',
+			},
+		},
+		{ StateChanged: 'Finished' },
+	]);
+	const bar = (loading: boolean) => (
+		<ComposerBar view={view} sessionKey="/ws:1" viewLoading={loading} />
+	);
+	const { rerender } = renderWithProviders(bar(true));
+	await loaded();
+	const stop = () => screen.queryByRole('button', { name: '停止全部子代理' });
+	expect(stop()).toBeNull();
+	rerender(bar(false));
+	expect(stop()).toBeInTheDocument();
+	rerender(bar(true));
+	expect(stop()).toBeNull();
 });
 
 test('idle parent keeps send and stop-all and routes simultaneous child approvals', async () => {
