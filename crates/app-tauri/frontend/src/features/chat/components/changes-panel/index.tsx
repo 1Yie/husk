@@ -17,6 +17,7 @@ import { DiffView } from '@/features/chat/components/diff-view';
 import {
 	DOCK_CHEVRON_LANE,
 	DOCK_GLYPH_LANE,
+	DOCK_INSET,
 	DOCK_ROW,
 	DockChip,
 	DockEmpty,
@@ -34,14 +35,23 @@ function KindIcon({ kind }: { kind: FileChange['kind'] }) {
 		case 'add':
 			return (
 				<FilePlus2
-					className={cn(cls, 'text-emerald-600 dark:text-emerald-400')}
+					aria-hidden="true"
+					className={cn(cls, 'text-emerald-700 dark:text-emerald-400')}
 				/>
 			);
 		case 'delete':
-			return <FileX2 className={cn(cls, 'text-rose-600 dark:text-rose-400')} />;
+			return (
+				<FileX2
+					aria-hidden="true"
+					className={cn(cls, 'text-rose-700 dark:text-rose-400')}
+				/>
+			);
 		default:
 			return (
-				<FileDiff className={cn(cls, 'text-amber-600 dark:text-amber-400')} />
+				<FileDiff
+					aria-hidden="true"
+					className={cn(cls, 'text-amber-700 dark:text-amber-400')}
+				/>
 			);
 	}
 }
@@ -59,27 +69,35 @@ const FileRow = memo(function FileRow({
 }) {
 	const navigation = useWorkspaceNavigation();
 	const { dir, base } = splitPath(change.path);
+	const cleanDir = dir ? dir.replace(/\/$/, '') : '';
 	return (
 		<div className="w-full">
-			<div className={DOCK_ROW}>
+			<div className={cn(DOCK_ROW, 'gap-1 pr-2 pl-1.5')}>
 				<button
 					type="button"
 					aria-expanded={open}
 					onClick={() => onToggle(change.path)}
 					aria-label={open ? '收起差异' : '展开差异'}
-					className="flex h-full items-center"
+					className="text-text-muted hover:text-text-primary
+						focus-visible:ring-focus flex h-6 w-5 flex-none cursor-pointer
+						items-center justify-center rounded-sm transition-colors
+						hover:bg-[color-mix(in_srgb,var(--husk-n300)_45%,transparent)]
+						focus-visible:ring-1 focus-visible:outline-none
+						motion-reduce:transition-none"
 				>
 					<span className={DOCK_CHEVRON_LANE}>
 						{open ? (
-							<ChevronDown className="h-3 w-3" />
+							<ChevronDown className="h-3 w-3" aria-hidden="true" />
 						) : (
-							<ChevronRight className="h-3 w-3" />
+							<ChevronRight className="h-3 w-3" aria-hidden="true" />
 						)}
 					</span>
 				</button>
 				<button
 					type="button"
-					className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+					className="focus-visible:ring-focus flex min-w-0 flex-1 cursor-pointer
+						items-center gap-1.5 rounded-sm py-1 text-left focus-visible:ring-1
+						focus-visible:outline-none"
 					title={change.path}
 					onClick={() =>
 						navigation
@@ -92,24 +110,24 @@ const FileRow = memo(function FileRow({
 					</span>
 					<span className="min-w-0 flex-1 truncate text-[12px]">
 						<span className="text-text-primary font-medium">{base}</span>
-						{dir && (
-							<span className="text-text-muted ml-1.5 text-[10.5px]">
-								{dir}
+						{cleanDir && (
+							<span className="text-text-muted ml-1.5 text-[11px]">
+								{cleanDir}
 							</span>
 						)}
 					</span>
 					{change.pending && <DockChip tone="amber">待批准</DockChip>}
 					<span
-						className="flex flex-none items-center gap-1.5 font-mono
-							text-[10.5px] tabular-nums"
+						className="flex flex-none items-center gap-1.5 font-mono text-[11px]
+							tabular-nums"
 					>
 						{change.adds > 0 && (
-							<span className="text-emerald-600 dark:text-emerald-400">
+							<span className="text-emerald-700 dark:text-emerald-400">
 								+{change.adds}
 							</span>
 						)}
 						{change.dels > 0 && (
-							<span className="text-rose-600 dark:text-rose-400">
+							<span className="text-rose-700 dark:text-rose-400">
 								−{change.dels}
 							</span>
 						)}
@@ -119,34 +137,53 @@ const FileRow = memo(function FileRow({
 			{/* Patch cards span the full row width — the panel is too narrow
           for a filename-alignment gutter. */}
 			{open && (
-				<div className="mb-2 flex flex-col gap-1.5">
+				<div className="mt-1 mb-2.5 flex flex-col gap-1.5">
 					{change.patches.map((p) => (
 						<div key={p.n} className="min-w-0">
 							{change.patches.length > 1 && (
 								<div
-									className="text-text-muted mb-1 px-2 text-[10px] font-medium"
+									className="text-text-muted mb-1 px-1 text-[10.5px]
+										font-medium"
 								>
 									{p.tool} · 第 {p.n} 次修改
 								</div>
 							)}
-							<DiffView diff={p.diff} file={change.path} maxHeight={340} />
+							<DiffView
+								diff={p.diff}
+								file={change.path}
+								maxHeight={340}
+								hideHeader
+							/>
 						</div>
 					))}
 					{/* A git row can have no patch to draw: git keeps no line diff for a
               binary file, and an oversized one is dropped rather than rendered. */}
 					{change.patches.length === 0 && change.binary && (
-						<div className="text-text-muted px-2 text-[10.5px]">二进制文件</div>
+						<div
+							className={cn(
+								DOCK_INSET,
+								'text-text-muted px-2.5 py-2 text-[11px]'
+							)}
+						>
+							二进制文件
+						</div>
 					)}
 					{change.patches.length === 0 &&
 						!change.binary &&
 						change.truncated && (
-							<div className="text-text-muted px-2 text-[10.5px]">
+							<div
+								className={cn(
+									DOCK_INSET,
+									'text-text-muted px-2.5 py-2 text-[11px]'
+								)}
+							>
 								文件过大，未显示差异
 							</div>
 						)}
 					{change.fuzzy && (
 						<div
-							className="px-2 text-[10.5px] text-amber-600 dark:text-amber-400"
+							className="rounded-md border border-amber-500/25 bg-amber-500/10
+								px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
 						>
 							部分补丁为近似匹配，请核对
 						</div>
@@ -216,16 +253,16 @@ export const ChangesList = memo(function ChangesList({
 				<DockSummary count={changes.length} unit="个文件">
 					{(total.adds > 0 || total.dels > 0) && (
 						<span
-							className="flex items-center gap-1.5 font-mono text-[10.5px]
+							className="flex items-center gap-1.5 font-mono text-[11px]
 								tabular-nums"
 						>
 							{total.adds > 0 && (
-								<span className="text-emerald-600 dark:text-emerald-400">
+								<span className="text-emerald-700 dark:text-emerald-400">
 									+{total.adds}
 								</span>
 							)}
 							{total.dels > 0 && (
-								<span className="text-rose-600 dark:text-rose-400">
+								<span className="text-rose-700 dark:text-rose-400">
 									−{total.dels}
 								</span>
 							)}
@@ -237,7 +274,7 @@ export const ChangesList = memo(function ChangesList({
 				data-dock-scroll=""
 				className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
 			>
-				<div className="flex w-full flex-col gap-0.5 px-2 pt-1.5 pb-3">
+				<div className="flex w-full flex-col gap-1 px-2 pt-2 pb-3">
 					{changes.length === 0 ? (
 						<DockEmpty
 							icon={FileDiff}

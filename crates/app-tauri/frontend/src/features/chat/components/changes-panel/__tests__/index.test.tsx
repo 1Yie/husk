@@ -108,3 +108,11 @@ test('a git row with no diff says why instead of drawing an empty card', () => {
 	expect(shows(container, '二进制文件')).toBe(true);
 	expect(shows(container, '文件过大，未显示差异')).toBe(true);
 });
+
+test('an expanded single-file row omits the duplicate card header', () => {
+	render(<ChangesList changes={[change('src/one.ts', 'one-new')]} />);
+	expect(screen.getAllByText('one.ts')).toHaveLength(1);
+	expect(screen.queryByTitle('src/one.ts')).toBeInTheDocument();
+	// Only the row header displays +1; the card body does not repeat it.
+	expect(screen.getAllByText('+1')).toHaveLength(2); // toolbar + row
+});
