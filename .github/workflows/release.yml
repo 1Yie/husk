@@ -90,13 +90,14 @@ jobs:
             target: aarch64-apple-darwin
             label: macOS Apple Silicon
             minimum_sdk: 27
+            tauri_args: --config tauri.release-signing.json
           - platform: macos-26-intel
             target: x86_64-apple-darwin
             label: macOS Intel
             minimum_sdk: 26
             # No prebuilt ONNX Runtime exists for this target: bundle the dylib
             # the steps below compile from source. Unset (empty) elsewhere.
-            tauri_args: --config tauri.macos-x86_64.conf.json
+            tauri_args: --config tauri.macos-x86_64.conf.json --config tauri.release-signing.json
           # 24.04: the ONNX Runtime objects fastembed downloads need glibc 2.38+.
           # The artifact therefore requires a 2.39 base (Ubuntu 24.04, Debian 13).
           - platform: ubuntu-24.04
@@ -187,6 +188,15 @@ jobs:
           # runtime package. Extract-and-run below avoids needing it at all.
           sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
 
+      - name: Prepare pinned macOS signing identity
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          SIGNING_RUNNER: ${{ runner.environment }}
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: bash scripts/macos-release-signing.sh prepare
+
       - name: Build and attach artifacts to the draft release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -201,6 +211,13 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: --target ${{ matrix.target }} ${{ matrix.tauri_args }}
+
+      - name: Remove macOS signing keychain and trust
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        env:
+          SIGNING_RUNNER: ${{ runner.environment }}
+        run: bash scripts/macos-release-signing.sh cleanup
 
       - name: Verify OfficeCLI sidecar
         if: runner.os != 'macOS'
@@ -236,7 +253,7 @@ jobs:
           sdk_major=${sdk%%.*}
           [[ $sdk_major =~ ^[0-9]+$ ]]
           [[ $sdk_major -ge ${{ matrix.minimum_sdk }} ]]
-          codesign --verify --deep --strict "$app"
+          bash scripts/macos-release-signing.sh verify "$app"
 
       # tauri-action has already attached the bundle to the draft release, so a
       # failure here flags a bad Intel build rather than preventing the upload:
