@@ -112,7 +112,7 @@ export function StatPopover({
 					}}
 					className={cn(
 						`flex h-7 flex-none cursor-pointer items-center gap-1.5 rounded-sm
-						border border-transparent px-2 text-[11.5px] leading-none
+						border border-transparent px-2 text-[11.5px] leading-4
 						text-text-secondary tabular-nums transition-colors
 						hover:bg-[var(--husk-hover)] hover:text-text-primary
 						data-[state=open]:bg-[var(--husk-hover)]

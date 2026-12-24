@@ -203,13 +203,23 @@ describe('context card', () => {
 			tool_calls: 0,
 			tool_results: 0,
 			other: 0,
-			sources: { project_instructions: 37, runtime: 13 },
+			sources: { project_instructions: 37, runtime: 13, conversation: 0 },
 			changed_sources: ['runtime', 'git'],
 		};
 		renderBar(v);
 		fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
-		fireEvent.click(await screen.findByText('来源明细 · 2 项变化'));
-		expect(screen.getByText('37 tok')).toBeTruthy();
+		fireEvent.click(await screen.findByText('来源明细'));
+		expect(screen.getByText('2 项变化')).toBeTruthy();
+		expect(screen.getByText('50 tokens')).toBeTruthy();
+		expect(screen.getByText('37')).toBeTruthy();
+		for (const label of ['指令与环境', '工作区与能力']) {
+			expect(screen.getByText(label).closest('details')?.open).toBe(true);
+		}
+		const history = screen.getByText('记忆与对话');
+		expect(history.closest('details')?.open).toBe(false);
+		fireEvent.click(history);
+		expect(history.closest('details')?.open).toBe(true);
+		expect(screen.getByText('对话').parentElement?.textContent).toBe('对话0');
 		expect(screen.getByText('实时状态').parentElement?.textContent).toContain(
 			'已变化'
 		);
