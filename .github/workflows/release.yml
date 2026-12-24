@@ -65,9 +65,15 @@ jobs:
 
       - name: Install git-cliff
         run: |
-          tag=$(curl -fsSL https://api.github.com/repos/orhun/git-cliff/releases/latest | jq -r .tag_name)
-          curl -fsSL "https://github.com/orhun/git-cliff/releases/download/${tag}/git-cliff-${tag#v}-x86_64-unknown-linux-musl.tar.gz" | tar xz
-          sudo install -m755 "git-cliff-${tag#v}/git-cliff" /usr/local/bin/git-cliff
+          set -euo pipefail
+          version=2.14.2
+          sha256=fa21e2fc70046fcfd0e43e5e4613873ab799aff3d9dc8559c00d31b270e417d0
+          archive="git-cliff-${version}-x86_64-unknown-linux-musl.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/orhun/git-cliff/releases/download/v${version}/${archive}"
+          echo "$sha256  $archive" | sha256sum --check -
+          tar -xzf "$archive" "git-cliff-${version}/git-cliff"
+          sudo install -m755 "git-cliff-${version}/git-cliff" /usr/local/bin/git-cliff
 
       - name: Generate changelog for the release
         run: git cliff --latest -o changelog.md
