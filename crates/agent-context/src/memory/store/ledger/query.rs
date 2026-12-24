@@ -55,8 +55,10 @@ impl MemoryStore {
         for p in prefs.into_values() {
             let line =
                 serde_json::json!({"preference":p.key,"value":p.value,"scope":p.scope}).to_string();
-            if !push_line(&mut out, &line, STABLE_BLOCK_BUDGET) {
-                return Err("confirmed preferences exceed context budget".into());
+            const OMITTED: &str = "Some confirmed preferences omitted for context budget. Ask before assuming missing preferences.\n";
+            if !push_line(&mut out, &line, STABLE_BLOCK_BUDGET - OMITTED.len()) {
+                out.push_str(OMITTED);
+                break;
             }
         }
         let prefs = out;

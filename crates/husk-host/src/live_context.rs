@@ -336,14 +336,21 @@ impl LiveContext {
         let Some(store) = self.memory.get().and_then(|h| h.get()) else {
             return Ok(memory);
         };
+        for (i, _) in searches.drain(..searches.len().saturating_sub(3)) {
+            memory.searches.get_mut(&i).unwrap().content =
+                Some("Older search omitted for context budget; search again if needed.".into());
+        }
         let worker = store.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, String> {
             for _ in 0..3 {
                 let version = worker.version()?;
-                let block = worker.request_parts(&task)?;
+                let block = worker
+                    .request_parts(&task)
+                    .or_else(|_| worker.request_parts(""))?;
                 let mut results = Vec::new();
                 for (i, args) in searches.iter().rev().take(3) {
-                    let text = agent_coding::remember::resolve_search(&worker, args)?;
+                    let text = agent_coding::remember::resolve_search(&worker, args)
+                        .unwrap_or_else(|_| "Search failed; retry this query.".into());
                     results.push((*i, text));
                 }
                 if version == worker.version()? {
@@ -352,12 +359,17 @@ impl LiveContext {
             }
             Err("memory changed during recall".into())
         })
-        .await?;
-        let (version, (prefs, facts), results) =
-            result.map_err(|err| anyhow::anyhow!("memory recall failed: {err}"))?;
-        if store.version().ok() != Some(version) {
+        .await;
+        let Some((_, (prefs, facts), results)) = result
+            .ok()
+            .and_then(Result::ok)
+            .filter(|(version, _, _)| store.version().ok() == Some(*version))
+        else {
+            let mut warning=ChatMessage::user_hidden(format!("{}\nMemory recall unavailable, including confirmed preferences. Ask before assuming missing preferences.\n</memory-context>", crate::session::MEMORY_CONTEXT_OPEN));
+            warning.ts = None;
+            memory.rows.push(warning);
             return Ok(memory);
-        }
+        };
 
         let masker = self.masker.read().unwrap_or_else(|e| e.into_inner());
         let quote = |text: &str| {
