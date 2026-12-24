@@ -135,7 +135,7 @@ describe('thinking status interactions', () => {
 		const trigger = screen.getByRole('button');
 		expect(trigger).not.toHaveClass('rounded-full');
 		fireEvent.click(trigger);
-		expect(trigger).toHaveClass('rounded-full', 'ring-1');
+		expect(trigger).toHaveClass('rounded-full', 'ring-1', 'backdrop-blur-md');
 		expect(trigger.className).toContain('shadow-[');
 		expect(screen.getByText('工具结果')).toBeVisible();
 	});

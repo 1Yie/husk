@@ -12,6 +12,7 @@ import {
 	CollapsibleTrigger,
 } from '@/components/ui/collapsible';
 import { cn } from '@/lib/utils';
+import { SURFACE_FROSTED, SURFACE_FROSTED_HOVER } from '@/lib/theme';
 import { ReasoningBody } from '@/features/chat/components/chat-stream/reasoning-body';
 
 /** The live modes — i.e. the states the row is actively working in, as
@@ -304,14 +305,12 @@ export function AssistantStatus({
 							text-[13px] font-normal text-neutral-500 hover:bg-transparent
 							hover:text-neutral-700 disabled:opacity-100`,
 							pinned && [
+								SURFACE_FROSTED,
+								SURFACE_FROSTED_HOVER,
 								`rounded-full
-								bg-[color-mix(in_srgb,var(--husk-white)_96%,transparent)]
 								shadow-[0_1px_3px_rgba(0,0,0,0.08),0_4px_12px_-2px_rgba(0,0,0,0.14)]
 								ring-1 ring-[var(--husk-subtle-border)]
-								hover:bg-[var(--husk-white)]
-								dark:bg-[color-mix(in_srgb,var(--husk-hover)_96%,transparent)]
-								dark:shadow-[0_1px_3px_rgba(0,0,0,0.3),0_4px_12px_-2px_rgba(0,0,0,0.45)]
-								dark:hover:bg-[var(--husk-active)]`,
+								dark:shadow-[0_1px_3px_rgba(0,0,0,0.3),0_4px_12px_-2px_rgba(0,0,0,0.45)]`,
 							],
 							live && canToggle && 'text-neutral-700',
 							mode === 'compacted' && 'text-text-secondary text-xs font-medium'
