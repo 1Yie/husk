@@ -49,24 +49,24 @@ grep-regex = "0.1"
 grep-matcher = "0.1"
 
 # The kernel and its extensions live in their own repositories.
-agent-ipc = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-llm-core = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-tool = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-kernel = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-testkit = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-capabilities = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-sandbox = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-code-mode = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-plugin = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-paths = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-tools-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-tools-fs = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-tools-office = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-tools-serena = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-tools-shell = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-skills = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
-agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eba6b75fc2274ccc9114b0b9cdfa7dbbe54ef9b" }
+agent-ipc = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-llm-core = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-tool = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-kernel = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-testkit = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-capabilities = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-sandbox = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-code-mode = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-plugin = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-paths = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-tools-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-tools-fs = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-tools-office = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-tools-serena = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-tools-shell = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-skills = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
+agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "e5d1fb95951f7790de47838eff88f4eeffde3063" }
 
 [profile.dev]
 panic = "unwind"       # tests need unwinding; debug UX needs backtraces
