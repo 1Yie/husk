@@ -199,6 +199,24 @@ impl Harness {
                 Ok(ToolResult::text("prepared"))
             })),
         });
+        // Exercise the VM bridge's own multi-frame and memory limits separately
+        // from smart_read's 16 KiB line and 256 KiB response limits.
+        registry.register(ToolSpec {
+            name: "read_large_fixture",
+            schema: json!({"parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+            readonly: true,
+            class: ToolClass::Observation,
+            network: false,
+            staged: false,
+            review: None,
+            cancel_aware: false,
+            exec: Arc::new(|_, ctx| {
+                Box::pin(async move {
+                    let text = ctx.workspace_io()?.read_to_string(std::path::Path::new("large.txt"))?;
+                    Ok(ToolResult::text(text))
+                })
+            }),
+        });
         registry.register(agent_kernel::tools::ask::spec());
         registry.register(agent_kernel::tools::batch::spec());
         registry.register(agent_coding::observe::read(agent_tools_fs::fs_read::spec()));
@@ -1966,12 +1984,15 @@ async fn script_tool_filters_nested_results_and_commits_only_successful_store_up
 #[tokio::test]
 async fn script_tool_filters_complete_reads_across_frames_and_keeps_batch_item_errors_local() {
     let mut h = Harness::new();
-    std::fs::write(h.root.join("large.txt"), "x".repeat(70_000)).unwrap();
+    let lines = (0..7)
+        .map(|i| format!("{i}{}", "x".repeat(10_000)))
+        .collect::<Vec<_>>();
+    std::fs::write(h.root.join("large.txt"), lines.join("\n")).unwrap();
     let result = h
         .run_script_tool(
             r#"
-        const read = await tools.smart_read({path:"large.txt",mode:"range",start:1,end:1});
-        return read.includes("x".repeat(70000));
+        const read = await tools.smart_read({path:"large.txt",mode:"range",start:1,end:7});
+        return Array.from({length:7}, (_,i) => i + "x".repeat(10000)).every(line => read.includes(line));
     "#,
         )
         .await;
@@ -1979,7 +2000,7 @@ async fn script_tool_filters_complete_reads_across_frames_and_keeps_batch_item_e
     let output = h
         .run_script_tool(
             r#"
-        return await tools.smart_read({path:"large.txt",mode:"range",start:1,end:1});
+        return await tools.smart_read({path:"large.txt",mode:"range",start:1,end:7});
     "#,
         )
         .await;
@@ -1993,7 +2014,7 @@ async fn script_tool_filters_complete_reads_across_frames_and_keeps_batch_item_e
         let result = h
             .run_script_tool(&format!(
                 r#"
-            const read = await tools.smart_read({{path:"large.txt",mode:"range",start:1,end:1}});
+            const read = await tools.read_large_fixture({{}});
             return read.includes('start' + 'a中"D\\'.repeat({count}) + 'end');
         "#
             ))
@@ -2006,7 +2027,7 @@ async fn script_tool_filters_complete_reads_across_frames_and_keeps_batch_item_e
     let oversized = h
         .run_script_tool(
             r#"
-        return await tools.smart_read({path:"large.txt",mode:"range",start:1,end:1});
+        return await tools.read_large_fixture({});
     "#,
         )
         .await;
