@@ -1,11 +1,16 @@
+import { controlStatus, parseControlReceipt } from './control-receipt';
 import type { ComponentType } from 'react';
 import {
+	ArrowUpDown,
 	Blocks,
 	BookmarkPlus,
 	Camera,
 	CircleCheck,
 	CircleQuestion as CircleHelp,
 	ClipboardList,
+	Clock,
+	Cursor,
+	CursorSparkles,
 	Download,
 	Eye,
 	FilePen as FilePenLine,
@@ -19,11 +24,11 @@ import {
 	Hourglass,
 	Image,
 	FileArrowDown as Import,
+	Keyboard,
 	ListChecks,
 	MessageQuestion as MessageCircleQuestion,
 	Reply as MessageSquareReply,
 	Minus,
-	CursorSparkles,
 	Move,
 	Network,
 	OctagonAlert,
@@ -34,10 +39,12 @@ import {
 	Sparkles,
 	SquareTerminal,
 	Target,
+	TextCursor,
 	Users,
 	Wrench,
 } from '@keyline-icons/react';
 import { displayToolLabel } from './display-label';
+import { DESKTOP_ACTION_VERBS, parseComputerBatch } from './desktop-batch';
 import { parseTodos } from '@/features/chat/components/todo-view/index';
 import type { OperationDisplay } from '@/lib/agent-ipc/code-mode';
 import type { ToolChipRow } from './index';
@@ -93,6 +100,15 @@ const actions: Record<string, Action> = {
 	screenshot: [Camera, '正在截图', '已截图'],
 	ui_snapshot: [Eye, '正在读取界面', '已读取界面'],
 	computer: [CursorSparkles, '正在操作桌面', '已操作桌面'],
+	browser_open: access,
+	browser_tabs: access,
+	browser_navigate: access,
+	browser_snapshot: [Eye, '正在读取页面', '已读取页面'],
+	browser_find: search,
+	browser_act: [Globe, '正在操作网页', '已操作网页'],
+	browser_wait: [Hourglass, '正在等待网页', '已等待网页'],
+	browser_extract: read,
+	browser_screenshot: [Camera, '正在截取网页', '已截取网页'],
 	// Kernel session tools.
 	ask_question: ask,
 	ask_parent: [MessageCircleQuestion, '正在向父代理提问', '已向父代理提问'],
@@ -188,7 +204,52 @@ function todoCounts(row: ToolChipRow): string {
 	return totalCount > 0 ? `${doneCount}/${totalCount}` : '';
 }
 
+function computerStepIcon(action: string): ToolActivityIcon {
+	if (
+		action === 'type' ||
+		action === 'fill' ||
+		action === 'set_value' ||
+		action === 'select_text'
+	)
+		return TextCursor;
+	if (action === 'key' || action === 'hold_key' || action === 'press')
+		return Keyboard;
+	if (action === 'scroll') return ArrowUpDown;
+	if (action === 'wait' || action === 'wait_for' || action === 'wait_for_load')
+		return Clock;
+	if (
+		action === 'left_click_drag' ||
+		action === 'drag' ||
+		action === 'mouse_move'
+	)
+		return Move;
+	if (action === 'launch' || action === 'invoke' || action === 'submit')
+		return Play;
+	if (action === 'select') return ListChecks;
+	if (action === 'assert_text') return CircleCheck;
+	if (
+		action === 'click' ||
+		action === 'left_click' ||
+		action === 'right_click' ||
+		action === 'middle_click' ||
+		action === 'double_click' ||
+		action === 'hover' ||
+		action === 'cursor_position'
+	)
+		return Cursor;
+	return Wrench;
+}
+
 export function toolAction(row: ToolChipRow) {
+	if (row.batchStep) {
+		return {
+			Icon: computerStepIcon(row.batchStep.action),
+			name: displayToolLabel(row.label),
+			label: row.batchStep.verb,
+			detail: row.batchStep.target,
+			localized: true,
+		};
+	}
 	// A todo row speaks the task, not the action: `已更新任务 start` told the
 	// reader nothing about what the agent is doing.
 	if (row.label === 'todo') {
@@ -221,7 +282,10 @@ export function toolAction(row: ToolChipRow) {
 	const [Icon, running, done] = action ?? [Wrench, name, name];
 	const complete = row.status === 'done';
 	const active = row.status === 'running';
-	const label = complete ? done : active ? running : name;
+	const issue =
+		complete && controlStatus(row.label, row.detail?.join('\n') ?? '');
+	const label =
+		issue && issue.noActions ? name : complete ? done : active ? running : name;
 	return {
 		Icon,
 		name,
@@ -252,7 +316,21 @@ export function partialFailures(
 	const operations = row.codeMode?.operations;
 	const mixed = operations && mixedOperations(operations);
 	if (mixed) return mixed;
-	if (!row.children?.length) return;
+	if (!row.children?.length) {
+		if (row.label === 'computer') {
+			const batch = parseComputerBatch(row.detail?.join('\n') ?? '');
+			if (batch?.failed) {
+				return { total: batch.total, failed: batch.failed };
+			}
+		}
+		if (row.label === 'browser_act') {
+			const batch = parseControlReceipt(row.detail?.join('\n') ?? '')?.report;
+			if (batch?.failed) {
+				return { total: batch.total, failed: batch.failed };
+			}
+		}
+		return;
+	}
 	const counts = countCalls(row.children);
 	if (counts.failed && counts.hasSuccess) return counts;
 }
@@ -263,11 +341,20 @@ function countCalls(rows: ToolChipRow[]) {
 	let hasSuccess = false;
 	for (const row of rows) {
 		const group = partialFailures(row);
-		hasSuccess ||= !!group || row.status === 'done';
+		const incomplete =
+			!group &&
+			row.status === 'done' &&
+			(row.label === 'computer' || row.label === 'browser_act') &&
+			!!controlStatus(row.label, row.detail?.join('\n') ?? '');
+		hasSuccess ||= group
+			? group.total > group.failed
+			: row.status === 'done' && !incomplete;
 		total += group?.total ?? 1;
 		failed +=
 			group?.failed ??
-			Number(row.status === 'aborted' || row.status === 'rejected');
+			Number(
+				incomplete || row.status === 'aborted' || row.status === 'rejected'
+			);
 	}
 	return { total, failed, hasSuccess };
 }
@@ -351,6 +438,19 @@ export function summarizeActivity(
 			detail: formatChipArgs(batch),
 		} as const;
 	const { total, failed } = countCalls(calls);
+	if (calls.length === 1 && !calls[0].batchStep && calls[0].status === 'done') {
+		const issue = controlStatus(
+			calls[0].label,
+			calls[0].detail?.join('\n') ?? ''
+		);
+		if (issue)
+			return {
+				mode: 'tools_done',
+				label: displayToolLabel(calls[0].label),
+				detail: issue.summary,
+				failed: true,
+			} as const;
+	}
 	const single = total === 1 ? toolAction(calls[0]) : null;
 	const label = hasThinking
 		? `已思考并调用 ${total} 次工具`
@@ -369,25 +469,6 @@ export function summarizeActivity(
 				: '';
 	return { mode: 'tools_done', label, detail, failed: failed > 0 } as const;
 }
-
-const desktopActions: Record<string, string> = {
-	left_click: '左键单击',
-	right_click: '右键单击',
-	middle_click: '中键单击',
-	double_click: '双击',
-	mouse_move: '移动光标',
-	left_click_drag: '拖拽',
-	type: '输入文字',
-	key: '按键',
-	hold_key: '长按按键',
-	scroll: '滚动',
-	wait: '等待',
-	cursor_position: '查看光标位置',
-	launch: '启动应用',
-	set_value: '设置控件值',
-	select_text: '选择文本',
-	invoke: '执行控件操作',
-};
 
 function desktopDetail(label: string, chip: string): string {
 	let args: unknown = chip;
@@ -408,7 +489,9 @@ function desktopDetail(label: string, chip: string): string {
 		return list_windows === true ? target + ' · 窗口列表' : target;
 	}
 	const key = typeof action === 'string' ? action.trim().toLowerCase() : '';
-	const verb = Object.hasOwn(desktopActions, key) ? desktopActions[key] : '';
+	const verb = Object.hasOwn(DESKTOP_ACTION_VERBS, key)
+		? DESKTOP_ACTION_VERBS[key]
+		: '';
 	return [verb, target].filter(Boolean).join(' · ');
 }
 
@@ -428,7 +511,18 @@ export function formatChipArgs(row: ToolChipRow): string {
 				? `${children.length} 项`
 				: '';
 	}
+	if (label === 'browser_act') {
+		const batch = parseControlReceipt(row.detail?.join('\n') ?? '')?.report;
+		if (batch?.total) return `${batch.total} 项`;
+		return '';
+	}
 	if (label === 'ui_snapshot' || label === 'computer') {
+		if (label === 'computer') {
+			const batch = parseComputerBatch(row.detail?.join('\n') ?? '');
+			if (batch) {
+				return [`${batch.total} 项`, batch.app].filter(Boolean).join(' ');
+			}
+		}
 		return desktopDetail(label, chip || '{}');
 	}
 	if (!chip) return '';

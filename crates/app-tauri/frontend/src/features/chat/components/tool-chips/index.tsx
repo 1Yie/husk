@@ -1,8 +1,16 @@
+import { controlStatus } from './control-receipt';
 import { useWorkspaceNavigation, webAddress } from '@/lib/workspace-navigation';
 import { resolveWorkspaceLink } from '@/features/workspace-files/lib/file-reference';
 import { memo, useContext, useMemo, useRef, useState } from 'react';
 import { StepHistory } from '../chat-stream/history-state';
+import { CursorText } from '@keyline-icons/react';
 import { formatChipArgs, partialFailures, toolAction } from './tool-activity';
+import {
+	computerBatchChildren,
+	parseComputerBatch,
+	type ComputerBatchStepStatus,
+} from './desktop-batch';
+import { browserBatchChildren, parseBrowserBatch } from './browser-batch';
 import { ActivityChevron } from '../activity-chevron';
 import { ToolImageLink } from '../image-lightbox';
 import { AgentCard } from '@/features/chat/components/tool-chips/agent-card';
@@ -259,6 +267,12 @@ export type ToolChipRow = {
 	label: string;
 	status: 'aborted' | 'done' | 'queued' | 'running' | 'rejected';
 	uiType?: string;
+	batchStep?: {
+		action: string;
+		verb: string;
+		target: string;
+		status: ComputerBatchStepStatus;
+	};
 	approval?: {
 		requestId: number;
 		diff: string;
@@ -550,24 +564,31 @@ export function ToolChips({
 			: (summarizeCodeModeResult(rawDetail.trim()) ?? rawDetail.trim());
 		// A timed-out card was closed by nobody's verdict — it must not read as a
 		// plain 已中断, so the timeout is checked before the resolved branches.
+		const issue = row.status === 'done' && controlStatus(row.label, detailText);
 		const statusText = row.approval?.timedOut
 			? '审批超时'
 			: row.approval && !row.approval.resolved
 				? '待批准'
-				: row.status === 'rejected'
-					? '已拒绝'
-					: failedCount
-						? `${failedCount} 个失败`
-						: header?.[1] === 'failed'
-							? '失败'
-							: row.status === 'aborted' ||
-								  (row.approval?.resolved && !row.approval?.approved)
-								? '已中断'
-								: row.status === 'queued'
-									? '排队中'
-									: row.status === 'running'
-										? '进行中'
-										: '完成';
+				: issue
+					? issue.summary
+					: row.batchStep?.status === 'failed'
+						? '失败'
+						: row.batchStep?.status === 'skipped'
+							? '未执行'
+							: row.status === 'rejected'
+								? '已拒绝'
+								: failedCount
+									? `${failedCount} 个失败`
+									: header?.[1] === 'failed'
+										? '失败'
+										: row.status === 'aborted' ||
+											  (row.approval?.resolved && !row.approval?.approved)
+											? '已中断'
+											: row.status === 'queued'
+												? '排队中'
+												: row.status === 'running'
+													? '进行中'
+													: '完成';
 
 		const isDiff =
 			row.label !== 'batch_execute' &&
@@ -589,14 +610,35 @@ export function ToolChips({
 				(detailText.includes('Todo List:') && detailText.includes('[')) ||
 				/\[[ xX]\]\s*#?\d+/i.test(detailText));
 
+		const computerBatch =
+			row.label === 'computer' && !row.batchStep
+				? parseComputerBatch(detailText)
+				: null;
+		const browserBatch =
+			row.label === 'browser_act' && !row.batchStep
+				? parseBrowserBatch(detailText)
+				: null;
+		const children = computerBatch
+			? computerBatchChildren(row, computerBatch)
+			: browserBatch
+				? browserBatchChildren(row, browserBatch)
+				: row.children;
+		const ownsObservationImage = Boolean(
+			(computerBatch &&
+				children?.some((child) => child.label === 'screenshot')) ||
+			(browserBatch &&
+				children?.some((child) => child.label === 'browser_screenshot'))
+		);
+
 		const hasDetail = Boolean(source || diffContent || header || detailText);
 		const {
-			Icon,
+			Icon: BaseIcon,
 			name,
 			label,
 			detail: fullChipText,
 			localized,
 		} = toolAction(row);
+		const Icon = computerBatch ? CursorText : BaseIcon;
 		const displayChipText = delegates
 			? ''
 			: script && partial
@@ -626,7 +668,7 @@ export function ToolChips({
 		const imagePath =
 			row.label === 'web_download' || row.label === 'view_image';
 		const imageLink =
-			images && (!file || images.paths.length > 1) ? (
+			images && !ownsObservationImage && (!file || images.paths.length > 1) ? (
 				<ToolImageLink
 					key={sessionKey}
 					{...images}
@@ -639,6 +681,7 @@ export function ToolChips({
 		const toggle = hasDetail ? () => toggleRow(row.id, rowOpen) : undefined;
 		const quiet =
 			!failedCount &&
+			!issue &&
 			!row.approval &&
 			(row.status === 'done' || (localized && row.status === 'running'));
 		const showParent =
@@ -805,13 +848,13 @@ export function ToolChips({
 				) : null}
 
 				{/* Center the 1px guide on the 15px icon after the 0.375rem inset. */}
-				{!delegates && row.children && row.children.length > 0 ? (
+				{!delegates && children && children.length > 0 ? (
 					<div
 						className="mt-1 ml-[calc(0.375rem+7px)] flex flex-col gap-1 border-l
 							border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]
 							pl-2.5"
 					>
-						{row.children.map((c) => renderRow(c, depth + 1))}
+						{children.map((c) => renderRow(c, depth + 1))}
 					</div>
 				) : null}
 			</div>
