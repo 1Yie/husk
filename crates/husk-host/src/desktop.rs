@@ -76,6 +76,7 @@ pub enum CursorPoint {
 
 pub enum OverlayEvent {
     Move(StopHandle, CursorPoint, Option<Ack>),
+    Hover(StopHandle),
     Click(StopHandle),
     Scroll(StopHandle, ScrollDir),
     Keys(StopHandle, Vec<String>),
@@ -86,14 +87,26 @@ pub enum OverlayEvent {
     Close(StopHandle),
 }
 
-async fn cursor_ack(rx: oneshot::Receiver<Result<(), String>>) -> bool {
-    match tokio::time::timeout(Duration::from_millis(500), rx).await {
+/// Allow the 425 ms spring animation plus rAF paint and IPC before falling back.
+const MOVE_ACK_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Brief pause after the virtual cursor lands and enters hover before pressing.
+const CLICK_SETTLE: Duration = Duration::from_millis(80);
+
+async fn cursor_ack_with_timeout(
+    rx: oneshot::Receiver<Result<(), String>>,
+    limit: Duration,
+) -> bool {
+    match tokio::time::timeout(limit, rx).await {
         Ok(Ok(Ok(()))) => true,
         result => {
             tracing::warn!(?result, "desktop cursor unavailable");
             false
         }
     }
+}
+
+async fn cursor_ack(rx: oneshot::Receiver<Result<(), String>>) -> bool {
+    cursor_ack_with_timeout(rx, Duration::from_millis(500)).await
 }
 
 // A cancelled hold must release its visual state as well.
@@ -193,6 +206,7 @@ struct Preview {
     point: CursorPoint,
     end: Option<CursorPoint>,
     click: bool,
+    hover: bool,
 }
 
 impl Preview {
@@ -211,6 +225,7 @@ impl Preview {
                     point: CursorPoint::Desktop(None),
                     end: None,
                     click: false,
+                    hover: false,
                 });
             }
             None => return None,
@@ -222,29 +237,37 @@ impl Preview {
                 .map(CursorPoint::Normalized)
                 .or_else(|| scroll.then_some(CursorPoint::Desktop(Some(at))))
         };
-        let (at, end, click) = match action {
-            PointerAction::Move(at) => (at, None, false),
-            PointerAction::Click(at) => (at, None, true),
-            PointerAction::Drag(from, to) => (from, Some(normalize(to)?), false),
+        let (at, end, click, hover) = match action {
+            PointerAction::Move(at) => (at, None, false, false),
+            PointerAction::Hover(at) => (at, None, false, true),
+            PointerAction::Click(at) => (at, None, true, false),
+            PointerAction::Drag(from, to) => (from, Some(normalize(to)?), false, false),
             PointerAction::Application {
                 app,
                 id,
                 at,
                 end,
                 click,
+                hover,
             } => {
                 let ui = ctx.ui_backend().ok()?;
                 let point = CursorPoint::Screen(ui.screen_point(&app, id, at)?);
                 let end = end
                     .and_then(|to| ui.screen_point(&app, id, to))
                     .map(CursorPoint::Screen);
-                return Some(Self { point, end, click });
+                return Some(Self {
+                    point,
+                    end,
+                    click,
+                    hover,
+                });
             }
         };
         Some(Self {
             point: normalize(at)?,
             end,
             click,
+            hover,
         })
     }
 
@@ -254,11 +277,14 @@ impl Preview {
         };
         let (tx, rx) = oneshot::channel();
         send(OverlayEvent::Move(stop.clone(), self.point, Some(tx)));
-        if !cursor_ack(rx).await {
+        if !cursor_ack_with_timeout(rx, MOVE_ACK_TIMEOUT).await {
             return false;
         }
-        if settings().smooth {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+        if self.hover || (self.click && settings().click_feedback) {
+            send(OverlayEvent::Hover(stop.clone()));
+        }
+        if self.click {
+            tokio::time::sleep(CLICK_SETTLE).await;
         }
         true
     }
@@ -266,21 +292,27 @@ impl Preview {
 
 /// A delayed UI callback may never cancel the same actor's next turn.
 #[derive(Clone)]
-pub struct StopHandle(Arc<Mutex<Option<Controlled>>>);
+pub struct StopHandle {
+    control: Arc<Mutex<Option<Controlled>>>,
+    #[cfg(target_os = "macos")]
+    focus: Arc<agent_computer::ui::BackgroundFocus>,
+}
 
 impl StopHandle {
     pub fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.control, &other.control)
     }
 
     pub fn active(&self) -> bool {
-        self.0.lock().is_ok_and(|control| control.is_some())
+        self.control.lock().is_ok_and(|control| control.is_some())
     }
 
     pub fn stop(&self) {
-        let mut control = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut control = self.control.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(target) = control.take() {
             target.stop();
+            #[cfg(target_os = "macos")]
+            self.focus.finish();
         }
     }
 }
@@ -292,7 +324,13 @@ struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.stop.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.stop
+            .control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        #[cfg(target_os = "macos")]
+        self.stop.focus.finish();
         if let Some(send) = OVERLAY.get() {
             send(OverlayEvent::Close(self.stop.clone()));
         }
@@ -304,6 +342,104 @@ pub(crate) struct DesktopSession {
     lease: Mutex<Option<Lease>>,
 }
 
+struct StepPreview {
+    pointer: Option<Preview>,
+    direction: Option<ScrollDir>,
+    keys: Option<Vec<String>>,
+    hold: bool,
+}
+
+struct HostFeedback {
+    stop: StopHandle,
+    allowed: Box<dyn Fn() -> bool + Send + Sync>,
+    steps: Vec<StepPreview>,
+    hide_for_capture: bool,
+    shown: std::sync::atomic::AtomicBool,
+    hold: Mutex<Option<ReleaseKeys>>,
+}
+
+impl HostFeedback {
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.stop.active() && settings().enabled && (self.allowed)(),
+            "desktop control stopped"
+        );
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_computer::ui::Feedback for HostFeedback {
+    #[cfg(target_os = "macos")]
+    fn background_focus(&self) -> Option<Arc<agent_computer::ui::BackgroundFocus>> {
+        Some(self.stop.focus.clone())
+    }
+
+    async fn before(&self, index: usize) -> anyhow::Result<()> {
+        self.check()?;
+        let step = &self.steps[index];
+        let Some(send) = OVERLAY.get().filter(|_| settings().show_cursor) else {
+            return Ok(());
+        };
+        let shown = match &step.pointer {
+            Some(p) => p.show(&self.stop).await,
+            None => false,
+        };
+        self.check()?;
+        self.shown.store(shown, Ordering::Release);
+        if shown && settings().show_cursor {
+            if let Some(end) = step.pointer.as_ref().and_then(|p| p.end) {
+                send(OverlayEvent::Move(self.stop.clone(), end, None));
+            }
+            if let Some(dir) = step.direction {
+                send(OverlayEvent::Scroll(self.stop.clone(), dir));
+            }
+        }
+        if step.hold && settings().show_cursor {
+            if let Some(keys) = &step.keys {
+                send(OverlayEvent::Keys(self.stop.clone(), keys.clone()));
+                *self.hold.lock().unwrap() = Some(ReleaseKeys(self.stop.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn after(&self, index: usize, success: bool) {
+        self.hold.lock().unwrap().take();
+        let Some(send) = OVERLAY
+            .get()
+            .filter(|_| success && settings().show_cursor && self.stop.active())
+        else {
+            return;
+        };
+        let step = &self.steps[index];
+        if let Some(keys) = step.keys.as_ref().filter(|_| !step.hold) {
+            send(OverlayEvent::Keys(self.stop.clone(), keys.clone()));
+            send(OverlayEvent::KeysUp(self.stop.clone()));
+        } else if self.shown.load(Ordering::Acquire)
+            && step.pointer.as_ref().is_some_and(|p| p.click)
+        {
+            send(OverlayEvent::Click(self.stop.clone()));
+        }
+    }
+
+    async fn before_observe(&self, screenshot: bool) -> anyhow::Result<Box<dyn Send>> {
+        self.check()?;
+        if let Some(send) = OVERLAY
+            .get()
+            .filter(|_| screenshot && self.hide_for_capture)
+        {
+            let (tx, rx) = oneshot::channel();
+            let restore = RestoreCursor;
+            send(OverlayEvent::HideCursor(tx));
+            cursor_ack(rx).await;
+            self.check()?;
+            return Ok(Box::new(restore));
+        }
+        Ok(Box::new(()))
+    }
+}
+
 impl DesktopSession {
     pub fn install(registry: &mut ToolRegistry, target: Controlled) -> Arc<Self> {
         let session = Arc::new(Self {
@@ -311,86 +447,76 @@ impl DesktopSession {
             lease: Mutex::default(),
         });
         let mut spec = agent_tools_computer::computer::spec::<ToolCtx>();
-        let exec = spec.exec;
         let controller = session.clone();
         spec.exec = Arc::new(move |args, ctx| {
             let controller = controller.clone();
-            let exec = exec.clone();
             async move {
-                let action = agent_tools_computer::computer::action_of(&args);
+                use agent_tools_computer::computer;
+                let action = computer::action_of(&args);
+                let observation = computer::observe_of(&args).map(|mode| {
+                    (
+                        if mode == "snapshot" {
+                            "ui_snapshot"
+                        } else {
+                            "screenshot"
+                        },
+                        args["app"].is_string(),
+                    )
+                });
                 let permission = controller
                     .target
-                    .input_permission(&action)
+                    .input_permission(&action, observation)
                     .ok_or_else(|| ToolError::Failed("desktop control no longer allowed".into()))?;
                 let stop = controller.acquire()?;
-                let direction = if action == "scroll" {
-                    match args["scroll_direction"].as_str().map(str::trim) {
-                        Some("down") => Some(ScrollDir::Down),
-                        Some("up") => Some(ScrollDir::Up),
-                        Some("left") => Some(ScrollDir::Left),
-                        Some("right") => Some(ScrollDir::Right),
-                        _ => None,
+                let _cursor = CURSOR.lock().await;
+                #[cfg(target_os = "macos")]
+                if !args["app"].is_string() || action == "launch" {
+                    let passive = |name: &str| matches!(name, "wait" | "cursor_position");
+                    let passive_batch = args["actions"].as_array().is_some_and(|steps| {
+                        steps.iter().all(|s| passive(&computer::action_of(s)))
+                    });
+                    if !passive(&action) && !passive_batch {
+                        stop.focus.select(None);
                     }
-                } else {
-                    None
-                };
-                let pointer = OVERLAY
-                    .get()
-                    .filter(|_| settings().show_cursor)
-                    .and_then(|_| Preview::new(&args, &ctx, direction.is_some()));
-                let mut keys = OVERLAY
-                    .get()
-                    .filter(|_| settings().show_cursor)
-                    .and_then(|_| key_caps(&action, &args));
-                let _cursor = if pointer.is_some() || keys.is_some() {
-                    Some(CURSOR.lock().await)
-                } else {
-                    None
-                };
-                let preview = match pointer {
-                    Some(p) if p.show(&stop).await => Some(p),
-                    _ => None,
-                };
-                if controller.target.input_permission(&action) != Some(permission)
-                    || !settings().enabled
-                    || !stop.active()
-                    || ctx
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|c| c.load(Ordering::Acquire))
-                {
-                    return Err(ToolError::Failed("desktop control stopped".into()));
                 }
-                if let (Some(send), Some(end)) =
-                    (OVERLAY.get(), preview.as_ref().and_then(|p| p.end))
-                {
-                    send(OverlayEvent::Move(stop.clone(), end, None));
-                }
-                if let (Some(send), Some(dir), Some(_)) = (OVERLAY.get(), direction, &preview) {
-                    send(OverlayEvent::Scroll(stop.clone(), dir));
-                }
-                // Hold feedback spans the backend call. A short key tap is
-                // animated only after the backend accepts the shortcut.
-                let _hold = if action == "hold_key" {
-                    keys.take().zip(OVERLAY.get()).map(|(caps, send)| {
-                        send(OverlayEvent::Keys(stop.clone(), caps));
-                        ReleaseKeys(stop.clone())
-                    })
-                } else {
-                    None
-                };
-                let result = exec(args, ctx).await;
-                if let Some(send) = OVERLAY.get() {
-                    if result.is_ok() && stop.active() {
-                        if let Some(caps) = keys {
-                            send(OverlayEvent::Keys(stop.clone(), caps));
-                            send(OverlayEvent::KeysUp(stop.clone()));
-                        } else if preview.is_some_and(|p| p.click) {
-                            send(OverlayEvent::Click(stop.clone()));
+                // Resolve all overlay coordinates while the single-use binding still exists.
+                // The native driver rechecks the live target after each preview.
+                let preview = |mut step: serde_json::Value| {
+                    if let Some(map) = step.as_object_mut() {
+                        for key in ["app", "snapshot_id"] {
+                            if let Some(value) = args.get(key) {
+                                map.insert(key.into(), value.clone());
+                            }
                         }
                     }
-                }
-                result
+                    let name = computer::action_of(&step);
+                    let direction = computer::scroll_dir_of(&step);
+                    StepPreview {
+                        pointer: OVERLAY
+                            .get()
+                            .and_then(|_| Preview::new(&step, &ctx, direction.is_some())),
+                        keys: key_caps(&name, &step),
+                        hold: name == "hold_key",
+                        direction,
+                    }
+                };
+                let steps = match args["actions"].as_array() {
+                    Some(batch) => batch.iter().cloned().map(preview).collect(),
+                    None => vec![preview(args.clone())],
+                };
+                let cancel = ctx.cancel.clone();
+                let feedback = HostFeedback {
+                    steps,
+                    stop,
+                    hide_for_capture: !cfg!(target_os = "macos") || !args["app"].is_string(),
+                    shown: Default::default(),
+                    hold: Mutex::default(),
+                    allowed: Box::new(move || {
+                        controller.target.input_permission(&action, observation) == Some(permission)
+                            && !cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+                    }),
+                };
+                computer::execute(args, ctx, Some(Arc::new(feedback))).await
             }
             .boxed()
         });
@@ -406,7 +532,11 @@ impl DesktopSession {
         let permit = INPUT
             .try_acquire()
             .map_err(|_| ToolError::Failed("another session is controlling the desktop".into()))?;
-        let stop = StopHandle(Arc::new(Mutex::new(Some(self.target.clone()))));
+        let stop = StopHandle {
+            control: Arc::new(Mutex::new(Some(self.target.clone()))),
+            #[cfg(target_os = "macos")]
+            focus: Arc::default(),
+        };
         if let Some(send) = OVERLAY.get() {
             send(OverlayEvent::Show(stop.clone()));
         }
@@ -454,6 +584,9 @@ mod tests {
         fn id(&self) -> &'static str {
             "test"
         }
+        async fn foreground_window(&self) -> Result<(u32, u64)> {
+            Ok((1, 2))
+        }
         fn normalize(&self, at: [i32; 2]) -> Option<[f64; 2]> {
             Some([at[0] as f64 / 100., at[1] as f64 / 100.])
         }
@@ -474,7 +607,7 @@ mod tests {
         }
 
         async fn move_to(&self, _at: [i32; 2]) -> Result<()> {
-            unreachable!()
+            Ok(())
         }
 
         async fn drag(&self, _from: [i32; 2], _to: [i32; 2]) -> Result<()> {
@@ -574,6 +707,11 @@ mod tests {
             .set_mode(agent_kernel::permissions::PermissionMode::Bypass);
         let fresh = a.acquire().unwrap();
         assert!(matches!(rx.recv().await, Some(OverlayEvent::Show(_))));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!Arc::ptr_eq(&old.focus, &fresh.focus));
+            assert!(Arc::ptr_eq(&fresh.focus, &a.acquire().unwrap().focus));
+        }
         old.stop();
         assert!(!cancel_a.load(Ordering::Acquire));
         let pointer = Arc::new(Pointer::default());
@@ -652,6 +790,38 @@ mod tests {
         );
         let scoped = serde_json::json!({"action":"scroll","scroll_direction":"down","app":"Editor","snapshot_id":12,"element":2});
         assert!(Preview::new(&scoped, &ctx, true).is_none());
+        let hover = tokio::spawn(exec(
+            serde_json::json!({"action":"hover","coordinate":[40,20],"duration_ms":1}),
+            Arc::new(ToolCtx::new().with_desktop(pointer.clone())),
+        ));
+        let Some(OverlayEvent::Move(_, at, Some(ack))) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(at, CursorPoint::Normalized([0.4, 0.2]));
+        ack.send(Ok(())).unwrap();
+        hover.await.unwrap().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(OverlayEvent::Hover(_))));
+        assert!(rx.try_recv().is_err());
+        let batch = tokio::spawn(exec(
+            serde_json::json!({"actions":[
+                {"action":"key","text":"PageDown"}, {"action":"hover","coordinate":[25,50],"duration_ms":1}
+            ]}),
+            Arc::new(ToolCtx::new().with_desktop(pointer.clone())),
+        ));
+        assert!(matches!(rx.recv().await, Some(OverlayEvent::Keys(_, _))));
+        assert!(matches!(rx.recv().await, Some(OverlayEvent::KeysUp(_))));
+        let Some(OverlayEvent::Move(_, at, Some(ack))) = rx.recv().await else {
+            panic!()
+        };
+        assert_eq!(at, CursorPoint::Normalized([0.25, 0.5]));
+        ack.send(Ok(())).unwrap();
+        assert!(matches!(rx.recv().await, Some(OverlayEvent::Hover(_))));
+        assert!(batch
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .contains("completedSteps"));
         let click = |x| {
             tokio::spawn(exec(
                 serde_json::json!({"action":"left_click","coordinate":[x,25]}),
@@ -671,8 +841,11 @@ mod tests {
             })
             .unwrap();
             assert_eq!(task.await.unwrap().is_ok(), x != 0);
-            if ready && x != 0 {
-                assert!(matches!(rx.recv().await, Some(OverlayEvent::Click(_))));
+            if ready {
+                assert!(matches!(rx.recv().await, Some(OverlayEvent::Hover(_))));
+                if x != 0 {
+                    assert!(matches!(rx.recv().await, Some(OverlayEvent::Click(_))));
+                }
             }
             assert!(rx.try_recv().is_err());
         }
@@ -682,6 +855,7 @@ mod tests {
             panic!()
         };
         ack.send(Ok(())).unwrap();
+        assert!(matches!(rx.recv().await, Some(OverlayEvent::Hover(_))));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!task.is_finished());
         fresh.stop();

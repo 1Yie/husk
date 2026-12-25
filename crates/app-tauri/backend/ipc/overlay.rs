@@ -47,33 +47,29 @@ fn spawn_glow(app: &AppHandle) -> Result<(), String> {
     .skip_taskbar(true)
     .resizable(false)
     .visible(false);
-    // The Windows backend captures the primary screen at (0, 0).
-    #[cfg(target_os = "windows")]
-    let builder = builder.position(0.0, 0.0);
-    // X11 root captures span the entire desktop. A fullscreen request
-    // would stretch those coordinates into one monitor.
-    #[cfg(target_os = "linux")]
-    let span = if !layer && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    // Virtual screen coordinates may start above or left of the primary display.
+    #[cfg(not(target_os = "macos"))]
+    let span = if cfg!(windows) || (!layer && std::env::var_os("WAYLAND_DISPLAY").is_none()) {
         app.available_monitors()
             .ok()
-            .filter(|m| m.len() > 1)
+            .filter(|m| !m.is_empty())
             .map(|monitors| {
-                let mut size = tauri::PhysicalSize::new(0u32, 0u32);
+                let mut origin = tauri::PhysicalPosition::new(0i32, 0i32);
+                let (mut right, mut bottom) = (0, 0);
                 for m in monitors {
-                    size.width = size
-                        .width
-                        .max(m.position().x.max(0) as u32 + m.size().width);
-                    size.height = size
-                        .height
-                        .max(m.position().y.max(0) as u32 + m.size().height);
+                    origin.x = origin.x.min(m.position().x);
+                    origin.y = origin.y.min(m.position().y);
+                    right = right.max(m.position().x + m.size().width as i32);
+                    bottom = bottom.max(m.position().y + m.size().height as i32);
                 }
-                size
+                (
+                    origin,
+                    tauri::PhysicalSize::new((right - origin.x) as u32, (bottom - origin.y) as u32),
+                )
             })
     } else {
         None
     };
-    #[cfg(not(target_os = "linux"))]
-    let span: Option<tauri::PhysicalSize<u32>> = None;
     // Cocoa fullscreen creates a separate Space and takes focus.
     #[cfg(target_os = "macos")]
     let builder = builder.shadow(false);
@@ -109,9 +105,9 @@ fn spawn_glow(app: &AppHandle) -> Result<(), String> {
         }
     }
 
-    if let Some(size) = span {
-        win.set_position(tauri::PhysicalPosition::new(0, 0))
-            .map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    if let Some((position, size)) = span {
+        win.set_position(position).map_err(|e| e.to_string())?;
         win.set_size(size).map_err(|e| e.to_string())?;
     }
 
@@ -151,6 +147,7 @@ struct Overlay {
     following: bool,
     pending_move: Option<(CursorPoint, Ack)>,
     pending_keys: Option<(Vec<String>, bool)>,
+    moving: Option<(u32, Ack)>,
     hidden: Option<(u32, Ack)>,
 }
 
@@ -353,12 +350,7 @@ fn normalized(app: &AppHandle, point: CursorPoint) -> Option<[f64; 2]> {
         CursorPoint::Desktop(Some([x, y])) => [x.into(), y.into()],
         CursorPoint::Desktop(None) => {
             let pos = app.cursor_position().ok()?;
-            let size = app.get_webview_window("computer-glow")?.inner_size().ok()?;
-            let p = [
-                pos.x / f64::from(size.width),
-                pos.y / f64::from(size.height),
-            ];
-            return p.iter().all(|v| (0.0..=1.0).contains(v)).then_some(p);
+            [pos.x, pos.y]
         }
         CursorPoint::Screen(at) => {
             #[cfg(target_os = "windows")]
@@ -391,9 +383,15 @@ fn normalized(app: &AppHandle, point: CursorPoint) -> Option<[f64; 2]> {
     };
     #[cfg(not(target_os = "linux"))]
     let scale = 1.;
+    let (ox, oy) = if cfg!(windows) || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        let origin = window.inner_position().ok()?;
+        (f64::from(origin.x), f64::from(origin.y))
+    } else {
+        (0., 0.)
+    };
     let p = [
-        x * scale / f64::from(size.width),
-        y * scale / f64::from(size.height),
+        (x * scale - ox) / f64::from(size.width),
+        (y * scale - oy) / f64::from(size.height),
     ];
     p.iter().all(|v| (0.0..=1.0).contains(v)).then_some(p)
 }
@@ -404,6 +402,7 @@ pub(super) fn clear_cursor(app: &AppHandle) {
     if let Some(o) = slot.as_mut() {
         o.pending_move = None;
         o.pending_keys = None;
+        o.moving = None;
         #[cfg(target_os = "macos")]
         {
             o.target = None;
@@ -414,21 +413,33 @@ pub(super) fn clear_cursor(app: &AppHandle) {
     }
 }
 
-fn move_cursor(app: &AppHandle, _overlay: &mut Overlay, point: CursorPoint, ack: Option<Ack>) {
+fn move_cursor(app: &AppHandle, overlay: &mut Overlay, point: CursorPoint, ack: Option<Ack>) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_MOVE: AtomicU32 = AtomicU32::new(1);
     if ack.as_ref().is_some_and(Ack::is_closed) {
         return;
     }
     let config = settings();
     if !config.enabled || !config.show_cursor {
+        if let Some(tx) = ack {
+            let _ = tx.send(Err("cursor disabled".into()));
+        }
         return;
     }
+    let move_id = ack
+        .as_ref()
+        .map(|_| NEXT_MOVE.fetch_add(1, Ordering::Relaxed));
+    let call = match move_id {
+        Some(id) => format!("window.cursor.move({{x}},{{y}},{},{id})", config.smooth),
+        None => format!("window.cursor.move({{x}},{{y}},{})", config.smooth),
+    };
     let result = normalized(app, point)
         .ok_or_else(|| "target window or cursor position unavailable".to_owned())
         .and_then(|[x, y]| {
-            cursor(
-                app,
-                format!("window.cursor.move({x},{y},{})", config.smooth),
-            )
+            let script = call
+                .replace("{x}", &x.to_string())
+                .replace("{y}", &y.to_string());
+            cursor(app, script)
         });
     #[cfg(target_os = "macos")]
     {
@@ -438,17 +449,24 @@ fn move_cursor(app: &AppHandle, _overlay: &mut Overlay, point: CursorPoint, ack:
             }
             _ => None,
         };
-        if !_overlay.following && target.is_some() {
-            _overlay.following = true;
-            follow_window(app.clone(), _overlay.stop.clone());
+        if !overlay.following && target.is_some() {
+            overlay.following = true;
+            follow_window(app.clone(), overlay.stop.clone());
         }
-        _overlay.target = target;
+        overlay.target = target;
     }
     if result.is_err() {
         let _ = cursor(app, "window.cursor.clear()".into());
     }
-    if let Some(tx) = ack {
-        let _ = tx.send(result);
+    match (ack, move_id, result) {
+        (Some(tx), Some(id), Ok(())) => {
+            overlay.moving = Some((id, tx));
+        }
+        (Some(tx), _, res) => {
+            overlay.moving = None;
+            let _ = tx.send(res);
+        }
+        (None, _, _) => {}
     }
 }
 
@@ -495,6 +513,22 @@ pub fn computer_cursor_ready(window: tauri::WebviewWindow) {
                 let _ = cursor(app, "window.cursor.keysUp()".into());
             }
         }
+    }
+}
+
+/// A late paint from a cancelled move cannot release a newer action.
+#[tauri::command]
+pub fn computer_cursor_settled(window: tauri::WebviewWindow, id: u32) {
+    if window.label() != "computer-glow" {
+        return;
+    }
+    let state = window.state::<OverlayState>();
+    let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, tx)) = slot
+        .as_mut()
+        .and_then(|o| o.moving.take_if(|(token, _)| *token == id))
+    {
+        let _ = tx.send(Ok(()));
     }
 }
 
@@ -552,6 +586,7 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
                 following: false,
                 pending_move: None,
                 pending_keys: None,
+                moving: None,
                 hidden: None,
             });
             drop(slot);
@@ -598,7 +633,9 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
                 }
             }
         }
-        OverlayEvent::Click(ref stop) | OverlayEvent::Scroll(ref stop, _) => {
+        OverlayEvent::Hover(ref stop)
+        | OverlayEvent::Click(ref stop)
+        | OverlayEvent::Scroll(ref stop, _) => {
             let config = settings();
             if config.enabled
                 && config.show_cursor
@@ -608,6 +645,7 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
                 })
             {
                 let script = match event {
+                    OverlayEvent::Hover(_) => "window.cursor.hover()",
                     OverlayEvent::Click(_) if config.click_feedback => "window.cursor.click()",
                     OverlayEvent::Scroll(_, ScrollDir::Down) => "window.cursor.scroll(0)",
                     OverlayEvent::Scroll(_, ScrollDir::Left) => "window.cursor.scroll(90)",

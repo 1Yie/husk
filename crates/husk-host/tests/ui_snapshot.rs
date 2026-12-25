@@ -40,6 +40,7 @@ impl UiBackend for Fake {
             snapshot_id: 1,
             nodes: Vec::new(),
             truncated: false,
+            notes: Vec::new(),
         })
     }
 }

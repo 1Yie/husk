@@ -70,7 +70,7 @@
 			);
 			const { pointer, reduced } = cursor;
 			const keys = document.getElementById('keys');
-			let timer, pressedAt;
+			let timer, pressedAt, moveSeq = 0;
 			function clearKeys() {
 				clearTimeout(timer);
 				keys.hidden = true;
@@ -80,6 +80,7 @@
 			window.cursor = {
 				...cursor,
 				keys(caps) {
+					moveSeq++;
 					cursor.clear();
 					clearKeys();
 					for (const label of caps) {
@@ -103,11 +104,21 @@
 						}, 800);
 					}, Math.max(0, 170 - (performance.now() - pressedAt)));
 				},
-				move(...args) {
+				move(a, b, smooth, id) {
 					clearKeys();
-					return cursor.move(...args);
+					const seq = ++moveSeq;
+					const notify = id === undefined ? undefined : () => {
+						const send = () => {
+							if (seq === moveSeq)
+								invoke('computer_cursor_settled', { id }).catch(console.error);
+						};
+						if (document.hidden) send();
+						else requestAnimationFrame(send);
+					};
+					return cursor.move(a, b, smooth, notify);
 				},
 				clear() {
+					moveSeq++;
 					clearKeys();
 					cursor.clear();
 				},
@@ -116,6 +127,7 @@
 					cursor.restore();
 				},
 				hide(id) {
+					moveSeq++;
 					keys.style.visibility = 'hidden';
 					cursor.hide();
 					requestAnimationFrame(() =>

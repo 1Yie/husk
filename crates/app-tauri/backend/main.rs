@@ -808,6 +808,7 @@ fn main() {
             ipc::update::relaunch_app,
             ipc::computer_settings::computer_settings,
             ipc::overlay::computer_cursor_ready,
+            ipc::overlay::computer_cursor_settled,
             ipc::overlay::computer_cursor_hidden,
             ipc::overlay::stop_computer_control,
             ipc::sessions::agent_session,

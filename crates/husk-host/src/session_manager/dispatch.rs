@@ -292,6 +292,7 @@ impl Controlled {
     pub(crate) fn input_permission(
         &self,
         action: &str,
+        observation: Option<(&str, bool)>,
     ) -> Option<(agent_kernel::permissions::PermissionMode, bool)> {
         use agent_kernel::permissions::{CallRisk, Decision};
         use agent_kernel::tools::registry::ToolClass;
@@ -299,6 +300,19 @@ impl Controlled {
             return None;
         }
         let gate = self.permissions.read().ok()?;
+        if let Some((tool, scoped)) = observation {
+            let risk = if scoped {
+                CallRisk::Critical
+            } else {
+                CallRisk::Normal
+            };
+            if matches!(
+                gate.decide(tool, Some(ToolClass::Observation), true, risk, ""),
+                Decision::Deny { .. }
+            ) {
+                return None;
+            }
+        }
         let decision = gate.decide(
             "computer",
             Some(ToolClass::Process),

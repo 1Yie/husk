@@ -2688,15 +2688,15 @@ impl SessionActor {
         if let Ok(ui) = self.ctx.ui_backend() {
             ui.clear();
         }
-        // The turn is done — drop the screenshots it staged. They fed the
-        // model this turn; on disk they're just leaked PNGs now (a resumed
-        // session would re-shoot rather than trust a stale frame anyway).
+        // Retain only the newest frames that compaction still replays so a
+        // follow-up turn does not turn turn-1 screenshots into `(image unavailable)`
+        // while keeping disk usage bounded. Remaining files drop with the session.
         if let Some(files) = self
             .ctx
             .ext
             .get::<agent_tools_computer::screenshot::ScreenshotFiles>()
         {
-            files.clear();
+            files.retain(agent_kernel::compaction::KEEP_TOOL_IMAGES);
         }
 
         // A `computer` grant covers the task it was given for. Ending it here —

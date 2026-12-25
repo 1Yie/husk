@@ -1,11 +1,11 @@
 //! Engine-level guarantees of the `computer` approval path, driven through a
 //! real `run_turn`: what the approval card shows, that a session grant does
-//! not cover `launch`, that a mode switch keeps the grant, and that one turn
-//! cannot drive the desktop without bound.
+//! not cover `launch`, and that long tasks retain their permission checks.
 
 use std::sync::{Arc, Mutex};
 
-use agent_capabilities::{DesktopCtx, WorkspaceCtx};
+use agent_capabilities::{DesktopCtx, UiCtx, WorkspaceCtx};
+use agent_computer::ui::{Action, Request, UiApp, UiBackend, UiSnapshot};
 use agent_ipc::UiEvent;
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::permissions::{PermissionGate, PermissionMode};
@@ -20,6 +20,7 @@ use agent_testkit::ScriptedProvider;
 struct Recorder {
     /// Shared so the approval callback can write into the same log.
     calls: Arc<Mutex<Vec<String>>>,
+    switch_window_after: Mutex<Option<String>>,
     refuse_prepare: bool,
 }
 
@@ -33,6 +34,13 @@ impl Recorder {
 impl agent_computer::DesktopBackend for Recorder {
     fn id(&self) -> &'static str {
         "recorder"
+    }
+    async fn foreground_window(&self) -> anyhow::Result<(u32, u64)> {
+        let trigger = self.switch_window_after.lock().unwrap();
+        let switched = trigger
+            .as_ref()
+            .is_some_and(|entry| self.calls.lock().unwrap().contains(entry));
+        Ok((42, if switched { 2 } else { 1 }))
     }
     async fn screenshot(
         &self,
@@ -144,11 +152,13 @@ fn rig_with(
         stub.push_script(s);
     }
     stub.script_text("done");
-    let ctx = Arc::new(
-        ToolCtx::new()
-            .with_workspace(dir.path())
-            .with_desktop(desk.clone()),
-    );
+    let mut ctx = ToolCtx::new()
+        .with_workspace(dir.path())
+        .with_ui_backend(desk.clone())
+        .with_desktop(desk.clone());
+    ctx.ext
+        .insert_shared(Arc::new(agent_coding::control::ControlScope::new(|| true)));
+    let ctx = Arc::new(ctx);
     let mut engine = Engine::new(
         stub,
         Arc::new(husk_host::session::base_registries().0),
@@ -156,8 +166,7 @@ fn rig_with(
         "test-model",
         0.0,
     );
-    // The turn contracts (the `computer` cap among them) are the coding
-    // policy now — a bare `Engine::new` installs no product rules.
+    // Use the same product policy as a live session.
     engine.set_policy(Box::new(agent_coding::policy::CodingPolicy::from_ctx(&ctx)));
     let mut gate = PermissionGate::from_mode_str(mode).with_policy(
         "computer",
@@ -337,27 +346,16 @@ async fn launch_is_denied_under_dont_ask() {
     );
 }
 
-/// With a grant in place a runaway loop is still bounded per turn: the model
-/// is told to stop, and the desktop sees no more than the cap.
 #[tokio::test]
-async fn one_turn_cannot_drive_the_desktop_without_bound() {
-    const CAP: usize = 60;
-    // Distinct coordinates: the engine's doom-loop guard drops a round of
-    // byte-identical calls before the gate ever sees them.
-    let batch: Vec<serde_json::Value> = (0..CAP + 5)
+async fn distinct_inputs_continue_past_sixty_calls() {
+    let calls: Vec<_> = (0..75)
         .map(|i| serde_json::json!({"action": "left_click", "coordinate": [i, i]}))
         .collect();
-    let mut r = rig("default", &["computer"], vec![round(&batch)]);
-    let (h, _cards) = run(&mut r, |_, _| true).await;
-
-    let results = tool_results(&h);
-    assert_eq!(actions(&r).len(), CAP);
-    assert_eq!(results.len(), CAP + 5, "every call still gets a result row");
-    assert!(
-        results.last().unwrap().contains("action limit"),
-        "{}",
-        results.last().unwrap()
-    );
+    let mut r = rig("default", &["computer"], vec![round(&calls)]);
+    let (history, cards) = run(&mut r, |_, _| false).await;
+    assert!(cards.is_empty());
+    assert_eq!(actions(&r).len(), calls.len());
+    assert_eq!(tool_results(&history).len(), calls.len());
 }
 
 /// Switching permission mode in place keeps the session grant (the gate used
@@ -442,15 +440,9 @@ async fn refused_grant_skips_the_approval_card() {
     );
 }
 
-/// The desktop cap counts `computer` actions only. A turn that runs more
-/// non-desktop calls than the cap must still leave the full desktop budget for
-/// the computer calls that follow it.
 #[tokio::test]
-async fn non_desktop_calls_do_not_spend_the_desktop_budget() {
-    const CAP: usize = 60;
-    // Cap+10 bash calls (each distinct, so the doom-loop guard keeps them),
-    // then three desktop actions in a later round.
-    let bash_calls: Vec<serde_json::Value> = (0..CAP + 10)
+async fn desktop_actions_still_work_after_other_tools() {
+    let bash_calls: Vec<serde_json::Value> = (0..70)
         .map(|i| serde_json::json!({"command": format!("echo {i}")}))
         .collect();
     let mut bash_round: Vec<StreamChunk> = bash_calls
@@ -479,7 +471,126 @@ async fn non_desktop_calls_do_not_spend_the_desktop_budget() {
     assert_eq!(
         actions(&r).len(),
         3,
-        "bash calls must not consume the desktop budget: {:?}",
+        "desktop actions after bash calls: {:?}",
         actions(&r)
     );
+}
+
+#[async_trait::async_trait]
+impl UiBackend for Recorder {
+    async fn apps(&self) -> anyhow::Result<Vec<UiApp>> {
+        unreachable!()
+    }
+    async fn snapshot(&self, _: &str) -> anyhow::Result<UiSnapshot> {
+        unreachable!()
+    }
+    async fn perform(
+        &self,
+        req: Request,
+        _: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> anyhow::Result<()> {
+        let action = match req.action {
+            Action::Click(..) => "click",
+            Action::Key(_) => "key",
+            Action::Type(_) => "type",
+            _ => panic!("unexpected application input"),
+        };
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{} {} {action}", req.app, req.snapshot_id));
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        Ok(())
+    }
+}
+
+// Quiet session 53 stopped at the eighth document. Simulate twenty distinct
+// snapshot IDs and eight input steps per item, spanning over five minutes.
+#[tokio::test(start_paused = true)]
+async fn twenty_documents_continue_across_batches_and_elapsed_time() {
+    let scripts = (1..=20)
+        .map(|doc| {
+            let steps = serde_json::json!([
+                {"action":"left_click","coordinate":[10,10]},
+                {"action":"key","text":"super+a"},
+                {"action":"type","text":format!("title {doc}")},
+                {"action":"left_click","coordinate":[20,20]},
+                {"action":"type","text":format!("body {doc}")},
+                {"action":"left_click","coordinate":[30,30]},
+                {"action":"left_click","coordinate":[40,40]},
+                {"action":"left_click","coordinate":[50,50]}
+            ]);
+            let mut script =
+                round(&[serde_json::json!({"app":"Quiet","snapshot_id":doc,"actions":steps})]);
+            if let StreamChunk::ToolCallDelta { id, .. } = &mut script[0] {
+                *id = Some(format!("doc_{doc}"));
+            }
+            script
+        })
+        .collect();
+    let mut r = rig("default", &["computer"], scripts);
+    let started = tokio::time::Instant::now();
+    let (history, cards) = run(&mut r, |_, _| false).await;
+    assert!(cards.is_empty());
+    let delivered = actions(&r);
+    assert_eq!(delivered.len(), 160);
+    assert_eq!(delivered.last().unwrap(), "Quiet 20 click");
+    assert!(started.elapsed().as_secs() >= 320);
+    let receipts = tool_results(&history);
+    assert_eq!(receipts.len(), 20);
+    for receipt in receipts {
+        let data: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(data["completedSteps"], 8);
+        assert_eq!(data["status"], "completed");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_sequence_is_validated_in_full_before_delivery() {
+    let mut steps: Vec<_> = (0..80)
+        .map(|i| serde_json::json!({"action":"type","text":format!("step{i}")}))
+        .collect();
+    let valid = serde_json::json!({"actions": steps});
+    steps.push(serde_json::json!({"action":"launch", "text":"Editor"}));
+    let invalid = serde_json::json!({"actions": steps});
+    let mut r = rig("default", &["computer"], vec![round(&[valid, invalid])]);
+    let (history, _) = run(&mut r, |_, _| false).await;
+    assert_eq!(actions(&r).len(), 80);
+    assert!(tool_results(&history).last().unwrap().contains("launch"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_sequence_stops_at_window_change_and_reports_progress() {
+    let steps: Vec<_> = (1..=80)
+        .map(|i| serde_json::json!({"action":"type","text":format!("step{i}")}))
+        .collect();
+    let batch = serde_json::json!({"actions": steps});
+    let mut r = rig("default", &["computer"], vec![round(&[batch])]);
+    *r.desk.switch_window_after.lock().unwrap() = Some("type step65".into());
+    let (history, _) = run(&mut r, |_, _| false).await;
+    let delivered = actions(&r);
+    assert_eq!(delivered.len(), 65);
+    assert_eq!(delivered.last().unwrap(), "type step65");
+    let receipt: serde_json::Value = serde_json::from_str(&tool_results(&history)[0]).unwrap();
+    assert_eq!(receipt["status"], "interrupted");
+    assert_eq!(receipt["completedSteps"], 65);
+    assert_eq!(receipt["discardedSteps"], 15);
+    assert!(receipt["error"]
+        .as_str()
+        .unwrap()
+        .contains("foreground window changed"));
+    assert_eq!(receipt["steps"][65]["status"], "failed");
+    assert_eq!(receipt["steps"][66]["status"], "skipped");
+}
+
+#[tokio::test]
+async fn grant_does_not_silently_authorize_app_observation() {
+    for mode in ["snapshot", "screenshot", " ScreenShot "] {
+        let args = serde_json::json!({"action":"left_click","app":"Editor","snapshot_id":1,"element":1,"observe":mode});
+        let mut r = rig("default", &["computer"], vec![round(&[args])]);
+        let (_, cards) = run(&mut r, |_, _| false).await;
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].1.contains("observe="));
+        assert!(actions(&r).is_empty());
+    }
 }

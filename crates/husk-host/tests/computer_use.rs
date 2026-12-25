@@ -339,7 +339,7 @@ async fn computer_delivers_actions_to_the_backend() {
         )
         .await
         .unwrap();
-    assert!(out.content.contains("5 characters"), "{}", out.content);
+    assert!(out.content.contains("typed \"hello\""), "{}", out.content);
     assert_eq!(
         fake.typed.lock().unwrap().as_slice(),
         &["hello".to_string()]
