@@ -2842,12 +2842,10 @@ impl SessionActor {
             })
             .map(|m| m.title.clone())
             .unwrap_or_else(|| {
-                first
-                    .and_then(|m| m.content.as_deref())
-                    .unwrap_or(last_task)
-                    .chars()
-                    .take(40)
-                    .collect()
+                let raw = first.and_then(|m| m.content.as_deref()).unwrap_or(last_task);
+                let cleaned = crate::commands::user_intent_text(raw);
+                let display = if cleaned.is_empty() { raw.trim() } else { &cleaned };
+                display.chars().take(40).collect()
             });
 
         let running = self.state.is_active();

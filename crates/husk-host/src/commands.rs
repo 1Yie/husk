@@ -321,6 +321,12 @@ impl CommandRegistry {
     }
 }
 
+const COMPUTER_PROMPT_PREFIX: &str =
+    "请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；\
+     先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（阅读网页正文、图片或视觉布局用 \
+     `\"screenshot\"`，需要结构化控件索引时用 `\"snapshot\"`）在同一回合里验收结果并拿到新的 `snapshot_id`；\
+     确定性的短连击（如点击输入框→输入→回车）可使用 `actions` 序列。\n\n";
+
 /// Build the `/computer` command outcome without touching global settings so
 /// unit tests can cover enabled/disabled states deterministically.
 fn computer_command(
@@ -339,10 +345,126 @@ fn computer_command(
         return CommandResult::Reply("用法：/computer <要执行的任务>".into());
     }
     let expanded = expand_user_tokens(task, workspace_root, linked_roots);
-    CommandResult::FeedToAgent(format!(
-        "请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；\
-         先观察当前界面状态再操作，操作后验证结果。\n\n{expanded}"
-    ))
+    CommandResult::FeedToAgent(format!("{COMPUTER_PROMPT_PREFIX}{expanded}"))
+}
+
+/// Strip expanded command/skill preambles, inlined file blocks, attachments,
+/// and raw leading command tokens so provisional titles and title requests
+/// reflect the user's actual request instead of internal command syntax.
+pub(crate) fn user_intent_text(raw: &str) -> String {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix(COMPUTER_PROMPT_PREFIX) {
+        text = rest.trim();
+    } else if let Some(after) = text.strip_prefix("The user invoked the `") {
+        if let Some((token, body)) =
+            after.split_once("` skill. Follow its instructions exactly.\n\n---\n")
+        {
+            text = body
+                .rsplit_once("Skill arguments: ")
+                .map(|(_, args)| args.trim())
+                .unwrap_or_else(|| token.trim_start_matches(['/', '$']));
+        }
+    }
+    let text = collapse_inlined_blocks(text);
+    let trimmed = text.trim();
+    if let Some((head, rest)) = trimmed.split_once(char::is_whitespace) {
+        let rest = rest.trim();
+        let is_raw_command = matches!(
+            head,
+            "/computer"
+                | "/browser"
+                | "/compact"
+                | "/clear"
+                | "/undo"
+                | "/remember"
+                | "/forget"
+                | "/model"
+                | "/diff"
+                | "/skills"
+                | "/memory"
+        ) || head
+            .strip_prefix('/')
+            .is_some_and(|name| name.contains(':') && !name.is_empty())
+            || head.strip_prefix('$').is_some_and(|name| {
+                name.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+            });
+        if is_raw_command && !rest.is_empty() {
+            return rest.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn collapse_inlined_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        // Skip `<workspace-file path="...">` / `<attached-file path="...">` fenced blocks.
+        if let Some(path) = trimmed
+            .strip_prefix("`<workspace-file path=\"")
+            .and_then(|s| s.strip_suffix("\">`"))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("<attached-file path=\"")
+                    .and_then(|s| s.strip_suffix("\">"))
+            })
+        {
+            let fence = lines.next().map(str::trim).unwrap_or_default();
+            if fence.len() >= 3 && fence.bytes().all(|b| b == b'`') {
+                for inner in lines.by_ref() {
+                    if inner.trim() == fence {
+                        break;
+                    }
+                }
+                if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push('@');
+                out.push_str(path);
+                continue;
+            }
+        }
+        // Drop attachment markers.
+        if (trimmed.starts_with("<attached-image path=\"") && trimmed.ends_with("/>"))
+            || (trimmed.starts_with("[attached ") && trimmed.ends_with(']'))
+        {
+            continue;
+        }
+        // Drop inline `<skill name="...">` wrappers expanded by `expand_skill_refs`.
+        if let Some(name) = trimmed
+            .strip_prefix("`<skill name=\"")
+            .and_then(|s| s.strip_suffix("\">`"))
+        {
+            let next = lines.next().unwrap_or_default();
+            if next.starts_with("The user invoked the `")
+                && next.contains("` skill. Follow its instructions exactly.")
+            {
+                if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push_str(name);
+                // Consume the remainder of the injected skill instructions.
+                for _ in lines.by_ref() {}
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+            out.push_str(next);
+            out.push('\n');
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Return a backtick fence strictly longer than any backtick run in `text`
@@ -1102,8 +1224,39 @@ mod tests {
                 assert!(prompt.contains("screenshot"));
                 assert!(prompt.contains("computer"));
                 assert!(prompt.contains("打开系统设置"));
+                assert_eq!(user_intent_text(&prompt), "打开系统设置");
             }
             _ => panic!("expected FeedToAgent with task"),
         }
+    }
+
+    #[test]
+    fn user_intent_text_strips_commands_preambles_and_inlined_blocks() {
+        assert_eq!(user_intent_text("/computer 打开系统设置"), "打开系统设置");
+        assert_eq!(user_intent_text("/browser 搜索资料"), "搜索资料");
+        assert_eq!(user_intent_text("/demo:review 检查 auth.ts"), "检查 auth.ts");
+        assert_eq!(user_intent_text("$review 检查边界条件"), "检查边界条件");
+        assert_eq!(
+            user_intent_text(
+                "The user invoked the `$review` skill. Follow its instructions exactly.\n\n---\n# Body\n\nSkill arguments: 检查 auth.ts"
+            ),
+            "检查 auth.ts"
+        );
+        assert_eq!(
+            user_intent_text(
+                "The user invoked the `/review` skill. Follow its instructions exactly.\n\n---\n# Body"
+            ),
+            "review"
+        );
+        assert_eq!(
+            user_intent_text(
+                "看下这个\n\n`<workspace-file path=\"src/main.rs\">`\n```\nfn main() {}\n```\n<attached-image path=\"/ws/.husk/a.png\" name=\"a.png\" />"
+            ),
+            "看下这个 @src/main.rs"
+        );
+        assert_eq!(
+            user_intent_text("请帮我查看 /usr/local/bin 目录"),
+            "请帮我查看 /usr/local/bin 目录"
+        );
     }
 }
