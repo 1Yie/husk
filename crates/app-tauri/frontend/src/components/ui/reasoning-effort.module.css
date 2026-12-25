@@ -134,12 +134,22 @@
 	animation-delay: 110ms;
 	mask-image: linear-gradient(90deg, #000, transparent 6ch);
 }
+.sweep[data-speed-sweep='ambient'] {
+	bottom: auto;
+	height: 9px;
+	animation-duration: var(--flight);
+}
+.sweep[data-speed-sweep='ambient'] .meteor {
+	top: 0;
+	animation-duration: var(--flight);
+	mask-image: linear-gradient(90deg, #000, transparent var(--tail));
+}
 @keyframes shoot {
 	from {
 		transform: translateX(101%);
 	}
 	to {
-		transform: translateX(-26%);
+		transform: translateX(calc(-1 * var(--tail, 26%)));
 	}
 }
 @keyframes sweep {

@@ -121,13 +121,72 @@ describe('reasoning effort tier colour', () => {
 		const sweep = () => container.querySelector('[data-speed-sweep]');
 		expect(sweep()).toBeNull();
 		rerender(<ReasoningEffort accent="ultra" />);
-		expect(sweep()?.textContent).toMatch(/^\*\+[-=:.+]+$/);
+		expect(sweep()!.children).toHaveLength(2);
 		fireEvent.animationEnd(sweep()!.firstChild!);
 		expect(sweep()).toBeInTheDocument();
 		fireEvent.animationEnd(sweep()!);
 		rerender(<ReasoningEffort accent="ultra" value={2} />);
 		expect(sweep()).toBeNull();
 	});
+
+	test.each(['purple', 'ultra'] as const)(
+		'repeats %s meteors at random intervals only while visible',
+		(accent) => {
+			vi.useFakeTimers();
+			const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+			try {
+				const { container, rerender, unmount } = render(
+					<ReasoningEffort accent={accent} effectsEnabled={false} />
+				);
+				const sweep = () => container.querySelector('[data-speed-sweep]');
+				act(() => vi.advanceTimersByTime(7000));
+				expect(sweep()).toBeNull();
+				rerender(<ReasoningEffort accent={accent} />);
+				act(() => vi.advanceTimersByTime(1299));
+				expect(sweep()).toBeNull();
+				act(() => vi.advanceTimersByTime(1));
+				const first = sweep()!;
+				expect(first.children).toHaveLength(1);
+				random.mockReturnValue(0.75);
+				act(() => vi.advanceTimersByTime(299));
+				expect(container.querySelectorAll('[data-speed-sweep]')).toHaveLength(
+					1
+				);
+				act(() => vi.advanceTimersByTime(1));
+				const shots = container.querySelectorAll<HTMLElement>(
+					'[data-speed-sweep="ambient"]'
+				);
+				expect(shots).toHaveLength(2);
+				expect(shots[0]).toBe(first);
+				expect(shots[1].style.getPropertyValue('--flight')).not.toBe(
+					shots[0].style.getPropertyValue('--flight')
+				);
+				expect(shots[1].textContent).not.toBe(first.textContent);
+				fireEvent.animationEnd(first);
+				expect(sweep()).toBe(shots[1]);
+				act(() => vi.advanceTimersByTime(1299));
+				expect(container.querySelectorAll('[data-speed-sweep]')).toHaveLength(
+					1
+				);
+				rerender(<ReasoningEffort accent="blue" />);
+				expect(sweep()).toHaveAttribute('data-speed-sweep', 'switch');
+				expect(sweep()!.children).toHaveLength(2);
+				expect(container.querySelectorAll('[data-speed-sweep]')).toHaveLength(
+					1
+				);
+				fireEvent.animationEnd(sweep()!);
+				act(() => vi.advanceTimersByTime(7000));
+				expect(sweep()).toBeNull();
+				rerender(<ReasoningEffort accent={accent} />);
+				fireEvent.animationEnd(sweep()!);
+				unmount();
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				random.mockRestore();
+				vi.useRealTimers();
+			}
+		}
+	);
 
 	test('waits for the popup before moving and stops the clock on unmount', () => {
 		vi.useFakeTimers();

@@ -1,36 +1,109 @@
+import { ASCII_FRAME_MS } from '@/lib/ascii-timing';
 import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { EffortWave } from './effort-wave';
 import s from './reasoning-effort.module.css';
 
 const DEFAULT_STOPS = ['Low', 'Medium', 'High', 'Extra High'];
 const INSET = 14;
-const speeds = { blue: 105, purple: 85, ultra: 65 };
+const speeds = { blue: ASCII_FRAME_MS, purple: 85, ultra: 65 };
 
-// Only a change of speed launches the sweep. Opening an already fast
-// model or moving the effort marker should not replay the transition.
-function SpeedSweep({ accent }: { accent: keyof typeof speeds }) {
+const tails = ['*+--:..', '*+==--::..', '*+===---::...', '*+====----:::...'];
+
+function newMeteor(id: number) {
+	const tail = tails[Math.floor(Math.random() * tails.length)];
+	// Rotate the entire track so the tail follows the head at every width.
+	const style = {
+		top: 7 + Math.random() * 15,
+		transform: `rotate(${Math.random() * 6 - 3}deg)`,
+		'--flight': `${420 + Math.random() * 340}ms`,
+		'--tail': `${tail.length}ch`,
+	} as React.CSSProperties;
+	return { id, tail, style };
+}
+
+// Launch times are independent of flight duration, so a faster meteor can
+// overtake a previous one. Speed changes always play the original pair first.
+function SpeedSweep({
+	accent,
+	enabled,
+}: {
+	accent: keyof typeof speeds;
+	enabled: boolean;
+}) {
 	const previous = useRef(accent);
-	const [moving, setMoving] = useState(false);
+	const nextId = useRef(0);
+	const [switching, setSwitching] = useState(false);
+	const [meteors, setMeteors] = useState<ReturnType<typeof newMeteor>[]>([]);
 	useLayoutEffect(() => {
-		if (previous.current === accent) return;
+		const changed = previous.current !== accent;
 		previous.current = accent;
-		setMoving(!window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-	}, [accent]);
-	if (!moving) return null;
-	return (
+		const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+		let timer: number | undefined;
+		function schedule(companion = false) {
+			const delay = companion
+				? 300 + Math.random() * 250
+				: 1300 + Math.random() * 1200;
+			timer = window.setTimeout(() => {
+				const meteor = newMeteor(nextId.current++);
+				setMeteors((current) => [...current, meteor]);
+				// Only a primary meteor can launch a close companion.
+				schedule(!companion && Math.random() < 0.15);
+			}, delay);
+		}
+		function sync() {
+			window.clearTimeout(timer);
+			if (!enabled || document.hidden || motion.matches) {
+				setSwitching(false);
+				setMeteors([]);
+			} else if (!switching && accent !== 'blue') {
+				schedule();
+			}
+		}
+		if (changed && enabled && !document.hidden && !motion.matches) {
+			setMeteors([]);
+			setSwitching(true);
+		} else {
+			sync();
+		}
+		motion.addEventListener('change', sync);
+		document.addEventListener('visibilitychange', sync);
+		return () => {
+			window.clearTimeout(timer);
+			motion.removeEventListener('change', sync);
+			document.removeEventListener('visibilitychange', sync);
+		};
+	}, [accent, enabled, switching]);
+
+	if (switching)
+		return (
+			<span
+				key={accent}
+				className={`${s.sweep} font-mono`}
+				data-speed-sweep="switch"
+				aria-hidden="true"
+				onAnimationEnd={(event) => {
+					if (event.target === event.currentTarget) setSwitching(false);
+				}}
+			>
+				<span className={s.meteor}>*+==---::..</span>
+				<span className={s.meteor}>+--:..</span>
+			</span>
+		);
+	return meteors.map(({ id, tail, style }) => (
 		<span
-			key={accent}
+			key={id}
 			className={`${s.sweep} font-mono`}
-			data-speed-sweep=""
+			data-speed-sweep="ambient"
 			aria-hidden="true"
+			style={style}
 			onAnimationEnd={(event) => {
-				if (event.target === event.currentTarget) setMoving(false);
+				if (event.target === event.currentTarget)
+					setMeteors((current) => current.filter((m) => m.id !== id));
 			}}
 		>
-			<span className={s.meteor}>*+==---::..</span>
-			<span className={s.meteor}>+--:..</span>
+			<span className={s.meteor}>{tail}</span>
 		</span>
-	);
+	));
 }
 
 export interface ReasoningEffortProps {
@@ -198,7 +271,7 @@ export function ReasoningEffort({
 						off={level.toLowerCase() === 'off'}
 					/>
 				</span>
-				<SpeedSweep accent={accent} />
+				<SpeedSweep accent={accent} enabled={effectsEnabled} />
 			</div>
 			<div className={s.caption} aria-hidden="true">
 				<span className={s.model}>{label}</span>
