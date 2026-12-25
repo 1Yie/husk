@@ -1,9 +1,9 @@
+import { ASCII_FRAME_MS } from '@/lib/ascii-timing';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import styles from './orch-ascii.module.css';
 
 const COLS = 36;
 const ROWS = 5;
-const FRAME_MS = 105;
 const SETTLED_PHASE = 2.1;
 
 const TONE_CLASSES = [styles.t0, styles.t1, styles.t2, styles.t3] as const;
@@ -141,7 +141,7 @@ export function OrchSwitchPanel({
 		const sync = () => {
 			window.clearInterval(timer);
 			if (!active || document.hidden || motion.matches) return;
-			timer = window.setInterval(tick, FRAME_MS);
+			timer = window.setInterval(tick, ASCII_FRAME_MS);
 		};
 		motion.addEventListener('change', sync);
 		document.addEventListener('visibilitychange', sync);

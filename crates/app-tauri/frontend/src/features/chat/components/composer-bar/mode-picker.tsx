@@ -18,47 +18,46 @@ import {
 	TooltipTrigger,
 } from '@/components/ui/tooltip';
 import {
-	ChevronsUpDown,
-	Check,
-	FileText,
 	Hammer,
 	Route,
 	Flag,
+	FileText,
 	SlidersHorizontal,
+	ChevronsUpDown,
 } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
 import { OVERLAY_HEADING } from '@/lib/theme';
 import type { ToolbarDensity } from '@/features/chat/components/composer-bar/toolbar-density';
-import { useRef } from 'react';
+import { ModeSignal } from './mode-art';
+import styles from './mode-art.module.css';
+import { useRef, useState } from 'react';
 
 import { PERMISSION_MODES, availableModes } from '@/lib/permission-modes';
 export { PERMISSION_MODES };
 
-// Icons follow the mode's job: build makes things, plan charts a route,
-// goal holds a flag to reach. `office` keeps the document glyph.
 export const AGENT_MODES = [
 	{
 		value: 'build',
-		label: '构建',
 		icon: Hammer,
+		label: '构建',
 		tone: 'text-blue-600 dark:text-blue-400',
 	},
 	{
 		value: 'plan',
-		label: '计划',
 		icon: Route,
+		label: '计划',
 		tone: 'text-violet-600 dark:text-violet-400',
 	},
 	{
 		value: 'goal',
-		label: '目标',
 		icon: Flag,
+		label: '目标',
 		tone: 'text-orange-700 dark:text-orange-400',
 	},
 	{
 		value: 'office',
-		label: '工作',
 		icon: FileText,
+		label: '工作',
 		tone: 'text-blue-600 dark:text-blue-400',
 	},
 ] as const;
@@ -68,26 +67,20 @@ type ModeSpec =
 
 function ModeIcon({ mode }: { mode: ModeSpec }) {
 	const Icon = mode.icon;
-	return (
-		<Icon
-			aria-hidden="true"
-			className={cn('h-3.5 w-3.5 shrink-0', mode.tone)}
-		/>
-	);
+	return <Icon aria-hidden className={cn('size-3.5 shrink-0', mode.tone)} />;
 }
 
 /** Pill chrome shared by every left-hand control. `shrink-0` at every tier: a
  *  pill allowed to shrink collapses into a bordered sliver with no label. */
 const PILL =
-	'flex shrink-0 items-center gap-1.5 px-2.5 py-1 text-[12px] font-medium text-neutral-600 bg-[color-mix(in_srgb,var(--husk-n100)_80%,transparent)] hover:bg-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)] rounded-lg transition-colors border border-[color-mix(in_srgb,var(--husk-n200)_50%,transparent)] select-none cursor-pointer';
+	'flex shrink-0 items-center gap-1.5 px-2.5 py-1 text-[12px] font-medium text-neutral-600 rounded-lg transition-colors hover:bg-neutral-100 data-[state=open]:bg-neutral-100 select-none cursor-pointer';
 
-/** Icon-only square: the same chrome with one glyph and neither label nor
- *  chevron to crowd it. */
-const ICON_PILL = `${PILL} h-7 justify-center px-1.5`;
+// Compact triggers drop only the text, keeping the menu affordance.
+const ICON_PILL = cn(PILL, 'h-7 justify-center gap-0.5 px-1');
+const chevron = (
+	<ChevronsUpDown aria-hidden className="size-3.5 shrink-0 text-neutral-500" />
+);
 
-/** A picker's trigger in its two tiers — labelled pill, or icon-only square
- *  whose tooltip and aria-label carry the text the label gave up. Returns the
- *  DropdownMenuTrigger itself so the caller keeps owning the menu content. */
 function PickerTrigger({
 	labelled,
 	ariaLabel,
@@ -111,12 +104,8 @@ function PickerTrigger({
 				className={labelled ? PILL : ICON_PILL}
 			>
 				{icon}
-				{labelled && (
-					<>
-						<span className="max-w-[7em] truncate">{label}</span>
-						<ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-neutral-500" />
-					</>
-				)}
+				{labelled && <span className="max-w-[7em] truncate">{label}</span>}
+				{chevron}
 			</button>
 		</DropdownMenuTrigger>
 	);
@@ -129,33 +118,138 @@ function PickerTrigger({
 	);
 }
 
-/** One mode choice: the mode's icon and label on a single row. Shared by every
- *  tier's menu, so the collapsed menu at the tightest density reads exactly
- *  like the full ones. */
-function ModeItem({
-	mode,
+const HINTS = {
+	build: '直接动手，修改文件并验证结果',
+	plan: '先梳理思路，制定实施计划',
+	goal: '围绕目标持续推进，直到完成或受阻',
+	office: '处理文档和日常工作',
+};
+
+function ModeChoice({
+	choice,
 	active,
 	onSelect,
-	disabled = false,
 }: {
-	mode: ModeSpec;
+	choice: ModeSpec;
 	active: boolean;
-	onSelect: (value: string) => void;
-	disabled?: boolean;
+	onSelect: (value: string) => Promise<void>;
+}) {
+	const item = useRef<HTMLDivElement>(null);
+	// Each exiting tooltip must keep its own position when focus changes rows.
+	const [placement, setPlacement] = useState({ open: false, offset: 6 });
+	function handleOpenChange(open: boolean) {
+		const target = item.current;
+		const panel = target?.closest('[role=menu]');
+		if (open && target && panel)
+			setPlacement({
+				open: true,
+				offset:
+					target.getBoundingClientRect().top -
+					panel.getBoundingClientRect().top +
+					6,
+			});
+		else setPlacement((prev) => ({ ...prev, open: false }));
+	}
+	const Icon = choice.icon;
+
+	const hint = 'desc' in choice ? choice.desc : HINTS[choice.value];
+	return (
+		<Tooltip
+			open={placement.open}
+			onOpenChange={handleOpenChange}
+			delayDuration={320}
+			disableHoverableContent
+		>
+			<TooltipTrigger asChild>
+				<DropdownMenuItem
+					textValue={choice.label}
+					aria-label={choice.label}
+					aria-current={active || undefined}
+					data-current={active}
+					onSelect={() => void onSelect(choice.value)}
+					ref={item}
+
+					className={cn(
+						styles.tile,
+						'p-0 text-xs font-medium focus:bg-transparent'
+					)}
+				>
+					<span className={cn(styles.face, choice.tone)}>
+						<span className="flex h-6 items-center justify-center">
+							<Icon aria-hidden className="size-4" />
+						</span>
+						<span className={cn(!active && 'text-neutral-700')}>
+							{choice.label}
+						</span>
+					</span>
+				</DropdownMenuItem>
+			</TooltipTrigger>
+			<TooltipContent
+				side="top"
+				sideOffset={placement.offset}
+				className="pointer-events-none max-w-[min(18rem,85vw)] text-[11px]
+					leading-4 text-balance"
+			>
+				{hint}
+			</TooltipContent>
+		</Tooltip>
+	);
+}
+
+function ModeSection({
+	title,
+	choices,
+	current,
+	onSelect,
+}: {
+	title: string;
+	choices: readonly ModeSpec[];
+	current: ModeSpec;
+	onSelect: (value: string) => Promise<void>;
 }) {
 	return (
-		<DropdownMenuItem
-			onSelect={() => onSelect(mode.value)}
-			disabled={disabled}
-			className="justify-between gap-2 text-xs font-medium text-neutral-800"
-		>
-			<span className="flex items-center gap-2">
-				<ModeIcon mode={mode} />
-				{mode.label}
-			</span>
-			{active && <Check className="h-3.5 w-3.5 shrink-0 text-neutral-800" />}
-		</DropdownMenuItem>
+		<DropdownMenuGroup aria-label={title}>
+			<DropdownMenuLabel
+				className={cn(
+					'flex items-center justify-between gap-3 px-2 py-1',
+					OVERLAY_HEADING
+				)}
+			>
+				{title}
+				<ModeSignal
+					key={current.value}
+					mode={current.value}
+					tone={current.tone}
+				/>
+			</DropdownMenuLabel>
+			<div className="flex flex-wrap gap-0.5">
+				{choices.map((choice) => (
+					<ModeChoice
+						key={choice.value}
+						choice={choice}
+						active={current.value === choice.value}
+						onSelect={onSelect}
+					/>
+				))}
+			</div>
+		</DropdownMenuGroup>
 	);
+}
+
+const PANEL =
+	'w-60 max-w-[calc(100vw-1rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto p-1.5';
+
+function moveAcross(event: React.KeyboardEvent<HTMLDivElement>) {
+	if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+	const items = Array.from(
+		event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]')
+	);
+	const index = items.indexOf(event.target as HTMLElement);
+	const next = items[index + (event.key === 'ArrowRight' ? 1 : -1)];
+	if (next) {
+		event.preventDefault();
+		next.focus();
+	}
 }
 
 /** The composer toolbar's left-side pickers: agent mode and permission mode.
@@ -204,6 +298,22 @@ export function ModePicker({
 		if (restoreKeyboardFocus.current) trigger?.focus();
 		restoreKeyboardFocus.current = false;
 	};
+	const agents = (
+		<ModeSection
+			title="代理模式"
+			choices={agentModes}
+			current={agent}
+			onSelect={switchAgentMode}
+		/>
+	);
+	const permissions = (
+		<ModeSection
+			title="权限模式"
+			choices={modes}
+			current={permission}
+			onSelect={switchMode}
+		/>
+	);
 	return (
 		<>
 			{!officeMode && density === 'tight' && (
@@ -217,7 +327,11 @@ export function ModePicker({
 									aria-label="模式与权限"
 									className={ICON_PILL}
 								>
-									<SlidersHorizontal className="h-3.5 w-3.5 text-neutral-500" />
+									<SlidersHorizontal
+										aria-hidden
+										className="size-3.5 text-neutral-500"
+									/>
+									{chevron}
 								</button>
 							</DropdownMenuTrigger>
 						</TooltipTrigger>
@@ -226,39 +340,14 @@ export function ModePicker({
 					<DropdownMenuContent
 						align="start"
 						side="top"
-						className="w-44"
+						className={PANEL}
+						onKeyDown={moveAcross}
 						onKeyDownCapture={trackKeyboardClose}
 						onCloseAutoFocus={() => restoreFocus(collapsedTrigger.current)}
 					>
-						<DropdownMenuLabel className={OVERLAY_HEADING}>
-							代理模式
-						</DropdownMenuLabel>
+						{agents}
 						<DropdownMenuSeparator />
-						<DropdownMenuGroup>
-							{agentModes.map((m) => (
-								<ModeItem
-									key={m.value}
-									mode={m}
-									active={m.value === agentMode}
-									onSelect={(value) => void switchAgentMode(value)}
-								/>
-							))}
-						</DropdownMenuGroup>
-						<DropdownMenuSeparator />
-						<DropdownMenuLabel className={OVERLAY_HEADING}>
-							权限模式
-						</DropdownMenuLabel>
-						<DropdownMenuSeparator />
-						<DropdownMenuGroup>
-							{modes.map((m) => (
-								<ModeItem
-									key={m.value}
-									mode={m}
-									active={m.value === mode}
-									onSelect={(value) => void switchMode(value)}
-								/>
-							))}
-						</DropdownMenuGroup>
+						{permissions}
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}
@@ -275,21 +364,13 @@ export function ModePicker({
 						label={agentModeLabel}
 						icon={<ModeIcon mode={agent} />}
 					/>
-					<DropdownMenuContent align="start" side="top" className="w-44">
-						<DropdownMenuLabel className={OVERLAY_HEADING}>
-							代理模式
-						</DropdownMenuLabel>
-						<DropdownMenuSeparator />
-						<DropdownMenuGroup>
-							{agentModes.map((m) => (
-								<ModeItem
-									key={m.value}
-									mode={m}
-									active={m.value === agentMode}
-									onSelect={(value) => void switchAgentMode(value)}
-								/>
-							))}
-						</DropdownMenuGroup>
+					<DropdownMenuContent
+						align="start"
+						side="top"
+						className={PANEL}
+						onKeyDown={moveAcross}
+					>
+						{agents}
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}
@@ -303,21 +384,13 @@ export function ModePicker({
 						label={modeLabel}
 						icon={<ModeIcon mode={permission} />}
 					/>
-					<DropdownMenuContent align="start" side="top" className="w-44">
-						<DropdownMenuLabel className={OVERLAY_HEADING}>
-							权限模式
-						</DropdownMenuLabel>
-						<DropdownMenuSeparator />
-						<DropdownMenuGroup>
-							{modes.map((m) => (
-								<ModeItem
-									key={m.value}
-									mode={m}
-									active={m.value === mode}
-									onSelect={(value) => void switchMode(value)}
-								/>
-							))}
-						</DropdownMenuGroup>
+					<DropdownMenuContent
+						align="start"
+						side="top"
+						className={PANEL}
+						onKeyDown={moveAcross}
+					>
+						{permissions}
 					</DropdownMenuContent>
 				</DropdownMenu>
 			)}

@@ -51,7 +51,9 @@ describe('composer toolbar density', () => {
 		expect(screen.queryByRole('button', { name: '代理模式' })).toBeNull();
 		expect(screen.queryByRole('button', { name: '权限模式' })).toBeNull();
 
-		await user.click(screen.getByRole('button', { name: '模式与权限' }));
+		const trigger = screen.getByRole('button', { name: '模式与权限' });
+		expect(trigger.querySelectorAll('svg')).toHaveLength(2);
+		await user.click(trigger);
 		// Both groups stay one click away, each item naming itself in full.
 		expect(
 			await screen.findByRole('menuitem', { name: /^构建/ })
@@ -71,12 +73,11 @@ describe('composer toolbar density', () => {
 		const user = await composerAt(480);
 		// The label is gone from the row; the trigger still says the whole thing.
 		expect(screen.queryByRole('button', { name: '代理模式' })).toBeNull();
-		expect(
-			screen.getByRole('button', { name: '代理模式：构建' })
-		).toBeInTheDocument();
-		expect(
-			screen.getByRole('button', { name: '权限模式：默认' })
-		).toBeInTheDocument();
+		for (const name of ['代理模式：构建', '权限模式：默认']) {
+			expect(
+				screen.getByRole('button', { name }).querySelectorAll('svg')
+			).toHaveLength(2);
+		}
 		expect(screen.queryByText('构建')).toBeNull();
 		// The thinking chip keeps its word at this width — only the model name is
 		// allowed to truncate, and the row still has room for the tier.

@@ -1,0 +1,55 @@
+.signal {
+	font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+	font-variant-ligatures: none;
+	white-space: pre;
+	direction: ltr;
+	pointer-events: none;
+
+	display: block;
+	height: 18px;
+	font-size: 8px;
+	line-height: 6px;
+	font-weight: 400;
+	opacity: 0.78;
+	width: 18ch;
+	mask-image: linear-gradient(
+		90deg,
+		transparent,
+		black 24%,
+		black 76%,
+		transparent
+	);
+	overflow: hidden;
+}
+.highlight {
+	font-weight: 600;
+}
+.faint {
+	opacity: 0.6;
+}
+.tile {
+	flex: 1 0 30%;
+	min-width: 0;
+}
+.face {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	width: 100%;
+	padding: 7px 0 5px;
+	gap: 5px;
+	border-radius: 10px;
+	transition: background-color 150ms;
+}
+.tile:not([data-current='true'], [data-highlighted]) .face {
+	filter: saturate(0.72);
+}
+.tile[data-current='true'] .face {
+	background-color: color-mix(in srgb, currentColor 8%, transparent);
+}
+.tile[data-highlighted] .face {
+	background-color: color-mix(in srgb, currentColor 9%, transparent);
+}
+.tile:focus-visible .face {
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent);
+}
