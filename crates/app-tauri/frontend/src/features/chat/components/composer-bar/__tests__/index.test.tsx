@@ -1193,6 +1193,18 @@ describe('slash command panel', () => {
 		});
 	});
 
+	test('inserting / before existing prose does not turn the first word into a chip', async () => {
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole<HTMLTextAreaElement>('textbox');
+		await user.type(input, '打开 chrome 访问 linux');
+		input.setSelectionRange(0, 0);
+		await user.keyboard('/');
+		expect(document.querySelector('[data-composer-token]')).toBeNull();
+		expect(input).toHaveValue('/打开 chrome 访问 linux');
+	});
+
 	test('removes leading command chip via Backspace at caret 0 or close button', async () => {
 		const user = userEvent.setup();
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);

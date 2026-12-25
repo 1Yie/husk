@@ -25,19 +25,25 @@ describe('sent command chip', () => {
 		expect(screen.getByText('内置浏览器')).toBeVisible();
 	});
 
-	test('folds the expanded /computer preamble back into a visual chip', async () => {
-		const prompt =
-			'请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作，操作后验证结果。\n\n打开系统设置';
-		const view = applyEvents(emptyView(), [{ UserPrompt: prompt }]);
-		renderWithProviders(<ChatStream view={view} sessionKey="/project:1" />);
-		const chip = screen.getByText('电脑控制');
-		expect(chip).toBeInTheDocument();
-		expect(screen.queryByText('/computer')).toBeNull();
-		expect(screen.getByText(/打开系统设置/)).toBeInTheDocument();
-		expect(screen.queryByText(/请使用电脑控制工具/)).toBeNull();
-		fireEvent.pointerEnter(chip);
-		fireEvent.pointerMove(chip);
-		expect(await screen.findByText('使用电脑控制执行任务')).toBeInTheDocument();
+	test('folds both legacy and current expanded /computer preambles into a visual chip', async () => {
+		for (const prompt of [
+			'请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作，操作后验证结果。\n\n打开系统设置',
+			'请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（`"screenshot"` 或 `"snapshot"`）在同一回合里验收结果并拿到新的 `snapshot_id`；确定性的短连击（如点击输入框→输入→回车）可使用 `actions` 序列。\n\n打开系统设置',
+		]) {
+			const view = applyEvents(emptyView(), [{ UserPrompt: prompt }]);
+			const { unmount } = renderWithProviders(
+				<ChatStream view={view} sessionKey="/project:1" />
+			);
+			const chip = screen.getByText('电脑控制');
+			expect(chip).toBeInTheDocument();
+			expect(screen.queryByText('/computer')).toBeNull();
+			expect(screen.getByText(/打开系统设置/)).toBeInTheDocument();
+			expect(screen.queryByText(/请使用电脑控制工具/)).toBeNull();
+			fireEvent.pointerEnter(chip);
+			fireEvent.pointerMove(chip);
+			expect(await screen.findByText('使用电脑控制执行任务')).toBeInTheDocument();
+			unmount();
+		}
 	});
 });
 

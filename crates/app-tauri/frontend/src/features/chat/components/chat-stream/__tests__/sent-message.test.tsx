@@ -60,6 +60,23 @@ test('sent pictures share the lightbox and open at the clicked attachment withou
 	fireEvent.click(button);
 	const dialog = screen.getByRole('dialog', { name: '另一张.png' });
 	expect(dialog).toHaveAttribute('data-image-lightbox');
+	const closeButton = screen.getByRole('button', { name: '关闭图片' });
+	expect(closeButton.parentElement).toHaveAttribute(
+		'data-tauri-drag-region',
+		'deep'
+	);
+	expect(closeButton).toHaveAttribute('data-tauri-drag-region', 'false');
+	expect(
+		screen.getByRole('button', { name: '另存图片' })
+	).toHaveAttribute('data-tauri-drag-region', 'false');
+	expect(screen.getByRole('button', { name: '选择图像' })).toHaveAttribute(
+		'data-tauri-drag-region',
+		'false'
+	);
+	expect(screen.getByRole('button', { name: /缩放/ })).toHaveAttribute(
+		'data-tauri-drag-region',
+		'false'
+	);
 	expect(dialog).toHaveTextContent('第 2 张，共 2 张');
 	fireEvent.click(screen.getByRole('button', { name: '另存图片' }));
 	expect(saveDownload).toHaveBeenCalledWith('另一张.png', 'AQ==');

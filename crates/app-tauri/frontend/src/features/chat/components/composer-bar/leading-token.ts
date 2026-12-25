@@ -1,4 +1,4 @@
-import { commandLabel } from './commands';
+import { commandLabel, findCommand } from './commands';
 
 export interface LeadingToken {
 	/** Exact prefix inside the composer `text`, including trailing whitespace. */
@@ -12,23 +12,33 @@ export interface LeadingToken {
 	rest: string;
 }
 
+export interface KnownLeadingTokens {
+	pluginCommands?: readonly string[];
+	skills?: readonly string[];
+}
+
 const LEADING_TOKEN_RE =
 	/^(\/[\p{L}\w.-]+(?::[\p{L}\w.-]+)?|\$[A-Za-z_][\w.-]*)[ \t]+/u;
 
 /** Split a completed leading `/command ` or `$skill ` token off the composer
  *  text so it can render as a real bubble-styled chip without drifting the
- *  native textarea caret. Incomplete tokens without trailing whitespace stay
- *  editable in place. */
-export function splitLeadingToken(value: string): LeadingToken | null {
+ *  native textarea caret. Only known builtins, plugin commands and skills are
+ *  promoted so inserting `/` in front of prose never turns words into chips. */
+export function splitLeadingToken(
+	value: string,
+	known?: KnownLeadingTokens
+): LeadingToken | null {
 	const match = LEADING_TOKEN_RE.exec(value);
 	if (!match) return null;
 	const [raw, token] = match;
 	const rest = value.slice(raw.length);
 	if (token.startsWith('$')) {
+		const name = token.slice(1);
+		if (!known?.skills?.includes(name)) return null;
 		return {
 			raw,
 			token,
-			label: token.slice(1),
+			label: name,
 			kind: 'skill',
 			rest,
 		};
@@ -52,11 +62,17 @@ export function splitLeadingToken(value: string): LeadingToken | null {
 			rest,
 		};
 	}
+	const isKnownCommand =
+		Boolean(findCommand(name)) ||
+		name === 'forget' ||
+		Boolean(known?.pluginCommands?.includes(name));
+	const isKnownSkill = Boolean(known?.skills?.includes(name));
+	if (!isKnownCommand && !isKnownSkill) return null;
 	return {
 		raw,
 		token,
 		label: commandLabel(name) ?? token,
-		kind: 'command',
+		kind: isKnownCommand ? 'command' : 'skill',
 		rest,
 	};
 }

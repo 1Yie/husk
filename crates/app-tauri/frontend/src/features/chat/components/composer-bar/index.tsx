@@ -75,7 +75,10 @@ import { useDockStore } from '@/features/chat/components/dock/state';
 import { openSettings } from '@/lib/settings-bus';
 import { AttachmentChips } from '@/features/chat/components/composer-bar/attachment-chips';
 import { isMentionQuery, TokenMirror } from './token-mirror';
-import { splitLeadingToken } from './leading-token';
+import {
+	splitLeadingToken,
+	type KnownLeadingTokens,
+} from './leading-token';
 import {
 	ModePicker,
 	PERMISSION_MODES,
@@ -803,6 +806,15 @@ function ComposerBarContent({
 		}
 		return rows;
 	}, [mention, files, skills, pluginCmds, showCommands]);
+	const knownLeadingTokens = useMemo<KnownLeadingTokens>(
+		() => ({
+			pluginCommands: pluginCmds
+				.filter((pc) => !pc.action.startsWith('tool:'))
+				.flatMap((pc) => [pc.qualified, pc.name]),
+			skills: skills.map((s) => s.name),
+		}),
+		[pluginCmds, skills]
+	);
 	const mentionIndex = Math.max(
 		0,
 		mentionRows.findIndex((row) => row.key === selectedKey)
@@ -2384,6 +2396,7 @@ function ComposerBarContent({
 									setMentionIndex={setMentionIndex}
 									mentionRows={mentionRows}
 									knownMentions={knownFileMentions}
+									knownLeadingTokens={knownLeadingTokens}
 									onRefreshMention={refreshMention}
 									onAcceptMention={acceptMention}
 									onDismissMention={() => setMention(null)}
@@ -2462,6 +2475,7 @@ function ComposerBarContent({
 								setMentionIndex={setMentionIndex}
 								mentionRows={mentionRows}
 								knownMentions={knownFileMentions}
+								knownLeadingTokens={knownLeadingTokens}
 								onRefreshMention={refreshMention}
 								onAcceptMention={acceptMention}
 								onDismissMention={() => setMention(null)}
@@ -2792,6 +2806,7 @@ function ComposerTextarea({
 	setMentionIndex,
 	mentionRows,
 	knownMentions,
+	knownLeadingTokens,
 	onRefreshMention,
 	onAcceptMention,
 	onDismissMention,
@@ -2818,6 +2833,7 @@ function ComposerTextarea({
 	setMentionIndex: (i: number) => void;
 	mentionRows: MentionRow[];
 	knownMentions?: readonly string[];
+	knownLeadingTokens?: KnownLeadingTokens;
 	onRefreshMention: (value: string, caret: number) => void;
 	onAcceptMention: (row: MentionRow) => void;
 	onDismissMention: () => void;
@@ -2855,7 +2871,9 @@ function ComposerTextarea({
 	const open = mention !== null;
 	const listId = useId();
 	const hasOptions = open && mentionRows.length > 0;
-	const leading = officeMode ? null : splitLeadingToken(value);
+	const leading = officeMode
+		? null
+		: splitLeadingToken(value, knownLeadingTokens);
 	const rawPrefix = leading?.raw ?? '';
 	const prefixLen = rawPrefix.length;
 	const displayValue = leading ? leading.rest : value;

@@ -228,7 +228,7 @@ const ATTACHMENT =
 const SKILL_PROMPT_RE =
 	/^The user invoked the `([/$][^\s`]+)` skill\. Follow its instructions exactly\.\n\n---\n[\s\S]*$/;
 const COMPUTER_PROMPT_RE =
-	/^请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作，操作后验证结果。\n\n([\s\S]+)$/;
+	/^请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；(?:先观察当前界面状态再操作，操作后验证结果。|先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（(?:`"screenshot"` 或 `"snapshot"`|阅读网页正文、图片或视觉布局用 `"screenshot"`，需要结构化控件索引时用 `"snapshot"`)）在同一回合里验收结果并拿到新的 `snapshot_id`；确定性的短连击（如点击输入框→输入→回车）可使用 `actions` 序列。)\n\n([\s\S]+)$/;
 
 export function cleanCopyText(md: string, workspaceRoot?: string): string {
 	const root = workspaceRoot?.replaceAll('\\', '/').replace(/\/$/, '');
