@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "agent-capabilities"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-computer",
  "agent-paths",
@@ -54,7 +54,7 @@ dependencies = [
 [[package]]
 name = "agent-code-mode"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-tool",
  "async-trait",
@@ -92,7 +92,6 @@ dependencies = [
 [[package]]
 name = "agent-computer"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -105,9 +104,12 @@ dependencies = [
  "image",
  "libc",
  "reis",
+ "tempfile",
  "tokio",
  "tracing",
+ "url",
  "windows 0.101.0",
+ "x11rb 0.13.2",
 ]
 
 [[package]]
@@ -207,7 +209,7 @@ dependencies = [
 [[package]]
 name = "agent-paths"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "dirs",
 ]
@@ -215,7 +217,7 @@ dependencies = [
 [[package]]
 name = "agent-plugin"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-llm-core",
  "agent-paths",
@@ -242,7 +244,7 @@ dependencies = [
 [[package]]
 name = "agent-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -259,7 +261,7 @@ dependencies = [
 [[package]]
 name = "agent-skills"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "dirs",
  "serde_json",
@@ -308,7 +310,6 @@ dependencies = [
 [[package]]
 name = "agent-tools-computer"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
 dependencies = [
  "agent-capabilities",
  "agent-computer",
@@ -316,6 +317,7 @@ dependencies = [
  "agent-paths",
  "agent-tool",
  "anyhow",
+ "async-trait",
  "futures",
  "schemars 1.2.3",
  "serde",
@@ -327,7 +329,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-fs"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-capabilities",
  "agent-tool",
@@ -355,7 +357,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-office"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -372,7 +374,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-serena"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -388,7 +390,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-shell"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
@@ -404,7 +406,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-web"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei-ext.git?rev=7eadcb86150b6981bfef4963dae6d24a12f662f5#7eadcb86150b6981bfef4963dae6d24a12f662f5"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0#51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0"
 dependencies = [
  "agent-capabilities",
  "agent-llm-core",
@@ -427,6 +429,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -3055,7 +3058,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.17.2",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -5499,7 +5502,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.101.0",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -7580,7 +7583,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

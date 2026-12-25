@@ -1,0 +1,21 @@
+[package]
+name = "agent-tools-computer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+agent-tool.workspace = true
+agent-capabilities = { workspace = true, features = ["desktop"] }
+agent-computer = { path = "../agent-computer" }
+agent-paths.workspace = true
+agent-llm-core.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+async-trait.workspace = true

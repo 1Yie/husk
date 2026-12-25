@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "vendor/korei-ext/agent-computer", "vendor/korei-ext/agent-tools-computer"]
 # Local-only application clients stay outside the shared workspace.
 exclude = [
     "crates/app-desktop",
@@ -54,19 +54,19 @@ agent-llm-core = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307
 agent-tool = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
 agent-kernel = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
 agent-testkit = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
-agent-capabilities = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-sandbox = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-code-mode = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-plugin = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-paths = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-tools-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-tools-fs = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-tools-office = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-tools-serena = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-tools-shell = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-skills = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
-agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "7eadcb86150b6981bfef4963dae6d24a12f662f5" }
+agent-capabilities = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-sandbox = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-code-mode = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-plugin = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-paths = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-tools-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-tools-fs = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-tools-office = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-tools-serena = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-tools-shell = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-skills = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
 
 [profile.dev]
 panic = "unwind"       # tests need unwinding; debug UX needs backtraces
@@ -91,3 +91,9 @@ codegen-units = 1
 panic = "abort"        # no unwinding → smaller, faster; crash = process death + restart, never half-state
 strip = true
 debug = "line-tables-only"   # keep symbols for crash reports without full debuginfo
+
+# Ship the two pending desktop fixes with independent checkouts. Remove these
+# workspace members and overrides together when the git revision includes them.
+[patch."https://github.com/1Yie/korei-ext.git"]
+agent-computer = { path = "vendor/korei-ext/agent-computer" }
+agent-tools-computer = { path = "vendor/korei-ext/agent-tools-computer" }

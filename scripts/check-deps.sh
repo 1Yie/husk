@@ -23,6 +23,8 @@ allowed_dependencies() {
     agent-coding) echo "agent-capabilities agent-context agent-ipc agent-kernel agent-llm-core agent-skills agent-tools-fs" ;;
   # host layer over the kernel — session assembly, commands, modes, sandbox prefs
     agent-browser) echo "" ;;
+    agent-computer) echo "" ;;
+    agent-tools-computer) echo "agent-tool agent-capabilities agent-computer agent-paths agent-llm-core" ;;
     husk-host) echo "agent-browser agent-computer agent-code-mode agent-capabilities agent-coding agent-skills agent-store agent-context agent-ipc agent-kernel agent-llm agent-llm-core agent-paths agent-plugin agent-sandbox agent-tools-computer agent-tools-fs agent-tools-office agent-tools-serena agent-tools-shell agent-tools-web" ;;
     husk-terminal) echo "" ;;
   # products / frontends — nothing may depend on these
