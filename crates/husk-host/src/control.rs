@@ -79,6 +79,25 @@ pub(crate) fn requested(text: &str) -> Target {
     }
     let lower = instruction.to_ascii_lowercase();
     let compact = lower.split_whitespace().collect::<String>();
+    if [
+        "只解释",
+        "只说明",
+        "只需说明",
+        "只给步骤",
+        "只要步骤",
+        "仅解释",
+        "仅说明",
+        "不要实际操作",
+        "不要执行任何操作",
+        "justexplain",
+        "explainonly",
+        "donottakeaction",
+    ]
+    .iter()
+    .any(|s| compact.contains(s))
+    {
+        return Target::Neither;
+    }
     // A second environment needs its own explicit instruction. Searching
     // the sidebar for a product name isn't a request to drive that product.
     let mut browser = false;
@@ -86,7 +105,14 @@ pub(crate) fn requested(text: &str) -> Target {
     let mut exclude_browser = false;
     let mut exclude_desktop = false;
     let mut both = false;
+    let mut open_page = false;
     let clauses = lower
+        .replace("不使用", "不用")
+        .replace("别打开", "不要打开")
+        .replace("别操作", "不要操作")
+        .replace("不要使用", "不要用")
+        .replace("do not open", "do not use")
+        .replace("don't open", "don't use")
         .replace("然后", "|")
         .replace("接着", "|")
         .replace("随后", "|")
@@ -105,6 +131,17 @@ pub(crate) fn requested(text: &str) -> Target {
         for clause in part.split([',', '，', '。', '；', ';']) {
             let words = clause.split_whitespace().collect::<String>();
             let has = |terms: &[&str]| terms.iter().any(|s| words.contains(s));
+            let opens = has(&[
+                "打开百度",
+                "打开哔哩哔哩",
+                "打开网页",
+                "打开浏览器",
+                "打开网站",
+                "打开https://",
+                "打开http://",
+                "openhttps://",
+                "openhttp://",
+            ]);
             let sidebar = has(&[
                 "内置浏览器",
                 "内嵌浏览器",
@@ -133,10 +170,11 @@ pub(crate) fn requested(text: &str) -> Target {
                 "不用", "不要", "别用", "禁止", "donotuse", "don'tuse", "without",
             ]);
             if negated {
-                exclude_browser |= sidebar;
+                exclude_browser |= sidebar || opens;
                 exclude_desktop |= computer || external;
                 continue;
             }
+            open_page |= opens;
             let outside = computer || external;
             both |= sidebar && outside && has(&["分别", "同时用", "跨环境", "both"]);
             part_browser |= sidebar;
@@ -145,6 +183,10 @@ pub(crate) fn requested(text: &str) -> Target {
         both |= (browser && part_desktop && !part_browser) || (desktop && part_browser);
         browser |= part_browser;
         desktop |= part_desktop;
+    }
+    // An exclusion alone does not authorize taking over the other environment.
+    if (exclude_browser || exclude_desktop) && !(browser || desktop || open_page) {
+        return Target::Neither;
     }
     match (exclude_browser, exclude_desktop) {
         (true, true) => return Target::Neither,
@@ -161,20 +203,7 @@ pub(crate) fn requested(text: &str) -> Target {
     if desktop {
         return Target::Desktop;
     }
-    if [
-        "打开百度",
-        "打开哔哩哔哩",
-        "打开网页",
-        "打开浏览器",
-        "打开网站",
-        "打开https://",
-        "打开http://",
-        "openhttps://",
-        "openhttp://",
-    ]
-    .iter()
-    .any(|s| compact.contains(s))
-    {
+    if open_page {
         return Target::Browser;
     }
     Target::Auto
@@ -228,6 +257,13 @@ mod tests {
     #[test]
     fn user_instruction_selects_the_environment() {
         for (text, expected) in [
+            ("不使用电脑控制，只解释步骤", Target::Neither),
+            ("不要打开浏览器，只解释步骤", Target::Neither),
+            ("别打开 Chrome", Target::Neither),
+            ("不要打开浏览器", Target::Neither),
+            ("不要打开浏览器，用电脑控制", Target::Desktop),
+            ("不要打开 Chrome 或内置浏览器", Target::Neither),
+            ("不要用电脑控制，打开网页", Target::Browser),
             ("/computer 打开内置浏览器", Target::Desktop),
             ("/browser 打开 Chrome", Target::Browser),
             ("用电脑控制打开百度", Target::Desktop),
