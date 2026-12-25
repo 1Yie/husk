@@ -123,7 +123,7 @@ async fn shared_browser_lifecycle() {
     let mut ctx = ToolCtx::new();
     let mut reg = ToolRegistry::new();
     install(&mut reg, &mut ctx, 1);
-    for (name, _) in agent_browser::catalog(cfg!(target_os = "macos")) {
+    for (name, _) in agent_browser::catalog(true) {
         assert_ne!(reg.spec(name).unwrap().class, ToolClass::Observation);
     }
     assert!(ctx.ext.inheritable().get::<Binding>().is_none());
@@ -306,44 +306,111 @@ async fn shared_browser_lifecycle() {
     assert_eq!(*log.lock().unwrap(), ["highlight", "cursor_clear"]);
     drop(batch);
     let batch = begin();
-    let png = json!({"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
-    let responses = Mutex::new(
+    {
+        let png = json!({"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+        let responses = Mutex::new(
+            [
+                ("capture_check", json!({"wait":"private"})),
+                ("capture_check", json!({"stamp":"before"})),
+                ("capture", png.clone()),
+                ("capture_check", json!({"stamp":"changed"})),
+                ("capture_check", json!({"wait":"user"})),
+                ("capture_check", json!({"stamp":"ready"})),
+                ("capture", png),
+                ("capture_check", json!({"stamp":"ready"})),
+            ]
+            .into_iter(),
+        );
+        s.show_page(
+            key.clone(),
+            "https://example.org".into(),
+            Arc::new(move |args, reply| {
+                let (action, value) = responses.lock().unwrap().next().unwrap();
+                assert_eq!(args["step"]["action"], action);
+                reply.send(Ok(value)).unwrap();
+            }),
+        );
+        for reason in ["sensitive input", "Screenshot discarded"] {
+            let error = run("browser_screenshot", json!({}))
+                .await
+                .unwrap()
+                .err()
+                .unwrap();
+            assert!(error.contains(reason), "{error}");
+            assert!(!root.join(".husk/attachments").exists());
+        }
+        let image = run("browser_screenshot", json!({})).await.unwrap().unwrap();
+        assert_eq!(image.images.len(), 1);
+        assert_eq!(
+            root.join(".husk/attachments").read_dir().unwrap().count(),
+            1
+        );
+        let act_responses = Mutex::new(
         [
-            ("capture_check", json!({"wait":"private"})),
-            ("capture_check", json!({"stamp":"before"})),
-            ("capture", png.clone()),
-            ("capture_check", json!({"stamp":"changed"})),
-            ("capture_check", json!({"wait":"user"})),
-            ("capture_check", json!({"stamp":"ready"})),
-            ("capture", png),
-            ("capture_check", json!({"stamp":"ready"})),
+            ("highlight", json!({"highlighted":false})),
+            ("click", json!({"clickDispatched":true,"result":"Clicked"})),
+            ("capture_check", json!({"stamp":"after"})),
+            ("capture", json!({"data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="})),
+            ("capture_check", json!({"stamp":"after"})),
         ]
         .into_iter(),
     );
-    s.show_page(
-        key.clone(),
-        "https://example.org".into(),
-        Arc::new(move |args, reply| {
-            let (action, value) = responses.lock().unwrap().next().unwrap();
-            assert_eq!(args["step"]["action"], action);
-            reply.send(Ok(value)).unwrap();
-        }),
-    );
-    for reason in ["sensitive input", "Screenshot discarded"] {
-        let error = run("browser_screenshot", json!({}))
-            .await
-            .unwrap()
-            .err()
-            .unwrap();
-        assert!(error.contains(reason), "{error}");
-        assert!(!root.join(".husk/attachments").exists());
+        s.show_page(
+            key.clone(),
+            "https://example.org".into(),
+            Arc::new(move |args, reply| {
+                let (action, value) = act_responses.lock().unwrap().next().unwrap();
+                assert_eq!(args["step"]["action"], action);
+                reply.send(Ok(value)).unwrap();
+            }),
+        );
+        let observed = run(
+            "browser_act",
+            json!({"steps":[{"action":"click","target":{"ref":"@r1"}}],"observe":"screenshot"}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let observed_json: Value = serde_json::from_str(&observed.content).unwrap();
+        assert_eq!(observed_json["steps"][0]["summary"], "click @r1");
+        assert_eq!(observed_json["steps"][0]["status"], "ok");
+        {
+            assert_eq!(observed.images.len(), 1);
+            assert!(observed_json["screenshot"]["path"].is_string());
+        }
+        let weak = Arc::downgrade(&s);
+        let source = key.clone();
+        s.show_page(
+            key.clone(),
+            "https://example.org".into(),
+            Arc::new(move |args, reply| {
+                let data = match args["step"]["action"].as_str().unwrap() {
+                    "highlight" => json!({"highlighted":false}),
+                    "click" => json!({"clickDispatched":true,"result":"Clicked"}),
+                    "capture_check" => {
+                        weak.upgrade().unwrap().page_navigating(&source);
+                        json!({"stamp":"late"})
+                    }
+                    "cursor_clear" => json!({}),
+                    op => panic!("unexpected step {op}"),
+                };
+                let _ = reply.send(Ok(data));
+            }),
+        );
+        let late = run(
+            "browser_act",
+            json!({"steps":[{"action":"click","target":"@r1"}],"observe":"screenshot"}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let receipt: Value = serde_json::from_str(&late.content).unwrap();
+        assert_eq!(receipt["clickDispatched"], true);
+        assert_eq!(receipt["completedSteps"], 1);
+        assert_eq!(receipt["status"], "interrupted");
+        assert!(receipt["screenshotError"].is_string());
+        assert!(late.images.is_empty());
     }
-    let image = run("browser_screenshot", json!({})).await.unwrap().unwrap();
-    assert_eq!(image.images.len(), 1);
-    assert_eq!(
-        root.join(".husk/attachments").read_dir().unwrap().count(),
-        1
-    );
     // Navigation after Enter attaches a new executor. Only a read may reach it.
     let weak = Arc::downgrade(&s);
     let source = key.clone();
@@ -623,15 +690,33 @@ fn browser_mutation_and_upload_require_approval_in_auto_while_screenshot_is_norm
     let shot_review = shot.review.as_ref().unwrap()(&json!({}), &ctx);
     assert_eq!(shot_review.risk, CallRisk::Normal);
     assert_eq!(
-        auto.decide("browser_screenshot", Some(shot.class), shot.readonly, shot_review.risk, ""),
+        auto.decide(
+            "browser_screenshot",
+            Some(shot.class),
+            shot.readonly,
+            shot_review.risk,
+            ""
+        ),
         Decision::Allow
     );
     assert_eq!(
-        accept.decide("browser_screenshot", Some(shot.class), shot.readonly, shot_review.risk, ""),
+        accept.decide(
+            "browser_screenshot",
+            Some(shot.class),
+            shot.readonly,
+            shot_review.risk,
+            ""
+        ),
         Decision::Allow
     );
     assert!(matches!(
-        default.decide("browser_screenshot", Some(shot.class), shot.readonly, shot_review.risk, ""),
+        default.decide(
+            "browser_screenshot",
+            Some(shot.class),
+            shot.readonly,
+            shot_review.risk,
+            ""
+        ),
         Decision::Ask { .. }
     ));
 }

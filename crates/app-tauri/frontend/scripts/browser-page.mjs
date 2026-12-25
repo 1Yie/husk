@@ -371,6 +371,36 @@ for (const engine of [webkit, chromium]) {
 		await read();
 		assert.ok((await run({ action: 'press', key: 'Enter', target })).interrupted);
 		assert.equal(await output.textContent(), 'Entersubmit');
+		await page.evaluate(() => {
+			document.body.innerHTML = '<button draggable="true">A</button><button>B</button><button>C</button>';
+			document.body.style.height = '2000px';
+			window.drops = [];
+			document.addEventListener('drop', e => window.drops.push(e.target.textContent));
+		});
+		const [source, dest] = (await read()).elements;
+		const drag = { action: 'drag_start', target: source, to: dest };
+		assert.ok((await run({ ...drag, to: { ...dest, name: 'C' } })).interrupted);
+		await run(drag);
+		await run({ action: 'cursor_clear' });
+		assert.ok((await run({ action: 'drag_end', x: 1, y: 1 })).interrupted);
+		const roleChangeDrag = await run({ ...drag, to: dest.ref });
+		await page.locator('button').nth(1).evaluate(el => el.setAttribute('role', 'link'));
+		assert.ok((await run({ action: 'drag_end', x: roleChangeDrag.to[0], y: roleChangeDrag.to[1] })).interrupted);
+		await page.locator('button').nth(1).evaluate(el => el.removeAttribute('role'));
+		for (const covered of [false, true]) {
+			const { to: [x, y] } = await run(drag);
+			await run({ action: 'drag_move', x, y });
+			if (covered) await page.evaluate(() => {
+				document.querySelectorAll('button')[2].style.cssText =
+					'position:fixed;inset:0;width:100%;height:100%;z-index:10';
+			});
+			const end = await run({ action: 'drag_end', x, y });
+			assert.equal(!!end.interrupted, covered);
+		}
+		assert.deepEqual(await page.evaluate(() => window.drops), ['B']);
+		const scroll = { action: 'scroll', deltaY: 5000 };
+		assert.ok((await run(scroll)).deltaY > 0);
+		assert.equal((await run(scroll)).deltaY, 0);
 		console.log(engine.name(), 'passed');
 	} finally {
 		await browser.close();

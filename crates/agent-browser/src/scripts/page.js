@@ -12,10 +12,12 @@
   const refs = new Map();
   let revision = 0,
     cursor,
-    transfer;
+    transfer,
+    activeDrag;
   let surface, pointer, feedback;
   function clearPointer() {
     feedback = undefined;
+    cancelDrag();
     pointer?.clear();
     surface?.remove();
   }
@@ -260,11 +262,37 @@
     const query = (target.text || target.label || "").toLowerCase();
     return name.includes(query) || (["搜索", "检索", "search"].includes(query) && isSearch(el));
   };
+  function cancelDrag() {
+    if (!activeDrag) return;
+    const { source, dataTransfer } = activeDrag;
+    activeDrag = undefined;
+    pointer?.press(false);
+    source.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId: 1, pointerType: "mouse" }));
+    if (dataTransfer) source.dispatchEvent(new DragEvent("dragend", { bubbles: true, dataTransfer }));
+  }
+  function validEntry(entry, target) {
+    return !!entry && usable(entry.el) && entry.name === label(entry.el) &&
+      entry.href === entry.el.href && entry.role === role(entry.el) &&
+      (target?.name == null || target.name === entry.name) &&
+      (target?.role == null || target.role === role(entry.el));
+  }
+  function scrollPage(el, args) {
+    const pos = () => el === window ? [scrollX, scrollY] : [el.scrollLeft, el.scrollTop];
+    const [x, y] = pos();
+    el.scrollBy({left: args.deltaX ?? 0, top: args.deltaY ?? 0, behavior: "instant"});
+    const [endX, endY] = pos();
+    const deltaX = Math.round(endX - x), deltaY = Math.round(endY - y);
+    return { result: deltaX || deltaY ? "Scrolled" : "No movement", deltaX, deltaY };
+  }
   function run(origin, id, args) {
     if (location.origin !== origin) return { error: "Page origin changed" };
     if (args.action === "cursor_clear") {
       if (task === id) clearPointer();
       return {};
+    }
+    if (args.action === "drag_cancel") {
+      if (task === id) cancelDrag();
+      return { result: "Drag canceled" };
     }
     const firstStep = task !== id;
     if (firstStep) {
@@ -433,7 +461,7 @@
         const n = bytes(JSON.stringify(item)) + 1;
         if (elements.length >= 120 || size + n > 20000) break;
         size += n;
-        refs.set(key, { el, name, href: el.href, form: el.form, action: el.form?.action, formAction: el.formAction });
+        refs.set(key, { el, name, role: item.role, href: el.href, form: el.form, action: el.form?.action, formAction: el.formAction });
         elements.push(item);
       }
       const body =
@@ -463,9 +491,61 @@
       return document.readyState === "complete"
         ? { result: "Loaded" }
         : { wait: "load" };
+    if (action === "drag_move") {
+      if (!activeDrag) return { interrupted: true };
+      const x = Number(args.x), y = Number(args.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return { error: "Invalid drag coordinates" };
+      if (pointer && !pointer.pointer.hidden) {
+        pointer.dragMove(
+          Math.max(0, Math.min(1, x / innerWidth)),
+          Math.max(0, Math.min(1, y / innerHeight)),
+        );
+      }
+      const over = document.elementFromPoint(x, y) || activeDrag.source;
+      if (activeDrag.over !== over) {
+        if (activeDrag.dataTransfer) {
+          activeDrag.over?.dispatchEvent(
+            new DragEvent("dragleave", { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: activeDrag.dataTransfer }),
+          );
+          over?.dispatchEvent(
+            new DragEvent("dragenter", { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: activeDrag.dataTransfer }),
+          );
+        }
+        activeDrag.over = over;
+      }
+      over?.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, cancelable: true, clientX: x, clientY: y, buttons: 1, pointerId: 1, pointerType: "mouse" }));
+      over?.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, cancelable: true, clientX: x, clientY: y, buttons: 1 }));
+      if (activeDrag.dataTransfer) {
+        activeDrag.source.dispatchEvent(new DragEvent("drag", { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: activeDrag.dataTransfer }));
+        over?.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer: activeDrag.dataTransfer }));
+      }
+      return { result: "Drag moved" };
+    }
+    if (action === "drag_end") {
+      if (!activeDrag) return { interrupted: true };
+      const { source, dataTransfer, destination, to } = activeDrag;
+      const x = Number(args.x), y = Number(args.y);
+      const dropTarget = document.elementFromPoint(x, y);
+      const stillTargeted = () => source.isConnected && validEntry(destination, to) &&
+        destination.el.contains(dropTarget) && document.elementFromPoint(x, y) === dropTarget;
+      if (dataTransfer && stillTargeted())
+        dropTarget.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer }));
+      if (!stillTargeted()) {
+        cancelDrag();
+        return { interrupted: true };
+      }
+      activeDrag = undefined;
+      if (dataTransfer) {
+        dropTarget?.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, clientX: x, clientY: y, dataTransfer }));
+        source?.dispatchEvent(new DragEvent("dragend", { bubbles: true, clientX: x, clientY: y, dataTransfer }));
+      }
+      dropTarget?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, pointerType: "mouse" }));
+      dropTarget?.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+      if (pointer) pointer.press(false);
+      return { result: "Drag dispatched. Verify the effect." };
+    }
     if (action === "scroll" && !ref) {
-      scrollBy(0, Math.max(-5000, Math.min(5000, args.deltaY)));
-      return { result: "Scrolled" };
+      return scrollPage(window, args);
     }
     if (ref && !entry) return { interrupted: true };
     const el = ref
@@ -485,12 +565,7 @@
         ? { result: "Matched" }
         : { wait: "element" };
     }
-    if (
-      !entry ||
-      !usable(el) ||
-      entry.name !== label(el) ||
-      entry.href !== el.href
-    )
+    if (!validEntry(entry, target))
       return { interrupted: true };
     if (action === "highlight") {
       if (args.kind === "download" && transfer?.ref === ref)
@@ -546,15 +621,56 @@
         ? { result: "Verified" }
         : { wait: "element" };
     if (action === "scroll") {
-      el.scrollBy(0, Math.max(-5000, Math.min(5000, args.deltaY)));
-      return { result: "Scrolled" };
+      return scrollPage(el, args);
     }
     if (action === "hover") {
+      if (pointer && !pointer.pointer.hidden) pointer.hover();
+      for (const name of ["pointerover", "pointerenter", "pointermove"])
+        el.dispatchEvent(
+          new PointerEvent(name, {
+            bubbles: name !== "pointerenter",
+            pointerId: 1,
+            pointerType: "mouse",
+          }),
+        );
       for (const name of ["mouseover", "mouseenter"])
         el.dispatchEvent(
           new MouseEvent(name, { bubbles: name === "mouseover" }),
         );
       return { result: "Hover dispatched. Verify the effect." };
+    }
+    if (action === "drag_start") {
+      const toRef = typeof args.to === "string" ? args.to : args.to?.ref;
+      const toEntry = refs.get(toRef);
+      if (!validEntry(toEntry, args.to))
+        return { interrupted: true };
+      const dest = toEntry.el;
+      el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      dest.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      const sr = el.getBoundingClientRect();
+      const er = dest.getBoundingClientRect();
+      const sx = (Math.max(0, sr.left) + Math.min(innerWidth, sr.right)) / 2;
+      const sy = (Math.max(0, sr.top) + Math.min(innerHeight, sr.bottom)) / 2;
+      const ex = (Math.max(0, er.left) + Math.min(innerWidth, er.right)) / 2;
+      const ey = (Math.max(0, er.top) + Math.min(innerHeight, er.bottom)) / 2;
+      if (!validEntry(entry, target) || !validEntry(toEntry, args.to))
+        return { interrupted: true };
+      if (!el.contains(document.elementFromPoint(sx, sy)) || !dest.contains(document.elementFromPoint(ex, ey)))
+        return { error: "Scroll drag endpoints into view first." };
+      if (pointer && !pointer.pointer.hidden) pointer.press(true);
+      el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, clientX: sx, clientY: sy, buttons: 1, pointerId: 1, pointerType: "mouse" }));
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: sx, clientY: sy, buttons: 1 }));
+      let dataTransfer;
+      if (el.draggable) {
+        try {
+          dataTransfer = new DataTransfer();
+          el.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, clientX: sx, clientY: sy, dataTransfer }));
+        } catch {
+          dataTransfer = undefined;
+        }
+      }
+      activeDrag = { source: el, over: el, dataTransfer, destination: toEntry, to: args.to };
+      return { from: [sx, sy], to: [ex, ey], result: "Drag started" };
     }
     if (action === "press") {
       const codes = new Map([["Enter", 13], ["Escape", 27], ["Tab", 9], ["ArrowUp", 38], ["ArrowDown", 40]]);
@@ -620,6 +736,7 @@
       }
       el.click();
       if (feedback === ref) pointer.click();
+      else pointer?.press(false);
       return {
         clickDispatched: true,
         result: "Click dispatched. Verify before proceeding.",

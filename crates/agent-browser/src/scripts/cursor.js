@@ -36,6 +36,25 @@ function createHuskCursor(host) {
       );
       animation: breathe 2s ease-in-out infinite alternate;
     }
+    #pointer.hovering::before {
+      inset: -48px;
+      background: radial-gradient(
+        circle,
+        #8b7cf7a8,
+        #5884ff4a 46%,
+        transparent 72%
+      );
+      opacity: 1;
+    }
+    #pointer.hovering:not(.pressed) #wave {
+      opacity: 0.72;
+      transform: scale(1.65);
+      transition: opacity 180ms ease-out, transform 220ms cubic-bezier(.2, 1.3, .4, 1);
+    }
+    #pointer.hovering:not(.pressed) svg {
+      transform: scale(1.06);
+      transition: transform 180ms ease-out;
+    }
     #pointer.scrolling::after {
       content: "";
       position: absolute;
@@ -122,6 +141,10 @@ function createHuskCursor(host) {
       .pressed #wave {
         animation: none;
       }
+      #pointer.hovering:not(.pressed) #wave,
+      #pointer.hovering:not(.pressed) svg {
+        transition: none;
+      }
     }
   `);
   root.adoptedStyleSheets = [sheet];
@@ -155,7 +178,8 @@ function createHuskCursor(host) {
     vy = 0,
     frame,
     last,
-    started;
+    started,
+    done;
 
   function draw(finish = 0) {
     const left = x + (target[0] * innerWidth - x) * finish;
@@ -171,6 +195,9 @@ function createHuskCursor(host) {
     y = target[1] * innerHeight;
     vx = vy = 0;
     draw();
+    const cb = done;
+    done = undefined;
+    cb?.();
   }
   function tick(now) {
     // Bound the integration step even when WebKit skips frames.
@@ -196,17 +223,19 @@ function createHuskCursor(host) {
     clear() {
       cancelAnimationFrame(frame);
       target = undefined;
+      done = undefined;
       pointer.hidden = true;
-      pointer.classList.remove("pressed", "scrolling");
+      pointer.classList.remove("pressed", "scrolling", "hovering");
       vx = vy = 0;
     },
-    move(a, b, smooth) {
+    move(a, b, smooth, onDone) {
       target = [a, b];
+      done = onDone;
       cancelAnimationFrame(frame);
-      pointer.classList.remove("pressed", "scrolling");
+      pointer.classList.remove("pressed", "scrolling", "hovering");
       if (!smooth || pointer.hidden || document.hidden || reduced.matches) {
-        settle();
         pointer.hidden = false;
+        settle();
         return false;
       }
       // Continue from the rendered tip if a drag interrupts a move.
@@ -215,24 +244,45 @@ function createHuskCursor(host) {
       frame = requestAnimationFrame(tick);
       return true;
     },
-    scroll(angle) {
+    hover() {
       if (pointer.hidden) return;
       settle();
       pointer.classList.remove("pressed", "scrolling");
+      pointer.classList.add("hovering");
+    },
+    dragMove(a, b) {
+      target = [a, b];
+      cancelAnimationFrame(frame);
+      pointer.hidden = false;
+      pointer.classList.remove("scrolling", "hovering");
+      pointer.classList.add("pressed");
+      draw(1);
+    },
+    press(on) {
+      if (pointer.hidden) return;
+      pointer.classList.remove("scrolling", "hovering");
+      pointer.classList.toggle("pressed", Boolean(on));
+    },
+    scroll(angle) {
+      if (pointer.hidden) return;
+      settle();
+      pointer.classList.remove("pressed", "scrolling", "hovering");
       pointer.style.setProperty("--direction", angle + "deg");
       void pointer.offsetWidth;
       pointer.classList.add("scrolling");
     },
     click() {
-      if (reduced.matches || pointer.hidden) return;
+      if (pointer.hidden) return;
       settle();
-      pointer.classList.remove("pressed", "scrolling");
+      pointer.classList.remove("pressed", "scrolling", "hovering");
+      if (reduced.matches) return;
       void pointer.offsetWidth;
       pointer.classList.add("pressed");
     },
     hide() {
+      done = undefined;
       pointer.style.visibility = "hidden";
-      pointer.classList.remove("pressed", "scrolling");
+      pointer.classList.remove("pressed", "scrolling", "hovering");
     },
     restore() {
       pointer.style.visibility = "";

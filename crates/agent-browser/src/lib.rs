@@ -4,9 +4,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 mod actions;
-pub use actions::{execute, BrowserDriver, Outcome};
+pub use actions::{execute, execute_batch, BrowserDriver, Outcome, StepRecord};
 mod tools;
-pub use tools::{catalog, steps};
+pub use tools::{catalog, observe_mode, steps};
 pub const CURSOR_SCRIPT: &str = include_str!("scripts/cursor.js");
 pub const SCRIPT: &str = concat!(
     "(() => {\n",

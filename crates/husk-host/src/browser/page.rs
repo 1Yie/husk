@@ -281,6 +281,7 @@ impl BrowserDriver for Slot {
                             | "submit"
                             | "fill"
                             | "hover"
+                            | "drag_start"
                             | "select"
                             | "scroll"
                             | "upload_check"
@@ -345,7 +346,7 @@ impl Slot {
             if page.revision != revision || !page.ready(id) {
                 return Err("Wait for the page to load, then take a fresh snapshot.".into());
             }
-            if step["action"] == "highlight" {
+            if matches!(step["action"].as_str(), Some("highlight" | "drag_start")) {
                 page.cursor_task = Some(id);
             }
             page.visible.as_ref().unwrap().2.clone()
@@ -455,6 +456,78 @@ impl Slot {
         let pending = p.task.as_mut().unwrap().pending.take().unwrap();
         pending.reply.send(()).map_err(|_| "网页请求已过期".into())
     }
+    async fn capture_screenshot(
+        &self,
+        id: u64,
+        target: Option<&str>,
+    ) -> Result<ToolResult, String> {
+        let check = json!({"action":"capture_check","target":target});
+        let revision = self.page.lock().unwrap().revision;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let before = loop {
+            let state = tokio::time::timeout_at(deadline, self.page_step(id, &check, revision))
+                .await
+                .map_err(|_| "Timed out checking screenshot readiness")??;
+            match state["wait"].as_str() {
+                Some("private") => {
+                    return Err(
+                        "Cannot capture sensitive input. Wait for the user to leave the field."
+                            .into(),
+                    )
+                }
+                Some(reason @ ("user" | "load")) => {
+                    if tokio::time::Instant::now() + Duration::from_millis(150) >= deadline {
+                        return Err(if reason == "user" {
+                            "Wait for the user to finish typing or dragging before capturing."
+                        } else {
+                            "Wait for the page to finish loading before capturing."
+                        }
+                        .into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Some(_) => return Err("Could not verify screenshot readiness".into()),
+                None if state["interrupted"] == true => {
+                    return Err("Page changed. Take a fresh snapshot before capturing.".into());
+                }
+                None => break state,
+            }
+        };
+        let stamp = before["stamp"]
+            .as_str()
+            .ok_or("Missing viewport identifier")?;
+        if target.is_some() != before["rect"].is_array() {
+            return Err("Invalid screenshot target bounds".into());
+        }
+        let image = self
+            .page_step(id, &json!({"action":"capture"}), revision)
+            .await?;
+        let after = self.page_step(id, &check, revision).await?;
+        if after["stamp"] != stamp
+            || before["rect"] != after["rect"]
+            || after["wait"].is_string()
+            || after["interrupted"] == true
+        {
+            return Err("Page changed. Screenshot discarded.".into());
+        }
+        self.check_task(id)?;
+        let path = files::image(&self.root, &image, before.get("rect"))?;
+        let ws = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        let rel = path
+            .strip_prefix(&ws)
+            .or_else(|_| path.strip_prefix(&self.root))
+            .map_err(|_| "Workspace changed")?;
+        let mut result = ToolResult::text(json!({"viewport":stamp,"path":rel}).to_string());
+        result.ui_type = Some("screenshot");
+        result
+            .images
+            .push(agent_llm::types::ImageRef::for_path(path).ok_or("Unsupported image format")?);
+        Ok(result)
+    }
+
     pub(super) async fn dispatch(
         &self,
         id: u64,
@@ -546,70 +619,13 @@ impl Slot {
                         .ok_or("Invalid screenshot reference")
                 })
                 .transpose()?;
-            let check = json!({"action":"capture_check","target":target});
-            let revision = self.page.lock().unwrap().revision;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            let before = loop {
-                let state = tokio::time::timeout_at(deadline, self.page_step(id, &check, revision))
-                    .await
-                    .map_err(|_| "Timed out checking screenshot readiness")??;
-                match state["wait"].as_str() {
-                    Some("private") => {
-                        return Err(
-                            "Cannot capture sensitive input. Wait for the user to leave the field."
-                                .into(),
-                        )
-                    }
-                    Some(reason @ ("user" | "load")) => {
-                        if tokio::time::Instant::now() + Duration::from_millis(150) >= deadline {
-                            return Err(if reason == "user" {
-                                "Wait for the user to finish typing or dragging before capturing."
-                            } else {
-                                "Wait for the page to finish loading before capturing."
-                            }
-                            .into());
-                        }
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    Some(_) => return Err("Could not verify screenshot readiness".into()),
-                    None if state["interrupted"] == true => {
-                        return Err("Page changed. Take a fresh snapshot before capturing.".into());
-                    }
-                    None => break state,
-                }
-            };
-            let stamp = before["stamp"]
-                .as_str()
-                .ok_or("Missing viewport identifier")?;
-            if target.is_some() != before["rect"].is_array() {
-                return Err("Invalid screenshot target bounds".into());
-            }
-            let image = self
-                .page_step(id, &json!({"action":"capture"}), revision)
-                .await?;
-            let after = self.page_step(id, &check, revision).await?;
-            if after["stamp"] != stamp
-                || before["rect"] != after["rect"]
-                || after["wait"].is_string()
-                || after["interrupted"] == true
-            {
-                return Err("Page changed. Screenshot discarded.".into());
-            }
-            self.check_task(id)?;
-            let path = files::image(&self.root, &image, before.get("rect"))?;
-            let ws = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
-            let rel = path
-                .strip_prefix(&ws)
-                .or_else(|_| path.strip_prefix(&self.root))
-                .map_err(|_| "Workspace changed")?;
-            let mut result = ToolResult::text(
-                json!({"viewport":stamp,"path":rel}).to_string(),
-            );
-            result.images.push(
-                agent_llm::types::ImageRef::for_path(path).ok_or("Unsupported image format")?,
-            );
-            return Ok(result);
+            return self.capture_screenshot(id, target).await;
         }
+        let observe = if name == "browser_act" {
+            agent_browser::observe_mode(&args)?
+        } else {
+            "none"
+        };
         let mut steps = agent_browser::steps(name, &args)?;
         if name == "browser_upload" {
             let file = args["attachment"].as_str().ok_or("Missing attachment")?;
@@ -626,9 +642,14 @@ impl Slot {
             steps[0]["filename"] = json!(file);
             steps[0]["data"] = json!(bytes);
         }
-        let count =
-            steps.len() - usize::from(args["returnSnapshot"] != false && name == "browser_act");
-        let mut result = match agent_browser::execute(self, id, steps).await? {
+        let count = steps.len() - usize::from(name == "browser_act" && observe == "snapshot");
+        let action_revision = self.page.lock().unwrap().revision;
+        let (outcome, trace) = if name == "browser_act" {
+            agent_browser::execute_batch(self, id, steps).await?
+        } else {
+            (agent_browser::execute(self, id, steps).await?, Vec::new())
+        };
+        let mut result = match outcome {
             Outcome::Text(text) => ToolResult::text(text),
             Outcome::Navigate(step) => return self.navigate(id, &step).await,
             Outcome::Download(bytes) => {
@@ -643,6 +664,7 @@ impl Slot {
                 let mut receipt = json!({
                     "status":"interrupted", "reason":format!("page_changed_after_{action}"),
                     "completedSteps":completed, "discardedSteps":discarded,
+                    "steps": trace,
                     "actionDispatched":true,
                     "result":"Action dispatched. Verify the result. Do not resubmit."
                 });
@@ -663,13 +685,71 @@ impl Slot {
                 return Ok(ToolResult::text(receipt.to_string()));
             }
         };
-        if name == "browser_act" && parsed(&result.content)["status"] != "interrupted" {
-            result.content =
-                json!({"completedSteps":count,"result":parsed(&result.content)}).to_string();
+        if name == "browser_act" {
+            let mut body = parsed(&result.content);
+            let interrupted = body["status"] == "interrupted";
+            let mut payload = if interrupted {
+                body["steps"] = json!(trace);
+                body
+            } else {
+                json!({"completedSteps":count,"steps":trace,"result":body})
+            };
+            let capture = !interrupted && observe == "screenshot";
+            let shot = if !capture {
+                None
+            } else if self.page.lock().unwrap().revision == action_revision {
+                Some(self.capture_screenshot(id, None).await)
+            } else {
+                Some(Err("Page changed before capture".into()))
+            };
+            let page = self.page.lock().unwrap();
+            let changed = !page.ready(id) || (capture && page.revision != action_revision);
+            if changed || matches!(shot, Some(Err(_))) {
+                // Keep the action receipt even if the observation is stale or unavailable.
+                let error = shot
+                    .and_then(Result::err)
+                    .unwrap_or_else(|| "Page changed during observation".into());
+                payload.as_object_mut().unwrap().remove("result");
+                payload.as_object_mut().unwrap().remove("snapshot");
+                payload["status"] = json!("interrupted");
+                if !interrupted {
+                    payload["reason"] = json!("observation_failed");
+                    payload["discardedSteps"] = json!(0);
+                }
+                payload[if capture {
+                    "screenshotError"
+                } else {
+                    "observationError"
+                }] = json!(error);
+            } else {
+                if let Some(Ok(shot)) = shot {
+                    payload["screenshot"] = parsed(&shot.content);
+                    result.images.extend(shot.images);
+                    result.ui_type = shot.ui_type;
+                }
+                payload["tab"] = json!(page.tabs.current().unwrap().reference);
+            }
+            if payload["status"] == "interrupted" {
+                let sent = |actions: &[&str]| {
+                    trace
+                        .iter()
+                        .any(|s| s.status == "ok" && actions.contains(&s.action.as_str()))
+                };
+                if sent(&[
+                    "click", "press", "submit", "fill", "select", "drag", "scroll", "hover",
+                ]) {
+                    payload["actionDispatched"] = json!(true);
+                    payload["clickDispatched"] = json!(sent(&["click"]));
+                    payload["next"] =
+                        json!("Verify with a fresh snapshot. Do not repeat the actions.");
+                }
+            }
+            result.content = payload.to_string();
+            return Ok(result);
         }
         if matches!(
             name,
-            "browser_snapshot" | "browser_find" | "browser_extract" | "browser_act"
+            "browser_snapshot" | "browser_find" | "browser_extract"
         ) {
             let mut value = parsed(&result.content);
             if value.is_object() {
