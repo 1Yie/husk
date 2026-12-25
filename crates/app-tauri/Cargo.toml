@@ -96,6 +96,10 @@ tempfile = "3"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = "4.18.2"
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com_StructuredStorage"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -111,6 +115,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 # the shell opens on right click.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+cairo-rs = { version = "0.22", features = ["png"] }
 # WebKitWebView handle (via Tauri's `with_webview`) for `web-process-terminated`
 # recovery. Match the GTK bindings used by Tauri 2.13.
 webkit2gtk = { version = "3.1", features = ["v2_38"] }

@@ -14,7 +14,7 @@ Husk 的共享网页控制核心。每个对话对应一份 [BrowserSession](src
 
 ## 验证
 
-在仓库根目录运行以下命令。原生窗口测试在 macOS 上启动临时 Tauri 窗口，用本机测试页、脚本模型和模拟的布局响应验证父会话工具，并检查跨来源子框架加载后原标签仍可操作。脚本测试需要开发环境已安装 Playwright 的 WebKit 与 Chromium，两者均不打进应用。
+在仓库根目录运行以下命令。原生窗口测试需要图形桌面，会启动临时 Tauri 窗口，用本机测试页、脚本模型和模拟的布局响应验证父会话工具、网页截图、前进后退状态和跨来源子框架加载后的标签绑定。Windows 上可在 PowerShell 设置 `$env:HUSK_TEST_NATIVE_BROWSER = "1"` 后运行 `cargo test -p husk --test native_browser`。脚本测试需要开发环境已安装 Playwright 的 WebKit 与 Chromium，两者均不打进应用。
 
 ```sh
 nice -n 10 cargo test -p agent-browser

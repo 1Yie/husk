@@ -128,7 +128,7 @@ pub(crate) fn install(registry: &mut ToolRegistry, ctx: &mut ToolCtx, id: i64) {
 }
 
 fn register_specs(registry: &mut ToolRegistry) {
-    for (name, schema) in agent_browser::catalog(cfg!(target_os = "macos")) {
+    for (name, schema) in agent_browser::catalog(true) {
         let files = matches!(name, "browser_screenshot" | "browser_download");
         let readonly = matches!(
             name,

@@ -3920,6 +3920,7 @@ dependencies = [
  "agent-testkit",
  "base64 0.23.1",
  "block2",
+ "cairo-rs",
  "dirs",
  "fontdb",
  "futures",
@@ -3951,6 +3952,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webkit2gtk",
+ "webview2-com",
+ "windows 0.62.2",
  "xxhash-rust",
 ]
 

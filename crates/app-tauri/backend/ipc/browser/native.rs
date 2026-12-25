@@ -84,8 +84,32 @@ fn sync_history_flags(slot: &Arc<browser::Slot>, tab_key: &str, view: &Webview) 
     });
 }
 
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod webkit;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod webview2;
+
 #[cfg(not(target_os = "macos"))]
-fn sync_history_flags(_slot: &Arc<browser::Slot>, _tab_key: &str, _view: &Webview) {}
+fn sync_history_flags(slot: &Arc<browser::Slot>, tab_key: &str, view: &Webview) {
+    let weak = Arc::downgrade(slot);
+    let key = tab_key.to_owned();
+    let _ = view.with_webview(move |native| {
+        #[cfg(windows)]
+        let Ok((back, forward)) = webview2::history(&native.controller()) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        let (back, forward) = webkit::history(&native.inner());
+        if let Some(slot) = weak.upgrade() {
+            slot.update_tab(&key, |t| {
+                t.can_go_back = back;
+                t.can_go_forward = forward;
+            });
+        }
+    });
+}
 
 fn prefix(root: &str, id: i64) -> String {
     let hash: String = Sha256::digest(root.as_bytes())
@@ -151,7 +175,6 @@ fn clip_bottom(view: &Webview, radius: f64) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-#[cfg(target_os = "macos")]
 pub(super) async fn snapshot(
     main: &Webview,
     slot: &browser::Slot,
@@ -167,15 +190,25 @@ pub(super) async fn snapshot(
     let view = main.get_webview(&name).ok_or("网页已关闭")?;
     capture(&view).await
 }
-#[cfg(target_os = "macos")]
 async fn capture(view: &Webview) -> Result<Value, String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use block2::RcBlock;
-    use objc2::{class, msg_send, runtime::AnyObject};
     use tokio::sync::oneshot;
 
     let (send, receive) = oneshot::channel();
+    #[cfg(windows)]
     view.with_webview(move |native| {
+        let _ = webview2::capture(&native.controller(), send);
+    })
+    .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    view.with_webview(move |native| {
+        webkit::capture(&native.inner(), send);
+    })
+    .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    view.with_webview(move |native| {
+        use block2::RcBlock;
+        use objc2::{class, msg_send, runtime::AnyObject};
         let send = std::cell::Cell::new(Some(send));
         let completion = RcBlock::new(move |image: *mut AnyObject, error: *mut AnyObject| {
             let Some(send) = send.take() else { return };
@@ -202,7 +235,7 @@ async fn capture(view: &Webview) -> Result<Value, String> {
             let _:()=msg_send![web, takeSnapshotWithConfiguration: std::ptr::null::<AnyObject>(), completionHandler: &*completion];
         }
     }).map_err(|e|e.to_string())?;
-    let bytes = tokio::time::timeout(std::time::Duration::from_millis(500), receive)
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), receive)
         .await
         .map_err(|_| "网页快照超时")?
         .map_err(|_| "无法获取网页快照")?;
@@ -316,7 +349,12 @@ pub(super) fn hide(main: &Webview, root: &str, id: i64, args: &Value) -> Result<
     let raw_label = label(root, id, args)?;
     browser::hide_page(&path, id, &canon_label, args["cover"] == true);
     if raw_label != canon_label {
-        browser::hide_page(std::path::Path::new(root), id, &raw_label, args["cover"] == true);
+        browser::hide_page(
+            std::path::Path::new(root),
+            id,
+            &raw_label,
+            args["cover"] == true,
+        );
     }
     if let Some(view) = main.get_webview(&canon_label) {
         view.hide().map_err(|e| e.to_string())?;
@@ -338,7 +376,6 @@ fn attach(slot: &browser::Slot, view: &Webview, current: Url) {
         view.label().to_owned(),
         origin.clone(),
         Arc::new(move |args, reply| {
-            #[cfg(target_os = "macos")]
             if args["step"]["action"] == "capture" {
                 let view = view.clone();
                 tauri::async_runtime::spawn(async move {
@@ -530,6 +567,25 @@ pub(super) fn control(
                 .window()
                 .add_child(builder, pos, size)
                 .map_err(|e| e.to_string())?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let weak = Arc::downgrade(&slot);
+                let key = tab.clone();
+                let _ = created.with_webview(move |native| {
+                    let changed = move |back, forward| {
+                        if let Some(slot) = weak.upgrade() {
+                            slot.update_tab(&key, |t| {
+                                t.can_go_back = back;
+                                t.can_go_forward = forward;
+                            });
+                        }
+                    };
+                    #[cfg(windows)]
+                    let _ = webview2::watch_history(&native.controller(), changed);
+                    #[cfg(target_os = "linux")]
+                    webkit::watch_history(&native.inner(), changed);
+                });
+            }
             touch_page_lru(&label);
             evict_stale_pages(main, &label);
             created

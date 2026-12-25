@@ -66,7 +66,6 @@ pub async fn browser_control(
             .unwrap_or(Value::Null));
     }
     let slot = active(&window, &state, &root, id)?;
-    #[cfg(target_os = "macos")]
     if action == "pageSnapshot" {
         return native::snapshot(&window, &slot, id, &args).await;
     }

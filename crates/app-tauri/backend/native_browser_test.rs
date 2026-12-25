@@ -1,9 +1,6 @@
 //! Opt-in desktop regression. Only serves a temporary loopback page, with no
 //! application IPC handlers or access to a user's Husk state.
-#[cfg(not(target_os = "macos"))]
-fn main() {}
 
-#[cfg(target_os = "macos")]
 use {
     husk_host::browser,
     serde_json::{json, Value},
@@ -11,12 +8,10 @@ use {
     tauri::{Manager, Webview},
 };
 
-#[cfg(target_os = "macos")]
 #[path = "ipc/browser/native.rs"]
 #[allow(dead_code, unused_imports)]
 mod native;
 
-#[cfg(target_os = "macos")]
 async fn eval(view: &Webview, code: &str) -> Value {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let send = std::sync::Mutex::new(Some(tx));
@@ -28,7 +23,6 @@ async fn eval(view: &Webview, code: &str) -> Value {
     .unwrap();
     serde_json::from_str(&rx.await.unwrap()).unwrap()
 }
-#[cfg(target_os = "macos")]
 async fn exercise(app: tauri::AppHandle, url: String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap();
@@ -192,6 +186,7 @@ async fn exercise(app: tauri::AppHandle, url: String) {
         eval(&view, "document.querySelector('meta[name=ua]').content").await
     );
     let ua = ua.as_str().unwrap();
+    #[cfg(target_os = "macos")]
     assert!(
         ua.contains(" Version/") && ua.ends_with(" Safari/605.1.15"),
         "{ua}"
@@ -244,6 +239,30 @@ async fn exercise(app: tauri::AppHandle, url: String) {
         .open_popup(first["tab"].as_str().unwrap(), url.clone())
         .is_err());
     show(&first);
+    // Verify the flags consumed by the actual back/forward buttons, including
+    // after returning to a document restored from the webview history cache.
+    for (action, flag) in [("pageNavigate", "canGoBack"), ("pageBack", "canGoForward")] {
+        let mut args = first.clone();
+        args["url"] = json!(format!("{url}history"));
+        native::control(&main, slot.clone(), 1, action, args).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let state = slot.tab_state().unwrap();
+                let current = state["tabs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["key"] == first["tab"])
+                    .unwrap();
+                if current["loading"] == false && current[flag] == true {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("native history flags did not refresh");
+    }
     eval(
         &view,
         "(() => { const a = document.createElement('a'); a.href='/popup'; a.target='_blank'; document.body.append(a); a.click(); return true })()",
@@ -266,7 +285,6 @@ async fn exercise(app: tauri::AppHandle, url: String) {
     native::close_pages(&app, root, 1);
     println!("Tauri native shared-tab regression passed");
 }
-#[cfg(target_os = "macos")]
 fn main() {
     if std::env::var_os("HUSK_TEST_NATIVE_BROWSER").is_none() {
         return;
