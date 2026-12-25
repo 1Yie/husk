@@ -25,16 +25,10 @@ pub struct CodingPolicy {
 const MAX_GOAL_FOLLOWUPS: usize = 8;
 const MAX_PLAN_FOLLOWUPS: usize = 1;
 
-/// Hard cap on `computer` calls in one turn. A session grant removes the
-/// per-call prompt, so this is what bounds a runaway or injected loop of
-/// synthetic input; the model is told to stop and report instead.
-const MAX_COMPUTER_ACTIONS_PER_TURN: usize = 60;
-
 #[derive(Default)]
 struct TurnCounters {
     goal_followups: usize,
     plan_followups: usize,
-    computer_actions: usize,
 }
 
 impl CodingPolicy {
@@ -121,7 +115,7 @@ impl TurnPolicy for CodingPolicy {
     async fn before_dispatch(
         &self,
         ctx: &ToolCtx,
-        tool: &str,
+        _tool: &str,
         _is_readonly: bool,
     ) -> Option<String> {
         if let Err(error) = ctx.root() {
@@ -130,16 +124,6 @@ impl TurnPolicy for CodingPolicy {
         let tracker = ctx.ext.get::<crate::tracker::WriteTracker>();
         if agent_kernel::invocation_scope::is_invocation_scoped(ctx) && tracker.is_none() {
             return Some("execution scope requires its own write tracker".into());
-        }
-        if tool == "computer" {
-            let mut state = self.state.lock().unwrap();
-            state.computer_actions += 1;
-            if state.computer_actions > MAX_COMPUTER_ACTIONS_PER_TURN {
-                return Some(format!(
-                    "computer action limit reached ({MAX_COMPUTER_ACTIONS_PER_TURN} per turn) — \
-                         stop driving the desktop and report progress to the user"
-                ));
-            }
         }
         None
     }
@@ -265,47 +249,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_workspaces_share_one_action_budget() {
+    async fn scoped_dispatch_permits_long_desktop_tasks() {
         let first = workspace();
         let second = workspace();
         let first_scope = scoped(first.path(), "first", true);
         let second_scope = scoped(second.path(), "second", true);
         let policy = CodingPolicy::from_ctx(first_scope.ctx());
         for scope in [&first_scope, &second_scope] {
-            for _ in 0..MAX_COMPUTER_ACTIONS_PER_TURN / 2 {
+            for _ in 0..100 {
                 assert!(policy
                     .before_dispatch(scope.ctx(), "computer", false)
                     .await
                     .is_none());
             }
         }
-        assert!(policy
-            .before_dispatch(first_scope.ctx(), "computer", false)
-            .await
-            .unwrap()
-            .contains("action limit"));
-        policy.begin_turn();
-        assert!(policy
-            .before_dispatch(second_scope.ctx(), "computer", true)
-            .await
-            .is_none());
     }
 
     #[tokio::test]
-    async fn child_factory_uses_current_workspace_without_resetting_parent_budget() {
+    async fn child_factory_uses_current_workspace_and_isolates_writes() {
         let parent_root = workspace();
         let child_root = workspace();
         let mut parent = ToolCtx::new().with_workspace(parent_root.path());
         crate::install_contract(&mut parent);
         crate::tracker::WriteTracker::new(agent_context::TrackingMode::AgentOnly)
             .install(&mut parent);
-        let parent_policy = CodingPolicy::from_ctx(&parent);
-        for _ in 0..MAX_COMPUTER_ACTIONS_PER_TURN {
-            assert!(parent_policy
-                .before_dispatch(&parent, "computer", true)
-                .await
-                .is_none());
-        }
         let mut child = ToolCtx::new().with_workspace(child_root.path());
         let child_policy = coding_policy_factory()(&parent, &mut child);
         assert!(!Arc::ptr_eq(
@@ -344,11 +311,6 @@ mod tests {
                 .await,
             Verdict::Finish { .. }
         ));
-        assert!(parent_policy
-            .before_dispatch(&parent, "computer", true)
-            .await
-            .unwrap()
-            .contains("action limit"));
     }
 
     #[tokio::test]
