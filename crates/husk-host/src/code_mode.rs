@@ -64,6 +64,19 @@ pub struct HostCodeModeConfig {
     pub drain_timeout: Duration,
 }
 
+/// Expected compatibility failure. Expose a stable reason without sending
+/// private filesystem paths or raw OS errors to the conversation.
+#[derive(Debug)]
+pub(crate) struct RuntimePathConflict(&'static str);
+
+impl std::fmt::Display for RuntimePathConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RuntimePathConflict {}
+
 impl HostCodeModeConfig {
     fn validate(&self, ctx: &ToolCtx) -> Result<()> {
         self.limits
@@ -114,11 +127,15 @@ impl HostCodeModeConfig {
                 }
                 let grant = grant.canonicalize()?;
                 if overlaps(&source, &grant) || overlaps(&storage, &grant) {
-                    bail!("worker runtime grants overlap a workspace or private storage");
+                    bail!(RuntimePathConflict(
+                        "worker runtime grants overlap a workspace or private storage",
+                    ));
                 }
             }
             if overlaps(&source, &storage) {
-                bail!("Code Mode storage must be outside every workspace root");
+                bail!(RuntimePathConflict(
+                    "Code Mode storage must be outside every workspace root",
+                ));
             }
         }
         // Preparation also checks private-directory ownership and permissions.

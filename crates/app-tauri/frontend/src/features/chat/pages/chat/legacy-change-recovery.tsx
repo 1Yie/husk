@@ -12,7 +12,8 @@ export function LegacyChangeRecovery({
 }) {
 	const { state, busy, error, resolve } = useCodeMode(
 		root,
-		sessionId || undefined
+		sessionId || undefined,
+		running
 	);
 	if (!state) return null;
 	if (state.view.publication === 'recovery_required') {
@@ -20,8 +21,8 @@ export function LegacyChangeRecovery({
 		return (
 			<div
 				role="alert"
-				className="pointer-events-auto mx-auto max-h-32 max-w-3xl overflow-auto
-					bg-background px-4 py-2 text-xs text-error"
+				className="bg-background text-error pointer-events-auto mx-auto max-h-32
+					max-w-3xl overflow-auto px-4 py-2 text-xs"
 			>
 				上次发布中断，请先核对工作区。
 				{applied.length > 0 &&
@@ -32,8 +33,8 @@ export function LegacyChangeRecovery({
 	if (state.view.publication !== 'pending') return null;
 	return (
 		<div
-			className="pointer-events-auto mx-auto max-h-40 max-w-3xl overflow-auto
-				bg-background"
+			className="bg-background pointer-events-auto mx-auto max-h-40 max-w-3xl
+				overflow-auto"
 		>
 			<CodeModePublication
 				state={state}

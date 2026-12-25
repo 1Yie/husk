@@ -37,6 +37,10 @@ fn migrate_legacy_dir(legacy: &std::path::Path, dir: &std::path::Path) {
 /// keep sidebar `running`/`preview` truthful as events stream past.
 pub struct KernelState(pub Arc<Mutex<SessionManager>>);
 
+#[cfg(target_os = "macos")]
+mod macos_runtime;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn stage_worker(
     data_dir: &std::path::Path,
     built: &std::path::Path,
@@ -82,7 +86,7 @@ fn stage_worker(
 }
 
 fn installed_code_mode_runtime(
-    paths: &agent_paths::AppPaths,
+    _paths: &agent_paths::AppPaths,
 ) -> Result<husk_host::code_mode::HostCodeModeConfig, String> {
     #[cfg(target_os = "linux")]
     return Err(
@@ -112,25 +116,17 @@ fn installed_code_mode_runtime(
                 built.display()
             ));
         }
-        // The built file sits in target/ during `cargo tauri dev`, which is
-        // inside this repo when that repo is the open workspace. Isolation
-        // refuses an executable inside a workspace, so the process that
-        // actually runs is a copy outside every workspace and outside the
-        // private snapshot directory.
-        let worker = stage_worker(&paths.data_dir, &built)?;
-        let storage_root = paths.data_dir.join("code-mode");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&storage_root)
+        #[cfg(target_os = "macos")]
+        let (worker, storage_root) = macos_runtime::prepare(&built)
+            .map_err(|error| format!("Code Mode private runtime: {error}"))?;
+        #[cfg(not(target_os = "macos"))]
+        let (worker, storage_root) = {
+            let worker = stage_worker(&_paths.data_dir, &built)?;
+            let storage = _paths.data_dir.join("code-mode");
+            std::fs::create_dir_all(&storage)
                 .map_err(|error| format!("Code Mode private storage: {error}"))?;
-        }
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&storage_root)
-            .map_err(|error| format!("Code Mode private storage: {error}"))?;
+            (worker, storage)
+        };
         Ok(husk_host::code_mode::HostCodeModeConfig {
             worker: IsolatedSpawn {
                 executable: worker,

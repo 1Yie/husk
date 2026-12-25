@@ -734,6 +734,7 @@ pub struct SessionActor {
     pub(crate) orch: crate::orch::Session,
     usage_route: Option<(agent_llm::config::orch::Target, u32)>,
     code_mode: Option<Arc<crate::code_mode::HostCodeModeHandler>>,
+    runtime_path_conflict: bool,
     requested_strategy: crate::code_mode::ExecutionStrategy,
     history: Vec<ChatMessage>,
     engine: Engine,
@@ -1087,6 +1088,15 @@ impl SessionActor {
         );
     }
 
+    /// Restore pending private views even when the preferred strategy is ReAct.
+    /// Availability belongs to session status, not the chat error stream.
+    pub(crate) fn initialize_code_mode(&mut self, config: crate::code_mode::HostCodeModeConfig) {
+        if let Err(error) = self.install_code_mode(config) {
+            self.runtime_path_conflict = error.is::<crate::code_mode::RuntimePathConflict>();
+            tracing::debug!(%error, "Code Mode unavailable for this session");
+        }
+    }
+
     /// Install trusted runtime grants before starting the actor.
     pub fn install_code_mode(
         &mut self,
@@ -1117,6 +1127,7 @@ impl SessionActor {
             hooks,
             self.plugins.clone().map(crate::plugins::router_handle),
         )?);
+        self.runtime_path_conflict = false;
         self.engine.set_code_mode_handler(handler.clone());
         self.code_mode = Some(handler.clone());
         self.apply_workspace_execution();
@@ -1179,6 +1190,8 @@ impl SessionActor {
             None
         } else if self.engine.agent_mode() == "office" {
             Some("office")
+        } else if self.runtime_path_conflict {
+            Some("runtime_path_conflict")
         } else if self.code_mode.is_none() {
             Some("runtime_unavailable")
         } else {
@@ -1977,6 +1990,7 @@ impl SessionActor {
                 dirty_history: false,
                 titles: tokio::task::JoinSet::new(),
                 code_mode: None,
+                runtime_path_conflict: false,
                 requested_strategy,
                 history,
                 engine,

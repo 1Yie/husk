@@ -168,3 +168,17 @@ test('ordinary sessions have no execution header, including when the worker is u
 	expect(screen.queryByText(/ReAct|运行时|普通命令|审计容量/)).toBeNull();
 	expect(screen.queryByRole('alert')).toBeNull();
 });
+
+test('reads effective strategy when an already running session becomes idle', async () => {
+	const read = vi.fn(() => state({ execution_strategy: 'code_mode' }));
+	mockCommand('code_mode_state', read);
+	const { result, rerender } = renderHook(
+		(running: boolean) => useCodeMode('/project', 1, running),
+		{ initialProps: true }
+	);
+	expect(read).not.toHaveBeenCalled();
+	rerender(false);
+	await waitFor(() =>
+		expect(result.current.state?.execution_strategy).toBe('code_mode')
+	);
+});

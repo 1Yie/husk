@@ -191,6 +191,36 @@ describe('context card', () => {
 		expect(screen.queryByText('记忆召回')).toBeNull();
 	});
 
+	it.each([
+		['code_mode', null, 'Code Mode', null],
+		['react', null, 'ReAct', null],
+		['react', 'office', 'ReAct', /工作模式使用/],
+		['react', 'runtime_path_conflict', 'ReAct', /隔离目录与工作区/],
+		['react', 'runtime_unavailable', 'ReAct', /运行时不可用/],
+	] as const)(
+		'shows effective strategy %s and reason %s',
+		async (strategy, reason, label, detail) => {
+			const v = viewWith();
+			v.codeMode = {
+				root: '/project',
+				session_id: 1,
+				revision: 0,
+				view_id: null,
+				view: { publication: 'none' },
+				drain_pending: false,
+				execution_strategy: strategy,
+				requested_strategy: reason ? 'code_mode' : strategy,
+				runtime_available: !reason || reason === 'office',
+				fallback_reason: reason,
+			};
+			renderBar(v);
+			fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
+			expect(await screen.findByText(label)).toBeTruthy();
+			if (detail) expect(screen.getByText(detail)).toBeTruthy();
+			else expect(screen.queryByText(/已切换到|未启用 Code Mode/)).toBeNull();
+		}
+	);
+
 	it('keeps live source estimates separate from the scaled totals', async () => {
 		const v = viewWith();
 		v.contextBreakdown = {

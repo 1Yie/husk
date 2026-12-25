@@ -9,7 +9,11 @@ import {
 } from '@/lib/agent-ipc/code-mode';
 import { useAgentStore } from '@/stores/agent-store';
 
-export function useCodeMode(root: string | undefined, sessionId?: number) {
+export function useCodeMode(
+	root: string | undefined,
+	sessionId?: number,
+	running = false
+) {
 	const key =
 		root && sessionId !== undefined ? `${root}:${sessionId}` : undefined;
 	const state = useAgentStore((s) =>
@@ -27,7 +31,8 @@ export function useCodeMode(root: string | undefined, sessionId?: number) {
 		setError(undefined);
 		setBusy(false);
 		pending.current = undefined;
-		if (!root || sessionId === undefined || !key) return;
+		// The host only accepts status reads when idle. Refresh after a running session settles.
+		if (running || !root || sessionId === undefined || !key) return;
 		let disposed = false;
 		const before = useAgentStore.getState().views.get(key)?.codeMode;
 		void codeModeState(root, sessionId)
@@ -46,7 +51,7 @@ export function useCodeMode(root: string | undefined, sessionId?: number) {
 			generation.current += 1;
 			pending.current = undefined;
 		};
-	}, [root, sessionId, key]);
+	}, [root, sessionId, key, running]);
 
 	const run = useCallback(
 		async (operation: () => ReturnType<typeof codeModeState>) => {

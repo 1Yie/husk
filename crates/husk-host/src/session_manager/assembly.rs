@@ -209,12 +209,7 @@ impl Assembly {
             None => SessionActor::spawn_with_id_and_office_cli(cfg, id, office_cli),
         };
         if let Some(config) = &self.code_mode_runtime {
-            if let Err(error) = actor.install_code_mode(config.clone()) {
-                tracing::warn!("Code Mode runtime unavailable: {error:#}");
-                let _ = channels.event_tx.send(agent_ipc::UiEvent::Error(format!(
-                    "Code Mode runtime unavailable: {error}"
-                )));
-            }
+            actor.initialize_code_mode(config.clone());
         }
         actor.follow_memory_preferences();
         actor.apply_workspace_execution();

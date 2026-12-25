@@ -47,6 +47,13 @@ import type {
 } from '@/features/chat/hooks/stream-view';
 import type { GitInfo, ModelItem } from '@/lib/agent-ipc/index';
 
+const fallbackReasons = {
+	office: '工作模式使用 ReAct，未启用 Code Mode。',
+	runtime_unavailable: 'Code Mode 运行时不可用，已切换到 ReAct。',
+	runtime_path_conflict:
+		'Code Mode 的隔离目录与工作区或关联目录重叠，已切换到 ReAct。',
+};
+
 interface TitleBarProps {
 	preview?: Pick<
 		ComponentProps<typeof StripPreview>,
@@ -694,6 +701,26 @@ export function TitleBar({
 						className: c.swatch,
 					}))}
 				/>
+				{view?.codeMode && (
+					<>
+						<CardBody>
+							<CardRow
+								label="当前执行策略"
+								value={
+									view.codeMode.execution_strategy === 'code_mode'
+										? 'Code Mode'
+										: 'ReAct'
+								}
+							/>
+							{view.codeMode.fallback_reason && (
+								<p className="text-text-muted px-3 py-1 text-xs leading-relaxed">
+									{fallbackReasons[view.codeMode.fallback_reason]}
+								</p>
+							)}
+						</CardBody>
+						<CardDivider />
+					</>
+				)}
 				<CardBody>
 					{composition.map((c) => (
 						<CardRow

@@ -268,7 +268,8 @@ export interface CodeModeState {
 	handoff?: string;
 	requested_strategy?: ExecutionStrategy;
 	command_backend?: string | null;
-	fallback_reason?: 'office' | 'runtime_unavailable' | null;
+	fallback_reason?:
+		'office' | 'runtime_unavailable' | 'runtime_path_conflict' | null;
 	remaining?: {
 		executions: number;
 		artifacts: number;

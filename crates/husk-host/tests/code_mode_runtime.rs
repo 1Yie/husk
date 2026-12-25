@@ -398,6 +398,42 @@ fn child_program(code: &str) -> Arc<ScriptedProvider> {
     provider
 }
 
+#[test]
+fn runtime_rejects_nested_worker_storage_and_linked_aliases() {
+    use agent_capabilities::{LinkedRoot, RootAccess};
+    let h = Harness::new();
+    let storage = h.root.parent().unwrap().join("private");
+    let reject = |config| {
+        HostCodeModeHandler::new(
+            config,
+            h.store.clone(),
+            1,
+            &h.ctx,
+            HookChain::default(),
+            None,
+        )
+        .err()
+        .expect("overlap must prevent installation")
+        .to_string()
+    };
+    let mut inside = config(storage.clone());
+    inside.worker.executable = h.root.join("worker");
+    std::fs::write(&inside.worker.executable, b"invalid").unwrap();
+    assert!(reject(inside).contains("worker runtime grants overlap"));
+
+    let nested = h.root.join("storage");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(reject(config(nested)).contains("storage must be outside"));
+
+    let alias = h.root.parent().unwrap().join("linked");
+    std::os::unix::fs::symlink(&storage, &alias).unwrap();
+    h.grants.set(vec![LinkedRoot {
+        path: alias,
+        access: RootAccess::ReadWrite,
+    }]);
+    assert!(reject(config(storage)).contains("storage must be outside"));
+}
+
 #[tokio::test]
 async fn delegated_code_mode_borrows_private_bytes_and_parent_publishes() {
     let child = child_program(

@@ -3999,6 +3999,9 @@ mod tests {
             audit_limits: Default::default(),
             drain_timeout: std::time::Duration::from_secs(2),
         };
+        let mut conflicting = config.clone();
+        conflicting.storage_root = root.join("private");
+        std::fs::create_dir(&conflicting.storage_root).unwrap();
         let mut unavailable_config = config.clone();
         unavailable_config.worker.executable = base.join("missing-worker");
         let (mut mgr, _) =
@@ -4042,6 +4045,30 @@ mod tests {
             false
         );
         unavailable.handles.get(&id).unwrap().shutdown.notify_one();
+
+        let (blocked, mut events) = SessionManager::spawn_at_with_runtime(
+            Some(root.into()),
+            test_paths(),
+            Some(conflicting),
+        )
+        .unwrap();
+        let id = blocked.active_id;
+        let status = blocked
+            .begin_execution_request(root, id, HostExecutionAction::Status)
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status["runtime_available"], false);
+        assert_eq!(status["execution_strategy"], "react");
+        assert_eq!(status["requested_strategy"], "code_mode");
+        assert_eq!(status["fallback_reason"], "runtime_path_conflict");
+        while let Ok(event) = events.try_recv() {
+            if let UiEvent::Error(message) = event.event {
+                assert!(!message.contains("Code Mode runtime unavailable"));
+            }
+        }
+        blocked.handles.get(&id).unwrap().shutdown.notify_one();
     }
 
     #[test]
