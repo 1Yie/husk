@@ -199,6 +199,7 @@ function Viewer(props: Props) {
 		>
 			<DialogTitle className="sr-only">{name}</DialogTitle>
 			<div
+				data-tauri-drag-region="deep"
 				className={cn(
 					'flex h-12 shrink-0 items-center gap-1.5 px-3',
 					isMac && 'pl-20'
@@ -208,6 +209,7 @@ function Viewer(props: Props) {
 					<DropdownMenu>
 						<DropdownMenuTrigger
 							ref={imageMenu}
+							data-tauri-drag-region="false"
 							className={cn(floating, 'px-3')}
 							aria-label="选择图像"
 						>
@@ -244,10 +246,11 @@ function Viewer(props: Props) {
 						<span className="truncate">{name}</span>
 					</span>
 				)}
-				<div className="flex-1" data-tauri-drag-region="" />
+				<div className="flex-1 self-stretch" />
 				<DropdownMenu>
 					<DropdownMenuTrigger
 						ref={zoomMenu}
+						data-tauri-drag-region="false"
 						aria-label={`缩放，${scaleLabel(zoom)}`}
 						disabled={!width || !!error}
 						className={cn(floating, 'px-3')}
@@ -277,6 +280,7 @@ function Viewer(props: Props) {
 				</DropdownMenu>
 				<button
 					type="button"
+					data-tauri-drag-region="false"
 					aria-label="另存图片"
 					className={cn(floating, 'w-8')}
 					disabled={!src || saving || !!error}
@@ -295,7 +299,11 @@ function Viewer(props: Props) {
 				>
 					<Download size={17} aria-hidden />
 				</button>
-				<DialogClose aria-label="关闭图片" className={cn(floating, 'w-8')}>
+				<DialogClose
+					data-tauri-drag-region="false"
+					aria-label="关闭图片"
+					className={cn(floating, 'w-8')}
+				>
 					<X size={16} aria-hidden />
 				</DialogClose>
 			</div>
