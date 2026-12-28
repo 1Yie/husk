@@ -594,3 +594,5 @@ async fn grant_does_not_silently_authorize_app_observation() {
         assert!(actions(&r).is_empty());
     }
 }
+
+husk_store::isolate_test_storage!();

@@ -839,3 +839,5 @@ async fn background_with_parallel_tasks_is_refused() {
     assert!(format!("{err}").contains("background"), "{err}");
     assert_eq!(provider.calls.lock().unwrap().len(), 0, "nothing may spawn");
 }
+
+husk_store::isolate_test_storage!();

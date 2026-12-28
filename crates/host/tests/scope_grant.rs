@@ -372,3 +372,5 @@ async fn explicit_link_tool_grants_only_the_workspace_and_rejects_legacy_session
     assert_eq!(store.load_prefs().linked_roots[0].access, "read");
     assert!(store.load_session_links(1).is_empty());
 }
+
+husk_store::isolate_test_storage!();

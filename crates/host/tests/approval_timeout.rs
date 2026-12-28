@@ -201,3 +201,5 @@ async fn delegated_approvals_honor_session_timeout_and_live_changes() {
         assert!(!dir.path().join("out.txt").exists());
     }
 }
+
+husk_store::isolate_test_storage!();

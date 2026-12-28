@@ -71,9 +71,7 @@ async fn remember_with(toggle_off: bool, key: &str) -> (Vec<String>, Vec<String>
         })
         .await;
 
-    let db = std::env::temp_dir()
-        .join(format!("husk-test-{}", std::process::id()))
-        .join("memory.db");
+    let db = husk_store::app_data_dir().unwrap().join("memory.db");
     let store = husk_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
     let keys = store
         .review_rows()
@@ -154,9 +152,7 @@ async fn remember_refuses_a_credential_value() {
         })
         .await;
 
-    let db = std::env::temp_dir()
-        .join(format!("husk-test-{}", std::process::id()))
-        .join("memory.db");
+    let db = husk_store::app_data_dir().unwrap().join("memory.db");
     let store = husk_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
     let keys: Vec<String> = store
         .review_rows()
@@ -169,3 +165,5 @@ async fn remember_refuses_a_credential_value() {
         "a credential was persisted: {keys:?}"
     );
 }
+
+husk_store::isolate_test_storage!();

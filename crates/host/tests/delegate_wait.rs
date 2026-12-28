@@ -330,3 +330,5 @@ async fn goal_parent_waits_and_completes_the_same_goal_contract() {
 async fn goal_parent_answers_a_child_question_and_waits_for_its_final_report() {
     waiting_parent("goal", true).await;
 }
+
+husk_store::isolate_test_storage!();

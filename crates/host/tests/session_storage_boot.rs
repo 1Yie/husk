@@ -225,3 +225,5 @@ fn storage_boot_probe() {
         Some(b"temporary todo".to_vec())
     );
 }
+
+husk_store::isolate_test_storage!();

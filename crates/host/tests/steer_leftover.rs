@@ -178,3 +178,5 @@ fn a_steer_arriving_while_the_session_sits_idle_still_runs() {
     assert!(answers[1].contains("steered answer"));
     assert_eq!(stub.calls.lock().unwrap().len(), 2, "one request per turn");
 }
+
+husk_store::isolate_test_storage!();

@@ -528,19 +528,9 @@ fn routed_child(
     route
 }
 
-/// Open the workspace-keyed memory store — `memory.db` under the app's
-/// data dir. Test builds redirect to a per-process temp file so spawned
-/// sessions don't write into the user's real db (nor contend on its
-/// cross-process redb lock while the app is running). The same `deps/`
-/// marker the session store uses covers `tests/` binaries too —
-/// `#[cfg(test)]` alone only reaches unit tests inside this lib.
+/// Memory and session journals share the host's selected data directory.
 fn open_memory_store(workspace_root: &Path) -> Option<MemoryStore> {
-    let db_dir = if husk_store::is_test_binary() {
-        Some(std::env::temp_dir().join(format!("husk-test-{}", std::process::id())))
-    } else {
-        husk_store::app_data_dir()
-    };
-    db_dir.and_then(|d| {
+    husk_store::app_data_dir().and_then(|d| {
         MemoryStore::open(&d.join("memory.db"), workspace_root)
             .map_err(|error| warn!(%error, "memory store unavailable"))
             .ok()

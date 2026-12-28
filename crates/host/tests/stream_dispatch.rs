@@ -124,3 +124,5 @@ async fn only_completed_calls_dispatch_with_final_arguments() {
         }
     }
 }
+
+husk_store::isolate_test_storage!();

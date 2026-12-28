@@ -47,3 +47,5 @@ fn office_sessions_keep_their_namespace_and_reopen() {
     assert_ne!(ordinary.dir_name().as_deref(), Some("office"));
     assert!(ordinary.load_history(id).is_none());
 }
+
+husk_store::isolate_test_storage!();

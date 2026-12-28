@@ -58,6 +58,8 @@ wasmtime-wasi = { version = "51", optional = true, features = ["p1"] }
 libc = "0.2"
 
 [dev-dependencies]
+husk-store = { workspace = true, features = ["test-support"] }
+ctor = { version = "1", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 fs2 = "0.4"
 agent-testkit = { workspace = true }

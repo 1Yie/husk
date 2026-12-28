@@ -84,3 +84,5 @@ fn desktop_takeover_waits_for_an_abandoned_editor_write() {
         assert_eq!(history[0].content.as_deref(), Some("draft"));
     });
 }
+
+husk_store::isolate_test_storage!();

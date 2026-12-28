@@ -1687,7 +1687,7 @@ async fn routed_recall_and_search_are_request_only_and_follow_the_memory_switch(
     let dir = tempfile::tempdir().unwrap();
     let stub = Arc::new(ScriptedProvider::new());
     let (mut actor, _channels) = spawn(dir.path(), stub.clone());
-    let data = std::env::temp_dir().join(format!("husk-test-{}", std::process::id()));
+    let data = husk_store::app_data_dir().unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let store =
         husk_context::memory::MemoryStore::open(&data.join("memory.db"), dir.path()).unwrap();

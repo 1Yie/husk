@@ -367,3 +367,5 @@ async fn bundled_officecli_creates_documents() {
         assert!(bytes.starts_with(b"PK\x03\x04"), "{file}");
     }
 }
+
+husk_store::isolate_test_storage!();

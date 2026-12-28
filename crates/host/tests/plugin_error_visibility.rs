@@ -218,3 +218,5 @@ async fn assert_plugin_result(reply: Value, expected: &str, is_error: bool) {
         "a tool result must not trigger an automatic retry"
     );
 }
+
+husk_store::isolate_test_storage!();

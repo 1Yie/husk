@@ -29,7 +29,8 @@ agent-ipc.workspace = true
 agent-kernel.workspace = true
 husk-llm.workspace = true
 agent-plugin.workspace = true
-husk-store.workspace = true
+ctor = { version = "1", default-features = false }
+husk-store = { workspace = true, features = ["test-support"] }
 agent-testkit.workspace = true
 agent-tools-fs.workspace = true
 agent-tools-shell.workspace = true

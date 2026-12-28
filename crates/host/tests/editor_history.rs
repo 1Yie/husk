@@ -52,3 +52,5 @@ fn desktop_can_read_acp_turns_and_concurrent_edits_are_preserved() {
     assert!(acp.save(&rows, "build", None).is_err());
     assert!(desktop.list().is_empty());
 }
+
+husk_store::isolate_test_storage!();

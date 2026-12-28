@@ -262,3 +262,5 @@ async fn new_children_inherit_the_live_tier_unless_explicitly_overridden() {
         ["low", "low", "low", "low", "high", "low", "low", "low", "low"]
     );
 }
+
+husk_store::isolate_test_storage!();

@@ -475,3 +475,5 @@ async fn hooks_fire_only_on_their_declared_event() {
     );
     let _ = drain(&mut channels.event_rx);
 }
+
+husk_store::isolate_test_storage!();

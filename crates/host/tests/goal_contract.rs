@@ -170,3 +170,5 @@ async fn missing_or_blank_evidence_keeps_goal_open_for_correction() {
         assert!(!report.contains("premature"));
     }
 }
+
+husk_store::isolate_test_storage!();

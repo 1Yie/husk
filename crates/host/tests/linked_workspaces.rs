@@ -435,3 +435,5 @@ fn previewing_a_new_project_does_not_create_a_store() {
     assert!(husk_store::SessionStore::open_existing(&f.ws).is_none());
     assert_eq!(husk_host::prefs::project_name(&f.ws, None), "app");
 }
+
+husk_store::isolate_test_storage!();

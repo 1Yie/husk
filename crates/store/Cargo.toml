@@ -3,6 +3,10 @@ name = "husk-store"
 version = "0.2.0"
 edition = "2021"
 
+[features]
+# Only test targets opt in. Enabling the feature alone never redirects storage.
+test-support = []
+
 [dependencies]
 # The repository persists wire types, and nothing else from the workspace.
 agent-llm-core = { workspace = true }

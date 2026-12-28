@@ -123,3 +123,5 @@ async fn a_running_child_is_listed_for_the_session_that_owns_it() {
         "a finished child is not running"
     );
 }
+
+husk_store::isolate_test_storage!();

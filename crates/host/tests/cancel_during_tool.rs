@@ -146,3 +146,5 @@ fn cancel_kills_a_running_bash() {
         "the process tree survived the cancel"
     );
 }
+
+husk_store::isolate_test_storage!();

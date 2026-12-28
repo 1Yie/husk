@@ -2748,3 +2748,5 @@ async fn native_process_resolves_local_toolchain_names() {
         assert_eq!(result["attempted_calls"], batch.len(), "{batch:?}");
     }
 }
+
+husk_store::isolate_test_storage!();

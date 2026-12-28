@@ -623,3 +623,5 @@ async fn queued_prompts_drain_one_per_turn() {
     assert_eq!(queue_snapshots[5].as_slice(), ["same"]);
     assert!(queue_snapshots[6].is_empty());
 }
+
+husk_store::isolate_test_storage!();

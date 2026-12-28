@@ -738,3 +738,5 @@ fn a_respawned_session_keeps_the_earlier_jobs() {
     );
     assert!(jobs[2].get("log_tail").is_none(), "{last}");
 }
+
+husk_store::isolate_test_storage!();

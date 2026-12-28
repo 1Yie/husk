@@ -201,3 +201,5 @@ fn distillation_follows_the_session_model() {
         "the distill call must use the model the session now runs"
     );
 }
+
+husk_store::isolate_test_storage!();

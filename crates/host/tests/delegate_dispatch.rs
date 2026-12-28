@@ -150,3 +150,5 @@ async fn builtin_failure_is_not_masked_by_plugin_no_owner_message() {
         "built-in failure was masked by the plugin message: {results:?}"
     );
 }
+
+husk_store::isolate_test_storage!();

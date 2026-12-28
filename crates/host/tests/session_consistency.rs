@@ -281,3 +281,5 @@ fn queue_claim_is_exclusive_and_interruption_needs_review() {
     store.finish_queue(next).unwrap();
     assert!(store.meta(id).unwrap().queue_claim.is_none());
 }
+
+husk_store::isolate_test_storage!();

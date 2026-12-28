@@ -35,3 +35,6 @@ pub mod subagents;
 pub mod todo_store;
 
 pub use husk_coding::skill;
+
+#[cfg(test)]
+husk_store::isolate_test_storage!();

@@ -9,7 +9,7 @@ use husk_llm::types::StreamChunk;
 /// Every test in this binary shares one `memory.db` (one per process), so each
 /// writes facts and keys under a token no other test uses.
 fn store_for(workspace: &std::path::Path) -> husk_context::memory::MemoryStore {
-    let dir = std::env::temp_dir().join(format!("husk-test-{}", std::process::id()));
+    let dir = husk_store::app_data_dir().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     husk_context::memory::MemoryStore::open(&dir.join("memory.db"), workspace).unwrap()
 }
@@ -272,3 +272,5 @@ async fn foreground_decision_and_direct_note_build_a_wiki_without_distillation()
         .any(|p| p.generated.matches("[[").count() == 2 && p.generated.contains("监控错误率")));
     assert_eq!(stub.seen_messages.lock().unwrap().len(), 3);
 }
+
+husk_store::isolate_test_storage!();

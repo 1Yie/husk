@@ -518,3 +518,5 @@ async fn compact_ratio_change_applies_to_a_live_session() {
         .iter()
         .any(|m| m.notice == Some(NoticeKind::CompactedMemory)));
 }
+
+husk_store::isolate_test_storage!();

@@ -463,7 +463,12 @@ pub fn init_data_dir_with_namespaces(dir: PathBuf, namespaces: &[(&str, &str)]) 
 /// directory or they would clobber each other's value.
 pub fn app_data_dir() -> Option<PathBuf> {
     if is_test_binary() {
-        return Some(std::env::temp_dir().join(format!("agent-test-{}-data", std::process::id())));
+        static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+        return Some(
+            DIR.get_or_init(|| tempfile::tempdir().expect("test storage"))
+                .path()
+                .to_owned(),
+        );
     }
     DATA_DIR
         .read()
@@ -496,16 +501,39 @@ fn open_db(path: &Path) -> std::io::Result<Arc<SessionDatabase>> {
     Ok(db)
 }
 
-/// `cargo test` binaries live under `target/*/deps/`; the app binary sits one
-/// level up. `#[cfg(test)]` only reaches unit tests inside this lib — `tests/`
-/// binaries link us as an external dep — so a runtime marker is the only way
-/// BOTH kinds share the same rule: test code must never touch (or lock-fight
-/// a running app over) the real `sessions.db`/`memory.db`.
+// Integration tests link the ordinary library. Only their test entry points
+// opt in, before the first database access. Never infer this from an executable
+// path or redirect an installed process just because a directory is named deps.
+#[cfg(feature = "test-support")]
+static TEST_STORAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn is_test_binary() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|n| n == "deps"))
-        .unwrap_or(false)
+    #[cfg(feature = "test-support")]
+    if TEST_STORAGE.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    cfg!(test)
+}
+
+#[cfg(feature = "test-support")]
+pub fn enable_test_storage() {
+    TEST_STORAGE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Register per-process storage in a libtest harness. Before main we only
+/// set an atomic flag. Directory creation happens lazily after startup.
+#[cfg(feature = "test-support")]
+#[macro_export]
+macro_rules! isolate_test_storage {
+    () => {
+        #[cfg(test)]
+        ctor::declarative::ctor! {
+            #[ctor(unsafe)]
+            fn isolate_test_storage() {
+                $crate::enable_test_storage();
+            }
+        }
+    };
 }
 
 /// The db file the shared handle binds — the env override and test-binary
@@ -514,8 +542,6 @@ pub fn is_test_binary() -> bool {
 pub(crate) fn sessions_db_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AGENT_SESSION_DB") {
         Some(std::path::PathBuf::from(p))
-    } else if is_test_binary() {
-        Some(std::env::temp_dir().join(format!("agent-test-{}-jsonl-sessions", std::process::id())))
     } else {
         app_data_dir().map(|d| d.join(DB_FILE))
     }

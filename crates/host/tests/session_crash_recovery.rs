@@ -589,3 +589,5 @@ fn sigkill_preserves_the_running_turn_without_drop_or_shutdown_handlers() {
         .iter()
         .any(|m| m.tool_call_id.as_deref() == Some("write") && m.is_error == Some(true)));
 }
+
+husk_store::isolate_test_storage!();

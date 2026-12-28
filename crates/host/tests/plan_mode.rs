@@ -252,3 +252,5 @@ async fn an_unsubmitted_plan_gets_at_most_one_nudge() {
         "nothing submitted → no plan row"
     );
 }
+
+husk_store::isolate_test_storage!();

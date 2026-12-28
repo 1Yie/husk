@@ -243,3 +243,5 @@ async fn a_settings_change_keeps_the_session_in_place() {
         .await;
     assert_eq!(store.meta(id).unwrap().updated_at, 5);
 }
+
+husk_store::isolate_test_storage!();
