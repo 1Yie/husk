@@ -2,6 +2,10 @@
 
 Documentation follows the `docs-engineering` skill; `docs/README.md` maps where each kind of document lives.
 
+## Versioning
+
+Follow [.agents/versioning.md](.agents/versioning.md) for every functional change and release. Check each affected crate and update its version and `Cargo.lock` in the same change.
+
 ## Build resources
 
 - Rust builds and tests may use at most 20% of the system. `.cargo/config.toml`
