@@ -12,6 +12,15 @@ use std::{
 };
 
 pub(super) fn prepare(data: &Path, built: &Path) -> Result<(PathBuf, PathBuf)> {
+    // canonicalize() returns verbatim drive paths. Convert only when ordinary
+    // Win32 semantics are equivalent. Never accept UNC or device namespaces.
+    let data = dunce::simplified(data);
+    ensure!(
+        matches!(data.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_)))
+            && data.is_absolute(),
+        "Worker data must be on an absolute local drive"
+    );
     let (workers, storage) = super::private_directories(data)?;
     let mut bytes = Vec::new();
     let mut file = read_file(built)?;
@@ -58,7 +67,12 @@ mod tests {
         let (one, storage) = prepare(&data, &built).unwrap();
         assert!(!one.starts_with(&storage));
         fs::write(&built, b"version2").unwrap();
-        let (two, _) = prepare(&data, &built).unwrap();
+        let (two, canonical_storage) = prepare(&data.canonicalize().unwrap(), &built).unwrap();
+        assert_eq!(
+            canonical_storage.canonicalize().unwrap(),
+            storage.canonicalize().unwrap()
+        );
+        drop(agent_sandbox::snapshot::WorkerScope::prepare(&canonical_storage).unwrap());
         assert_ne!(one, two);
         assert_eq!(fs::read(one).unwrap(), b"version1");
         fs::write(&two, b"tampered").unwrap();

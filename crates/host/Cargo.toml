@@ -54,6 +54,9 @@ sha2 = "0.11"
 wasmtime = { version = "51", optional = true, features = ["pulley"] }
 wasmtime-wasi = { version = "51", optional = true, features = ["p1"] }
 
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

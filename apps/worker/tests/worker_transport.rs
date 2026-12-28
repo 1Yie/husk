@@ -3,7 +3,7 @@
 use agent_sandbox::{snapshot::WorkerScope, spawn::spawn_isolated};
 use serde_json::{json, Value};
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::test]
 async fn isolated_worker_round_trip() {
@@ -49,10 +49,15 @@ async fn isolated_worker_round_trip() {
     assert!(!cfg
         .storage_root
         .starts_with(cfg.worker.executable.parent().unwrap()));
-    assert_eq!(cfg.storage_root, paths.data_dir.join("code-mode"));
+    assert_eq!(
+        cfg.storage_root.canonicalize().unwrap(),
+        paths.data_dir.join("code-mode")
+    );
     assert!(cfg
         .worker
         .executable
+        .canonicalize()
+        .unwrap()
         .starts_with(paths.data_dir.join("code-mode-worker")));
     #[cfg(target_os = "linux")]
     assert!(cfg
@@ -71,8 +76,18 @@ async fn isolated_worker_round_trip() {
         let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
         let run = async {
-            let ready: Value =
-                serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+            let Some(line) = output.next_line().await.unwrap() else {
+                let mut error = Vec::new();
+                if let Some(stderr) = child.stderr.take() {
+                    stderr.take(8192).read_to_end(&mut error).await.unwrap();
+                }
+                panic!(
+                    "Worker exited before ready (tools_only={script}): {:?}: {}",
+                    child.wait().await,
+                    String::from_utf8_lossy(&error)
+                );
+            };
+            let ready: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(ready["type"], "ready");
             if !script {
                 assert_eq!(ready["version"], agent_code_mode::PROTOCOL_VERSION);
