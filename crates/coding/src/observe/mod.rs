@@ -125,9 +125,11 @@ pub fn bash(inner: ToolSpec) -> ToolSpec {
     ToolSpec { exec, ..inner }
 }
 
-/// `serde_json` maps are ordered by key, so equal arguments give equal keys
-/// however the model ordered them.
+/// ACP enables serde_json's preserve_order feature across the binary.
+/// Normalize object keys only for comparison, preserving array order.
 fn call_key(tool: &str, args: &Args) -> String {
+    let mut args = args.clone();
+    args.sort_all_objects();
     format!("{tool} {args}")
 }
 

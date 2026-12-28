@@ -9,8 +9,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agent_context::{HunkTracker, TrackingMode};
 use agent_tools_fs::commit::{WriteObserver, WriteObserverSlot};
+use husk_context::{HunkTracker, TrackingMode};
 
 /// Cloning shares the tracker: the host keeps one handle, the context's
 /// observer slot and extension map hold the others.

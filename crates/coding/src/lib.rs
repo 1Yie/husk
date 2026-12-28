@@ -1,4 +1,4 @@
-//! agent-coding — the coding product's semantics, one layer above the kernel.
+//! husk-coding — the coding product's semantics, one layer above the kernel.
 //!
 //! Everything here names a coding-specific concept: the plan/goal
 //! turn contracts and the coding turn policy. The
@@ -6,10 +6,9 @@
 //! assembles this crate into the kernel's mode table, policy slot and
 //! registries at spawn time.
 //!
-//! Dependency law: agent-coding depends on the kernel, never the reverse.
+//! Dependency law: husk-coding depends on the kernel, never the reverse.
 
 pub mod computer_policy;
-pub mod control;
 pub mod goal;
 pub mod observe;
 pub mod plan;

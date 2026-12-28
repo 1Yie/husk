@@ -1,26 +1,29 @@
 //! `skill` — the agent-facing adapter over the skill backend.
 //!
-//! Discovery, loading, rendering and caching live in the `agent-skills` crate; this file
-//! is only the tool contract: args in, framed instructions out. The prompt carries
-//! a catalog (name + clipped description) and a body is fetched on demand —
-//! inlining every body would cost tens of thousands of tokens per turn.
+//! The catalog combines installed manifests with embedded Husk procedures.
+//! The model discovers metadata first and fetches a body only on demand.
 //!
 //! Read-only and auto-approved: it reads instruction files, never the workspace.
 //! Loading a skill grants nothing — the text lands as instructions, and every
 //! action it asks for still goes through the normal tool policy.
 
+mod catalog;
+
+pub use catalog::{builtin_source, builtin_tool, catalog_line, Catalog};
+
 use std::sync::Arc;
 
+use crate::policy::CodingPolicy;
 use agent_capabilities::WorkspaceCtx;
+use agent_kernel::turn_policy::TurnPolicy;
 use futures::FutureExt;
 
-use agent_kernel::tools::registry::{schema_for, ExecFn, ToolError, ToolResult, ToolSpec};
-use agent_skills::SkillManager;
+use agent_kernel::tools::registry::{schema_for, ExecFn, ToolCtx, ToolError, ToolResult, ToolSpec};
+use agent_skills::SkillMetadata;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct SkillArgs {
-    /// Skill name exactly as the catalog lists it (e.g. `review`).
-    /// Omit when `list` is set.
+    /// Exact name from the current catalog. If unsure, omit and use list=true first.
     name: Option<String>,
     /// Arguments for the skill. An object keyed by the names the skill
     /// declares (`{"path": "src/x.rs"}`) is validated against them; a plain
@@ -38,65 +41,73 @@ struct SkillArgs {
     offset: Option<usize>,
 }
 
+fn invoke(
+    parsed: SkillArgs,
+    ctx: &ToolCtx,
+    skills: Vec<SkillMetadata>,
+) -> Result<ToolResult, ToolError> {
+    let policy = CodingPolicy::from_ctx(ctx);
+    let registry = ctx.active_registry.read().unwrap().clone();
+    let skills = skills.into_iter().filter(|s| {
+        builtin_tool(s).is_none_or(|tool| {
+            registry.as_ref().is_none_or(|r| r.spec(tool).is_some())
+                && policy.advertise_tool(ctx, tool)
+        })
+    });
+    // Search the complete catalog before paging. No skill body is needed.
+    if parsed.list.unwrap_or(false) {
+        let query = parsed.query.unwrap_or_default().trim().to_lowercase();
+        let offset = parsed.offset.unwrap_or_default();
+        let matches: Vec<_> = skills
+            .filter(|s| {
+                query.is_empty()
+                    || s.name.to_lowercase().contains(&query)
+                    || s.description.to_lowercase().contains(&query)
+            })
+            .collect();
+        let entries: Vec<_> = matches
+            .iter()
+            .skip(offset)
+            .take(16)
+            .map(catalog_line)
+            .collect();
+        return Ok(ToolResult::text(
+            serde_json::json!({
+                "total":matches.len(), "offset":offset, "skills":entries,
+            })
+            .to_string(),
+        ));
+    }
+    // Missing name is a caller mistake, not a lookup miss — the
+    // registry's convention is an `Args` error for that.
+    let name = parsed.name.as_deref().map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        return Err(ToolError::Args(
+            "`skill` needs a `name` (or `list: true` for the catalog)".into(),
+        ));
+    }
+    let args = parsed.args.as_ref();
+    let mut skill = catalog::load_from(skills, name, args.and_then(serde_json::Value::as_str))
+        .map_err(ToolError::Failed)?;
+    if let Some(value) = args.filter(|v| !v.is_string()) {
+        skill.arguments = Some(
+            agent_skills::loader::parse_named_args(value, &skill.declared)
+                .map_err(ToolError::Failed)?,
+        );
+    }
+    // The shared renderer uses the path as a provenance label.
+    if skill.path.as_os_str().is_empty() {
+        skill.path = "Husk built-in".into();
+    }
+    Ok(ToolResult::text(agent_skills::prompt::for_model(&skill)))
+}
+
 pub fn spec() -> ToolSpec {
     let exec: ExecFn = Arc::new(|args, ctx| {
-        let parsed: SkillArgs = match serde_json::from_value(args) {
-            Ok(a) => a,
-            Err(e) => {
-                return async move { Err(ToolError::Args(format!("skill args: {e}"))) }.boxed()
-            }
-        };
         async move {
-            let manager = SkillManager::new(ctx.root()?.to_path_buf());
-            // Search the complete catalog before paging. No skill body is needed.
-            if parsed.list.unwrap_or(false) {
-                let query = parsed.query.unwrap_or_default().trim().to_lowercase();
-                let offset = parsed.offset.unwrap_or_default();
-                let mut matches: Vec<_> = manager
-                    .list()
-                    .into_iter()
-                    .filter(|s| {
-                        query.is_empty()
-                            || s.name.to_lowercase().contains(&query)
-                            || s.description.to_lowercase().contains(&query)
-                    })
-                    .collect();
-                // Match the host index: local skills first, stable name order within each scope.
-                matches.sort_by_key(|s| s.global);
-                let entries: Vec<_> = matches
-                    .iter()
-                    .skip(offset)
-                    .take(16)
-                    .map(|s| agent_skills::prompt::line(s, usize::MAX))
-                    .collect();
-                return Ok(ToolResult::text(
-                    serde_json::json!({
-                        "total":matches.len(), "offset":offset, "skills":entries,
-                    })
-                    .to_string(),
-                ));
-            }
-            // Missing name is a caller mistake, not a lookup miss — the
-            // registry's convention is an `Args` error for that.
-            let name = parsed.name.as_deref().map(str::trim).unwrap_or("");
-            if name.is_empty() {
-                return Err(ToolError::Args(
-                    "`skill` needs a `name` (or `list: true` for the catalog)".into(),
-                ));
-            }
-            let loaded = match parsed.args.as_ref() {
-                // A bare string stays free-form; anything that is not an object
-                // is a caller mistake the model can fix immediately.
-                Some(serde_json::Value::String(text)) => manager.load(name, Some(text)),
-                Some(value) => manager.load_named(name, value),
-                None => manager.load(name, None),
-            };
-            match loaded {
-                Ok(skill) => Ok(ToolResult::text(agent_skills::prompt::for_model(&skill))),
-                // Errors carry "did you mean …" / "unknown argument `x` — this
-                // skill declares: …" so the model corrects itself in one step.
-                Err(message) => Err(ToolError::Failed(message)),
-            }
+            let parsed = serde_json::from_value(args)
+                .map_err(|e| ToolError::Args(format!("skill args: {e}")))?;
+            invoke(parsed, &ctx, Catalog::new(ctx.root()?).list())
         }
         .boxed()
     });
@@ -104,7 +115,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "skill",
         schema: schema_for::<SkillArgs>(
-            "Load a matching skill by name within the authorized scope. Pass declared args as an object. Discover metadata via list=true, optional query and offset (16 per page).",
+            "Load only an exact name from the current skill catalog. If unsure, discover via list=true with optional query and offset (16 per page). Never guess names. If none matches, continue without a skill. Pass declared args as an object.",
         ),
         // Reads instruction files only — no workspace mutation, so it is
         // auto-approved and stays available in plan mode.
@@ -160,6 +171,105 @@ mod tests {
         Arc::new(agent_kernel::tools::registry::ToolCtx::new().with_workspace(root))
     }
 
+    #[test]
+    fn builtins_follow_the_same_live_scope_for_discovery_and_load() {
+        use crate::policy::{BrowserAvailable, DesktopAvailable, DeviceScope};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Keep real global installs from shadowing the two embedded skills.
+        let run = |ctx: &ToolCtx, args| {
+            invoke(
+                serde_json::from_value(args).unwrap(),
+                ctx,
+                catalog::merge(vec![]),
+            )
+        };
+        let check = |ctx: &ToolCtx, computer: bool, browser: bool| {
+            let page = run(ctx, json!({"list": true})).unwrap().content;
+            for (name, visible) in [("computer-control", computer), ("browser-control", browser)] {
+                assert_eq!(page.contains(name), visible, "{page}");
+                let result = run(ctx, json!({"name": name, "args": "selected window"}));
+                if visible {
+                    assert!(page.contains("(built-in)"));
+                    let text = result.unwrap().content;
+                    assert!(text.contains("(source: Husk built-in)"));
+                    assert!(text.contains("Skill arguments: selected window"));
+                    assert!(!text.contains("SKILL.md"));
+                } else {
+                    assert!(matches!(result, Err(ToolError::Failed(_))));
+                }
+            }
+        };
+        let mut ctx = ToolCtx::new();
+        check(&ctx, false, false);
+        let grant = Arc::new(AtomicBool::new(true));
+        let live = grant.clone();
+        ctx.ext.insert(Arc::new(DesktopAvailable(Box::new(move || {
+            live.load(Ordering::Acquire)
+        }))));
+        check(&ctx, true, false);
+        ctx.ext
+            .insert(Arc::new(BrowserAvailable(Box::new(|| true))));
+        check(&ctx, true, true);
+        // Plan mode can hold a device grant while omitting its tools.
+        let mut restricted = agent_kernel::tools::registry::ToolRegistry::new();
+        restricted.register(spec());
+        *ctx.active_registry.write().unwrap() = Some(Arc::new(restricted));
+        check(&ctx, false, false);
+        *ctx.active_registry.write().unwrap() = None;
+        ctx.depth = 1;
+        check(&ctx, false, false);
+        ctx.depth = 0;
+        grant.store(false, Ordering::Release);
+        check(&ctx, false, true);
+        ctx.ext
+            .insert(Arc::new(DeviceScope(Box::new(|tool| tool == "computer"))));
+        check(&ctx, false, false);
+        grant.store(true, Ordering::Release);
+        check(&ctx, true, false);
+    }
+
+    #[test]
+    fn installed_skills_shadow_builtins_without_becoming_device_skills() {
+        let (dir, _) = temp_root_with_skill();
+        let mut local = agent_skills::scanner::scan_skills(dir.path())
+            .pop()
+            .unwrap();
+        local.name = "Computer-Control".into();
+        let mut global = local.clone();
+        global.global = true;
+        global.name = "computer-control".into();
+        for (entries, expected_global) in
+            [(vec![global.clone()], true), (vec![global, local], false)]
+        {
+            let merged = catalog::merge(entries);
+            assert_eq!(merged.len(), 2);
+            let winner = &merged[0];
+            assert_eq!(winner.global, expected_global);
+            assert!(builtin_tool(winner).is_none());
+            assert!(builtin_source(winner).is_none());
+            assert_eq!(builtin_tool(&merged[1]), Some("browser_snapshot"));
+            assert!(builtin_source(&merged[1]).unwrap().starts_with("---"));
+            let result = invoke(
+                serde_json::from_value(json!({"name": winner.name})).unwrap(),
+                &ToolCtx::new(),
+                merged,
+            )
+            .unwrap();
+            assert!(result.content.contains("Do the thing."));
+        }
+    }
+
+    #[test]
+    fn catalog_rescans_after_a_manifest_is_deleted() {
+        let (dir, name) = temp_root_with_skill();
+        let catalog = Catalog::new(dir.path());
+        let manifest = catalog.load(&name, None).unwrap().path;
+        std::fs::remove_file(manifest).unwrap();
+        assert!(!catalog.list().iter().any(|s| s.name == name));
+        assert!(catalog.load(&name, None).is_err());
+    }
+
     #[tokio::test]
     async fn loads_a_skill_and_names_its_manifest() {
         let (dir, name) = temp_root_with_skill();
@@ -184,7 +294,7 @@ mod tests {
             .unwrap()
             .content;
 
-        let manager = SkillManager::new(dir.path());
+        let manager = Catalog::new(dir.path());
         let loaded = manager.load(&name, None).unwrap();
         let via_dollar = agent_skills::prompt::for_user(&loaded, &format!("${name}"));
 
@@ -255,16 +365,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_name_suggests_and_missing_name_is_an_arg_error() {
+    async fn unknown_name_requires_discovery_and_missing_name_is_an_arg_error() {
         let (dir, name) = temp_root_with_skill();
-        // A near miss, not a different name: the suggestion must actually fire.
         let typo = format!("{}zz", &name[..name.len() - 2]);
         let err = (spec().exec)(json!({"name": typo}), ctx(dir.path()))
             .await
             .expect_err("unknown skill");
         let msg = format!("{err}");
-        assert!(msg.contains("did you mean"), "{msg}");
-        assert!(msg.contains(&name), "{msg}");
+        assert!(msg.contains("list=true"), "{msg}");
+        assert!(!msg.contains(&name), "{msg}");
 
         // No name at all is an argument error, not a lookup miss.
         let err = (spec().exec)(json!({}), ctx(dir.path()))

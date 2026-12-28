@@ -9,7 +9,7 @@ use agent_kernel::tools::registry::{
     schema_for, ExecFn, ToolClass, ToolError, ToolResult, ToolSpec,
 };
 
-use agent_context::memory::MemoryStore;
+use husk_context::memory::MemoryStore;
 
 /// Shared, swappable handle to the workspace memory store. Cloning shares the
 /// same slot, so a subagent or a tool sees the owning actor's current switch
@@ -93,7 +93,7 @@ pub fn spec() -> ToolSpec {
             if parsed.global || ctx.depth!=0 {
                 return Err(ToolError::Failed("only the user can save global preferences; use /remember".into()));
             }
-            if agent_context::memory::distill::looks_secret(value) {
+            if husk_context::memory::distill::looks_secret(value) {
                 return Err(ToolError::Args(
                     "refused: this looks like a credential — memory keeps preferences \
                      and project facts, never secrets. Store the reference (e.g. the \

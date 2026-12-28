@@ -1,6 +1,6 @@
 [package]
-name = "agent-coding"
-version = "0.1.0"
+name = "husk-coding"
+version = "0.2.0"
 edition = "2021"
 description = "The coding product's semantics: plan/goal contracts and the coding turn policy"
 license = "MIT"
@@ -8,7 +8,7 @@ license = "MIT"
 [dependencies]
 agent-kernel = { workspace = true }
 agent-capabilities = { workspace = true }
-agent-context = { path = "../context" }
+husk-context.workspace = true
 agent-tools-fs = { workspace = true }
 agent-ipc = { workspace = true }
 agent-skills.workspace = true

@@ -63,6 +63,8 @@ impl CodingPolicy {
 }
 
 /// Host capability checked when building each foreground request.
+pub struct DeviceScope(pub Box<dyn Fn(&str) -> bool + Send + Sync>);
+pub struct DesktopAvailable(pub Box<dyn Fn() -> bool + Send + Sync>);
 pub struct BrowserAvailable(pub Box<dyn Fn() -> bool + Send + Sync>);
 
 #[async_trait::async_trait]
@@ -70,12 +72,17 @@ impl TurnPolicy for CodingPolicy {
     fn advertise_tool(&self, ctx: &ToolCtx, name: &str) -> bool {
         if ctx
             .ext
-            .get::<crate::control::ControlScope>()
-            .is_some_and(|scope| scope.check(name, false).is_err())
+            .get::<DeviceScope>()
+            .is_some_and(|scope| !(scope.0)(name))
         {
             return false;
         }
         match name {
+            // Native tools are only usable with an explicit, live window grant.
+            // Omit the entire family on ordinary turns and in child contexts.
+            "computer" | "ui_snapshot" | "screenshot" => {
+                ctx.depth == 0 && ctx.ext.get::<DesktopAvailable>().is_some_and(|d| (d.0)())
+            }
             _ if name.starts_with("browser_") => {
                 ctx.depth == 0
                     && ctx
@@ -206,7 +213,7 @@ pub fn coding_policy_factory(
         crate::install_contract(ctx);
         // The child's own tracker, never the parent's: a child's writes must
         // not land in the parent's undo history.
-        crate::tracker::WriteTracker::new(agent_context::TrackingMode::AgentOnly).install(ctx);
+        crate::tracker::WriteTracker::new(husk_context::TrackingMode::AgentOnly).install(ctx);
         // Its own ledger too: the child cannot see what the parent read, so
         // "you saw this already" would be false there.
         crate::observe::ObservationLedger::install(ctx);
@@ -220,6 +227,31 @@ mod tests {
     use agent_kernel::invocation_scope::{InvocationIdentity, InvocationScope};
     use agent_kernel::turn_policy::TurnView;
 
+    #[test]
+    fn desktop_tools_require_a_live_foreground_grant() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut ctx = ToolCtx::new();
+        let policy = CodingPolicy::from_ctx(&ctx);
+        let tools = ["computer", "ui_snapshot", "screenshot"];
+        let visible = |ctx: &ToolCtx, expected| {
+            for tool in tools {
+                assert_eq!(policy.advertise_tool(ctx, tool), expected, "{tool}");
+            }
+        };
+        visible(&ctx, false);
+        let grant = Arc::new(AtomicBool::new(true));
+        let active = grant.clone();
+        ctx.ext.insert(Arc::new(DesktopAvailable(Box::new(move || {
+            active.load(Ordering::Acquire)
+        }))));
+        visible(&ctx, true);
+        ctx.depth = 1;
+        visible(&ctx, false);
+        ctx.depth = 0;
+        grant.store(false, Ordering::Release);
+        visible(&ctx, false);
+    }
+
     fn workspace() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("unowned")).unwrap();
@@ -229,7 +261,7 @@ mod tests {
     fn scoped(root: &std::path::Path, id: &str, tracking: bool) -> InvocationScope {
         let mut ctx = ToolCtx::new().with_workspace(root);
         if tracking {
-            crate::tracker::WriteTracker::new(agent_context::TrackingMode::AgentOnly)
+            crate::tracker::WriteTracker::new(husk_context::TrackingMode::AgentOnly)
                 .install(&mut ctx);
         }
         InvocationScope::new(
@@ -271,7 +303,7 @@ mod tests {
         let child_root = workspace();
         let mut parent = ToolCtx::new().with_workspace(parent_root.path());
         crate::install_contract(&mut parent);
-        crate::tracker::WriteTracker::new(agent_context::TrackingMode::AgentOnly)
+        crate::tracker::WriteTracker::new(husk_context::TrackingMode::AgentOnly)
             .install(&mut parent);
         let mut child = ToolCtx::new().with_workspace(child_root.path());
         let child_policy = coding_policy_factory()(&parent, &mut child);

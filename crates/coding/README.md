@@ -1,4 +1,4 @@
-# agent-coding
+# husk-coding
 
 Coding contracts and tools assembled by Husk over `agent-kernel`.
 
@@ -9,8 +9,8 @@ Coding contracts and tools assembled by Husk over `agent-kernel`.
 `install_contract(&mut ctx)`.
 
 `before_dispatch` resolves the executing workspace and write tracker from the
-current `ToolCtx`. Action limits and follow-up counters belong to the policy
-for the whole turn, including calls through multiple execution scopes.
+current `ToolCtx`. Plan and Goal follow-up counters belong to the policy for the whole turn.
+The host supplies the live device scope used when advertising tools.
 `begin_turn` resets that turn state. A scoped call requires its own tracker and
 an installed workspace.
 
@@ -28,5 +28,5 @@ and command-hook binding belong to the host's scope assembly.
 From the workspace root:
 
 ```sh
-CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 nice -n 10 cargo test --locked -p agent-coding
+CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 nice -n 10 cargo test --locked -p husk-coding
 ```
