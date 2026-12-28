@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod browser;
+mod capabilities;
 mod checkpoint;
 pub mod child_route;
 pub mod code_mode;
@@ -32,8 +33,9 @@ pub mod sandbox_prefs;
 pub mod session;
 pub mod session_manager;
 pub mod subagents;
-mod tool_text;
 pub mod todo_store;
+mod tool_loading;
+mod tool_text;
 
 pub use husk_coding::skill;
 

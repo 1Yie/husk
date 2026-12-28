@@ -2686,6 +2686,30 @@ async fn mode_contracts_and_optional_tools_match_the_actual_request() {
         assert_eq!(state.contains("`submit_plan`"), mode == "plan");
         assert_eq!(state.contains("`goal_complete`"), mode == "goal");
         assert_eq!(state.contains("`officecli`"), mode == "office");
+        let visible = crate::capabilities::Capabilities::from_schema(request.tools.as_ref());
+        for name in [
+            "serena",
+            "bash",
+            "codemode",
+            "batch_execute",
+            "delegate",
+            "bg_run",
+            "service",
+            "skill",
+            "computer",
+            "browser_snapshot",
+        ] {
+            assert_eq!(
+                state.contains(&format!("`{name}`"))
+                    || (name == "serena" && state.contains("serena({")),
+                visible.has(name),
+                "{mode} {name}"
+            );
+        }
+        assert!(!fixed.contains("serena_list_tools"));
+        if visible.has("serena") {
+            assert!(state.contains(r#"serena({"tool":"serena_list_tools"})"#));
+        }
         let tools = request.tools.as_ref().unwrap().as_array().unwrap();
         for hidden in ["remember", "memory_search", "blueprint", "blueprint_edit"] {
             assert!(
@@ -3183,4 +3207,32 @@ async fn hook_notes_are_request_data_and_never_persist_as_system_instructions() 
     assert_eq!(note.notice, Some(NoticeKind::Hidden));
     assert!(!requests[1].messages.iter().any(has_note));
     assert!(!actor.history().iter().any(has_note));
+}
+
+#[tokio::test]
+async fn optional_tools_load_only_on_matching_search_and_reset_next_turn() {
+    let f = Fixture::new();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    for args in [
+        serde_json::json!({}),
+        serde_json::json!({"query":"no-match-xyz"}),
+    ] {
+        f.provider.scripted.push_script(call("tool_search", args));
+    }
+    f.provider
+        .scripted
+        .push_script(call("tool_search", serde_json::json!({"query":"符号"})));
+    f.provider.scripted.script_text("done");
+    prompt(&mut actor, "find a tool").await;
+    f.provider.scripted.script_text("ok");
+    prompt(&mut actor, "new task").await;
+    let requests = f.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for (i, r) in requests.iter().enumerate() {
+        let tools = crate::capabilities::Capabilities::from_schema(r.tools.as_ref());
+        assert!(tools.has("tool_search") && tools.has("smart_read"));
+        assert_eq!(tools.has("serena"), i == 3);
+        assert_eq!(current(r).contains("serena_list_tools"), i == 3);
+        assert!(!tools.has("service"));
+    }
 }

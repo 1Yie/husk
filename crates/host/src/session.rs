@@ -23,6 +23,7 @@ use crate::commands::{CommandCtx, CommandRegistry, CommandResult, ControlOp};
 use agent_kernel::channels::ui_channels;
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::hooks::HookChain;
+#[cfg(test)]
 use agent_kernel::tools::registry::ToolClass;
 use agent_kernel::tools::{ToolCtx, ToolRegistry};
 
@@ -591,129 +592,12 @@ pub struct SessionConfig {
     pub memory_distill: bool,
 }
 
-/// The host-added tools every full registry carries on top of the kernel's
-/// builtins. The child registry draws from the same list and then excludes
-/// capabilities that only the parent may hold.
-fn host_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
-    vec![
-        agent_kernel::tools::batch::spec_with(batch_profile()),
-        // The file tools and the shell are described against each other —
-        // observe the workspace with the former, run commands with the latter.
-        husk_coding::observe::read(agent_tools_fs::fs_read::spec()),
-        agent_tools_fs::fs_patch::spec(),
-        agent_tools_fs::apply_patch::spec(),
-        husk_coding::observe::list(agent_tools_fs::list_dir::spec()),
-        husk_coding::observe::grep(agent_tools_fs::grep::spec()),
-        agent_tools_shell::test_runner::spec(),
-        husk_coding::observe::bash(agent_tools_shell::bash::spec()),
-        agent_tools_shell::services::spec(),
-        agent_tools_shell::bg::spec(),
-        agent_tools_web::web_fetch::spec(),
-        agent_tools_web::web_fetch::spec_alias(),
-        crate::desktop::screenshot_spec(),
-        crate::control::guarded(agent_tools_computer::computer::spec()),
-        husk_coding::skill::spec(),
-        prompt::lookup_spec(),
-        agent_tools_serena::spec(),
-    ]
-}
-
-pub(crate) fn batch_query(name: &str, args: &serde_json::Value) -> bool {
-    name == "bash"
-        && args.as_object().is_some_and(|obj| {
-            obj.keys()
-                .all(|k| matches!(k.as_str(), "command" | "timeout_secs" | "persistent"))
-        })
-        && matches!(
-            args.get("persistent"),
-            None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
-        )
-        && args
-            .get("command")
-            .and_then(|v| v.as_str())
-            .is_some_and(agent_tools_shell::risk::batch_readonly)
-}
-
-/// `batch_execute` described with Husk's own observation tools, plus the
-/// argument signatures a nameless batch item is recognised by.
-fn batch_profile() -> agent_kernel::tools::batch::BatchProfile {
-    static DESCRIPTION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let example = r#"{"calls":[{"tool":"smart_read","args":{"path":"src/lib.rs"}},{"tool":"smart_grep","args":{"pattern":"TODO"}}]}"#;
-        format!("Group 2–16 independent observations (smart_read, list_dir, smart_grep, web_fetch). Example: {example}. Up to 4 run concurrently. Check each ordered result for errors. When bash is available, batch only non-persistent read-only queries with literal arguments (single commands or `&&` chains, e.g. git log -8 --oneline, git diff --name-status, git status --short && git branch --show-current). Eligibility depends on each subcommand and its arguments. No mutations, `cd`, shell expansion, pipes, `;`/`||`/background chains, redirection, tests, delegation, control tools or nested batches. Retry only failed items separately when permitted.")
-    });
-    agent_kernel::tools::batch::BatchProfile {
-        description: Some(&DESCRIPTION),
-        example_call: Some(r#"{"tool":"smart_read","args":{"path":"src/lib.rs"}}"#),
-        infer: vec![
-            (&["url"], "web_fetch"),
-            (&["pattern", "regex", "max_hits"], "smart_grep"),
-        ],
-    }
-}
-
-/// Tools only the parent holds. `remember` writes the persona every later
-/// parent turn reads; a delegated child works on untrusted content and must
-/// not write that, so it is registered here and never in the child base.
-fn parent_only_tools() -> Vec<agent_kernel::tools::registry::ToolSpec> {
-    vec![
-        husk_coding::remember::spec(),
-        husk_coding::remember::search_spec(),
-        crate::control::guarded(agent_tools_computer::ui::spec()),
-    ]
-}
-
-/// Build the `office` mode tool registry from a base registry (parent or child):
-/// drop pure code-repository tools (`serena`, `smart_test_runner`, `service`),
-/// attach `office_*` document tools when `officecli` is available, and always
-/// attach asset tools (`image_search`, `web_download`, `view_image`).
-fn office_registry(base: &ToolRegistry, with_office_cli: bool) -> ToolRegistry {
-    let mut reg = base.filtered(|s| !matches!(s.name, "serena" | "smart_test_runner" | "service"));
-    if with_office_cli {
-        for spec in agent_tools_office::office::specs() {
-            reg.register(spec);
-        }
-    }
-    for spec in agent_tools_web::assets::specs() {
-        reg.register(spec);
-    }
-    reg
-}
-
-/// The parent's base registry and the base a delegated child draws from
-/// (no `delegate`, `remember`, `computer` or human-interaction tools).
-pub fn base_registries() -> (ToolRegistry, ToolRegistry) {
-    let mut full = ToolRegistry::with_builtins();
-    full.register(agent_kernel::tools::link::workspace_spec());
-    for mut spec in host_tools() {
-        if crate::profile::headless() && matches!(spec.name, "computer" | "screenshot") {
-            continue;
-        }
-        // The generic extensions also serve hosts allowing unrestricted reads.
-        // Publish Husk's narrower policy through native, script and child schemas.
-        let description = match spec.name {
-            "smart_read" => Some("Read one granted file in place of `cat` / `sed -n`. Modes: outline, numbered range (up to 1000 lines), search. Returns content_hash. Consider batch_execute for independent reads. Request a link for outside paths."),
-            "smart_grep" => Some("Search granted files instead of `grep` / `rg`. Respects .gitignore. Use path, glob and `context: N` (max 10). Check skipped files and hit limits. Request a link for outside paths."),
-            "bash" => Some("Run builds, tests, git, scripts or diagnostics within granted roots. Not for looking at workspace files or bypassing denied access. Use patch tools for edits. Output capped at 20 KB. persistent=true starts a managed service, controlled with service. Sandbox and network limits still apply."),
-            _ => None,
-        };
-        if let Some(text) = description {
-            spec.schema["description"] = text.into();
-        }
-        full.register(spec);
-    }
-    let child = full.filtered(|s| {
-        !agent_kernel::tools::delegate::PARENT_ONLY_TOOLS.contains(&s.name)
-            && s.name != "computer"
-            && s.class != ToolClass::HumanInteraction
-    });
-    for spec in parent_only_tools() {
-        if crate::profile::headless() && spec.name == "ui_snapshot" {
-            continue;
-        }
-        full.register(spec);
-    }
-    (full, child)
-}
+pub(crate) mod catalog;
+pub use catalog::base_registries;
+pub(crate) use catalog::batch_query;
+#[cfg(test)]
+use catalog::host_tools;
+use catalog::office_registry;
 
 /// What opened the turn being run — the only difference between a user prompt
 /// and a background wake-up once the shared bookkeeping starts.

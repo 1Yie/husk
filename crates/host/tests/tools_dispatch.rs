@@ -54,6 +54,7 @@ async fn registry_lists_the_host_tools() {
         "skill",
         "context_lookup",
         "serena",
+        "tool_search",
         // Asking for another directory is a kernel tool; the host decides
         // what a grant means (and refuses when it installed nothing).
         "link_workspace",

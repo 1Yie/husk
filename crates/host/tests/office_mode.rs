@@ -228,6 +228,12 @@ async fn office_degrades_cleanly_when_officecli_is_unavailable() {
 /// readonly filtering), while build-mode children stay free of office tools.
 #[tokio::test]
 async fn office_subagent_inherits_office_and_asset_tools() {
+    for (mode, cli) in [("office", true), ("office", false), ("build", true)] {
+        check_child_mode(mode, cli).await;
+    }
+}
+
+async fn check_child_mode(mode: &str, cli: bool) {
     let dir = tempfile::tempdir().unwrap();
     let stub = Arc::new(ScriptedProvider::new());
     // Parent calls delegate (readonly child), child replies, parent replies.
@@ -276,6 +282,9 @@ async fn office_subagent_inherits_office_and_asset_tools() {
         plugins: None,
         provider_name: "test".into(),
     });
+    *actor.agent_mode_writer().write().unwrap() = mode.into();
+    actor.set_office_cli_available(false);
+    actor.set_office_cli_available(cli);
     actor.set_subagent_model(None);
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -301,7 +310,8 @@ async fn office_subagent_inherits_office_and_asset_tools() {
         "view_image",
     ] {
         assert!(
-            child_tools.contains(&expected_ro.to_string()),
+            child_tools.contains(&expected_ro.to_string())
+                == (mode == "office" && (cli || !expected_ro.starts_with("office_"))),
             "readonly office child missing {expected_ro}: {child_tools:?}"
         );
     }

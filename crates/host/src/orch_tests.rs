@@ -350,7 +350,9 @@ async fn execution_deployment_window_triggers_compaction_before_routed_fitting()
     small.context_window = Some(20_000);
     cfg.providers.get_mut("test").unwrap().models[1] = small.into();
     actor.orch.configure_app(&cfg);
-    let early = (0..1600)
+    // The initial schema excludes optional tools. Cross the compaction threshold
+    // even with the smaller wire prefix.
+    let early = (0..1900)
         .map(|i| format!("original evidence {i:05}"))
         .collect::<String>();
     stub.script_text(&early);
@@ -856,6 +858,9 @@ async fn read_only_roles_cannot_settle_the_host_contract_or_mutate_the_todo_list
         }
         run(&mut actor).await;
         let tools = stub.tool_names.lock().unwrap();
+        for required in ["context_lookup", "skill"] {
+            assert!(tools[0].iter().any(|n| n == required), "{mode}: {required}");
+        }
         assert!(tools[0].iter().any(|n| n == "smart_read"));
         if name != "batch_execute" {
             assert!(!tools[0].iter().any(|n| n == name), "{mode}: {name}");

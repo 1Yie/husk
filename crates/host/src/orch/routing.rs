@@ -52,6 +52,7 @@ impl Router {
                 s.readonly
                     && !s.staged
                     && (s.class == ToolClass::Observation
+                        || matches!(name, "context_lookup" | "skill")
                         || (s.class == ToolClass::Orchestration && name == "batch_execute"))
             }),
             ToolAccess::Session => true,
@@ -66,8 +67,13 @@ impl Router {
                 .is_some_and(|name| self.permitted(name, registry.spec(name).as_deref()))
         });
         for tool in &mut schema {
-            if tool["function"]["name"] == "delegate" {
-                tool["function"]["description"] = json!("Delegate explicitly authorized independent work in the foreground on the current model. Supply a complete brief.");
+            crate::tool_text::script(tool);
+            if let Some(description) = tool["function"]["name"]
+                .as_str()
+                .and_then(crate::tool_text::get)
+                .and_then(|text| text.routed.as_deref())
+            {
+                tool["function"]["description"] = json!(description);
             }
         }
         (!schema.is_empty()).then_some(Value::Array(schema))
@@ -360,7 +366,6 @@ impl RoundRouter for Router {
         if self.child.is_none() && self.blocked.is_empty() {
             self.role = self.next_role(history, std::mem::take(&mut book.completed), mode);
         }
-        let live = self.child.is_none().then(|| self.context.render());
         let child_id = self.child.as_ref().map(|c| c.id);
         if let Some(child) = &mut self.child {
             if child.turn != book.turn {
@@ -387,6 +392,10 @@ impl RoundRouter for Router {
             {
                 continue;
             }
+            let live = self
+                .child
+                .is_none()
+                .then(|| self.context.render_for(schema.as_ref()));
             let config = &self.policy.roles[&role];
             let mut targets = match &self.child {
                 Some(child) => vec![child.target.clone()],

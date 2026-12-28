@@ -165,24 +165,15 @@ impl RequestMemory {
         if self.observations.is_empty() {
             return;
         }
-        let has = |name: &str| {
-            tools
-                .and_then(|t| t.as_array())
-                .is_some_and(|ts| ts.iter().any(|t| t["function"]["name"] == name))
-        };
-        let skills = has("skill");
-        let agents = has("delegate");
+        let capabilities = crate::capabilities::Capabilities::from_schema(tools);
         let available = budget.saturating_sub(agent_kernel::compaction::estimate_tokens(view));
         let cap = available.min(budget / 12).min(1200);
         let mut text = OBSERVATIONS.to_owned();
         let mut limited = false;
         let mut used = crate::context_breakdown::est_text(&text) as usize + 16;
         for (kind, line) in &self.observations {
-            match *kind {
-                "skill" if !skills => continue,
-                "computer" | "browser_snapshot" if !skills || !has(kind) => continue,
-                "agent" if !agents => continue,
-                _ => {}
+            if !capabilities.shows(kind) {
+                continue;
             }
             let cost = crate::context_breakdown::est_text(line) as usize + 1;
             if used + cost > cap {
@@ -438,6 +429,14 @@ impl LiveContext {
         self.image_input.store(enabled, Ordering::Relaxed);
     }
 
+    pub(crate) fn tool_mode(&self) -> (AgentMode, bool) {
+        let mode = self.mode.read().unwrap_or_else(|e| e.into_inner());
+        (
+            AgentMode::from_str(&mode),
+            self.office_cli_available.load(Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn set_office_cli_available(&self, available: bool) {
         self.office_cli_available
             .store(available, Ordering::Relaxed);
@@ -481,7 +480,18 @@ impl LiveContext {
         prompt.is_some() && messages.first() == prompt.as_ref()
     }
 
+    pub(crate) fn projection_tokens(&self) -> usize {
+        let mode = AgentMode::from_str(&self.mode.read().unwrap_or_else(|e| e.into_inner()));
+        agent_kernel::compaction::estimate_tokens(&[ChatMessage::system(self.render())])
+            + crate::capabilities::guidance_reserve(mode)
+    }
+
     pub(crate) fn render(&self) -> String {
+        self.render_for(None)
+    }
+
+    pub(crate) fn render_for(&self, tools: Option<&serde_json::Value>) -> String {
+        let caps = crate::capabilities::Capabilities::from_schema(tools);
         // No lock crosses an await; mode/gate/roots have no second state copy.
         // These slots are independent (as are their IPC writers), not an atomic
         // cross-setting transaction. Read mode here, never infer build from a
@@ -496,9 +506,8 @@ impl LiveContext {
         let roots = self.linked.snapshot();
         let masker = self.masker.read().unwrap_or_else(|e| e.into_inner());
         let agent_mode = AgentMode::from_str(&mode);
-        let contract = if agent_mode == AgentMode::Office
-            && !self.office_cli_available.load(Ordering::Relaxed)
-        {
+        let office_cli = self.office_cli_available.load(Ordering::Relaxed);
+        let contract = if agent_mode == AgentMode::Office && !office_cli {
             AgentMode::office_unavailable_prompt()
         } else {
             agent_mode.prompt_block()
@@ -547,9 +556,15 @@ impl LiveContext {
             now.date(),
             now.offset()
         ));
+
         if self.memory.get().and_then(|h| h.get()).is_some() {
-            out.push_str("\nMemory is enabled. Use `memory_search` for relevant project decisions or Wiki context when missing. Verify unverified_hint independently and report disputed evidence. \
-                Use `remember` when available for explicit preferences, durable project facts, decisions or lessons. Never cite recalled memory as new evidence. Quote the user's wording and say whether it was saved or held for review.\n");
+            out.push_str("\nMemory is enabled. Verify unverified_hint independently and report disputed evidence. Never cite recalled memory as new evidence.\n");
+            if caps.has("memory_search") {
+                crate::tool_text::guide(&mut out, "memory_search");
+            }
+            if caps.has("remember") && agent_mode != AgentMode::Plan {
+                crate::tool_text::guide(&mut out, "remember");
+            }
         }
         if let Some(display) = *crate::prefs::REPLY_DISPLAY
             .read()
@@ -557,6 +572,7 @@ impl LiveContext {
         {
             out.push_str(&reply_guidance(display, AgentMode::from_str(&mode)));
         }
+        caps.guidance(agent_mode, office_cli, &mut out);
         masker.scrub(&out).0
     }
 
@@ -582,7 +598,7 @@ impl LiveContext {
             .iter()
             .take_while(|m| m.role == Role::System && m.notice.is_none())
             .count();
-        wire.insert(at, ChatMessage::system(self.render()));
+        wire.insert(at, ChatMessage::system(self.render_for(tools)));
         let budget = agent_kernel::compaction::message_budget(
             self.context_window.load(Ordering::Relaxed),
             max_tokens,
@@ -650,50 +666,48 @@ fn visual_catalog() -> &'static VisualCatalog {
 fn reply_guidance(display: crate::prefs::ReplyDisplay, mode: AgentMode) -> String {
     use crate::prefs::ReplyDisplay;
     if display == ReplyDisplay::Markdown {
-        return "\nUse plain text or Markdown only. Do not emit OpenUI blocks.\n".into();
+        return crate::tool_text::PROMPTS.plain.as_str().into();
     }
     let preference = if display == ReplyDisplay::Visual || mode == AgentMode::Office {
-        "Prefer visual cards for suitable structured answers."
+        crate::tool_text::PROMPTS.visual.as_str()
     } else {
-        "Default to Markdown unless visualization clearly helps or is requested."
+        crate::tool_text::PROMPTS.automatic.as_str()
     };
     let catalog = visual_catalog();
     let cards = &catalog.cards;
     let (task, sample) = match mode {
         AgentMode::Build => (
-            "Lead audits with findings and paths. Table for versions, Compare for matched runs, Timeline for incidents. Fence patches.",
-            format!(
-                "CI saw the largest speedup.\n\n{}\n\nCheck cold builds before changing the timeout.",
-                cards["Compare"]
-            ),
+            crate::tool_text::PROMPTS.reply_build.as_str(),
+            crate::tool_text::PROMPTS
+                .sample_build
+                .replace("{Compare}", &cards["Compare"]),
         ),
         AgentMode::Plan => (
-            "Show decision evidence only. Use submit_plan for the plan. Never duplicate its steps.",
-            format!(
-                "Choose local hosting if vendor access is prohibited.\n\n{}\n\nConfirm who can maintain the servers.",
-                cards["Options"]
-            ),
+            crate::tool_text::PROMPTS.reply_plan.as_str(),
+            crate::tool_text::PROMPTS
+                .sample_plan
+                .replace("{Options}", &cards["Options"]),
         ),
         AgentMode::Goal => (
-            "Preserve confirmation and goal declarations. Use measured results only. Never mirror the task board.",
-            format!(
-                "Migration is incomplete. Only UI checks remain.\n\n{}\n\nVerify the two outstanding checks before sign-off.",
-                cards["Targets"]
-            ),
+            crate::tool_text::PROMPTS.reply_goal.as_str(),
+            crate::tool_text::PROMPTS
+                .sample_goal
+                .replace("{Targets}", &cards["Targets"]),
         ),
         AgentMode::Office => (
-            "Cite sheet and period. A preview never replaces a requested file.",
-            format!(
-                "March was the strongest month of Q1.\n\n### Sales rebounded after February\n\n{}\n\n### March channel mix\n\nRetail accounted for most March sales.\n\n{}\n\nWe cannot attribute the rebound to retail without February's channel split. Compare both months by channel next.",
-                cards["Trend"], cards["Share"]
-            ),
+            crate::tool_text::PROMPTS.reply_office.as_str(),
+            crate::tool_text::PROMPTS
+                .sample_office
+                .replace("{Trend}", &cards["Trend"])
+                .replace("{Share}", &cards["Share"]),
         ),
     };
     format!(
-        "\n{}{} {task}\n{}Illustrative answer only. Never reuse sample facts or sources.\n\n{sample}\n",
+        "\n{}{} {task}\n{}{}\n\n{sample}\n",
         include_str!("../assets/openui.md"),
         preference,
         catalog.rows,
+        crate::tool_text::PROMPTS.sample_warning,
     )
 }
 
@@ -760,7 +774,11 @@ impl LlmProvider for CurrentStateProvider {
         params: &ModelParams,
     ) -> anyhow::Result<BoxStream<StreamChunk>> {
         let mut wire;
+        let mut tools = tools;
         let (provider, messages) = if self.context.is_foreground(messages) {
+            if let Some(serde_json::Value::Array(items)) = tools.as_mut() {
+                items.iter_mut().for_each(crate::tool_text::script);
+            }
             let mut view = agent_kernel::compaction::model_history(messages);
             let mut overlay = self.context.request_memory(&view).await?;
             overlay.apply(&mut view);

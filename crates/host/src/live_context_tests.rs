@@ -734,7 +734,10 @@ fn visual_reply_guidance_is_optional_and_keeps_mode_contracts() {
             }
             assert!(parts.next().is_none());
         }
-        assert_eq!(guidance.contains("submit_plan"), mode == AgentMode::Plan);
+        assert!(
+            !guidance.contains("submit_plan"),
+            "tool names belong to schema-dependent guidance"
+        );
         assert_eq!(
             guidance.contains("sheet and period"),
             mode == AgentMode::Office
@@ -809,4 +812,23 @@ async fn device_skill_hints_follow_the_tools_on_each_request() {
             "{names:?}"
         );
     }
+}
+
+#[test]
+fn stale_build_schema_does_not_recommend_writes_in_plan() {
+    let context = context(&ChatMessage::system("fixed"));
+    let schema = crate::session::base_registries().0.request_schema();
+    let state = context.render_for(Some(&schema));
+    for hidden in [
+        "bash",
+        "serena",
+        "delegate",
+        "link_workspace",
+        "bg_run",
+        "apply_patch",
+        "computer",
+    ] {
+        assert!(!state.contains(&format!("`{hidden}`")), "{state}");
+    }
+    assert!(state.contains("`skill`") && state.contains("`batch_execute`"));
 }

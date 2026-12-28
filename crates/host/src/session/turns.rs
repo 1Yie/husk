@@ -117,6 +117,7 @@ impl SessionActor {
         self.hooks.observe(&self.ctx, &self.state).await;
         let turn = self.hunks.lock().begin_turn();
 
+        crate::tool_loading::reset(&self.ctx);
         self.refresh_prompt();
         Some(turn)
     }

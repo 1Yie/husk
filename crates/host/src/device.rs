@@ -309,7 +309,7 @@ pub(crate) fn install(
             }
             .boxed()
         });
-        registry.register(crate::control::guarded(spec))
+        registry.register(crate::tool_text::builtin(crate::control::guarded(spec)))
     };
     proxy(agent_tools_computer::computer::spec());
     proxy(agent_tools_computer::ui::spec());

@@ -300,9 +300,8 @@ impl SessionActor {
         // pose as the user's words and pollute the turn's steering record.
         let (notice_tx, notice_rx) = mpsc::channel::<String>(32);
         let (mut registry, mut child_full) = base_registries();
-        if cfg.agent_mode == "office" {
-            child_full = office_registry(&child_full, office_cli_available);
-        }
+        let child_modes = catalog::ChildModes::default();
+        catalog::add_child_office_tools(&mut child_full);
         // Subagent registries: a child never carries `delegate` (recursion
         // guard) or `HumanInteraction` tools (nobody can answer a child's
         // question — deny at the policy layer, not just via missing ui_tx);
@@ -501,7 +500,14 @@ impl SessionActor {
                 Arc::new(child_full),
                 Arc::new(child_ro),
             )
-            .with_policy(husk_coding::policy::coding_policy_factory())
+            .with_policy({
+                let modes = child_modes.clone();
+                let coding = husk_coding::policy::coding_policy_factory();
+                Arc::new(move |parent, child| {
+                    modes.install(child);
+                    coding(parent, child)
+                })
+            })
             .with_host(Arc::new(crate::subagents::HuskSubagents))
             // A child runs under this session's gate, and an escalation it hits
             // is answered by the person reading this stream.
@@ -521,8 +527,9 @@ impl SessionActor {
         tool_ctx.install_ask(ask_channel);
         tool_ctx.install_ui(channels.event_tx.clone());
         crate::control::install(&mut tool_ctx);
+        crate::tool_loading::install(&mut tool_ctx);
         let desktop = crate::desktop::DesktopSession::install(
-            |spec| registry.register(spec),
+            |spec| registry.register(crate::tool_text::builtin(spec)),
             crate::session_manager::Controlled::new(
                 tool_ctx.child_owner().expect("session spawner installed"),
                 cancel.clone(),
@@ -614,40 +621,7 @@ impl SessionActor {
             "install_contract must run on the ToolCtx before the coding policy is built"
         );
         engine.set_policy(Box::new(coding_policy));
-        // Mode table — the host's mapping from a mode id to the registry that
-        // id dispatches against. The engine carries no mode names; these are
-        // the coding product's (mirroring `mode::AgentMode`).
-        //
-        // Plan mode = readonly set + the `submit_plan` contract — the model
-        // declares its deliverable as structured data, not prose.
-        let mut plan_reg = registry
-            .readonly_only()
-            .filtered(|s| !s.name.starts_with("browser_") && !husk_device::allowed(false, s.name));
-        plan_reg.register(husk_coding::plan::spec_submit());
-        engine.add_mode(agent_kernel::engine::ModeEntry {
-            id: husk_coding::MODE_PLAN.into(),
-            registry: Arc::new(plan_reg),
-            allow_plugins: false,
-        });
-        // Goal mode = full set + the completion contract — the model
-        // declares `goal_complete`/`goal_blocked` to end its run.
-        let mut goal_reg = (*registry).clone();
-        goal_reg.register(husk_coding::goal::spec_complete());
-        goal_reg.register(husk_coding::goal::spec_blocked());
-        engine.add_mode(agent_kernel::engine::ModeEntry {
-            id: husk_coding::MODE_GOAL.into(),
-            registry: Arc::new(goal_reg),
-            allow_plugins: true,
-        });
-        // Office mode = general workspace/web/shell/browser set (minus pure
-        // code-repo tools) + `office_*` document tools when `officecli` is
-        // available + asset tools (`image_search`, `web_download`, `view_image`).
-        let office_reg = office_registry(&registry, office_cli_available);
-        engine.add_mode(agent_kernel::engine::ModeEntry {
-            id: "office".into(),
-            registry: Arc::new(office_reg),
-            allow_plugins: true,
-        });
+        catalog::install_modes(&mut engine, &registry, office_cli_available);
         engine.set_permissions_shared(permissions.clone());
         engine.set_agent_mode(cfg.agent_mode.clone());
         engine.set_thinking_level_map(cfg.thinking_level_map.clone());
@@ -687,6 +661,7 @@ impl SessionActor {
             linked_roots.clone(),
             engine.context_window(),
         );
+        child_modes.bind(&live_context);
         live_context.attach_memory(memory_handle.clone());
         live_context.set_image_input(
             cfg.model_input
@@ -695,9 +670,7 @@ impl SessionActor {
         );
         live_context.set_office_cli_available(office_cli_available);
         let current = live_context.clone();
-        engine.set_host_projection(Arc::new(move || {
-            agent_kernel::compaction::estimate_tokens(&[ChatMessage::system(current.render())])
-        }));
+        engine.set_host_projection(Arc::new(move || current.projection_tokens()));
         live_context.set_prompt(history.first());
         engine.set_provider(foreground_provider(
             warmed,

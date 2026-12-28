@@ -14,7 +14,7 @@ pub(crate) fn install(registry: &mut ToolRegistry, ctx: &mut ToolCtx, id: i64) {
             .insert(Arc::new(husk_coding::policy::BrowserAvailable(Box::new(
                 available,
             ))));
-        specs(|spec| registry.register(crate::control::guarded(spec)));
+        specs(|spec| registry.register(crate::tool_text::builtin(crate::control::guarded(spec))));
     }
 }
 

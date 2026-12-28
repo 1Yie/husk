@@ -54,32 +54,30 @@ fn editor_engine(
     ));
     husk_coding::observe::ObservationLedger::install(&mut ctx);
     let mut tools = ToolRegistry::new();
-    tools.register(husk_coding::observe::read(agent_tools_fs::fs_read::spec()));
-    tools.register(husk_coding::observe::list(agent_tools_fs::list_dir::spec()));
-    tools.register(husk_coding::observe::grep(agent_tools_fs::grep::spec()));
+    tools.register(crate::tool_text::editor(husk_coding::observe::read(
+        agent_tools_fs::fs_read::spec(),
+    )));
+    tools.register(crate::tool_text::editor(husk_coding::observe::list(
+        agent_tools_fs::list_dir::spec(),
+    )));
+    tools.register(crate::tool_text::editor(husk_coding::observe::grep(
+        agent_tools_fs::grep::spec(),
+    )));
     let read_only = tools.clone();
-    tools.register(guard(checkpoint, agent_tools_fs::apply_patch::spec()));
-    tools.register(guard(checkpoint, agent_tools_fs::fs_patch::spec()));
+    tools.register(crate::tool_text::editor(guard(
+        checkpoint,
+        agent_tools_fs::apply_patch::spec(),
+    )));
+    tools.register(crate::tool_text::editor(guard(
+        checkpoint,
+        agent_tools_fs::fs_patch::spec(),
+    )));
     if caps.filesystem && caps.network {
         // The desktop service manager and its lifecycle are absent over ACP.
-        let mut bash = agent_tools_shell::bash::spec::<ToolCtx>();
-        bash.schema["description"] =
-            "Run a foreground command in the workspace sandbox without network access.".into();
-        if let Some(properties) = bash.schema["parameters"]["properties"].as_object_mut() {
-            properties.remove("persistent");
-        }
-        let execute = bash.exec;
-        bash.exec = Arc::new(move |args, ctx| {
-            if args["persistent"] == true {
-                return Box::pin(async {
-                    Err(agent_kernel::tools::registry::ToolError::Args(
-                        "Persistent services are unavailable in ACP".into(),
-                    ))
-                });
-            }
-            execute(args, ctx)
-        });
-        tools.register(guard(checkpoint, husk_coding::observe::bash(bash)));
+        tools.register(crate::tool_text::editor(guard(
+            checkpoint,
+            crate::session::catalog::shell(false),
+        )));
     }
     let deployment = EditorModel::build(checkpoint, provider, model, conversation, FastTier::Off)?;
     let mut engine = deployment.engine(tools, ctx);

@@ -93,45 +93,29 @@ fn descriptions_split_observing_from_running() {
     }
 }
 
-/// The prompt the model actually receives carries the routing and reuse rules.
+/// Only invariant instructions belong in the persisted prefix. The session
+/// request tests exercise operational guidance against the actual schema.
 #[test]
-fn the_prompt_separates_observation_from_execution_and_asks_for_reuse() {
-    let p = SYSTEM_PROMPT_TEMPLATE;
+fn the_fixed_contract_is_independent_of_tool_visibility() {
     for rule in [
         "Reuse current evidence",
         "[truncated …]",
-        "Reserve `bash` for execution",
         "Never retry a denied read through the shell",
-        "Await dependencies and serialize effects",
-        "Use `batch_execute` only for independent observations",
-        "Use `codemode` to combine available tools",
-        "edit code",
-        "browser actions",
-        "update `todo`",
-        "Completed changes survive script errors",
-    ] {
-        assert!(p.contains(rule), "missing {rule}");
-    }
-    assert!(!p.contains("`codemode` for filtering"));
-}
-
-#[test]
-fn the_prompt_prefers_semantic_navigation_without_changing_tool_boundaries() {
-    let p = SYSTEM_PROMPT_TEMPLATE;
-    for guidance in [
-        "Serena for main-root symbols and references",
-        "`serena_list_tools`",
-        "call it separately",
         "absolute paths",
     ] {
-        assert!(p.contains(guidance), "missing {guidance}");
+        assert!(SYSTEM_PROMPT_TEMPLATE.contains(rule), "missing {rule}");
     }
-    assert!(!p.contains("`code_mode`"));
-    assert!(!p.contains("fs.writeText"));
-    assert!(
-        !p.contains("`fuzzy_patch`"),
-        "edit guidance belongs to writable coding modes"
-    );
+    for name in [
+        "bash",
+        "codemode",
+        "batch_execute",
+        "serena_list_tools",
+        "fuzzy_patch",
+        "computer",
+        "delegate",
+    ] {
+        assert!(!SYSTEM_PROMPT_TEMPLATE.contains(&format!("`{name}`")));
+    }
 }
 
 /// `grep -C` without the shell: hits come back with their surroundings.
@@ -367,4 +351,33 @@ async fn bash_runs_everything_and_only_annotates_plain_observation() {
         again.contains("identical to the output this same command returned"),
         "{again}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restricted_shell_only_suggests_registered_observations() {
+    let ws = workspace();
+    let (reg, ctx, _) = session(ws.path());
+    *ctx.active_registry.write().unwrap() = Some(Arc::new(
+        reg.filtered(|s| matches!(s.name, "bash" | "smart_grep")),
+    ));
+    let out = call(
+        &reg,
+        &ctx,
+        "bash",
+        serde_json::json!({"command":"grep -rn needle src"}),
+    )
+    .await;
+    assert!(
+        out.contains("smart_grep") && !out.contains("batch_execute"),
+        "{out}"
+    );
+    let out = call(
+        &reg,
+        &ctx,
+        "bash",
+        serde_json::json!({"command":"cat src/main.rs"}),
+    )
+    .await;
+    assert!(!out.contains("smart_read"), "{out}");
 }
