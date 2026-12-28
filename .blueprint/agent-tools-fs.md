@@ -1,9 +1,9 @@
 +++
-owns = ["vendor/korei-ext/tools-fs/**"]
+owns = []
 forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 +++
 
-[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-fs` 维护 `agent-tools-fs`。Husk 独立构建使用[同步副本](../vendor/korei-ext/tools-fs/)，详见[依赖说明](workspace-tooling.md#工程结构)。
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-fs` 维护 `agent-tools-fs`。Husk 使用锁定的 Git 修订，详见[依赖说明](workspace-tooling.md#工程结构)。
 
 工作区文件工具：读取、补丁、列目录、搜索、结构大纲。
 

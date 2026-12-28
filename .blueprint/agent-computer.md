@@ -1,9 +1,9 @@
 +++
-owns = ["vendor/korei-ext/computer/**"]
+owns = []
 forbidden_deps = ["agent-kernel"]
 +++
 
-[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/computer` 维护 `agent-computer`。Husk 独立构建使用[同步副本](../vendor/korei-ext/computer/)，详见[依赖说明](workspace-tooling.md#工程结构)。
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/computer` 维护 `agent-computer`。Husk 使用锁定的 Git 修订，详见[依赖说明](workspace-tooling.md#工程结构)。
 
 桌面操作后端：截图与合成输入（X11 / macOS / Windows）。
 

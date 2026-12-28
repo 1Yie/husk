@@ -1,9 +1,9 @@
 +++
-owns = ["vendor/korei-ext/tools-computer/**"]
+owns = []
 forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 +++
 
-[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-computer` 维护 `agent-tools-computer`。Husk 独立构建使用[同步副本](../vendor/korei-ext/tools-computer/)，详见[依赖说明](workspace-tooling.md#工程结构)。
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-computer` 维护 `agent-tools-computer`。Husk 使用锁定的 Git 修订，详见[依赖说明](workspace-tooling.md#工程结构)。
 
 屏幕工具：截图与桌面操作，桌面后端是可选能力。
 

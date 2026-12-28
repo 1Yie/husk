@@ -22,7 +22,6 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 python3 - "$root" "$work" "$korei" "$extensions" <<'PY'
 import json
-import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,14 +43,6 @@ for name in files:
         destination.symlink_to(source.readlink())
     elif source.is_file():
         shutil.copy2(source, destination)
-
-# Do not resolve the same package twice from two different path sources.
-# Keep vendored extensions when checking just the kernel.
-manifest = work / 'Cargo.toml'
-manifest.write_text(manifest.read_text().replace(', "vendor/korei/kernel"', ''))
-if sys.argv[4]:
-    text = re.sub(r',\s*"vendor/korei-ext/[^"]+"', '', manifest.read_text())
-    manifest.write_text(text)
 
 # Use the temporary workspace's auto-discovered config, not just a --config
 # argument: tests spawn cargo metadata subprocesses, which must see it too.

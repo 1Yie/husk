@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `apps/*`、`crates/acp`、`crates/ipc` | 根目录 `Cargo.toml` 的 `workspace.package.version` | 保持 `version.workspace = true`，随 Husk 统一发布 |
 | 工作区中其余 Husk 自有的 `crates/*` | 各自 `Cargo.toml` 的 `package.version` | 按各库的实际变更独立升版，主程序升版不能替代库升版 |
-| `vendor/` 下的 Korei、Korei-ext | 各自源仓库 | 功能变更在源仓库核对版本，同步时检查依赖约束、固定修订和锁文件，禁止单独改副本版本 |
+| Korei、Korei-ext Git 依赖 | 各自源仓库 | 在源仓库核对版本，Husk 统一更新固定 Git 修订和锁文件。仅在临时联调工作区使用路径覆盖 |
 
 用 Cargo 工作区成员清单确定范围，排除本地独立应用。IPC 协议号和存储格式号按各自的兼容性要求管理。
 

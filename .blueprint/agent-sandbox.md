@@ -1,10 +1,10 @@
 +++
-owns = ["vendor/korei-ext/sandbox/**"]
+owns = []
 forbidden_deps = ["agent-kernel", "husk-llm"]
 invariants = ["环境变量走白名单，*_KEY/*_TOKEN/*_SECRET 永不透传（manifest 的显式 trusted_env 授权除外）", "强制 deny_write（.git 内部、rc 文件、IDE 任务目录）覆盖每一个可写根，不只主工作区", "请求 Cow 或 Required 而后端不支持真实快照时，run_command 在启动任何子进程前报错，wrap_spawn 返回 None", "声明沙盒的持久进程只能使用显式报告文件系统和网络约束能力的后端；none、Job Object 和不支持网络约束的 Landlock 不满足此契约"]
 +++
 
-[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/sandbox` 维护 `agent-sandbox`。Husk 独立构建使用[同步副本](../vendor/korei-ext/sandbox/)，详见[依赖说明](workspace-tooling.md#工程结构)。
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/sandbox` 维护 `agent-sandbox`。Husk 使用锁定的 Git 修订，详见[依赖说明](workspace-tooling.md#工程结构)。
 
 L2 进程沙箱负责受限进程、私有快照和平台隔离。
 

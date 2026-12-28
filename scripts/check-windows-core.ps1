@@ -66,7 +66,6 @@ Invoke-RequiredTest @(
     'shutdown_probe_never_waits_behind_an_in_progress_workspace_write'
     'views_route_controls_independently_and_reject_stale_instances'
 ) @('-p', 'husk-host', '--lib', 'session_manager::views::tests')
-Invoke-RequiredTest 'native_appcontainer_stdio_job_and_cancellation' @('-p', 'agent-sandbox', '--lib', 'windows_isolated::tests')
 Invoke-RequiredTest 'separate_versions_and_tamper_rejection' @('-p', 'husk-host', '--lib', 'runtime::windows_runtime')
 Invoke-RequiredTest 'isolated_worker_round_trip' @('-p', 'husk-worker', '--test', 'worker_transport')
 Invoke-RequiredTest 'pending_records_are_private_to_the_user_and_survive_concurrent_writers' @('-p', 'husk-desktop', '--no-default-features', '--bin', 'husk', 'pending_records_are_private')

@@ -88,7 +88,7 @@
 - macOS ARM64 在临时 HOME 下运行本地临时签名的 Debug 与 Release 应用。校验两个包的签名、强化运行时和 Release 包只读测试镜像的完整性。`husk-core --version`、`husk-acp --version` 均为 0.5.5。直接从镜像运行 Core、ACP 和 Worker。主窗口使用独立应用标识的临时副本，逐个核对 Debug 默认启动、指定项目、显式连接 Release 和 Release 指定项目。强制更换 Core 后均回到原会话。
 - 在 macOS Debug 包、只读镜像中的 Release 包和 Linux ARM64 虚拟机上分别测试[编辑器先启动](../../apps/core/tests/windows_ui.py)。临时资料只有测试配置，ACP 初始化并退出后，桌面协议客户端仍连接同一个 Core。进程号与代次相同，两个角色的票据密钥不同。重复提交同一计算只执行一次，收到隔离 Worker 的结果 `worker-39483`，可切回 ReAct。再由桌面端发起升级排空，核对退出回执、两份票据移除及资料锁释放。
 - [原生升级测试](../../apps/core/tests/maintenance.rs)还从空资料目录并发启动 6 个 ACP 进程。全部完成初始化并关闭标准输入后，原生桌面客户端核对进程号和角色票据，发起升级并核对本代退出回执、两份票据移除和安装锁。随后先启动 Core，再接入 6 个编辑器。macOS 默认构建通过，精简构建连续 3 轮通过。Linux ARM64 虚拟机也通过。Windows 原生脚本必须提供 ACP 程序才能通过这一项。
-- [Unix 检查脚本](../../scripts/check-unix-core.sh)覆盖沙箱启动器与[快照安全](../../vendor/korei-ext/sandbox/tests/snapshot_security.rs)。macOS 上分别通过 4 项、25 项，Linux ARM64 虚拟机上分别通过 3 项、23 项。包括拒绝根目录重叠、链接替换、并发修改和部分发布后的冲突。macOS 另通过 14 项[隔离进程测试](../../vendor/korei-ext/sandbox/tests/isolated_spawn.rs)，覆盖暂停、恢复、取消回收，以及拒绝 Worker 访问宿主文件、创建子进程或建立回环连接。
+- [Korei-ext 原生检查](https://github.com/1Yie/korei-ext/blob/main/scripts/check-native.sh)覆盖沙箱启动器与[快照安全](https://github.com/1Yie/korei-ext/blob/main/crates/sandbox/tests/snapshot_security.rs)。macOS 上分别通过 4 项、25 项，Linux ARM64 虚拟机上分别通过 3 项、23 项。包括拒绝根目录重叠、链接替换、并发修改和部分发布后的冲突。macOS 另通过 14 项[隔离进程测试](https://github.com/1Yie/korei-ext/blob/main/crates/sandbox/tests/isolated_spawn.rs)，覆盖暂停、恢复、取消回收，以及拒绝 Worker 访问宿主文件、创建子进程或建立回环连接。
 - Linux ARM64 复验使用 Apple Virtualization.framework 启动的 Debian 6.12 虚拟机，2 个虚拟 CPU、2 GiB 内存、仅回环网络。以用户 1000 运行，使用 Bubblewrap 0.12.0 和临时委派的 cgroup v2 子树。交叉构建开启 WASM，未开启语义模型。真实 Worker、ACP、插件、故障、分页和多窗口测试全部通过。最后移除委派环境变量验证拒绝执行，关机前未发现残留 Worker 控制组。
 - Linux ARM64 的旧调试 Worker 可完成简单计算，执行桌面 `codemode` 前置脚本时会报 `Maximum call stack size exceeded`。保留 512 KiB 栈约束，在开发配置中对 `rquickjs-sys` 使用二级优化。相同测试配旧二进制复现，改用新二进制通过，包括工具发现和结果回传。
 - Windows x64 与 ARM64 的 MSVC 目标均通过默认特性和 `--no-default-features` 两组 `cargo check --locked --all-targets`，覆盖 Core、ACP、客户端、宿主、私有文件、沙箱和 Tauri 桌面。Core 与宿主还单独启用 `husk-core/wasm` 通过检查。默认特性包含语义模型和 WASM。交叉检查使用 Zig 辅助编译 C 依赖，并设置 `ORT_SKIP_DOWNLOAD=1`。未下载 Windows ONNX Runtime 二进制，未验证最终链接或执行。
@@ -161,8 +161,7 @@ nice -n 10 cargo build --locked -p husk-core -p husk-acp -p husk-worker --bins
 export HUSK_TEST_ACP_BIN="$PWD/target/debug/husk-acp"
 nice -n 10 cargo test --locked --no-fail-fast -p husk-core -p husk-acp -p husk-ipc -p husk-private-fs -p husk-acp-server -p husk-host -p husk-context -p husk-store -p husk-llm -p husk-coding
 nice -n 10 cargo test --locked -p husk-desktop --bin husk
-nice -n 10 cargo test --locked -p agent-sandbox --lib
-nice -n 10 cargo test --locked -p agent-computer -p agent-tools-computer -p husk-browser --lib
+nice -n 10 cargo test --locked -p husk-device -p husk-browser --lib
 nice -n 10 python3 -B apps/core/tests/storage.py target/debug/husk-core
 nice -n 10 python3 -B apps/core/tests/managed.py target/debug/husk-acp
 nice -n 10 python3 -B apps/core/tests/pilot.py target/debug/husk-core --faults --measure
@@ -174,7 +173,7 @@ nice -n 10 python3 -B apps/core/tests/windows_ui.py target/debug/husk-core --lar
 HUSK_SOAK_ROUNDS=256 nice -n 10 python3 -B apps/core/tests/windows_ui.py target/debug/husk-core --soak
 ```
 
-在已满足平台隔离条件的机器上运行下列检查。Linux 先在同一构建目录编译 `agent-sandbox-launcher`，使用非 root 测试账号和专用 cgroup v2 domain。测试用的 Debian ARM64 虚拟机没有对外网卡，使用用户 1000、系统 Bubblewrap 和临时委派。可分别保留与取消委派环境变量，验证 Worker 正常执行与拒绝执行两条路径。
+在已满足平台隔离条件的机器上运行下列检查。Linux 先在同一构建目录运行 `nice -n 10 cargo build --locked -p agent-sandbox --bin agent-sandbox-launcher`，使用非 root 测试账号和专用 cgroup v2 domain。测试用的 Debian ARM64 虚拟机没有对外网卡，使用用户 1000、系统 Bubblewrap 和临时委派。可分别保留与取消委派环境变量，验证 Worker 正常执行与拒绝执行两条路径。
 
 ```sh
 nice -n 10 cargo test --locked -p husk-worker --test worker_transport

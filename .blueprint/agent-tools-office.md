@@ -1,9 +1,9 @@
 +++
-owns = ["vendor/korei-ext/tools-office/**"]
+owns = []
 forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 +++
 
-[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-office` 维护 `agent-tools-office`。Husk 独立构建使用[同步副本](../vendor/korei-ext/tools-office/)，详见[依赖说明](workspace-tooling.md#工程结构)。
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-office` 维护 `agent-tools-office`。Husk 使用锁定的 Git 修订，详见[依赖说明](workspace-tooling.md#工程结构)。
 
 文档工具：officecli 驱动的 Office 文档读写。
 

@@ -100,6 +100,7 @@ dependencies = [
 [[package]]
 name = "agent-computer"
 version = "0.2.0"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=449af3ba96d21a32cf78c443ed46a6a3ce6f754f#449af3ba96d21a32cf78c443ed46a6a3ce6f754f"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -112,7 +113,6 @@ dependencies = [
  "image",
  "libc",
  "reis",
- "tempfile",
  "tokio",
  "tracing",
  "url",
@@ -133,10 +133,10 @@ dependencies = [
 [[package]]
 name = "agent-kernel"
 version = "0.2.0"
+source = "git+https://github.com/1Yie/korei.git?rev=5431ef485f43ac26502354c5d1d465095ad22b3e#5431ef485f43ac26502354c5d1d465095ad22b3e"
 dependencies = [
  "agent-ipc",
  "agent-llm-core",
- "agent-testkit",
  "agent-tool",
  "anyhow",
  "async-trait",
@@ -203,13 +203,13 @@ dependencies = [
 [[package]]
 name = "agent-sandbox"
 version = "0.2.0"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=449af3ba96d21a32cf78c443ed46a6a3ce6f754f#449af3ba96d21a32cf78c443ed46a6a3ce6f754f"
 dependencies = [
  "anyhow",
  "async-trait",
  "libc",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml",
@@ -256,6 +256,7 @@ dependencies = [
 [[package]]
 name = "agent-tools-computer"
 version = "0.2.0"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=449af3ba96d21a32cf78c443ed46a6a3ce6f754f#449af3ba96d21a32cf78c443ed46a6a3ce6f754f"
 dependencies = [
  "agent-capabilities",
  "agent-computer",
@@ -263,7 +264,6 @@ dependencies = [
  "agent-paths",
  "agent-tool",
  "anyhow",
- "async-trait",
  "futures",
  "schemars 1.2.3",
  "serde",
@@ -275,9 +275,9 @@ dependencies = [
 [[package]]
 name = "agent-tools-fs"
 version = "0.1.1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=449af3ba96d21a32cf78c443ed46a6a3ce6f754f#449af3ba96d21a32cf78c443ed46a6a3ce6f754f"
 dependencies = [
  "agent-capabilities",
- "agent-sandbox",
  "agent-tool",
  "dirs",
  "futures",
@@ -291,7 +291,6 @@ dependencies = [
  "serde_json",
  "similar",
  "strsim",
- "tempfile",
  "tokio",
  "tree-sitter",
  "tree-sitter-javascript",
@@ -304,19 +303,17 @@ dependencies = [
 [[package]]
 name = "agent-tools-office"
 version = "0.1.1"
+source = "git+https://github.com/1Yie/korei-ext.git?rev=449af3ba96d21a32cf78c443ed46a6a3ce6f754f#449af3ba96d21a32cf78c443ed46a6a3ce6f754f"
 dependencies = [
  "agent-capabilities",
  "agent-sandbox",
  "agent-tool",
  "agent-tools-shell",
- "anyhow",
- "async-trait",
  "dirs",
  "futures",
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 

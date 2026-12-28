@@ -1,6 +1,6 @@
 //! Managed WASI-P1 commands must stop when their grant or caller goes away.
 //! The signed macOS Core uses Pulley without an executable memory entitlement.
-//! Pipe contract adapted from korei-ext agent-plugin (MIT, see vendor/korei-ext/LICENSE).
+//! Pipe contract adapted from korei-ext agent-plugin (MIT, see https://github.com/1Yie/korei-ext/blob/main/LICENSE).
 use agent_plugin::{Plugin, PluginManifest};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};

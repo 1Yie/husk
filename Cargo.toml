@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/*", "crates/*", "vendor/korei/kernel", "vendor/korei-ext/computer", "vendor/korei-ext/tools-computer", "vendor/korei-ext/sandbox", "vendor/korei-ext/tools-fs", "vendor/korei-ext/tools-office"]
+members = ["apps/*", "crates/*"]
 # Local-only application clients stay outside the shared workspace.
 exclude = [
     "crates/app-desktop",
@@ -55,14 +55,11 @@ dirs = "7"
 base64 = "0.23"
 keyring = { version = "4", features = ["v1"] }
 
-# agent-computer — desktop control (computer use). Pure-Rust PNG scaling only.
+# Desktop control uses pure-Rust PNG scaling.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-# agent-kernel tools
+# Tool schema generation
 schemars = "1"
-grep-searcher = "0.1"
-grep-regex = "0.1"
-grep-matcher = "0.1"
 
 # The kernel and its extensions live in their own repositories.
 agent-ipc = { git = "https://github.com/1Yie/korei.git", rev = "5431ef485f43ac26502354c5d1d465095ad22b3e" }
@@ -117,15 +114,3 @@ codegen-units = 1
 panic = "abort"        # no unwinding → smaller, faster; crash = process death + restart, never half-state
 strip = true
 debug = "line-tables-only"   # keep symbols for crash reports without full debuginfo
-
-# Keep synchronized workspace targets for the sandbox launcher and native tests.
-[patch."https://github.com/1Yie/korei-ext.git"]
-agent-sandbox = { path = "vendor/korei-ext/sandbox" }
-agent-computer = { path = "vendor/korei-ext/computer" }
-agent-tools-computer = { path = "vendor/korei-ext/tools-computer" }
-agent-tools-fs = { path = "vendor/korei-ext/tools-fs" }
-agent-tools-office = { path = "vendor/korei-ext/tools-office" }
-
-# The Unix Core checks run the kernel compaction tests as a workspace target.
-[patch."https://github.com/1Yie/korei.git"]
-agent-kernel = { path = "vendor/korei/kernel" }

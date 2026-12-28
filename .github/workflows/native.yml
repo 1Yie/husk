@@ -70,7 +70,7 @@ jobs:
       - name: Check desktop app and shared dependencies
         run: nice -n 10 cargo check --locked -p husk-desktop --all-targets --target ${{ matrix.target }}
       - name: Test desktop and browser control
-        run: nice -n 10 cargo test --locked -p agent-computer -p agent-tools-computer -p husk-browser -p husk-device --lib --target ${{ matrix.target }}
+        run: nice -n 10 cargo test --locked -p husk-browser -p husk-device --lib --target ${{ matrix.target }}
 
   platform-check:
     name: Check (${{ matrix.target }})
@@ -106,7 +106,7 @@ jobs:
         run: cargo check --locked -p husk-desktop --all-targets --target ${{ matrix.target }}
       - name: Test Windows desktop and browser control
         if: runner.os == 'Windows'
-        run: cargo test --locked -p agent-computer -p agent-tools-computer -p husk-browser -p husk-device --lib --target ${{ matrix.target }}
+        run: cargo test --locked -p husk-browser -p husk-device --lib --target ${{ matrix.target }}
       - name: Test Core client isolation, restart and upgrade fencing
         if: runner.os == 'macOS'
         timeout-minutes: 55

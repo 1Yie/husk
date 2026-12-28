@@ -23,11 +23,6 @@ allowed_dependencies() {
     husk-coding) echo "agent-capabilities husk-context agent-ipc agent-kernel agent-llm-core agent-skills agent-tools-fs" ;;
   # host layer over the kernel — session assembly, commands, modes, sandbox prefs
     husk-browser) echo "" ;;
-    agent-kernel) echo "agent-ipc agent-llm-core agent-tool" ;;
-    agent-computer|agent-sandbox) echo "" ;;
-    agent-tools-computer) echo "agent-tool agent-capabilities agent-computer agent-paths agent-llm-core" ;;
-    agent-tools-fs) echo "agent-tool agent-capabilities" ;;
-    agent-tools-office) echo "agent-tool agent-capabilities agent-sandbox agent-tools-shell" ;;
     husk-host) echo "husk-private-fs husk-device husk-ipc agent-computer agent-code-mode agent-capabilities husk-coding agent-skills husk-store husk-context agent-ipc agent-kernel husk-llm agent-paths agent-plugin agent-sandbox agent-tools-computer agent-tools-fs agent-tools-office agent-tools-serena agent-tools-shell agent-tools-web" ;;
     husk-terminal) echo "" ;;
     husk-core) echo "husk-private-fs agent-skills agent-sandbox agent-kernel husk-llm husk-ipc husk-acp-server husk-context agent-paths husk-store husk-host" ;;
@@ -48,15 +43,17 @@ LEAF_PRODUCTS=" husk-desktop husk-acp husk-core husk-worker "
 # A path patch leaves the dependency declaration intact. Check the packages
 # Cargo actually selected, including the kernel used through the extensions.
 meta=$(cargo metadata --locked --format-version 1 | jq -c '
-  .workspace_root as $root | .workspace_members as $ws
+  .packages as $packages | .workspace_root as $root | .workspace_members as $ws
   | [.packages[] | select(.id as $id | $ws | index($id))] as $local
   | [.packages[] | select(.name | startswith("agent-") and (test("^agent-client-protocol(-schema|-derive)?$") | not))
-      | select(.id as $id | $ws | index($id) == null)
       | (.source // .manifest_path)] | unique as $sources
   | if ($sources | map(split("?")[0]) | sort) !=
        ["git+https://github.com/1Yie/korei-ext.git", "git+https://github.com/1Yie/korei.git"]
        or any($sources[]; test("\\?rev=([0-9a-f]{40})#\\1$") | not)
     then error("expected one pinned Git revision per korei repository; resolved: \($sources)")
+    elif ([$packages[] | select(.name == "agent-sandbox")
+          | .targets[] | select(.name == "agent-sandbox-launcher" and (.kind | index("bin")))] | length) != 1
+    then error("the locked sandbox package must provide one Linux launcher")
     else {packages: $local, root: $root} end')
 fail=0
 
@@ -65,16 +62,6 @@ fail=0
 jq -e '
   def portable: split("\\") | join("/");
   (.root | portable) as $root
-  | {"agent-kernel":"korei/kernel",
-     "agent-computer":"korei-ext/computer",
-     "agent-sandbox":"korei-ext/sandbox",
-     "agent-tools-computer":"korei-ext/tools-computer",
-     "agent-tools-fs":"korei-ext/tools-fs",
-     "agent-tools-office":"korei-ext/tools-office"} as $vendor
-  | [.packages[] | select(.name | startswith("agent-"))] as $overrides
-  | if ($overrides | map(.name) | sort) != ($vendor | keys)
-       or any($overrides[]; (.manifest_path | portable) != ($root + "/vendor/" + $vendor[.name] + "/Cargo.toml"))
-    then error("unexpected Korei workspace override") else . end
   | {"husk-desktop":"husk","husk-core":"husk-core",
      "husk-acp":"husk-acp","husk-worker":"husk-code-mode-worker"} as $apps
   | [.packages[] | select(.name | startswith("husk-"))] as $ours

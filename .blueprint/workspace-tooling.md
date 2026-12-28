@@ -21,7 +21,7 @@ forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 
 三个仓库分别在根清单的 `[workspace.dependencies]` 声明内部依赖路径。配套模块的设计说明记录 Husk 的集成约束，`owns` 只列本仓文件。
 
-桌面控制、沙箱、文件工具和 Office 工具的源代码由 Korei-ext 维护。为在工作区构建沙箱启动器并运行原生测试，Husk 通过 Cargo 的 `[patch]` 使用 [vendor/korei-ext](../vendor/korei-ext/) 中与 Git 修订一致的副本。本地联调传入 `--korei-ext` 后直接编译指定仓库的代码。
+Husk 通过 Git 修订和根锁文件固定两个仓库的版本。Linux 打包从同一依赖图构建 `agent-sandbox-launcher`，并与 Worker 一起分发。内核与扩展测试在各自仓库运行，Husk 验证进程间通信、设备接入和真实 Worker 隔离。运行 `scripts/check-local-korei.sh ../korei --korei-ext ../korei-ext` 可在临时工作区联调，不改动正式依赖。
 
 ## 构建与验证
 
