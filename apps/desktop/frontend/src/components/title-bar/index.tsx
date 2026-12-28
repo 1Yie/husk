@@ -26,6 +26,7 @@ import {
 	Receipt,
 } from '@keyline-icons/react';
 import { extractLatestTodos } from '@/features/chat/components/todo-view';
+import { ToolInspector } from './tool-inspector';
 import { SessionActivity } from './session-activity';
 import { extractRunningChildren } from '@/features/chat/hooks/running-children';
 import {
@@ -96,7 +97,16 @@ const CHIP_ICON = 'block h-3 w-3 flex-none';
 
 /** Context card categories, in draw order; empty ones are dropped. */
 const CONTEXT_CATEGORIES: {
-	key: keyof Omit<ContextBreakdown, 'sources' | 'changed_sources'>;
+	key: keyof Omit<
+		ContextBreakdown,
+		| 'sources'
+		| 'changed_sources'
+		| 'tool_count'
+		| 'message_count'
+		| 'tool_inspection'
+		| 'child_tool_inspection'
+		| 'child_tool_inspections'
+	>;
 	label: string;
 	swatch: string;
 }[] = [
@@ -164,6 +174,7 @@ const SOURCE_GROUPS = [
 			project_instructions: '项目指令',
 			rules: '规则',
 			runtime: '实时状态',
+			tool_guidance: '工具使用指引',
 		},
 	},
 	{
@@ -177,6 +188,7 @@ const SOURCE_GROUPS = [
 			deferred: '按需查询提示',
 			budget_limited: '预算裁剪提示',
 			schemas: '工具定义',
+			plugins: '插件上下文',
 		},
 	},
 	{
@@ -238,6 +250,13 @@ function ContextSources({ breakdown }: { breakdown: ContextBreakdown }) {
 					<span>发送前估算</span>
 					<span className="font-mono tabular-nums">{fmtNum(total)} tokens</span>
 				</div>
+				{breakdown.message_count !== undefined &&
+					breakdown.tool_count !== undefined && (
+						<div className="text-text-muted mt-1 text-[11px] tabular-nums">
+							本次请求含 {breakdown.message_count} 条消息、
+							{breakdown.tool_count} 个工具定义
+						</div>
+					)}
 				{total > 0 && (
 					<div
 						aria-hidden
@@ -718,6 +737,15 @@ export function TitleBar({
 					/>
 				</CardBody>
 				{breakdown && <ContextSources breakdown={breakdown} />}
+				{breakdown?.tool_inspection && (
+					<ToolInspector
+						inspection={breakdown.tool_inspection}
+						child={breakdown.child_tool_inspection}
+						routed={breakdown.child_tool_inspections}
+						execution={view?.codeMode}
+						running={busy || compacting}
+					/>
+				)}
 				{onCompact && (
 					<>
 						<CardDivider />

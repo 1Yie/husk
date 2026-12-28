@@ -268,13 +268,24 @@ describe('context card', () => {
 			tool_calls: 0,
 			tool_results: 0,
 			other: 0,
-			sources: { project_instructions: 37, runtime: 13, conversation: 0 },
+			message_count: 6,
+			tool_count: 12,
+			sources: {
+				project_instructions: 37,
+				runtime: 8,
+				plugins: 2,
+				tool_guidance: 3,
+				conversation: 0,
+			},
 			changed_sources: ['runtime', 'git'],
 		};
 		renderBar(v);
 		fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
 		fireEvent.click(await screen.findByText('来源明细'));
 		expect(screen.getByText('2 项变化')).toBeTruthy();
+		expect(screen.getByText('本次请求含 6 条消息、12 个工具定义')).toBeTruthy();
+		expect(screen.getByText('工具使用指引')).toBeTruthy();
+		expect(screen.getByText('插件上下文')).toBeTruthy();
 		expect(screen.getByText('50 tokens')).toBeTruthy();
 		expect(screen.getByText('37')).toBeTruthy();
 		for (const label of ['指令与环境', '工作区与能力']) {
@@ -292,6 +303,107 @@ describe('context card', () => {
 			screen.getByText('Git 开场摘要').parentElement?.textContent
 		).toContain('已移除');
 		expect(screen.getAllByText('~50K')).toHaveLength(2);
+	});
+
+	it('inspects only the last live schema and searches across loading states', async () => {
+		const v = viewWith();
+		v.contextBreakdown = {
+			system: 0,
+			tools: 20,
+			user: 0,
+			memory: 0,
+			assistant: 0,
+			reasoning: 0,
+			tool_calls: 0,
+			tool_results: 0,
+			other: 0,
+			child_tool_inspections: {
+				'23': {
+					sent: {},
+					omitted: { bash: 'scope' },
+					excluded: { bash: 'role' },
+					deferred: [],
+					external: 1,
+					external_tokens: 33,
+				},
+			},
+			child_tool_inspection: {
+				sent: {
+					ask_parent: {
+						description: 'Ask the parent',
+						parameters: {},
+						tokens: 5,
+					},
+				},
+				deferred: [],
+				omitted: {},
+				external: 0,
+			},
+			tool_inspection: {
+				sent: {
+					smart_read: {
+						description: 'Read one file',
+						parameters: { required: ['path'] },
+						tokens: 20,
+					},
+				},
+				deferred: ['serena'],
+				omitted: { submit_plan: 'plan' },
+				external: 1,
+			},
+		};
+		const execution = {
+			root: '/toggle',
+			session_id: 16,
+			revision: 0,
+			view_id: null,
+			view: { publication: 'none' as const },
+			runtime_available: true,
+			script_tool_requested: false,
+			script_tool_enabled: false,
+			drain_pending: false,
+		};
+		v.codeMode = execution;
+		mockCommand('code_mode_state', () => execution);
+		const toggle = vi.fn(() => ({
+			...execution,
+			script_tool_requested: true,
+			script_tool_enabled: true,
+		}));
+		mockCommand('script_tool_set', toggle);
+		renderBar(v);
+		fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
+		fireEvent.click(await screen.findByText('工具检查器'));
+		const control = await screen.findByRole('switch', { name: /脚本工具/ });
+		fireEvent.click(control);
+		await waitFor(() => expect(control).toBeChecked());
+		expect(toggle).toHaveBeenCalledTimes(1);
+		const scope = screen.getByRole('combobox', { name: '检查请求' });
+		fireEvent.change(scope, { target: { value: '23' } });
+		expect(screen.getByText(/编排角色已过滤/)).toBeTruthy();
+		expect(screen.getByText(/33 tokens/)).toBeTruthy();
+		fireEvent.change(scope, { target: { value: 'child' } });
+		expect(screen.getByText('向父代理提问')).toBeTruthy();
+		expect(screen.queryByText('smart_read')).toBeNull();
+		expect(screen.queryByRole('switch')).toBeNull();
+		fireEvent.change(scope, { target: { value: 'main' } });
+		expect(await screen.findByText('smart_read')).toBeTruthy();
+		fireEvent.click(screen.getByText('读取文件'));
+		expect(screen.getByText('Read one file')).toBeTruthy();
+		fireEvent.click(screen.getByText('参数定义'));
+		expect(screen.getByText(/"path"/)).toBeTruthy();
+		expect(screen.getByText('serena')).toBeTruthy();
+		expect(screen.getByText('语义代码分析')).toBeTruthy();
+		fireEvent.change(screen.getByRole('searchbox'), {
+			target: { value: '提交计划' },
+		});
+		expect(screen.getByText('submit_plan')).toBeTruthy();
+		expect(screen.queryByText('serena')).toBeNull();
+		fireEvent.change(screen.getByRole('searchbox'), {
+			target: { value: 'plan' },
+		});
+		expect(screen.queryByText('smart_read')).toBeNull();
+		expect(screen.getByText('条件 · 计划模式')).toBeTruthy();
 	});
 
 	it('falls back to the cache split without a breakdown', async () => {

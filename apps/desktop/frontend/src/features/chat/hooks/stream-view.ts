@@ -258,11 +258,28 @@ export interface Artifact {
 	updatedAt: number;
 }
 
+export interface ToolInspection {
+	sent: Record<
+		string,
+		{ description: string; parameters: unknown; tokens: number }
+	>;
+	deferred: string[];
+	omitted: Record<string, string>;
+	external: number;
+	external_tokens?: number;
+	excluded?: Record<string, string>;
+}
+
 /** Prompt composition by category, in estimated tokens. */
 export interface ContextBreakdown {
 	/** Live estimates only. Historical snapshots have aggregate counts. */
 	sources?: Record<string, number>;
 	changed_sources?: string[];
+	tool_count?: number;
+	tool_inspection?: ToolInspection;
+	child_tool_inspection?: ToolInspection;
+	child_tool_inspections?: Record<string, ToolInspection>;
+	message_count?: number;
 	system: number;
 	tools: number;
 	user: number;
