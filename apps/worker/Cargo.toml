@@ -1,0 +1,37 @@
+[package]
+name = "husk-worker"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Isolated Husk Code Mode worker"
+
+[[bin]]
+name = "husk-code-mode-worker"
+path = "src/main.rs"
+
+[dependencies]
+agent-code-mode.workspace = true
+
+[dev-dependencies]
+agent-paths.workspace = true
+agent-sandbox.workspace = true
+husk-host.workspace = true
+husk-private-fs.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+agent-capabilities = { workspace = true, features = ["sandbox", "desktop"] }
+husk-coding.workspace = true
+husk-context.workspace = true
+agent-ipc.workspace = true
+agent-kernel.workspace = true
+husk-llm.workspace = true
+agent-plugin.workspace = true
+husk-store.workspace = true
+agent-testkit.workspace = true
+agent-tools-fs.workspace = true
+agent-tools-shell.workspace = true
+async-trait.workspace = true
+fs2 = "0.4"
