@@ -27,33 +27,38 @@ function createHuskCursor(host) {
       border-radius: 50%;
     }
     #pointer::before {
-      inset: -42px;
+      inset: -26px;
       background: radial-gradient(
         circle,
-        #8b7cf77a,
-        #5884ff38 44%,
-        transparent 70%
-      );
-      animation: breathe 2s ease-in-out infinite alternate;
-    }
-    #pointer.hovering::before {
-      inset: -48px;
-      background: radial-gradient(
-        circle,
-        #8b7cf7a8,
-        #5884ff4a 46%,
+        #8b7cf752 0%,
+        #5884ff24 46%,
         transparent 72%
       );
-      opacity: 1;
-    }
-    #pointer.hovering:not(.pressed) #wave {
       opacity: 0.72;
-      transform: scale(1.65);
-      transition: opacity 180ms ease-out, transform 220ms cubic-bezier(.2, 1.3, .4, 1);
+      transition: transform 200ms cubic-bezier(.22, 1, .36, 1), opacity 200ms ease-out;
+      animation: breathe 2.4s ease-in-out infinite;
     }
-    #pointer.hovering:not(.pressed) svg {
-      transform: scale(1.06);
-      transition: transform 180ms ease-out;
+    #pointer.hovering::before {
+      animation: none;
+      transform: scale(1.16);
+      opacity: 0.96;
+    }
+    #pointer.pressed:not(.dragging)::before,
+    #pointer.released::before {
+      animation: halo-pulse 380ms cubic-bezier(.16, 1, .3, 1);
+    }
+    #pointer.dragging::before {
+      animation: none;
+      transform: scale(0.82);
+      opacity: 0.94;
+    }
+    #pointer.hovering:not(.pressed):not(.released) #wave {
+      opacity: 0.62;
+      transform: scale(0.72);
+      transition: opacity 160ms ease-out, transform 200ms cubic-bezier(.22, 1, .36, 1);
+    }
+    #pointer.hovering:not(.pressed):not(.released) svg {
+      transform: scale(1.05);
     }
     #pointer.scrolling::after {
       content: "";
@@ -89,22 +94,58 @@ function createHuskCursor(host) {
       height: 28px;
       transform-origin: 4px 4px;
     }
+    svg {
+      transition: transform 160ms cubic-bezier(.22, 1, .36, 1);
+    }
     #arrow {
       top: -4px;
       left: -4px;
     }
     #wave {
-      inset: -9px;
-      border: 1.5px solid #9687ff;
+      inset: -22px;
+      border: 2.5px solid #8b7cf7;
+      box-shadow: 0 0 8px #8b7cf745;
       opacity: 0;
+      transform: scale(0.24);
+    }
+    #wave::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      background: radial-gradient(
+        circle,
+        #ffffffb0 0%,
+        #8b7cf766 36%,
+        #5884ff22 62%,
+        transparent 76%
+      );
+      opacity: 0;
+      transform: scale(0.22);
     }
     @keyframes breathe {
       0%,
       100% {
-        opacity: 0.62;
+        opacity: 0.68;
+        transform: scale(0.92);
       }
       50% {
         opacity: 1;
+        transform: scale(1.06);
+      }
+    }
+    @keyframes halo-pulse {
+      0% {
+        opacity: 0.92;
+        transform: scale(1);
+      }
+      35% {
+        opacity: 1;
+        transform: scale(1.28);
+      }
+      100% {
+        opacity: 0.72;
+        transform: scale(1);
       }
     }
     @keyframes press {
@@ -112,38 +153,126 @@ function createHuskCursor(host) {
       100% {
         transform: scale(1);
       }
-      36% {
-        transform: scale(0.8);
+      32% {
+        transform: scale(0.82);
       }
-      76% {
-        transform: scale(1.055);
+      72% {
+        transform: scale(1.05);
+      }
+    }
+    @keyframes grab {
+      0% {
+        transform: scale(1);
+      }
+      45% {
+        transform: scale(0.82);
+      }
+      100% {
+        transform: scale(0.9);
+      }
+    }
+    @keyframes release {
+      0% {
+        transform: scale(0.9);
+      }
+      48% {
+        transform: scale(1.045);
+      }
+      100% {
+        transform: scale(1);
+      }
+    }
+    @keyframes hold-ring {
+      0%,
+      100% {
+        opacity: 0.7;
+        transform: scale(0.32);
+      }
+      50% {
+        opacity: 0.94;
+        transform: scale(0.37);
       }
     }
     @keyframes ripple {
-      from {
-        opacity: 0.95;
-        transform: scale(0.55);
+      0% {
+        opacity: 0.96;
+        transform: scale(0.24);
       }
-      to {
+      24% {
+        opacity: 0.88;
+        transform: scale(0.58);
+      }
+      100% {
         opacity: 0;
-        transform: scale(3.4);
+        transform: scale(1);
       }
     }
-    .pressed svg {
-      animation: press 220ms ease-out;
+    @keyframes flash {
+      0% {
+        opacity: 0.92;
+        transform: scale(0.22);
+      }
+      40% {
+        opacity: 0.55;
+        transform: scale(0.56);
+      }
+      100% {
+        opacity: 0;
+        transform: scale(0.74);
+      }
     }
-    .pressed #wave {
-      animation: ripple 450ms ease-out;
+    .pressed:not(.dragging) svg {
+      animation: press 240ms cubic-bezier(.22, 1, .36, 1);
+    }
+    .released svg {
+      animation: release 260ms cubic-bezier(.22, 1, .36, 1);
+    }
+    .pressed:not(.dragging) #wave,
+    .released #wave {
+      animation: ripple 460ms cubic-bezier(.16, 1, .3, 1);
+    }
+    .pressed:not(.dragging) #wave::after,
+    .released #wave::after {
+      animation: flash 300ms ease-out;
+    }
+    #pointer.dragging #wave {
+      border-width: 5px;
+      box-shadow: 0 0 6px #8b7cf755;
+      animation: hold-ring 900ms ease-in-out infinite;
+    }
+    #pointer.dragging #wave::after {
+      opacity: 0.72;
+      transform: scale(0.65);
+    }
+    #pointer.dragging svg {
+      animation: grab 200ms cubic-bezier(.22, 1, .36, 1) forwards;
     }
     @media (prefers-reduced-motion: reduce) {
       #pointer::before,
-      .pressed svg,
-      .pressed #wave {
+      #pointer.pressed:not(.dragging)::before,
+      #pointer.released::before,
+      .pressed:not(.dragging) svg,
+      .released svg,
+      .pressed:not(.dragging) #wave,
+      .released #wave,
+      .pressed:not(.dragging) #wave::after,
+      .released #wave::after,
+      #pointer.dragging #wave,
+      #pointer.dragging svg {
         animation: none;
       }
-      #pointer.hovering:not(.pressed) #wave,
-      #pointer.hovering:not(.pressed) svg {
+      #pointer::before,
+      svg,
+      #pointer.hovering:not(.pressed):not(.released) #wave {
         transition: none;
+      }
+      #pointer.dragging #wave {
+        border-width: 5px;
+        opacity: 0.78;
+        transform: scale(0.34);
+      }
+      #pointer.dragging svg {
+        transform: scale(0.9);
       }
     }
   `);
@@ -225,14 +354,14 @@ function createHuskCursor(host) {
       target = undefined;
       done = undefined;
       pointer.hidden = true;
-      pointer.classList.remove("pressed", "scrolling", "hovering");
+      pointer.classList.remove("pressed", "dragging", "released", "scrolling", "hovering");
       vx = vy = 0;
     },
     move(a, b, smooth, onDone) {
       target = [a, b];
       done = onDone;
       cancelAnimationFrame(frame);
-      pointer.classList.remove("pressed", "scrolling", "hovering");
+      pointer.classList.remove("pressed", "dragging", "released", "scrolling", "hovering");
       if (!smooth || pointer.hidden || document.hidden || reduced.matches) {
         pointer.hidden = false;
         settle();
@@ -247,26 +376,36 @@ function createHuskCursor(host) {
     hover() {
       if (pointer.hidden) return;
       settle();
-      pointer.classList.remove("pressed", "scrolling");
+      pointer.classList.remove("pressed", "dragging", "released", "scrolling");
       pointer.classList.add("hovering");
     },
     dragMove(a, b) {
       target = [a, b];
       cancelAnimationFrame(frame);
       pointer.hidden = false;
-      pointer.classList.remove("scrolling", "hovering");
-      pointer.classList.add("pressed");
+      pointer.classList.remove("released", "scrolling", "hovering");
+      pointer.classList.add("pressed", "dragging");
       draw(1);
     },
     press(on) {
       if (pointer.hidden) return;
       pointer.classList.remove("scrolling", "hovering");
-      pointer.classList.toggle("pressed", Boolean(on));
+      if (on) {
+        pointer.classList.remove("released");
+        pointer.classList.add("pressed", "dragging");
+      } else {
+        const wasDragging = pointer.classList.contains("dragging");
+        pointer.classList.remove("pressed", "dragging", "released");
+        if (wasDragging && !reduced.matches) {
+          void pointer.offsetWidth;
+          pointer.classList.add("released");
+        }
+      }
     },
     scroll(angle) {
       if (pointer.hidden) return;
       settle();
-      pointer.classList.remove("pressed", "scrolling", "hovering");
+      pointer.classList.remove("pressed", "dragging", "released", "scrolling", "hovering");
       pointer.style.setProperty("--direction", angle + "deg");
       void pointer.offsetWidth;
       pointer.classList.add("scrolling");
@@ -274,7 +413,7 @@ function createHuskCursor(host) {
     click() {
       if (pointer.hidden) return;
       settle();
-      pointer.classList.remove("pressed", "scrolling", "hovering");
+      pointer.classList.remove("pressed", "dragging", "released", "scrolling", "hovering");
       if (reduced.matches) return;
       void pointer.offsetWidth;
       pointer.classList.add("pressed");
@@ -282,7 +421,7 @@ function createHuskCursor(host) {
     hide() {
       done = undefined;
       pointer.style.visibility = "hidden";
-      pointer.classList.remove("pressed", "scrolling", "hovering");
+      pointer.classList.remove("pressed", "dragging", "released", "scrolling", "hovering");
     },
     restore() {
       pointer.style.visibility = "";

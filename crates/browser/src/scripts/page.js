@@ -141,9 +141,8 @@
     }
   }
   const fields = "input,textarea,select,[contenteditable=true]";
-  const searchButton = ".search-btn,.search-button,.nav-search-btn,[class$='-search-button']";
   const controls =
-    searchButton + ",[role=searchbox]," +
+    '[role=searchbox],[role=menuitem],[role=switch],[onclick],[tabindex="0"],' +
     "a[href],button,[role=button],[role=link],[role=checkbox],[role=combobox],[role=option],[role=tab],summary," +
     fields;
   const ordinary = new Set([
@@ -220,7 +219,6 @@
       el.querySelector("svg[aria-label]")?.getAttribute("aria-label") ||
       el.querySelector("svg title")?.textContent ||
       el.querySelector("img[alt]")?.alt ||
-      (el.matches(searchButton) ? "搜索" : "") ||
       ""
     )
       .trim()
@@ -228,13 +226,11 @@
   const isSearch = (el) =>
     el.matches('input[type="search"],[role="searchbox"]') ||
     (el.matches("input:not([type]),input[type=text],textarea") &&
-      (el.name === "q" ||
-        /search|搜索|检索/i.test([el.name, el.id, el.className, el.enterKeyHint, label(el)].join(" ")) ||
-        !!el.closest('[role="search"],search,form[action*="search"],.nav-search,[class*="search-box"],[class*="search-form"]')));
+      (el.enterKeyHint === "search" || !!el.closest('[role="search"],search')));
   const role = (el) =>
     (el.matches("input[type=file]") ? "file" : el.getAttribute("role")) ||
     (isSearch(el) && "searchbox") ||
-    (el.matches("input[type=submit],input[type=button]," + searchButton) && "button") ||
+    (el.matches("input[type=submit],input[type=button],[onclick]:not(a):not(input):not(select):not(textarea)") && "button") ||
     (el.matches("a")
       ? "link"
       : el.matches("input,textarea")
@@ -260,7 +256,7 @@
         (!target.name || name.includes(target.name.toLowerCase()))
       );
     const query = (target.text || target.label || "").toLowerCase();
-    return name.includes(query) || (["搜索", "检索", "search"].includes(query) && isSearch(el));
+    return name.includes(query);
   };
   function cancelDrag() {
     if (!activeDrag) return;
