@@ -1,9 +1,9 @@
 use super::{SessionActor, REPLY_CAP};
-use agent_llm::{
+use futures::StreamExt;
+use husk_llm::{
     config::orch::Target, ChatMessage, ModelConfig, ProviderConfig, ProviderFactory, StreamChunk,
     THINKING_LEVELS,
 };
-use futures::StreamExt;
 use std::time::Duration;
 
 const TITLE_PROMPT: &str = "Write a short, specific conversation title in the user's language. \
@@ -15,7 +15,7 @@ const TITLE_PROMPT: &str = "Write a short, specific conversation title in the us
 impl SessionActor {
     pub(super) fn queue_title(
         &mut self,
-        source: agent_store::TitleSource,
+        source: husk_store::TitleSource,
         task: &str,
         reply: &str,
         route: Option<Target>,

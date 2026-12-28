@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use agent_ipc::{AgentState, UiEvent};
 use agent_kernel::compaction::estimate_tokens;
-use agent_llm::types::{ChatMessage, NoticeKind, StreamChunk};
-use agent_store::SessionStore;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::{ChatMessage, NoticeKind, StreamChunk};
+use husk_store::SessionStore;
 
 #[allow(dead_code)] // Shared harness — this binary uses only part of it.
 use agent_testkit::ScriptedProvider;
@@ -15,14 +15,25 @@ use agent_testkit::ScriptedProvider;
 const SUMMARY: &str = "MERGED-NOTE: earlier turns covered alpha and beta decisions.";
 const SESSION_ID: i64 = 7;
 
-/// History with one big prefix turn: ≈2000 tokens in `a1`, then three tiny
-/// turns. Against a 4k window the ~25% suffix keeps the tiny tail and folds
+// Ordinary turns have ~6.5k tokens of tools plus live state. Seed ~8k
+// tokens of history, so the input is strictly between 70% and 80% of
+// 20k before the file read. Device-only schemas require a live grant.
+fn near_threshold() -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::system("kernel"),
+        ChatMessage::user("q1"),
+        ChatMessage::assistant("A".repeat(32_000)),
+    ]
+}
+
+/// History with one big prefix turn: ≈6000 tokens in `a1`, then three tiny
+/// turns. Against a 20k window the ~25% suffix keeps the tiny tail and folds
 /// `q1`/`a1` into the summary on a manual pass.
 fn seeded_history() -> Vec<ChatMessage> {
     vec![
         ChatMessage::system("kernel"),
         ChatMessage::user("q1"),
-        ChatMessage::assistant("A".repeat(8_000)),
+        ChatMessage::assistant("A".repeat(24_000)),
         ChatMessage::user("q2"),
         ChatMessage::assistant("a2"),
         ChatMessage::user("q3"),
@@ -51,7 +62,7 @@ fn spawn(
             track_dirty: false,
             thinking_level: None,
             thinking_level_map: None,
-            context_window: Some(4_000),
+            context_window: Some(20_000),
             compact_at: None,
             approval_timeout: None,
             question_timeout: None,
@@ -123,13 +134,13 @@ async fn manual_compact_preserves_history_and_persists_the_request_boundary() {
     assert_eq!(
         persisted
             .iter()
-            .filter(|m| agent_store::counts_as_turn(m))
+            .filter(|m| husk_store::counts_as_turn(m))
             .count(),
         4
     );
     assert!(persisted
         .iter()
-        .any(|m| m.content.as_deref().is_some_and(|v| v.len() == 8000)));
+        .any(|m| m.content.as_deref().is_some_and(|v| v.len() == 24_000)));
 
     // Live and persisted usage must agree.
     channels.event_rx.close();
@@ -161,8 +172,13 @@ async fn manual_compact_preserves_history_and_persists_the_request_boundary() {
     assert_eq!(payload["before_tokens"], event.0);
     assert_eq!(payload["after_tokens"], event.1);
     assert_eq!(
-        event.1,
-        store.meta(SESSION_ID).unwrap().usage.unwrap().prompt
+        Some(event.1),
+        store
+            .meta(SESSION_ID)
+            .unwrap()
+            .usage
+            .unwrap()
+            .compacted_prompt
     );
     assert!(event.0 > event.1);
     assert_eq!(event.2, 2);
@@ -187,7 +203,7 @@ async fn manual_compact_preserves_history_and_persists_the_request_boundary() {
     let restored = events
         .iter()
         .skip(completed_at + 1)
-        .any(|e| matches!(e, UiEvent::StateChanged(s) if !s.is_active()));
+        .any(|e| matches!(e, UiEvent::StateChanged(AgentState::Idle)));
     assert!(
         restored,
         "the pre-command phase must come back after the pass"
@@ -312,7 +328,7 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
         SessionConfig {
             workspace_root: dir.path().to_path_buf(),
             paths: agent_paths::AppPaths::for_tests("kernel"),
-            provider: stub,
+            provider: stub.clone(),
             model: "test-model".into(),
             temperature: 0.0,
             permission_mode: "default".into(),
@@ -334,11 +350,7 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
             provider_name: "test".into(),
         },
         SESSION_ID,
-        vec![
-            ChatMessage::system("kernel"),
-            ChatMessage::user("q1"),
-            ChatMessage::assistant("A".repeat(27_000)),
-        ],
+        near_threshold(),
     );
 
     actor
@@ -353,6 +365,20 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
         events.push(ev);
     }
 
+    // The first call must be the real foreground turn. A summary at the
+    // beginning instead of between the tool call and final answer is a bug.
+    assert_eq!(
+        stub.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.2)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert!(!stub.tool_names.lock().unwrap()[0]
+        .iter()
+        .any(|n| n == "computer"));
     // The turn finished with the round-2 answer — not with the summary the
     // compactor produced.
     let final_text = events
@@ -403,7 +429,7 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
     assert!(actor
         .history()
         .iter()
-        .any(|m| m.role == agent_llm::types::Role::Tool));
+        .any(|m| m.role == husk_llm::types::Role::Tool));
 }
 
 /// The 70/80/90% setting must retune a RUNNING session, not only sessions
@@ -411,14 +437,6 @@ async fn auto_compaction_fires_between_tool_rounds_mid_turn() {
 /// override, so a live actor has to pick it up from `SetCompactAt`.
 #[tokio::test]
 async fn compact_ratio_change_applies_to_a_live_session() {
-    // With the tool schema and live state the request is between 70% and 80%.
-    let seeded = || {
-        vec![
-            ChatMessage::system("kernel"),
-            ChatMessage::user("q1"),
-            ChatMessage::assistant("A".repeat(26_000)),
-        ]
-    };
     let config = |root: &std::path::Path, stub: Arc<ScriptedProvider>| SessionConfig {
         workspace_root: root.to_path_buf(),
         paths: agent_paths::AppPaths::for_tests("kernel"),
@@ -459,7 +477,7 @@ async fn compact_ratio_change_applies_to_a_live_session() {
     let stub_a = Arc::new(ScriptedProvider::new());
     stub_a.script_text("plain answer");
     let (mut a, mut ch_a) =
-        SessionActor::resume(config(dir_a.path(), stub_a), SESSION_ID, seeded());
+        SessionActor::resume(config(dir_a.path(), stub_a), SESSION_ID, near_threshold());
     a.handle(UiCommand::Prompt { text: "hi".into() }).await;
     let events_a = drain(&mut ch_a).await;
     assert!(
@@ -475,7 +493,7 @@ async fn compact_ratio_change_applies_to_a_live_session() {
     stub_b.script_text(SUMMARY); // the compactor's sample
     stub_b.script_text("answer after retune");
     let (mut b, mut ch_b) =
-        SessionActor::resume(config(dir_b.path(), stub_b), SESSION_ID, seeded());
+        SessionActor::resume(config(dir_b.path(), stub_b), SESSION_ID, near_threshold());
     b.handle(UiCommand::SetCompactAt { fraction: 0.7 }).await;
     b.handle(UiCommand::Prompt { text: "hi".into() }).await;
 

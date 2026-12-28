@@ -18,8 +18,8 @@
 use std::sync::Mutex;
 
 use agent_kernel::hooks::AgentHook;
-use agent_llm::types::ToolCall;
 use async_trait::async_trait;
+use husk_llm::types::ToolCall;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// How many identical outcomes are tolerated before the next identical call

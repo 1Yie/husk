@@ -119,13 +119,13 @@ impl Router {
             } else if matches!(previous, Some(Activity::Checking)) {
                 self.activity = previous;
                 Execution
-            } else if mode == agent_coding::MODE_PLAN || results().any(|m| !m.images.is_empty()) {
+            } else if mode == husk_coding::MODE_PLAN || results().any(|m| !m.images.is_empty()) {
                 Reasoning
             } else {
                 self.after_observations(previous, work)
             }
-        } else if history.last().is_some_and(agent_store::counts_as_turn)
-            && mode == agent_coding::MODE_PLAN
+        } else if history.last().is_some_and(husk_store::counts_as_turn)
+            && mode == husk_coding::MODE_PLAN
         {
             Reasoning
         } else {
@@ -133,7 +133,7 @@ impl Router {
         };
         let access = self.policy.roles[&preferred].tools;
         if access == ToolAccess::None
-            || (matches!(mode, agent_coding::MODE_PLAN | agent_coding::MODE_GOAL)
+            || (matches!(mode, husk_coding::MODE_PLAN | husk_coding::MODE_GOAL)
                 && access != ToolAccess::Session)
         {
             Execution
@@ -170,6 +170,32 @@ impl Router {
 
 #[async_trait::async_trait]
 impl RoundRouter for Router {
+    fn compaction_budget(
+        &self,
+        tools: Option<&Value>,
+        registry: &ToolRegistry,
+    ) -> Option<agent_kernel::engine::CompactionBudget> {
+        if self.child.is_some() {
+            return None;
+        }
+        let target = self
+            .current
+            .as_ref()
+            .filter(|target| !self.blocked.contains(target))
+            .or_else(|| {
+                self.policy.roles[&Function::Execution]
+                    .targets()
+                    .find(|t| !self.blocked.contains(t))
+            })?;
+        let model = target.resolve(&self.app).ok()?;
+        let schema = self.schema(tools, registry);
+        Some(agent_kernel::engine::CompactionBudget {
+            context_window: model.context_window.unwrap_or(256_000) as usize,
+            max_tokens: ProviderFactory::model_params_from(&model).max_tokens,
+            tool_tokens: agent_kernel::compaction::tool_tokens(schema.as_ref()),
+        })
+    }
+
     async fn before_tools(&self, history: &[ChatMessage]) {
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint.before_routed_tools(history).await;
@@ -314,7 +340,9 @@ impl RoundRouter for Router {
             return Ok(None);
         }
         if let Some(checkpoint) = &self.checkpoint {
+            checkpoint.drain().await;
             checkpoint.record_canonical(history);
+            checkpoint.require_saved().await?;
         }
         let projected = agent_kernel::compaction::model_history(history);
         let history = projected.as_slice();
@@ -435,6 +463,10 @@ impl RoundRouter for Router {
         if let Some(observer) = &self.observer {
             observer.reset();
         }
+        let provider = match &self.checkpoint {
+            Some(c) => c.wrap_routed(provider, target.provider.clone(), window as u32),
+            None => provider,
+        };
         Ok(Some(RoundModel {
             provider,
             model: target.model,
@@ -506,8 +538,8 @@ impl RoundRouter for Router {
         }
     }
 
-    fn sampler_event(&mut self, event: &agent_llm::sampler::SamplerEvent) {
-        if let (Some(attempt), agent_llm::sampler::SamplerEvent::Retrying { attempt: n, .. }) =
+    fn sampler_event(&mut self, event: &husk_llm::sampler::SamplerEvent) {
+        if let (Some(attempt), husk_llm::sampler::SamplerEvent::Retrying { attempt: n, .. }) =
             (&mut self.attempt, event)
         {
             attempt.report["retries"] = json!(n);

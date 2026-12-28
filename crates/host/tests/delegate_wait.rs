@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_ipc::UiEvent;
-use agent_llm::{BoxStream, ChatMessage, LlmProvider, ModelParams, StreamChunk};
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::{BoxStream, ChatMessage, LlmProvider, ModelParams, StreamChunk};
 
 const TASK: &str = "INDEPENDENT-GATED-REVIEW";
 const QUESTION: &str = "REVIEW-NEEDS-CLARIFICATION";

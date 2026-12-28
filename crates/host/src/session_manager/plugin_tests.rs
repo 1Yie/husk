@@ -103,10 +103,7 @@ done
     install(&local, manifest);
     mgr.switch_workspace(a.clone()).unwrap();
     mgr.store
-        .snapshot(
-            mgr.active_id,
-            &[agent_llm::types::ChatMessage::user("keep")],
-        )
+        .snapshot(mgr.active_id, &[husk_llm::types::ChatMessage::user("keep")])
         .unwrap();
     let runtime = mgr.plugin_reload_parts().unwrap();
     assert_eq!(runtime.reconnect("daily", source).unwrap()["ok"], false);

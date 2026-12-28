@@ -7,14 +7,14 @@ use std::sync::{Arc, RwLock};
 
 use agent_capabilities::{LinkedRoots, RootAccess};
 use agent_kernel::permissions::PermissionGate;
-use agent_llm::{
+use husk_llm::{
     BoxStream, Capabilities, ChatMessage, EgressMasker, LlmProvider, ModelParams, Role, StreamChunk,
 };
 
 use crate::mode::AgentMode;
 
 /// Keep the native IDs and signatures of direct siblings in a mixed round.
-fn retain_direct_replay(state: &mut agent_llm::ProviderState, calls: &[agent_llm::ToolCall]) {
+fn retain_direct_replay(state: &mut husk_llm::ProviderState, calls: &[husk_llm::ToolCall]) {
     use serde_json::Value;
 
     let Ok(mut data) = serde_json::from_str::<Value>(&state.data) else {
@@ -129,7 +129,8 @@ pub(crate) struct LiveContext {
     // complete session system message, not tool presence or a magic first line,
     // to avoid imposing a goal/plan contract on that independent summarizer.
     prompt: RwLock<Option<ChatMessage>>,
-    memory: std::sync::OnceLock<agent_coding::remember::MemoryHandle>,
+    memory: std::sync::OnceLock<husk_coding::remember::MemoryHandle>,
+    pub(crate) plugin_data: RwLock<String>,
     memory_task: RwLock<Option<String>>,
     observations: RwLock<Vec<(&'static str, String)>>,
 }
@@ -177,8 +178,11 @@ impl RequestMemory {
         let mut limited = false;
         let mut used = crate::context_breakdown::est_text(&text) as usize + 16;
         for (kind, line) in &self.observations {
-            if (*kind == "skill" && !skills) || (*kind == "agent" && !agents) {
-                continue;
+            match *kind {
+                "skill" if !skills => continue,
+                "computer" | "browser_snapshot" if !skills || !has(kind) => continue,
+                "agent" if !agents => continue,
+                _ => {}
             }
             let cost = crate::context_breakdown::est_text(line) as usize + 1;
             if used + cost > cap {
@@ -212,7 +216,7 @@ impl RequestMemory {
         }
         let at = view
             .iter()
-            .rposition(agent_store::counts_as_turn)
+            .rposition(husk_store::counts_as_turn)
             .unwrap_or_else(|| view.iter().take_while(|m| m.role == Role::System).count());
         view.splice(at..at, rows);
     }
@@ -229,7 +233,7 @@ pub(crate) fn require_supported_input(
     }
     let task = history
         .iter()
-        .rposition(agent_store::counts_as_turn)
+        .rposition(husk_store::counts_as_turn)
         .unwrap_or(0);
     let latest = history
         .iter()
@@ -272,12 +276,13 @@ impl LiveContext {
             masker: RwLock::new(EgressMasker::new(Vec::new())),
             prompt: RwLock::new(None),
             memory: Default::default(),
+            plugin_data: Default::default(),
             memory_task: Default::default(),
             observations: Default::default(),
         })
     }
 
-    pub(crate) fn attach_memory(&self, handle: agent_coding::remember::MemoryHandle) {
+    pub(crate) fn attach_memory(&self, handle: husk_coding::remember::MemoryHandle) {
         let _ = self.memory.set(handle);
     }
 
@@ -297,14 +302,26 @@ impl LiveContext {
         view: &[ChatMessage],
     ) -> anyhow::Result<RequestMemory> {
         let mut memory = RequestMemory::default();
+        // Kept out of stored history, other sessions, titles and compaction.
+        let plugin_data = self.plugin_data.read().unwrap().clone();
+        if !plugin_data.is_empty() {
+            let value = serde_json::to_string(&self.scrub(&plugin_data))?;
+            memory
+                .observations
+                .push(("plugin_context", format!("plugin_context: {value}\n")));
+        }
         {
             let observations = self.observations.read().unwrap_or_else(|e| e.into_inner());
             let masker = self.masker.read().unwrap_or_else(|e| e.into_inner());
             for (kind, value) in observations.iter() {
                 let value = serde_json::to_string(&masker.scrub(value).0)?;
+                let label = match *kind {
+                    "computer" | "browser_snapshot" => "skill",
+                    other => other,
+                };
                 memory
                     .observations
-                    .push((kind, format!("{kind}: {}\n", masker.scrub(&value).0)));
+                    .push((kind, format!("{label}: {}\n", masker.scrub(&value).0)));
             }
         }
         let task = self
@@ -323,7 +340,7 @@ impl LiveContext {
             }
             if m.role == Role::Tool
                 && m.is_error != Some(true)
-                && m.content.as_deref() == Some(agent_coding::remember::SEARCH_REFERENCE)
+                && m.content.as_deref() == Some(husk_coding::remember::SEARCH_REFERENCE)
             {
                 let mut result = m.clone();
                 result.content = Some("Memory unavailable".into());
@@ -349,7 +366,7 @@ impl LiveContext {
                     .or_else(|_| worker.request_parts(""))?;
                 let mut results = Vec::new();
                 for (i, args) in searches.iter().rev().take(3) {
-                    let text = agent_coding::remember::resolve_search(&worker, args)
+                    let text = husk_coding::remember::resolve_search(&worker, args)
                         .unwrap_or_else(|_| "Search failed; retry this query.".into());
                     results.push((*i, text));
                 }
@@ -607,7 +624,7 @@ fn visual_catalog() -> &'static VisualCatalog {
     CATALOG.get_or_init(|| {
         use std::fmt::Write;
         let entries: std::collections::BTreeMap<String, Entry> =
-            serde_json::from_str(include_str!("../assets/openui.json")).expect("OpenUI catalog");
+            serde_json::from_str(husk_ipc::appearance::OPENUI_CATALOG).expect("OpenUI catalog");
         let mut rows = String::from("Components (max rows), sample row and use:\n");
         let mut cards = std::collections::BTreeMap::new();
         for (kind, entry) in entries {

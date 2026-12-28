@@ -1,5 +1,5 @@
-//! Product configuration protection follows the host's actual paths and is
-//! applied to both command execution and persistent process wrapping.
+//! Workspace and mount grants can cover host state without overriding user
+//! denials or the separate protections for leased execution.
 
 use std::sync::{Arc, Mutex};
 
@@ -7,7 +7,7 @@ use agent_paths::AppPaths;
 use agent_sandbox::{
     CommandOutput, SandboxBackend, SandboxCapabilities, SandboxConfig, SandboxLimits, SandboxTier,
 };
-use husk_host::sandbox_prefs::{protected_paths, SwitchableSandbox};
+use husk_host::sandbox_prefs::SwitchableSandbox;
 
 #[derive(Default)]
 struct RecordingBackend {
@@ -62,48 +62,149 @@ impl SandboxBackend for RecordingBackend {
         _args: &[&str],
     ) -> Option<tokio::process::Command> {
         self.configs.lock().unwrap().push(cfg.clone());
-        None
+        // The caller only inspects this builder. No process is started.
+        Some(tokio::process::Command::new("record-only"))
     }
 }
 
 #[tokio::test]
-async fn host_paths_are_protected_for_commands_and_persistent_spawns() {
+async fn shell_grants_and_user_denials_are_distinct_from_private_root_defaults() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(dir.path().join("private-config"), dir.path(), ".host");
-    let protected = protected_paths(&paths);
-    assert!(protected.contains(&paths.config_dir));
-    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        assert!(protected.contains(&home.join(".config/husk")));
-        assert!(protected.contains(&home.join(".config/agent-rs")));
+    let home = dir.path().canonicalize().unwrap();
+    let current = home.join(".husk");
+    let legacy = home.join(".config/husk");
+    let history = home.join(".config/agent-rs");
+    let config = home.join("custom-config");
+    let roots = vec![
+        current.clone(),
+        legacy.clone(),
+        history.clone(),
+        config.clone(),
+    ];
+    for root in &roots {
+        std::fs::create_dir_all(root.join("project")).unwrap();
     }
-
     let backend = Arc::new(RecordingBackend::default());
     let sandbox = SwitchableSandbox::with_limits(backend.clone(), || SandboxLimits {
         enabled: Some(true),
         ..Default::default()
     })
-    .with_deny_read(protected.clone());
-    let user_private = dir.path().join("user-private");
-    let cfg = SandboxConfig {
-        deny_read: vec![user_private.clone()],
+    .with_private_roots(roots.clone());
+    for workspace in [&home, &current, &current.join("project"), &config] {
+        let cfg = SandboxConfig {
+            workspace_dir: workspace.clone(),
+            extra_ro_mounts: vec![legacy.clone()],
+            extra_rw_mounts: vec![history.join("project")],
+            deny_read: vec![current.join("blocked"), config.clone()],
+            deny_write: vec![history.join("project/readonly")],
+            ..Default::default()
+        };
+        sandbox.run_command("record", &[], &cfg).await.unwrap();
+        assert!(sandbox.wrap_spawn(&cfg, "record", &[]).is_some());
+        sandbox.wrap_spawn_sandboxed(&cfg, "record", &[]).unwrap();
+        let mut configs = backend.configs.lock().unwrap();
+        assert_eq!(configs.len(), 3);
+        for forwarded in configs.drain(..) {
+            assert_eq!(forwarded.workspace_dir, cfg.workspace_dir);
+            assert_eq!(forwarded.extra_ro_mounts, cfg.extra_ro_mounts);
+            assert_eq!(forwarded.extra_rw_mounts, cfg.extra_rw_mounts);
+            assert_eq!(forwarded.private_roots, roots);
+            assert_eq!(forwarded.deny_read, cfg.deny_read);
+            assert_eq!(forwarded.deny_write, cfg.deny_write);
+            assert!(forwarded.allow_read.is_empty());
+        }
+        assert!(cfg.private_roots.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn mac_shell_grants_only_the_selected_subtrees_and_keeps_explicit_denials() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let private = home.join(".husk");
+    let workspace = private.join("project");
+    let ro = private.join("read");
+    let rw = private.join("write");
+    let nested_ro = workspace.join("docs");
+    let nested_rw = nested_ro.join("output");
+    let scratch_ro = home.join("outside");
+    for path in [&nested_rw, &ro, &rw, &scratch_ro] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    for name in [
+        "config.toml",
+        "read/config.toml",
+        "project/blocked",
+        "write/readonly",
+    ] {
+        std::fs::write(private.join(name), "fixture").unwrap();
+    }
+    let sandbox =
+        SwitchableSandbox::with_limits(Arc::new(agent_sandbox::MacSandboxExec), || SandboxLimits {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .with_private_roots(vec![private.clone()]);
+    let mut cfg = SandboxConfig {
+        workspace_dir: workspace.clone(),
+        extra_ro_mounts: vec![ro, workspace, nested_ro, scratch_ro],
+        extra_rw_mounts: vec![rw, nested_rw],
+        deny_read: vec![private.join("project/blocked")],
+        deny_write: vec![private.join("write/readonly")],
         ..Default::default()
     };
-    sandbox.run_command("check", &[], &cfg).await.unwrap();
-    sandbox.wrap_spawn(&cfg, "server", &[]);
+    let probe = r#"set -e
+        printf workspace > local
+        printf linked > ../write/allowed
+        printf nested > docs/output/result
+        cat local ../read/config.toml ../write/allowed docs/output/result
+        if cat ../config.toml; then exit 10; fi
+        if cat blocked; then exit 11; fi
+        if printf unexpected > ../read/config.toml; then exit 12; fi
+        if printf unexpected > ../write/readonly; then exit 13; fi
+        if printf unexpected > ../config.toml; then exit 14; fi
+        if printf unexpected > docs/blocked; then exit 15; fi
+        if printf unexpected > ../../outside/blocked; then exit 16; fi
+    "#;
+    let output = sandbox.run_command(probe, &[], &cfg).await.unwrap();
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "workspacefixturelinkednested");
+    let persistent = sandbox
+        .wrap_spawn_sandboxed(&cfg, "/bin/sh", &["-c", probe])
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        persistent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&persistent.stderr)
+    );
+    assert_eq!(persistent.stdout, output.stdout.as_bytes());
 
-    let configs = backend.configs.lock().unwrap();
-    assert_eq!(configs.len(), 2);
-    for config in configs.iter() {
-        assert!(config.deny_read.contains(&user_private));
-        for path in &protected {
-            assert!(
-                config.deny_read.contains(path),
-                "missing {}",
-                path.display()
-            );
-        }
+    // The workspace may also be the private root itself, or contain it.
+    for workspace in [&private, &home] {
+        cfg.workspace_dir = workspace.clone();
+        let file = if workspace == &home {
+            ".husk/config.toml"
+        } else {
+            "config.toml"
+        };
+        let output = sandbox
+            .run_command(&format!("cat {file}"), &[], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(output.status, 0, "{}", output.stderr);
+        assert_eq!(output.stdout, "fixture");
     }
-    assert_eq!(cfg.deny_read, vec![user_private]);
+    cfg.deny_read.push(private);
+    let denied = sandbox
+        .run_command("cat .husk/config.toml", &[], &cfg)
+        .await
+        .unwrap();
+    assert_ne!(denied.status, 0);
+    assert!(denied.stdout.is_empty());
 }
 
 /// The product assembly path must install a live limits source, not a startup
@@ -178,6 +279,10 @@ async fn product_install_observes_preferences_and_live_updates_in_scoped_context
     }
     let configs = backend.configs.lock().unwrap();
     assert_eq!(configs.len(), 4);
+    for cfg in configs.iter() {
+        assert!(cfg.private_roots.contains(&paths.config_dir));
+        assert!(!cfg.deny_read.contains(&paths.config_dir));
+    }
     assert_eq!(configs[0].max_memory_mb, 321);
     assert_eq!(configs[3].max_memory_mb, 654);
     drop(configs);
@@ -229,6 +334,100 @@ async fn enabled_sandbox_rejects_an_unconfined_fallback_before_launch() {
         .is_err());
     assert!(sandbox.wrap_spawn(&cfg, "echo", &[]).is_none());
     assert!(sandbox.wrap_spawn_sandboxed(&cfg, "echo", &[]).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn leased_commands_read_only_their_working_copy_under_the_host_guard() {
+    use agent_sandbox::{
+        process::ManagedChild,
+        snapshot::{SnapshotBudget, SnapshotPreference, WorkspaceSnapshot},
+    };
+    use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let workspace = root.join("project");
+    let home = root.join(".husk");
+    let storage = home.join("data/code-mode");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&storage)
+        .unwrap();
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("file"), "source").unwrap();
+    fs::write(workspace.join("blocked"), "denied").unwrap();
+    let config = home.join("config.toml");
+    let sibling = storage.join("another-session");
+    fs::write(&config, "config").unwrap();
+    fs::write(&sibling, "sibling").unwrap();
+    let mut snapshot = WorkspaceSnapshot::prepare(
+        std::slice::from_ref(&workspace),
+        &storage,
+        SnapshotBudget {
+            max_bytes: 1024,
+            max_entries: 16,
+            max_depth: 8,
+        },
+        SnapshotPreference::PrivateCopy,
+    )
+    .unwrap();
+    let lease = Arc::new(snapshot.lease().unwrap());
+    let working = lease
+        .working_root(lease.map_source(&workspace).unwrap().0)
+        .unwrap();
+    let baseline = working.parent().unwrap().join("baseline-0/file");
+    assert!(baseline.is_file());
+    assert!(lease.for_guarded_launch(&root).is_err());
+    assert!(lease.for_guarded_launch(working).is_err());
+    fs::write(working.join("file"), "leased").unwrap();
+    let sandbox = SwitchableSandbox::new(Arc::new(agent_sandbox::MacSandboxExec))
+        .with_private_roots(vec![home.clone()]);
+    let mut cfg = SandboxConfig {
+        workspace_dir: workspace.clone(),
+        // A runtime grant must never expose the host or the immutable baseline.
+        extra_ro_mounts: vec![config.clone(), sibling.clone(), baseline.clone()],
+        deny_read: vec![workspace.join("blocked")],
+        ..Default::default()
+    };
+    let child = sandbox
+        .spawn_leased(
+            lease.clone(),
+            &cfg,
+            "/bin/cat",
+            &[
+                "file",
+                "blocked",
+                config.to_str().unwrap(),
+                sibling.to_str().unwrap(),
+                baseline.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    let output = ManagedChild::from(child)
+        .output(Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, "leased", "{}", output.stderr);
+    assert_ne!(output.status, 0);
+
+    // An explicit caller deny of the very same ancestor still wins.
+    cfg.deny_read.push(home);
+    let child = sandbox
+        .spawn_leased(lease, &cfg, "/bin/cat", &["file"])
+        .unwrap();
+    let output = ManagedChild::from(child)
+        .output(Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_ne!(output.status, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(snapshot.seal().unwrap().len(), 1);
+    assert_eq!(
+        fs::read_to_string(workspace.join("file")).unwrap(),
+        "source"
+    );
 }
 
 #[cfg(target_os = "macos")]

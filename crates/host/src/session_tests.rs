@@ -7,7 +7,7 @@ use super::*;
 async fn a_failed_queue_pop_neither_executes_nor_loses_the_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("sessions");
-    let store = Arc::new(agent_store::SessionStore::open_at(dir.path(), &db).unwrap());
+    let store = Arc::new(husk_store::SessionStore::open_at(dir.path(), &db).unwrap());
     let id = store.next_id().unwrap();
     let provider = Arc::new(agent_testkit::ScriptedProvider::new());
     provider.script_text("must not run");
@@ -44,7 +44,9 @@ async fn a_failed_queue_pop_neither_executes_nor_loses_the_prompt() {
         .join(format!("{id}.lock"));
     std::fs::rename(&lock, lock.with_extension("saved")).unwrap();
     std::fs::create_dir(&lock).unwrap();
-    actor.handle(UiCommand::DrainQueue).await;
+    actor
+        .handle(UiCommand::Internal(crate::command::Internal::DrainQueue))
+        .await;
     assert_eq!(*actor.queued.lock().unwrap(), ["parked"]);
     assert_eq!(store.meta(id).unwrap().queued_prompts, ["parked"]);
     let mut reported = false;

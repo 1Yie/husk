@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use agent_ipc::UiEvent;
-use agent_llm::types::ChatMessage;
+use husk_llm::types::ChatMessage;
 
 const MAX_MENTION_BYTES: usize = 32 * 1024;
 
@@ -57,7 +57,7 @@ pub struct CommandCtx<'a> {
     pub workspace_root: &'a std::path::Path,
     /// Persistent memory handle — `/remember`, `/forget`, `/memory` operate
     /// on the persona k/v table. `None` when the session has no store.
-    pub memory: Option<&'a agent_context::memory::MemoryStore>,
+    pub memory: Option<&'a husk_context::memory::MemoryStore>,
     /// Enabled plugins' declared slash commands — a snapshot the session
     /// refreshes per dispatch (plugins can reload mid-session).
     pub plugin_commands: &'a [agent_plugin::PluginCommand],
@@ -104,7 +104,7 @@ impl CommandRegistry {
         }
         // `$skill` — dollar trigger resolves ONLY against the skill dirs.
         if let Some(skill_name) = name.strip_prefix('$') {
-            let skills = agent_skills::SkillManager::new(ctx.workspace_root);
+            let skills = crate::skill::Catalog::new(ctx.workspace_root);
             if let Ok(skill) = skills.load(skill_name, Some(args)) {
                 return Some(CommandResult::FeedToAgent(agent_skills::prompt::for_user(
                     &skill,
@@ -165,7 +165,7 @@ impl CommandRegistry {
                 }
                 // Same gate as the `remember` tool: a pasted credential would be
                 // injected into every later prompt.
-                if agent_context::memory::distill::looks_secret(text) {
+                if husk_context::memory::distill::looks_secret(text) {
                     return CommandResult::Reply(
                         "refused: this looks like a credential — memory keeps preferences \
                          and project facts, never secrets."
@@ -214,20 +214,9 @@ impl CommandRegistry {
                 }
                 CommandResult::Reply(out)
             }
-            "skills" => {
-                let skills = agent_skills::SkillManager::new(ctx.workspace_root);
-                // One catalog, one rendering — the same listing the `skill`
-                // tool's `list` action returns, and the same one the prompt
-                // catalog is built from.
-                if skills.list().is_empty() {
-                    CommandResult::Reply(
-                        "no skills found — add `.agents/skills/<name>/SKILL.md` to the workspace"
-                            .into(),
-                    )
-                } else {
-                    CommandResult::Reply(skills.catalog_listing())
-                }
-            }
+            "skills" => CommandResult::Reply(
+                crate::skill::Catalog::new(ctx.workspace_root).catalog_listing(),
+            ),
             "model" => {
                 let target = match args.split_once(char::is_whitespace) {
                     Some((p, m)) if !p.contains('/') => Some((p, m.trim_start())),
@@ -299,7 +288,7 @@ impl CommandRegistry {
                 // Skill fallback — `/{name}` resolves against the workspace +
                 // user skill dirs; the skill body is inlined into the turn
                 // so the model follows it as instructions.
-                let skills = agent_skills::SkillManager::new(ctx.workspace_root);
+                let skills = crate::skill::Catalog::new(ctx.workspace_root);
                 if let Ok(skill) = skills.load(name, Some(args)) {
                     CommandResult::FeedToAgent(agent_skills::prompt::for_user(
                         &skill,
@@ -321,11 +310,8 @@ impl CommandRegistry {
     }
 }
 
-const COMPUTER_PROMPT_PREFIX: &str =
-    "请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；\
-     先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（阅读网页正文、图片或视觉布局用 \
-     `\"screenshot\"`，需要结构化控件索引时用 `\"snapshot\"`）在同一回合里验收结果并拿到新的 `snapshot_id`；\
-     确定性的短连击（如点击输入框→输入→回车）可使用 `actions` 序列。\n\n";
+pub use husk_device::control::original_device_prompt;
+use husk_device::control::{COMPUTER_PROMPT_PREFIX, MANAGED_DESKTOP_PREFIX};
 
 /// Build the `/computer` command outcome without touching global settings so
 /// unit tests can cover enabled/disabled states deterministically.
@@ -352,6 +338,7 @@ fn computer_command(
 /// and raw leading command tokens so provisional titles and title requests
 /// reflect the user's actual request instead of internal command syntax.
 pub(crate) fn user_intent_text(raw: &str) -> String {
+    let raw = raw.strip_prefix(MANAGED_DESKTOP_PREFIX).unwrap_or(raw);
     let mut text = raw.trim();
     if let Some(rest) = text.strip_prefix(COMPUTER_PROMPT_PREFIX) {
         text = rest.trim();
@@ -555,12 +542,14 @@ fn expand_mentions(text: &str, root: &Path, linked: &[agent_capabilities::Linked
             let file = std::fs::File::open(&canon)?;
             let total = file.metadata()?.len();
             let mut buf = Vec::with_capacity((total as usize).min(MAX_MENTION_BYTES + 1));
-            file.take((MAX_MENTION_BYTES + 1) as u64).read_to_end(&mut buf)?;
+            file.take((MAX_MENTION_BYTES + 1) as u64)
+                .read_to_end(&mut buf)?;
             Ok((buf, total))
         };
         match read_bounded() {
             Ok((bytes, total)) if !bytes.contains(&0) => {
-                let truncated = bytes.len() > MAX_MENTION_BYTES || total as usize > MAX_MENTION_BYTES;
+                let truncated =
+                    bytes.len() > MAX_MENTION_BYTES || total as usize > MAX_MENTION_BYTES;
                 let cut = if bytes.len() > MAX_MENTION_BYTES {
                     let mut n = MAX_MENTION_BYTES;
                     // Back off at most 3 bytes to avoid splitting a multi-byte UTF-8 sequence.
@@ -633,7 +622,7 @@ fn expand_skill_refs(text: &str, root: &Path) -> String {
             .next()
             .is_some_and(|c| c.is_alphabetic() || c == '_');
         let resolved = looks_like_name
-            .then(|| agent_skills::SkillManager::new(root).load(token, None).ok())
+            .then(|| crate::skill::Catalog::new(root).load(token, None).ok())
             .flatten();
         if let Some(skill) = resolved {
             out.push_str(&format!(
@@ -691,7 +680,7 @@ mod tests {
         let skills = agent_skills::scanner::scan_skills(&root);
         assert_eq!(skills.len(), 2);
 
-        let manager = agent_skills::SkillManager::new(&root);
+        let manager = crate::skill::Catalog::new(&root);
         let review = manager.load("review", None).unwrap();
         assert_eq!(review.description, "review code carefully");
         assert!(review.body.contains("Look for bugs."));
@@ -731,6 +720,45 @@ mod tests {
                 assert!(p.contains("Look for bugs."));
             }
             _ => panic!("expected FeedToAgent, got {res:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bundled_skill_commands_share_the_catalog() {
+        let (_dir, root) = skill_ws();
+        let (tx, _rx) = agent_kernel::channels::UiSink::channel();
+        let mut history = Vec::new();
+        let mut ctx = CommandCtx {
+            history: &mut history,
+            permission_mode: "default",
+            workspace_root: &root,
+            linked_roots: &[],
+            memory: None,
+            plugin_commands: &[],
+            ui_tx: &tx,
+        };
+        let CommandResult::Reply(names) =
+            CommandRegistry::try_run("/skills", &mut ctx).await.unwrap()
+        else {
+            panic!("expected skill list");
+        };
+        for (name, heading) in [
+            ("computer-control", "# Computer control"),
+            ("browser-control", "# Browser control"),
+        ] {
+            assert!(names.contains(name));
+            for command in [
+                format!("/{name}"),
+                format!("${name}"),
+                format!("use ${name}"),
+            ] {
+                let CommandResult::FeedToAgent(text) =
+                    CommandRegistry::try_run(&command, &mut ctx).await.unwrap()
+                else {
+                    panic!("expected skill expansion");
+                };
+                assert!(text.contains(heading));
+            }
         }
     }
 
@@ -962,7 +990,7 @@ mod tests {
     async fn remember_refuses_a_credential_note() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            agent_context::memory::MemoryStore::open(&dir.path().join("m.db"), dir.path()).unwrap();
+            husk_context::memory::MemoryStore::open(&dir.path().join("m.db"), dir.path()).unwrap();
         let (_d, root) = skill_ws();
         let (tx, _rx) = agent_kernel::channels::UiSink::channel();
         let mut hist = Vec::new();
@@ -996,7 +1024,7 @@ mod tests {
     async fn remember_memory_forget_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            agent_context::memory::MemoryStore::open(&dir.path().join("m.db"), dir.path()).unwrap();
+            husk_context::memory::MemoryStore::open(&dir.path().join("m.db"), dir.path()).unwrap();
         let (_d, root) = skill_ws();
         let (tx, _rx) = agent_kernel::channels::UiSink::channel();
         let mut hist = Vec::new();
@@ -1079,7 +1107,7 @@ mod tests {
     async fn remember_forget_usage_errors() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            agent_context::memory::MemoryStore::open(&dir.path().join("m.db"), dir.path()).unwrap();
+            husk_context::memory::MemoryStore::open(&dir.path().join("m.db"), dir.path()).unwrap();
         let (_d, root) = skill_ws();
         let (tx, _rx) = agent_kernel::channels::UiSink::channel();
         let mut hist = Vec::new();
@@ -1234,7 +1262,10 @@ mod tests {
     fn user_intent_text_strips_commands_preambles_and_inlined_blocks() {
         assert_eq!(user_intent_text("/computer 打开系统设置"), "打开系统设置");
         assert_eq!(user_intent_text("/browser 搜索资料"), "搜索资料");
-        assert_eq!(user_intent_text("/demo:review 检查 auth.ts"), "检查 auth.ts");
+        assert_eq!(
+            user_intent_text("/demo:review 检查 auth.ts"),
+            "检查 auth.ts"
+        );
         assert_eq!(user_intent_text("$review 检查边界条件"), "检查边界条件");
         assert_eq!(
             user_intent_text(

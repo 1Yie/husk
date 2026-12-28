@@ -7,9 +7,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_llm::types::StreamChunk;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 /// Whether any process in the host's view still carries `marker` in its argv —
 /// the bwrap supervisor, the shell, or `sleep`. bwrap runs `--unshare-pid`

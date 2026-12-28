@@ -19,7 +19,7 @@ fn registry() -> ToolRegistry {
     husk_host::session::base_registries().0
 }
 
-fn spawner(provider: Arc<dyn agent_llm::LlmProvider>) -> SubagentSpawner {
+fn spawner(provider: Arc<dyn husk_llm::LlmProvider>) -> SubagentSpawner {
     let full = husk_host::session::base_registries().1;
     let readonly = full.readonly_only();
     let route = Arc::new(std::sync::RwLock::new(ChildRoute {
@@ -29,7 +29,7 @@ fn spawner(provider: Arc<dyn agent_llm::LlmProvider>) -> SubagentSpawner {
         context_window: 256_000,
         thinking_level: None,
         thinking_level_map: None,
-        model_params: agent_llm::ModelParams::default(),
+        model_params: husk_llm::ModelParams::default(),
         model_input: Vec::new(),
         models: std::collections::HashMap::new(),
     }));
@@ -175,7 +175,7 @@ async fn every_child_emits_a_nested_card() {
 /// A spawner whose route the test can rewrite mid-flight, the way a session's
 /// `SetModel` does. Returns the shared route so the test can hot-swap it.
 fn spawner_with_route(
-    provider: Arc<dyn agent_llm::LlmProvider>,
+    provider: Arc<dyn husk_llm::LlmProvider>,
 ) -> (SubagentSpawner, Arc<std::sync::RwLock<ChildRoute>>) {
     let full = husk_host::session::base_registries().1;
     let readonly = full.readonly_only();
@@ -186,7 +186,7 @@ fn spawner_with_route(
         context_window: 256_000,
         thinking_level: Some("high".into()),
         thinking_level_map: None,
-        model_params: agent_llm::ModelParams::default(),
+        model_params: husk_llm::ModelParams::default(),
         model_input: Vec::new(),
         models: std::collections::HashMap::new(),
     }));
@@ -332,7 +332,7 @@ async fn child_follows_hot_swapped_model_and_thinking_level() {
 /// A spawner whose provider declares `model-a` (the parent's) and `model-b`
 /// (a cheaper model with a smaller window), so manifests can name either.
 fn spawner_with_models(
-    provider: Arc<dyn agent_llm::LlmProvider>,
+    provider: Arc<dyn husk_llm::LlmProvider>,
 ) -> (SubagentSpawner, Arc<std::sync::RwLock<ChildRoute>>) {
     let (spawner, route) = spawner_with_route(provider);
     route.write().unwrap().models.insert(
@@ -340,7 +340,7 @@ fn spawner_with_models(
         agent_kernel::tools::delegate::ChildModel {
             context_window: 8_000,
             thinking_level_map: None,
-            model_params: agent_llm::ModelParams::default(),
+            model_params: husk_llm::ModelParams::default(),
             model_input: vec!["text".into()],
         },
     );
@@ -424,7 +424,7 @@ async fn manifest_thinking_is_validated_and_applied() {
 /// drained before the next request.
 #[tokio::test]
 async fn steer_reaches_a_running_child_on_its_next_request() {
-    use agent_llm::types::StreamChunk;
+    use husk_llm::types::StreamChunk;
     let _serial = DELEGATE_SERIAL.lock().await;
 
     let dir = tempfile::tempdir().unwrap();
@@ -645,7 +645,7 @@ async fn child_transcript_is_saved_as_jsonl() {
 
 /// Two providers: `main` (the parent's, serving `model-a` and `model-b`) and
 /// `cheap`. Children see the parent's bare ids and every `provider/model`.
-fn two_provider_config() -> agent_llm::AppConfig {
+fn two_provider_config() -> husk_llm::AppConfig {
     toml::from_str(
         r#"
         [providers.main]
@@ -749,13 +749,13 @@ async fn a_parked_background_child_is_listed_and_stopped_with_the_session() {
     let dir = tempfile::tempdir().unwrap();
     let provider = Arc::new(ScriptedProvider::new());
     provider.push_script(vec![
-        agent_llm::types::StreamChunk::ToolCallDelta {
+        husk_llm::types::StreamChunk::ToolCallDelta {
             slot: 0,
             id: Some("call_ask".into()),
             name: Some("ask_parent".into()),
             args_delta: r#"{"question":"which branch?"}"#.into(),
         },
-        agent_llm::types::StreamChunk::Done {
+        husk_llm::types::StreamChunk::Done {
             prompt_tokens: None,
             completion_tokens: None,
             cached_tokens: None,

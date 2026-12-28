@@ -1,14 +1,12 @@
 //! Persistent instructions and disposable observations have separate lifetimes.
 //! Never parse project text to recover section boundaries for budget fitting.
 use super::{append_prompt_tail, HOST_PROMPT, SYSTEM_PROMPT_TEMPLATE};
-use agent_context::git::{opening_status, read_context_file};
 use agent_paths::AppPaths;
+use husk_context::git::{opening_status, read_context_file};
 use std::path::Path;
 
 pub(super) struct SessionPrompt {
     opening_git: Option<String>,
-    pub skills: agent_skills::SkillManager,
-    skill_index: Vec<String>,
     last_render: Option<u64>,
 }
 
@@ -23,8 +21,6 @@ impl SessionPrompt {
         });
         Self {
             opening_git,
-            skills: agent_skills::SkillManager::new(root),
-            skill_index: Vec::new(),
             last_render: None,
         }
     }
@@ -41,26 +37,10 @@ impl SessionPrompt {
         out
     }
 
-    /// Refresh at turn boundaries. Only complete descriptions are candidates.
-    /// Workspace skills precede global entries even if alphabetically later.
-    pub fn observations(
-        &mut self,
-        root: &Path,
-        paths: &AppPaths,
-        changed: bool,
-    ) -> Vec<(&'static str, String)> {
-        if changed {
-            let mut skills = self.skills.list();
-            skills.sort_by_key(|skill| skill.global);
-            self.skill_index = index(
-                skills
-                    .iter()
-                    .map(|s| agent_skills::prompt::line(s, usize::MAX)),
-                640,
-                "skill(list=true)",
-            );
-        }
-        let mut rows = Vec::new();
+    /// Read the same manifests as the tool each turn. A newest-mtime stamp
+    /// misses deletions and edits to older manifests.
+    pub fn observations(&self, root: &Path, paths: &AppPaths) -> Vec<(&'static str, String)> {
+        let (mut rows, installed) = skill_rows(root);
         if let Some(git) = &self.opening_git {
             rows.push(("git", git.clone()));
         }
@@ -68,7 +48,12 @@ impl SessionPrompt {
             rows.push(("workspace", name.to_string_lossy().into_owned()));
         }
         rows.extend(module_map(root).into_iter().map(|m| ("module", m)));
-        rows.extend(self.skill_index.iter().cloned().map(|s| ("skill", s)));
+        let skills = index(
+            installed.iter().map(crate::skill::catalog_line),
+            640,
+            "skill(list=true)",
+        );
+        rows.extend(skills.into_iter().map(|s| ("skill", s)));
         let mut agents = crate::subagents::agent_rows(root, paths);
         agents.sort_by_key(|a| a.global);
         let catalog = index(
@@ -81,7 +66,28 @@ impl SessionPrompt {
     }
 }
 
-/// Cache whole entries only. A long trigger is still searchable via the tool.
+/// Keep the required tool with each built-in until the request's actual
+/// tool schemas are known. Ordinary manifests also back custom prompt blocks.
+pub(super) fn skill_rows(
+    root: &Path,
+) -> (
+    Vec<(&'static str, String)>,
+    Vec<agent_skills::SkillMetadata>,
+) {
+    let mut installed = crate::skill::Catalog::new(root).list();
+    let mut rows = Vec::new();
+    installed.retain(|s| {
+        if let Some(tool) = crate::skill::builtin_tool(s) {
+            rows.push((tool, crate::skill::catalog_line(s)));
+            false
+        } else {
+            true
+        }
+    });
+    (rows, installed)
+}
+
+/// Include whole entries only. A long trigger is still searchable via the tool.
 fn index(
     entries: impl ExactSizeIterator<Item = String>,
     mut remaining: usize,
@@ -225,17 +231,44 @@ fn cargo_modules(root: &Path) -> Vec<String> {
     else {
         return vec![];
     };
-    let excludes = doc["workspace"].get("exclude").and_then(|e| e.as_array());
+    // Only match the declared exclusions. Never walk excluded directories
+    // or open their manifests, even if they are present in a local checkout.
+    let mut excludes = ignore::gitignore::GitignoreBuilder::new(root);
+    if let Some(value) = doc["workspace"].get("exclude") {
+        let Some(entries) = value.as_array() else {
+            return vec![];
+        };
+        for entry in entries {
+            let Some(pattern) = entry.as_str() else {
+                return vec![];
+            };
+            let pattern = pattern.trim_start_matches("./");
+            if excludes.add_line(None, &format!("/{pattern}")).is_err() {
+                return vec![];
+            }
+        }
+    }
+    let Ok(excludes) = excludes.build() else {
+        return vec![];
+    };
+    let included = |dir: &str| {
+        !Path::new(dir)
+            .ancestors()
+            .any(|path| excludes.matched(path, true).is_ignore())
+    };
     candidates(
         root,
-        members.iter().filter_map(|m| m.as_str()),
-        &["crates/*"],
+        members
+            .iter()
+            .filter_map(|m| m.as_str())
+            .take(32)
+            .map(|m| m.trim_start_matches("./"))
+            .filter(|m| included(m.trim_end_matches("/*"))),
+        &["crates/*", "apps/*"],
     )
     .into_iter()
+    .filter(|dir| included(dir))
     .filter_map(|dir| {
-        if excludes.is_some_and(|e| e.iter().any(|v| v.as_str() == Some(&dir))) {
-            return None;
-        }
         let doc = manifest(root, &Path::new(&dir).join("Cargo.toml"))?;
         let package = doc.get("package")?;
         let name = package.get("name")?.as_str()?;
@@ -309,6 +342,41 @@ pub(super) fn lookup_spec() -> agent_kernel::tools::registry::ToolSpec {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cargo_apps_and_crates_skip_excluded_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+members = ["./apps/*", "crates/*", "other/explicit"]
+exclude = ["./apps/local", "crates/app-*", "other/"]
+"#,
+        )
+        .unwrap();
+        for (dir, name) in [
+            ("apps/core", "husk-core"),
+            ("apps/desktop", "husk-desktop"),
+            ("apps/local", "local"),
+            ("crates/app-gpui", "ignored"),
+            ("crates/host", "husk-host"),
+            ("other/explicit", "omitted"),
+        ] {
+            let dir = root.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), format!("[package]\nname='{name}'")).unwrap();
+        }
+        assert_eq!(
+            module_map(root),
+            [
+                "apps/core (husk-core)",
+                "apps/desktop (husk-desktop)",
+                "crates/host (husk-host)",
+            ]
+        );
+    }
+
     #[test]
     fn declared_package_workspaces_are_bounded_and_require_verified_manifests() {
         let tmp = tempfile::tempdir().unwrap();

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_kernel::tools::todo::TodoStorage;
-use agent_store::SessionStore;
+use husk_store::SessionStore;
 
 const ROW: &str = "todos.json";
 

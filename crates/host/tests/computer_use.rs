@@ -26,7 +26,7 @@ fn desktop_gate(
 ) -> PermissionGate {
     PermissionGate::new(mode, rules).with_policy(
         "computer",
-        Arc::new(agent_coding::computer_policy::ComputerPolicy),
+        Arc::new(husk_coding::computer_policy::ComputerPolicy),
     )
 }
 
@@ -34,6 +34,7 @@ fn desktop_gate(
 /// received and writes a real 1×1 PNG for captures.
 #[derive(Default)]
 struct FakeDesktop {
+    foreground: Option<(u32, u64)>,
     clicks: std::sync::Mutex<Vec<([i32; 2], &'static str)>>,
     typed: std::sync::Mutex<Vec<String>>,
 }
@@ -42,6 +43,11 @@ struct FakeDesktop {
 impl DesktopBackend for FakeDesktop {
     fn id(&self) -> &'static str {
         "fake"
+    }
+
+    async fn foreground_window(&self) -> anyhow::Result<(u32, u64)> {
+        self.foreground
+            .ok_or_else(|| anyhow::anyhow!("missing test foreground window"))
     }
 
     async fn screenshot(&self, dest: &Path) -> anyhow::Result<ScreenshotMeta> {
@@ -228,7 +234,7 @@ fn child_registries_never_carry_desktop_input() {
     // and this, a delegated subagent can't drive the desktop on any path.
     let g = PermissionGate::for_subagent().with_policy(
         "computer",
-        Arc::new(agent_coding::computer_policy::ComputerPolicy),
+        Arc::new(husk_coding::computer_policy::ComputerPolicy),
     );
     let comp_class = registry.spec("computer").map(|s| s.class);
     assert!(
@@ -311,21 +317,42 @@ async fn concurrent_screenshots_only_clean_up_their_own_session() {
     assert!(!two.images[0].path.exists());
 }
 
-/// `computer` forwards the action, in screenshot coordinates, to the backend —
-/// and reports a model-readable outcome rather than a raw command line.
+#[tokio::test]
+async fn global_input_requires_a_known_foreground_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeDesktop::default());
+    let result = registry()
+        .dispatch(
+            "computer",
+            serde_json::json!({"action": "left_click", "coordinate": [12, 34]}),
+            ctx_at(dir.path(), fake.clone()),
+        )
+        .await;
+    assert!(matches!(result, Err(e) if e.to_string().contains("missing test foreground window")));
+    assert!(fake.clicks.lock().unwrap().is_empty());
+}
+
+/// Dispatch is observable on the backend. Only the cursor query verifies
+/// an effect without a separate observation.
 #[tokio::test]
 async fn computer_delivers_actions_to_the_backend() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = Arc::new(FakeDesktop::default());
+    let fake = Arc::new(FakeDesktop {
+        foreground: Some((42, 1)),
+        ..Default::default()
+    });
     let r = registry();
 
-    r.dispatch(
-        "computer",
-        serde_json::json!({"action": "left_click", "coordinate": [12, 34]}),
-        ctx_at(dir.path(), fake.clone()),
-    )
-    .await
-    .unwrap();
+    let click = r
+        .dispatch(
+            "computer",
+            serde_json::json!({"action": "left_click", "coordinate": [12, 34]}),
+            ctx_at(dir.path(), fake.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(click.content.contains("delivery=pointer"));
+    assert!(click.content.contains("effect=unverified"));
     assert_eq!(
         fake.clicks.lock().unwrap().as_slice(),
         &[([12, 34], "left")]
@@ -339,7 +366,13 @@ async fn computer_delivers_actions_to_the_backend() {
         )
         .await
         .unwrap();
-    assert!(out.content.contains("typed \"hello\""), "{}", out.content);
+    assert!(
+        out.content.contains("Sent text \"hello\""),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("delivery=keyboard"));
+    assert!(out.content.contains("effect=unverified"));
     assert_eq!(
         fake.typed.lock().unwrap().as_slice(),
         &["hello".to_string()]
@@ -354,6 +387,8 @@ async fn computer_delivers_actions_to_the_backend() {
         .await
         .unwrap();
     assert!(out.content.contains("(10, 20)"), "{}", out.content);
+    assert!(out.content.contains("delivery=query"));
+    assert!(out.content.contains("effect=verified"));
 }
 
 /// The agent-mode contract at the engine's own seam: the same registry the

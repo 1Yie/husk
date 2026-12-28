@@ -112,7 +112,7 @@ id = "plain"
         );
     }
 
-    let store = agent_store::SessionStore::open(&root).unwrap();
+    let store = husk_store::SessionStore::open(&root).unwrap();
     let persisted = store
         .list()
         .into_iter()
@@ -185,7 +185,7 @@ id = "plain"
 
 #[tokio::test]
 async fn new_children_inherit_the_live_tier_unless_explicitly_overridden() {
-    use agent_llm::types::StreamChunk;
+    use husk_llm::types::StreamChunk;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_owned();
     let paths = agent_paths::AppPaths::new(root.join("config"), root.join("data"), ".husk");

@@ -7,15 +7,18 @@
 //! `manifest.json` in a plugin dir, parsed and converted into chain entries;
 //! only the MCP handshake is skipped (a hook needs no server).
 
+// These fixtures are executable /bin/sh scripts using Unix mode bits.
+#![cfg(unix)]
+
 use std::sync::Arc;
 
 use agent_ipc::UiEvent;
 use agent_kernel::hooks::HookChain;
-use agent_llm::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::plugins::chain_from_specs;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 /// Write `.husk/plugins/<id>/manifest.json` + an executable hook script, and
 /// return the chain the kernel would build from it.
@@ -109,7 +112,7 @@ async fn scoped_command_hooks_require_execution_specific_binding() {
     script(ws, "boundary", "before.sh", "echo ran >> before.log");
     script(ws, "boundary", "after.sh", "echo ran >> after.log");
     let ctx = Arc::new(ToolCtx::new().with_workspace(ws));
-    let mut call = agent_llm::types::ToolCall {
+    let mut call = husk_llm::types::ToolCall {
         id: "boundary".into(),
         name: "list_dir".into(),
         arguments: "{}".into(),

@@ -15,10 +15,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_kernel::tools::delegate::{ChildModel, ChildRoute};
-use agent_llm::types::ChatMessage;
-use agent_llm::{AppConfig, BoxStream, Capabilities, LlmProvider, ModelParams, ProviderConfig};
-use agent_llm::{ProviderFactory, StreamChunk};
 use async_trait::async_trait;
+use husk_llm::types::ChatMessage;
+use husk_llm::{AppConfig, BoxStream, Capabilities, LlmProvider, ModelParams, ProviderConfig};
+use husk_llm::{ProviderFactory, StreamChunk};
 
 /// The ids a provider serves: its declared models, or its `default_model`
 /// when it lists none.
@@ -237,7 +237,7 @@ mod tests {
 
     fn route() -> ChildRoute {
         ChildRoute {
-            provider: Arc::new(agent_llm::provider::UnconfiguredProvider),
+            provider: Arc::new(husk_llm::provider::UnconfiguredProvider),
             model: "big".into(),
             temperature: 1.0,
             context_window: 200_000,
@@ -270,7 +270,7 @@ mod tests {
             &mut r,
             &cfg(),
             "main",
-            Arc::new(agent_llm::provider::UnconfiguredProvider),
+            Arc::new(husk_llm::provider::UnconfiguredProvider),
             Some(&default),
             None,
             "1:/tmp/workspace",
@@ -288,7 +288,7 @@ mod tests {
             &mut r,
             &cfg(),
             "main",
-            Arc::new(agent_llm::provider::UnconfiguredProvider),
+            Arc::new(husk_llm::provider::UnconfiguredProvider),
             Some(&default),
             None,
             "1:/tmp/workspace",
@@ -307,7 +307,7 @@ mod tests {
             &mut r,
             &cfg(),
             "main",
-            Arc::new(agent_llm::provider::UnconfiguredProvider),
+            Arc::new(husk_llm::provider::UnconfiguredProvider),
             None,
             Some("low"),
             "1:/tmp/workspace",
@@ -320,7 +320,7 @@ mod tests {
             &mut r,
             &cfg(),
             "main",
-            Arc::new(agent_llm::provider::UnconfiguredProvider),
+            Arc::new(husk_llm::provider::UnconfiguredProvider),
             None,
             Some("   "),
             "1:/tmp/workspace",
@@ -336,7 +336,7 @@ mod tests {
             &mut r,
             &cfg(),
             "main",
-            Arc::new(agent_llm::provider::UnconfiguredProvider),
+            Arc::new(husk_llm::provider::UnconfiguredProvider),
             Some(&default),
             None,
             "1:/tmp/workspace",

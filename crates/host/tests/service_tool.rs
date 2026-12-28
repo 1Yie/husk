@@ -292,14 +292,21 @@ fn sandbox_disabled_routes_to_none() {
 
     switch.write().unwrap().enabled = Some(false);
     assert_eq!(ctx.sandbox().unwrap().id(), "none");
+    assert!(!ctx.sandbox().unwrap().capabilities().filesystem);
 
-    // off → command runs unsandboxed (HOME is visible again on `none`)
+    // Even `none` sanitizes the host environment. A temporary HOME under
+    // /private/tmp matches the value denylist and must stay unset in the child.
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|value| agent_sandbox::env_sanitize::is_safe_env("HOME", value));
+    let expected = format!("child-home={}", home.as_deref().unwrap_or("unset"));
     let out = call(
         "bash",
-        serde_json::json!({"command": "echo \"$HOME\""}),
+        serde_json::json!({"command": r#"printf 'child-home=%s\n' "${HOME-unset}""#}),
         ctx.clone(),
     );
-    assert!(out.contains(&std::env::var("HOME").unwrap()), "{out}");
+    assert!(out.starts_with("── exit 0 "), "{out}");
+    assert_eq!(out.lines().last(), Some(expected.as_str()), "{out}");
 
     *switch.write().unwrap() = SandboxLimits {
         enabled: Some(true),

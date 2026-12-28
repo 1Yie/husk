@@ -125,7 +125,7 @@ async fn a_real_batch_runs_and_isolates_a_shapeless_item() {
     let turn = engine.begin_invocation_turn();
     let out = engine
         .invocation_gateway(&io, &turn, None)
-        .invoke(InvocationRequest::new(agent_llm::types::ToolCall {
+        .invoke(InvocationRequest::new(husk_llm::types::ToolCall {
             id: "batch".into(),
             name: "batch_execute".into(),
             arguments: serde_json::json!({"calls": [
@@ -202,7 +202,7 @@ async fn husk_batch_infers_nameless_items_from_their_arguments() {
     let turn = engine.begin_invocation_turn();
     let out = engine
         .invocation_gateway(&io, &turn, None)
-        .invoke(InvocationRequest::new(agent_llm::types::ToolCall {
+        .invoke(InvocationRequest::new(husk_llm::types::ToolCall {
             id: "batch".into(),
             name: "batch_execute".into(),
             arguments: serde_json::json!({"calls": [{"pattern": "needle", "max_hits": 5}]})

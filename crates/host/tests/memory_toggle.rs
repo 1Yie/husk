@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use agent_llm::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 fn tool_call(name: &str, args: serde_json::Value) -> Vec<StreamChunk> {
     vec![
@@ -74,7 +74,7 @@ async fn remember_with(toggle_off: bool, key: &str) -> (Vec<String>, Vec<String>
     let db = std::env::temp_dir()
         .join(format!("husk-test-{}", std::process::id()))
         .join("memory.db");
-    let store = agent_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
+    let store = husk_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
     let keys = store
         .review_rows()
         .unwrap()
@@ -84,7 +84,7 @@ async fn remember_with(toggle_off: bool, key: &str) -> (Vec<String>, Vec<String>
     let results = actor
         .history()
         .iter()
-        .filter(|m| m.role == agent_llm::types::Role::Tool)
+        .filter(|m| m.role == husk_llm::types::Role::Tool)
         .filter_map(|m| m.content.clone())
         .collect();
     (keys, results)
@@ -157,7 +157,7 @@ async fn remember_refuses_a_credential_value() {
     let db = std::env::temp_dir()
         .join(format!("husk-test-{}", std::process::id()))
         .join("memory.db");
-    let store = agent_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
+    let store = husk_context::memory::MemoryStore::open(&db, dir.path()).unwrap();
     let keys: Vec<String> = store
         .review_rows()
         .unwrap()

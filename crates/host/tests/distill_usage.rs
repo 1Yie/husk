@@ -4,9 +4,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_llm::types::StreamChunk;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 fn config(
     dir: &std::path::Path,
@@ -74,7 +74,7 @@ fn the_distill_pass_records_its_tokens() {
     }));
 
     // The pass is fire-and-forget — wait for it to land in the store.
-    let store = agent_store::SessionStore::open(dir.path()).unwrap();
+    let store = husk_store::SessionStore::open(dir.path()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let usage = loop {
         if let Some(u) = store.meta(0).and_then(|m| m.distill) {
@@ -153,14 +153,14 @@ fn distillation_follows_the_session_model() {
         "providers = [",
     )
     .unwrap();
-    assert!(agent_llm::AppConfig::load(&session_config.paths.config_dir, None).is_err());
+    assert!(husk_llm::AppConfig::load(&session_config.paths.config_dir, None).is_err());
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (mut actor, _channels) = rt.block_on(async { SessionActor::spawn(session_config) });
     rt.block_on(actor.handle(UiCommand::Prompt {
         text: "first".into(),
     }));
-    let store = agent_store::SessionStore::open(dir.path()).unwrap();
+    let store = husk_store::SessionStore::open(dir.path()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while store.meta(0).and_then(|m| m.distill).is_none() {
         assert!(Instant::now() < deadline, "first distill never landed");

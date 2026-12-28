@@ -76,7 +76,7 @@ impl Views {
         let ev = &mut self.evidence;
         let start = history
             .iter()
-            .rposition(agent_store::counts_as_turn)
+            .rposition(husk_store::counts_as_turn)
             .unwrap_or(0);
         if ev.cursor == 0 || ev.objective != start || ev.cursor > history.len() {
             *ev = Evidence {
@@ -86,7 +86,7 @@ impl Views {
             };
         }
         for (i, message) in history.iter().enumerate().skip(ev.cursor) {
-            if message.notice == Some(agent_llm::types::NoticeKind::Host) {
+            if message.notice == Some(husk_llm::types::NoticeKind::Host) {
                 self.cache.clear();
             }
             let Some(id) = &message.tool_call_id else {
@@ -195,7 +195,7 @@ impl Views {
                 || start == 0
                 || (msg.role == Role::System
                     && (msg.notice.is_none()
-                        || msg.notice == Some(agent_llm::types::NoticeKind::CompactedMemory)))
+                        || msg.notice == Some(husk_llm::types::NoticeKind::CompactedMemory)))
                 || (msg.role == Role::User && start >= ev.objective)
                 || ev.progress.is_some_and(|i| (start..end).contains(&i));
             let relevant = contains(ev.errors)

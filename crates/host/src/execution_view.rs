@@ -327,7 +327,7 @@ impl SessionExecutionView {
         // A conflict can leave a strict subset applied. Use pinned images,
         // never a fresh read of a workspace another editor may have changed.
         if let (Some(tracker), Ok(changes)) = (
-            ctx.ext.get::<agent_coding::tracker::WriteTracker>(),
+            ctx.ext.get::<husk_coding::tracker::WriteTracker>(),
             self.snapshot.diff(),
         ) {
             let applied: std::collections::BTreeSet<_> =
@@ -339,7 +339,7 @@ impl SessionExecutionView {
                 let path = paths[index].clone();
                 match self
                     .snapshot
-                    .file_images(index, agent_context::hunks::MAX_HUNK_CONTENT)
+                    .file_images(index, husk_context::hunks::MAX_HUNK_CONTENT)
                 {
                     Ok(Some(images)) => tracker.lock().record_change(
                         path,
@@ -380,7 +380,6 @@ impl SessionExecutionView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn check_auto_publish_blocks_narrowed_modes_and_unreviewed_sensitive_or_delete_changes() {
@@ -389,8 +388,7 @@ mod tests {
         let ws = base.join("ws");
         let storage = base.join("storage");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&storage).unwrap();
-        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        husk_private_fs::private_dir(&storage).unwrap();
         std::fs::write(ws.join("keep.txt"), "hello").unwrap();
 
         let ctx = ToolCtx::new().with_workspace(&ws);
@@ -401,17 +399,25 @@ mod tests {
         };
 
         // 1. Ordinary edit is blocked if permission mode tightened to ReadOnly/DontAsk.
-        let mut view =
-            SessionExecutionView::prepare(&ctx, &storage, budget.clone(), SnapshotPreference::PrivateCopy)
-                .unwrap();
+        let mut view = SessionExecutionView::prepare(
+            &ctx,
+            &storage,
+            budget.clone(),
+            SnapshotPreference::PrivateCopy,
+        )
+        .unwrap();
         {
             let lease = view.snapshot.lease().unwrap();
             let (root_id, _) = lease.map_source(&ws).unwrap();
             std::fs::write(lease.working_root(root_id).unwrap().join("note.txt"), "ok").unwrap();
         }
         assert!(view.try_seal().unwrap().is_some());
-        assert!(view.check_auto_publish(PermissionMode::ReadOnly, false).is_err());
-        assert!(view.check_auto_publish(PermissionMode::DontAsk, false).is_err());
+        assert!(view
+            .check_auto_publish(PermissionMode::ReadOnly, false)
+            .is_err());
+        assert!(view
+            .check_auto_publish(PermissionMode::DontAsk, false)
+            .is_err());
         assert!(view.check_auto_publish(PermissionMode::Auto, false).is_ok());
         assert!(view.check_auto_publish(PermissionMode::Auto, true).is_ok());
         view.rollback().unwrap();
@@ -423,13 +429,21 @@ mod tests {
         {
             let lease = view.snapshot.lease().unwrap();
             let (root_id, _) = lease.map_source(&ws).unwrap();
-            std::fs::write(lease.working_root(root_id).unwrap().join(".env"), "SECRET=1").unwrap();
+            std::fs::write(
+                lease.working_root(root_id).unwrap().join(".env"),
+                "SECRET=1",
+            )
+            .unwrap();
             std::fs::remove_file(lease.working_root(root_id).unwrap().join("keep.txt")).unwrap();
         }
         assert!(view.try_seal().unwrap().is_some());
         assert!(view.check_auto_publish(PermissionMode::Auto, true).is_err());
-        assert!(view.check_auto_publish(PermissionMode::Default, true).is_err());
-        assert!(view.check_auto_publish(PermissionMode::Bypass, true).is_ok());
+        assert!(view
+            .check_auto_publish(PermissionMode::Default, true)
+            .is_err());
+        assert!(view
+            .check_auto_publish(PermissionMode::Bypass, true)
+            .is_ok());
         view.rollback().unwrap();
     }
 }

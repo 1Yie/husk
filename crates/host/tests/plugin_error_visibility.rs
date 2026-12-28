@@ -6,11 +6,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, RwLock};
 
 use agent_ipc::UiEvent;
-use agent_llm::types::{Role, StreamChunk};
-use agent_store::SessionStore;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::{Role, StreamChunk};
+use husk_store::SessionStore;
 use serde_json::{json, Value};
 
 fn tool_call(name: &str) -> Vec<StreamChunk> {

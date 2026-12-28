@@ -32,8 +32,8 @@ macro_rules! coding_contract {
 impl AgentMode {
     pub fn from_str(s: &str) -> Self {
         match s {
-            agent_coding::MODE_PLAN => Self::Plan,
-            agent_coding::MODE_GOAL => Self::Goal,
+            husk_coding::MODE_PLAN => Self::Plan,
+            husk_coding::MODE_GOAL => Self::Goal,
             "office" => Self::Office,
             _ => Self::Build,
         }
@@ -42,8 +42,8 @@ impl AgentMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Build => "build",
-            Self::Plan => agent_coding::MODE_PLAN,
-            Self::Goal => agent_coding::MODE_GOAL,
+            Self::Plan => husk_coding::MODE_PLAN,
+            Self::Goal => husk_coding::MODE_GOAL,
             Self::Office => "office",
         }
     }
@@ -64,7 +64,7 @@ impl AgentMode {
                 coding_contract!()
             ),
             Self::Office => "Mode: office — produce real Word (.docx), Excel (.xlsx) or PowerPoint (.pptx) files. \
-                Before document work load format rules via `office_skill` (word/pptx/excel), and load any installed `officecli` skill if listed. \
+                Before document work load format rules via `office_skill` (word/pptx/excel). \
                 PPT means .pptx unless HTML/web slides are explicitly requested. \
                 Use typed `office_*` tools (`officecli`) directly, `office_help` for properties and `office_exec` only for verbs without a dedicated tool. \
                 Reserve shell tools for supporting work such as data prep or conversion. \

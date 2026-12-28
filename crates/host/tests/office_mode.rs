@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
-use agent_llm::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::mode::AgentMode;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 fn spawn(
     dir: &std::path::Path,
@@ -195,8 +195,17 @@ async fn office_degrades_cleanly_when_officecli_is_unavailable() {
         names.iter().all(|n| !n.starts_with("office_")),
         "office_* tools must be omitted when officecli is unavailable: {names:?}"
     );
-    for kept in ["image_search", "web_download", "view_image", "smart_read", "bash"] {
-        assert!(names.contains(&kept.to_string()), "missing {kept}: {names:?}");
+    for kept in [
+        "image_search",
+        "web_download",
+        "view_image",
+        "smart_read",
+        "bash",
+    ] {
+        assert!(
+            names.contains(&kept.to_string()),
+            "missing {kept}: {names:?}"
+        );
     }
     let messages = stub
         .seen_messages
@@ -242,11 +251,8 @@ async fn office_subagent_inherits_office_and_asset_tools() {
     stub.script_text("child done");
     stub.script_text("parent done");
 
-    let paths = agent_paths::AppPaths::new(
-        dir.path().join("config"),
-        dir.path().join("data"),
-        ".husk",
-    );
+    let paths =
+        agent_paths::AppPaths::new(dir.path().join("config"), dir.path().join("data"), ".husk");
     let (mut actor, _ch) = SessionActor::spawn(SessionConfig {
         workspace_root: dir.path().to_path_buf(),
         paths,

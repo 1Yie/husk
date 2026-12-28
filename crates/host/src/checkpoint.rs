@@ -8,10 +8,10 @@
 use crate::context_breakdown::CONTEXT_BREAKDOWN;
 use agent_kernel::channels::{UiReceiver, UiSink};
 use agent_kernel::hooks::{AgentHook, HookChain};
-use agent_llm::types::{now_ms, ChatMessage, Role, StreamChunk, ToolCall, ToolCallAssembler};
-use agent_llm::{BoxStream, Capabilities, LlmProvider, ModelParams};
-use agent_store::{SessionMeta, SessionStore};
 use futures::Stream;
+use husk_llm::types::{now_ms, ChatMessage, Role, StreamChunk, ToolCall, ToolCallAssembler};
+use husk_llm::{BoxStream, Capabilities, LlmProvider, ModelParams};
+use husk_store::{SessionMeta, SessionStore};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+mod cost;
 mod scripts;
 
 const BARRIER: &str = "husk:checkpoint_barrier";
@@ -51,7 +52,7 @@ pub(crate) struct TurnCheckpoint {
     barriers: Mutex<std::collections::HashMap<u64, oneshot::Sender<()>>>,
     next_barrier: std::sync::atomic::AtomicU64,
     /// Provider-side cache-write counter for the current session.
-    usage: Mutex<Option<Arc<agent_llm::UsageObserver>>>,
+    usage: Mutex<Option<Arc<husk_llm::UsageObserver>>>,
     /// Estimated composition of the latest request — relayed after the
     /// `Usage` event that request produced.
     breakdown: Arc<crate::context_breakdown::RequestObserver>,
@@ -61,6 +62,8 @@ struct State {
     revision: u64,
     generation: u64,
     active: Option<ActiveTurn>,
+    cost_config: Option<Arc<husk_llm::AppConfig>>,
+    latest_usage: Option<husk_store::SessionUsage>,
     /// Saving is given up for this turn (stale revision or repeated IO errors).
     failed: bool,
     /// Consecutive transient IO failures; the next save retries.
@@ -70,6 +73,10 @@ struct State {
     settings: Option<LiveSettings>,
     /// Exact identities captured at the engine's before-tool boundary.
     dispatched: VecDeque<ToolCall>,
+    // A device proxy requires an acknowledged write, even if a plugin
+    // hook times out. Only synthetic missing results qualify.
+    saved_pending: Vec<ToolCall>,
+    issued_calls: std::collections::HashSet<String>,
 }
 
 /// Transient save errors tolerated before the turn stops saving.
@@ -82,6 +89,8 @@ struct LiveSettings {
 }
 
 struct ActiveTurn {
+    editor: Option<crate::external::EditorWrite>,
+    pending_compaction: bool,
     prior_compactions: usize,
     context_window: u32,
     scripts: scripts::Scripts,
@@ -132,11 +141,15 @@ impl TurnCheckpoint {
                 revision,
                 generation: 0,
                 active: None,
+                cost_config: None,
+                latest_usage: None,
                 failed: false,
                 failures: 0,
                 notified: false,
                 settings: None,
                 dispatched: VecDeque::new(),
+                saved_pending: Vec::new(),
+                issued_calls: Default::default(),
             }),
         })
     }
@@ -158,13 +171,13 @@ impl TurnCheckpoint {
     }
 
     /// Share the provider's cache-write counter with the relay.
-    pub(crate) fn set_usage_observer(&self, observer: Arc<agent_llm::UsageObserver>) {
+    pub(crate) fn set_usage_observer(&self, observer: Arc<husk_llm::UsageObserver>) {
         *self.usage.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
     }
 
     /// Composition of the latest request — persisted beside its usage so a
     /// reopened session's context card keeps the split.
-    pub(crate) fn last_breakdown(&self) -> Option<agent_store::ContextBreakdown> {
+    pub(crate) fn last_breakdown(&self) -> Option<husk_store::ContextBreakdown> {
         self.breakdown.latest()
     }
 
@@ -181,12 +194,19 @@ impl TurnCheckpoint {
     }
 
     pub(crate) fn start(self: &Arc<Self>) {
+        self.start_relay(None);
+    }
+
+    fn start_relay(self: &Arc<Self>, owner: Option<Arc<Self>>) {
         let relay = self.relay.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some((mut events, forward)) = relay else {
             return;
         };
         let checkpoint = Arc::downgrade(self);
         tokio::spawn(async move {
+            // The editor explicitly closes its sink on drop. Keep processing
+            // queued tool results even if transport teardown skips closed().
+            let _owner = owner;
             let _cleanup = RelayCleanup {
                 checkpoint: checkpoint.clone(),
                 forward: forward.clone(),
@@ -300,7 +320,23 @@ impl TurnCheckpoint {
         }
     }
 
+    /// A drained writer can have given up. Do not continue a turn from
+    /// tool results that recovery could not save. A later turn resets the
+    /// failure streak in begin(); independent work has no active turn.
+    pub(crate) async fn require_saved(&self) -> Result<(), &'static str> {
+        self.flush().await;
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active.is_some() && (state.failed || state.failures != 0) {
+            return Err("会话进度保存失败，已停止后续操作。请检查磁盘空间和写入权限。");
+        }
+        Ok(())
+    }
+
     fn observe(self: &Arc<Self>, event: &agent_ipc::UiEvent) {
+        if let agent_ipc::UiEvent::Compacted { after_tokens, .. } = event {
+            self.record_compaction(*after_tokens);
+            return;
+        }
         if !matches!(
             event,
             agent_ipc::UiEvent::ToolCallQueued { .. }
@@ -399,6 +435,52 @@ impl TurnCheckpoint {
         prior_compactions: usize,
         context_window: u32,
     ) {
+        self.begin_turn(
+            history,
+            input,
+            meta,
+            prior_compactions,
+            context_window,
+            None,
+        );
+    }
+
+    pub(crate) fn begin_editor(
+        self: &Arc<Self>,
+        history: &[ChatMessage],
+        input: &str,
+        meta: SessionMeta,
+        context_window: u32,
+        write: crate::external::EditorWrite,
+    ) {
+        self.start_relay(Some(self.clone()));
+        let prior = history
+            .iter()
+            .filter(|m| m.notice == Some(husk_llm::types::NoticeKind::Compacted))
+            .count();
+        self.begin_turn(history, input, meta, prior, context_window, Some(write));
+    }
+
+    fn begin_turn(
+        self: &Arc<Self>,
+        history: &[ChatMessage],
+        input: &str,
+        meta: SessionMeta,
+        prior_compactions: usize,
+        context_window: u32,
+        editor: Option<crate::external::EditorWrite>,
+    ) {
+        let mut meta = meta;
+        if meta.usage.is_none() && meta.runs.unwrap_or_default() > 0 {
+            // Older editor sessions can have replies but no metering at all.
+            meta.usage = Some(husk_store::SessionUsage {
+                session_cost: Some(husk_store::SessionCost {
+                    total: None,
+                    partial: true,
+                }),
+                ..Default::default()
+            });
+        }
         let mut history = history.to_vec();
         history.push(ChatMessage::user(input));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,7 +488,13 @@ impl TurnCheckpoint {
         state.failures = 0;
         state.notified = false;
         state.dispatched.clear();
+        state.saved_pending.clear();
+        state.issued_calls.clear();
+        state.latest_usage = None;
+        state.generation += 1;
         state.active = Some(ActiveTurn {
+            editor,
+            pending_compaction: false,
             prior_compactions,
             context_window,
             scripts: scripts::Scripts::default(),
@@ -450,7 +538,22 @@ impl TurnCheckpoint {
         }
     }
 
-    pub(crate) async fn end(&self, history: &[ChatMessage]) {
+    pub(crate) async fn end(self: &Arc<Self>, history: &[ChatMessage]) {
+        // The engine can stop between Compacted and the next provider entry.
+        // No tool can have been dispatched in that gap. Checkpoint the exact
+        // boundary now, without ever replacing a later partial stream draft.
+        let pending = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pending_compaction);
+        if pending {
+            self.record_canonical(history);
+            self.flush().await;
+        }
+
         let active = self
             .state
             .lock()
@@ -463,8 +566,12 @@ impl TurnCheckpoint {
             if !writes.is_empty() {
                 let store = self.store.clone();
                 let id = active.meta.id;
-                if let Err(error) =
-                    tokio::task::spawn_blocking(move || scripts::save(&store, id, writes)).await
+                let editor = active.editor;
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    let _editor = editor;
+                    scripts::save(&store, id, writes)
+                })
+                .await
                 {
                     tracing::warn!(%error, "Code Mode replay writer stopped");
                 }
@@ -481,6 +588,52 @@ impl TurnCheckpoint {
             })],
             &shared,
         )
+    }
+
+    pub(crate) async fn durable(self: &Arc<Self>) -> bool {
+        self.drain().await;
+        let (id, revision) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = state.active.as_ref() else {
+                return false;
+            };
+            if state.failed || state.failures != 0 {
+                return false;
+            }
+            (active.meta.id, state.revision)
+        };
+        // A dropped await does not cancel the blocking fsync or its file lock.
+        let checkpoint = self.clone();
+        tokio::task::spawn_blocking(move || checkpoint.store.sync_checkpoint(id, revision))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    }
+
+    pub(crate) async fn reserve_call(
+        self: &Arc<Self>,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> bool {
+        if !self.durable().await {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.failed || state.active.is_none() || state.failures != 0 {
+            return false;
+        }
+        let Some(call) = state.dispatched.iter().find(|call| {
+            call.name == name
+                && !state.issued_calls.contains(&call.id)
+                && state.saved_pending.contains(call)
+                && serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .as_ref()
+                    .ok()
+                    == Some(args)
+        }) else {
+            return false;
+        };
+        let id = call.id.clone();
+        state.issued_calls.insert(id)
     }
 
     fn dispatch(&self, call: &ToolCall) {
@@ -510,10 +663,57 @@ impl TurnCheckpoint {
         self: &Arc<Self>,
         provider: Arc<dyn LlmProvider>,
     ) -> Arc<dyn LlmProvider> {
+        self.wrap_recovery_as(provider, None)
+    }
+
+    pub(crate) fn wrap_recovery_as(
+        self: &Arc<Self>,
+        provider: Arc<dyn LlmProvider>,
+        provider_key: Option<String>,
+    ) -> Arc<dyn LlmProvider> {
         Arc::new(CheckpointProvider {
             provider,
+            provider_key,
+            purpose: Purpose::Foreground,
             checkpoint: self.clone(),
         })
+    }
+
+    /// The router checkpoints canonical history before projecting it for
+    /// each deployment. Meter that wire request without saving its projection.
+    pub(crate) fn wrap_routed(
+        self: &Arc<Self>,
+        provider: Arc<dyn LlmProvider>,
+        provider_key: String,
+        window: u32,
+    ) -> Arc<dyn LlmProvider> {
+        Arc::new(CheckpointProvider {
+            provider,
+            provider_key: Some(provider_key),
+            purpose: Purpose::Routed(window),
+            checkpoint: self.clone(),
+        })
+    }
+
+    pub(crate) fn wrap_compaction(
+        self: &Arc<Self>,
+        provider: Arc<dyn LlmProvider>,
+        provider_key: String,
+        observer: Arc<husk_llm::UsageObserver>,
+    ) -> Arc<dyn LlmProvider> {
+        Arc::new(CheckpointProvider {
+            provider,
+            provider_key: Some(provider_key),
+            purpose: Purpose::Summary(observer),
+            checkpoint: self.clone(),
+        })
+    }
+
+    fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     pub(crate) fn record_canonical(self: &Arc<Self>, messages: &[ChatMessage]) {
@@ -528,7 +728,8 @@ impl TurnCheckpoint {
 
     fn request(self: &Arc<Self>, messages: &[ChatMessage], native_tools: bool) -> Option<u64> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let active = state.active.as_mut()?;
+        let state_ref = &mut *state;
+        let active = state_ref.active.as_mut()?;
         // The kernel preserves the complete system message across rounds and
         // compaction. A different system context is a different request; never
         // recognize it by a shared first line or a prompt-text prefix.
@@ -548,6 +749,12 @@ impl TurnCheckpoint {
             self.publish_tool_images(&request, &active.request);
             active.history = request.clone();
             active.request = request;
+            active.pending_compaction = false;
+            // A compaction event precedes this canonical snapshot. Never
+            // publish its estimate alongside the previous, uncompressed rows.
+            if let Some(usage) = &state_ref.latest_usage {
+                active.meta.usage = Some(usage.clone());
+            }
         }
         state.generation += 1;
         let generation = state.generation;
@@ -631,7 +838,16 @@ impl TurnCheckpoint {
                     .ok()
                     .and_then(|level| level.clone());
             }
-            let (mut history, recovery_rows) = recovery_history(&active.history);
+            let rows = if active.editor.is_some() {
+                &active.history[active
+                    .history
+                    .iter()
+                    .take_while(|m| m.role == Role::System)
+                    .count()..]
+            } else {
+                active.history.as_slice()
+            };
+            let (mut history, recovery_rows) = recovery_history(rows);
             crate::session::stamp_compactions(
                 &mut history,
                 active.prior_compactions,
@@ -667,13 +883,26 @@ impl TurnCheckpoint {
                 // `set_revision` may have moved on while we wrote.
                 if state.revision == expected {
                     state.revision = revision;
+                    state.saved_pending.clear();
+                    for i in &recovery_rows {
+                        if let Some(id) = &history[*i].tool_call_id {
+                            if let Some(call) = history[..*i]
+                                .iter()
+                                .rev()
+                                .flat_map(|row| row.tool_calls.iter().flatten())
+                                .find(|call| &call.id == id)
+                            {
+                                state.saved_pending.push(call.clone());
+                            }
+                        }
+                    }
                 }
                 false
             }
             Err(error) => {
                 // A stale window must never overwrite a competing writer.
                 state.failures = state.failures.saturating_add(1);
-                if agent_store::is_stale_revision(&error) || state.failures >= MAX_SAVE_FAILURES {
+                if husk_store::is_stale_revision(&error) || state.failures >= MAX_SAVE_FAILURES {
                     state.failed = true;
                 }
                 if !state.notified {
@@ -722,6 +951,17 @@ impl AgentHook for RecoveryHook {
     ) -> anyhow::Result<()> {
         if let Some(checkpoint) = self.checkpoint.upgrade() {
             checkpoint.dispatch(call);
+            // The kernel skips a timed-out hook. Return an explicit veto
+            // before its deadline, including when the journal lock is busy.
+            let budget =
+                agent_kernel::hooks::HOOK_TIMEOUT.saturating_sub(Duration::from_millis(200));
+            tokio::time::timeout(budget, async {
+                checkpoint.drain().await;
+                checkpoint.require_saved().await
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("等待会话保存超时，已阻止本次工具调用"))?
+            .map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }
@@ -784,13 +1024,9 @@ fn recovery_history(history: &[ChatMessage]) -> (Vec<ChatMessage>, Vec<usize>) {
     for message in history {
         let mut message = message.clone();
         archive_message(&mut message);
-        if message.role == Role::Assistant {
-            if let Some(text) = &mut message.content {
-                *text = crate::session::strip_call_echo(text);
-                if text.is_empty() {
-                    message.content = None;
-                }
-            }
+        if message.role == Role::Assistant && message.content.as_ref().is_some_and(String::is_empty)
+        {
+            message.content = None;
         }
         // Pending calls have an explicit UNKNOWN outcome in the recovery copy.
         // They remain visible and strict providers receive paired calls/results.
@@ -800,7 +1036,12 @@ fn recovery_history(history: &[ChatMessage]) -> (Vec<ChatMessage>, Vec<usize>) {
             .iter()
             .flatten()
             .filter(|call| !outputs.contains(call.id.as_str()))
-            .map(|call| ChatMessage::tool_result_err(call.id.clone(), INTERRUPTED_TOOL))
+            .map(|call| {
+                let mut placeholder =
+                    ChatMessage::tool_result_err(call.id.clone(), INTERRUPTED_TOOL);
+                placeholder.ts = message.ts;
+                placeholder
+            })
             .collect();
         recovered.push(message);
         for placeholder in pending {
@@ -808,13 +1049,26 @@ fn recovery_history(history: &[ChatMessage]) -> (Vec<ChatMessage>, Vec<usize>) {
             recovery_rows.push(recovered.len() - 1);
         }
     }
-    recovered.push(ChatMessage::notice(INTERRUPTED_TURN));
+    // Meter-only flushes must keep the same history revision, even if the
+    // previous writer is still settling while another actor resumes it.
+    let mut interrupted = ChatMessage::notice(INTERRUPTED_TURN);
+    interrupted.ts = history.last().and_then(|row| row.ts);
+    recovered.push(interrupted);
     recovery_rows.push(recovered.len() - 1);
     (recovered, recovery_rows)
 }
 
+#[derive(Clone)]
+enum Purpose {
+    Foreground,
+    Routed(u32),
+    Summary(Arc<husk_llm::UsageObserver>),
+}
+
 struct CheckpointProvider {
     provider: Arc<dyn LlmProvider>,
+    provider_key: Option<String>,
+    purpose: Purpose,
     checkpoint: Arc<TurnCheckpoint>,
 }
 
@@ -841,9 +1095,23 @@ impl LlmProvider for CheckpointProvider {
         reasoning_effort: Option<&str>,
         params: &ModelParams,
     ) -> anyhow::Result<BoxStream<StreamChunk>> {
-        self.checkpoint.drain().await;
-        let generation = self.checkpoint.request(messages, self.native_tool_calls());
-        self.checkpoint.flush().await;
+        let generation = match &self.purpose {
+            Purpose::Routed(_) => Some(self.checkpoint.generation()),
+            Purpose::Summary(observer) => {
+                self.checkpoint.drain().await;
+                observer.reset();
+                Some(self.checkpoint.generation())
+            }
+            Purpose::Foreground => {
+                self.checkpoint.drain().await;
+                let generation = self.checkpoint.request(messages, self.native_tool_calls());
+                self.checkpoint
+                    .require_saved()
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                generation
+            }
+        };
         let stream = self
             .provider
             .chat_stream(
@@ -858,6 +1126,16 @@ impl LlmProvider for CheckpointProvider {
         let Some(generation) = generation else {
             return Ok(stream);
         };
+        let stream = self.checkpoint.meter_stream(
+            stream,
+            generation,
+            self.provider_key.clone(),
+            model,
+            self.purpose.clone(),
+        );
+        if !matches!(self.purpose, Purpose::Foreground) {
+            return Ok(stream);
+        }
         Ok(Box::pin(CheckpointStream {
             inner: stream,
             checkpoint: self.checkpoint.clone(),
@@ -989,7 +1267,7 @@ fn provider_replay_keeps_metadata_without_program_input() {
             serde_json::json!([call]),
             serde_json::json!({"version":1,"output":[call]}),
         ] {
-            let mut state = agent_llm::ProviderState {
+            let mut state = husk_llm::ProviderState {
                 origin: "test".into(),
                 model: "test".into(),
                 data: data.to_string(),

@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use agent_store::SessionStore;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
 use husk_host::session_manager::SessionManager;
+use husk_store::SessionStore;
 
 use agent_testkit::ScriptedProvider;
 
@@ -129,7 +129,7 @@ fn storage_boot_probe() {
             .unwrap();
             store
                 .commit_turn(
-                    &[agent_llm::ChatMessage::user(format!(
+                    &[husk_llm::ChatMessage::user(format!(
                         "pid={}",
                         std::process::id()
                     ))],
@@ -164,7 +164,7 @@ fn storage_boot_probe() {
         ),
     )
     .unwrap();
-    let warning = agent_store::session_storage_warning();
+    let warning = husk_store::session_storage_warning();
     if mode != "invalid" {
         assert!(warning.is_none());
     } else {

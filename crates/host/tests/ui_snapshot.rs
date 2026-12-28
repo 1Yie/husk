@@ -9,9 +9,9 @@ use agent_ipc::UiEvent;
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::permissions::PermissionGate;
 use agent_kernel::tools::{registry::ToolVerdict, ToolCtx};
-use agent_llm::types::{ChatMessage, StreamChunk};
 use agent_testkit::ScriptedProvider;
 use husk_host::session::base_registries;
+use husk_llm::types::{ChatMessage, StreamChunk};
 
 #[derive(Default)]
 struct Fake(AtomicUsize);
@@ -86,7 +86,7 @@ async fn dispatch(tool: &str, mode: &str, args: &str, approved: bool, expected_c
     );
     engine.set_permissions(PermissionGate::from_mode_str(mode).with_policy(
         "computer",
-        Arc::new(agent_coding::computer_policy::ComputerPolicy),
+        Arc::new(husk_coding::computer_policy::ComputerPolicy),
     ));
     engine.set_agent_mode("build");
     let (ui_tx, mut rx) = agent_kernel::channels::UiSink::channel();

@@ -8,71 +8,26 @@
 //! stay the workspace's, because a second meaning for "here" would make every
 //! tool answer depend on which root happened to match.
 //!
-//! Two objects, on purpose:
-//! - [`validate`] answers "may this directory be linked at all" — the refusal
-//!   list lives here so the settings page, the composer and the IPC layer all
-//!   give the same answer;
-//! - [`normalize`] turns whatever the store and the session accumulated into
-//!   the list the tools use: canonical, deduplicated, with nested roots preserved.
+//! [`validate`] checks directory structure for an explicit grant. [`normalize`]
+//! keeps nested grants distinct so the most specific access level applies.
 
 use std::path::{Path, PathBuf};
 
 use agent_capabilities::{LinkedRoot, RootAccess};
 
-/// Directories that must never be reachable through a link: system trees, and
-/// the places credentials live. A link to a *parent* of one of these is the
-/// same grant as linking it, so the check is resolved against both sides.
-const SYSTEM_DIRS: [&str; 10] = [
-    "/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/var", "/lib",
-];
-
-/// Why `path` cannot be linked into `workspace_root`.
-///
-/// `Ok` is the canonical path. Nothing here depends on the session: the same
-/// call decides what the settings page may store and what a running session
-/// may add.
-pub fn validate(
-    path: &Path,
-    workspace_root: &Path,
-    paths: &agent_paths::AppPaths,
-) -> Result<PathBuf, String> {
+/// Return the directory named by the grant. A parent of the workspace can
+/// expose siblings. Relative tool paths still resolve against the workspace,
+/// whose own access takes precedence over any wider linked root.
+pub fn validate(path: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
     let Some(canon) = canonical(path) else {
         return Err(format!("{} 不是一个可用的目录", path.display()));
     };
-    let ws = canonical(workspace_root).unwrap_or_else(|| workspace_root.to_path_buf());
-    if canon == ws || canon.starts_with(&ws) {
-        return Err(format!("{} 已经在当前工作区内", canon.display()));
-    }
-    if ws.starts_with(&canon) {
-        // Linking an ancestor hands over the workspace's own siblings too —
-        // and makes "relative path" ambiguous for everything under it.
-        return Err(format!(
-            "{} 包含当前工作区，不能作为关联工作区",
-            canon.display()
-        ));
-    }
     if canon.parent().is_none() {
         return Err("不能关联文件系统根目录".into());
     }
-    if let Some(home) = home() {
-        if canon == home {
-            return Err("不能关联整个主目录".into());
-        }
-    }
-    for dir in SYSTEM_DIRS {
-        let dir = canonical(Path::new(dir)).unwrap_or_else(|| PathBuf::from(dir));
-        if canon.starts_with(&dir) || dir.starts_with(&canon) {
-            return Err(format!("{} 是系统目录", canon.display()));
-        }
-    }
-    for secret in secrets(paths) {
-        if canon == secret || canon.starts_with(&secret) || secret.starts_with(&canon) {
-            return Err(format!(
-                "{} 会暴露 {} 里的密钥或应用数据",
-                canon.display(),
-                secret.display()
-            ));
-        }
+    let ws = canonical(workspace_root).unwrap_or_else(|| workspace_root.to_path_buf());
+    if canon.starts_with(&ws) {
+        return Err(format!("{} 已经在当前工作区内", canon.display()));
     }
     Ok(canon)
 }
@@ -165,27 +120,6 @@ fn canonical(path: &Path) -> Option<PathBuf> {
     canon.is_dir().then_some(canon)
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|h| h.canonicalize().ok())
-}
-
-/// Every path a link must not expose: the app's own data, and the credential
-/// directories the sandbox masks anyway (a link would re-expose them to the
-/// file tools, which see the real fs, not the sandbox).
-fn secrets(paths: &agent_paths::AppPaths) -> Vec<PathBuf> {
-    let mut out = crate::sandbox_prefs::protected_paths(paths);
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for name in [".ssh", ".gnupg", ".aws", ".kube"] {
-            out.push(home.join(name));
-        }
-    }
-    out.into_iter()
-        .filter_map(|p| p.canonicalize().ok().or(Some(p)))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,23 +127,14 @@ mod tests {
     struct Fixture {
         root: tempfile::TempDir,
         ws: PathBuf,
-        paths: agent_paths::AppPaths,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let base = if cfg!(target_os = "macos") {
-                PathBuf::from("/tmp")
-            } else {
-                std::env::temp_dir()
-            };
-            let root = tempfile::tempdir_in(base).unwrap();
-            let base = root.path().canonicalize().unwrap();
-            let ws = base.join("app");
+            let root = tempfile::tempdir().unwrap();
+            let ws = root.path().canonicalize().unwrap().join("app");
             std::fs::create_dir_all(&ws).unwrap();
-            let paths = agent_paths::AppPaths::new(base.join("config"), base.join("data"), ".host");
-            std::fs::create_dir_all(&paths.config_dir).unwrap();
-            Self { root, ws, paths }
+            Self { root, ws }
         }
 
         fn dir(&self, name: &str) -> PathBuf {
@@ -223,7 +148,7 @@ mod tests {
     fn a_sibling_project_links() {
         let f = Fixture::new();
         let kernel = f.dir("kernel");
-        assert_eq!(validate(&kernel, &f.ws, &f.paths).unwrap(), kernel);
+        assert_eq!(validate(&kernel, &f.ws).unwrap(), kernel);
     }
 
     #[test]
@@ -231,52 +156,32 @@ mod tests {
         let f = Fixture::new();
         let sub = f.ws.join("crates");
         std::fs::create_dir_all(&sub).unwrap();
-        assert!(validate(&f.ws, &f.ws, &f.paths).is_err());
-        assert!(validate(&sub, &f.ws, &f.paths).is_err());
+        assert!(validate(&f.ws, &f.ws).is_err());
+        assert!(validate(&sub, &f.ws).is_err());
     }
 
     #[test]
-    fn an_ancestor_of_the_workspace_is_refused() {
+    fn an_explicit_grant_can_include_the_workspace_and_its_siblings() {
         let f = Fixture::new();
         let base = f.root.path().canonicalize().unwrap();
-        assert!(validate(&base, &f.ws, &f.paths).is_err());
+        assert_eq!(validate(&base, &f.ws).unwrap(), base);
     }
 
     #[test]
-    fn system_and_root_paths_are_refused() {
+    fn a_filesystem_root_and_a_file_are_not_linkable_directories() {
         let f = Fixture::new();
-        for p in ["/", "/etc", "/usr/lib", "/proc"] {
-            assert!(validate(Path::new(p), &f.ws, &f.paths).is_err(), "{p}");
-            if let Some(real) = canonical(Path::new(p)) {
-                assert!(validate(&real, &f.ws, &f.paths).is_err(), "{real:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_home_directory_and_its_secret_children_are_refused() {
-        let Ok(home) = std::env::var("HOME").map(PathBuf::from) else {
-            return;
-        };
-        let paths = agent_paths::AppPaths::new(
-            home.join(".config/probe"),
-            home.join(".local/share/probe"),
-            ".probe",
-        );
-        let ws = home.join("probe-ws");
-        assert!(validate(&home, &ws, &paths).is_err(), "home itself");
-        if home.join(".ssh").exists() {
-            assert!(validate(&home.join(".ssh"), &ws, &paths).is_err());
-            // A parent of a secret dir would expose it just the same.
-            assert!(validate(&home, &ws, &paths).is_err());
-        }
+        let root = f.ws.ancestors().last().unwrap();
+        assert!(validate(root, &f.ws).is_err());
+        let file = f.dir("settings").join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        assert!(validate(&file, &f.ws).is_err());
     }
 
     #[test]
     fn a_missing_directory_is_refused() {
         let f = Fixture::new();
         let gone = f.root.path().join("nope");
-        assert!(validate(&gone, &f.ws, &f.paths).is_err());
+        assert!(validate(&gone, &f.ws).is_err());
     }
 
     #[test]

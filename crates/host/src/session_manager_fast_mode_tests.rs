@@ -138,7 +138,7 @@ fn busy_actor_ack_is_durable_and_does_not_wait_for_the_command_pump() {
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        crate::command::UiCommand::SetFastMode
+        crate::command::UiCommand::Internal(crate::command::Internal::SetFastMode)
     ));
 }
 
@@ -151,7 +151,7 @@ fn fast_toggle_reopens_forks_and_stays_session_and_workspace_scoped() {
         .store
         .snapshot(
             source,
-            &[agent_llm::types::ChatMessage::user("retain source")],
+            &[husk_llm::types::ChatMessage::user("retain source")],
         )
         .unwrap();
     assert_eq!(

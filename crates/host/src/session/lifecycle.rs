@@ -14,12 +14,42 @@ enum Phase {
     Stopped,
 }
 
+// A failed save keeps the actor resident. A user may explicitly resolve its
+// unsaved history, but must never displace a command still being processed.
+#[derive(Default, PartialEq, Eq)]
+enum Activity {
+    #[default]
+    Idle,
+    Processing,
+    // The renderer received the terminal event, but the actor still owns
+    // the history commit, request receipt and device lease.
+    Finishing,
+    UnsavedHistory,
+    UnsavedSettings,
+}
+
+#[derive(Default)]
+struct Progress {
+    activity: Activity,
+    pending_status: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct Lifecycle {
+    // Serialize durable admission per actor. Never wait for this lock while
+    // holding the workspace manager needed by cancellation and approvals.
+    pub(crate) admissions: Mutex<()>,
+    pub(crate) devices: std::sync::Arc<crate::device::Slot>,
+    pub(crate) plugin_approval: super::plugin_approval::PluginApproval,
     phase: Mutex<Phase>,
-    busy: Mutex<bool>,
-    conflict: Mutex<Option<Vec<agent_llm::ChatMessage>>>,
+    progress: Mutex<Progress>,
+    settled: std::sync::Condvar,
+    conflict: Mutex<Option<std::sync::Arc<[husk_llm::ChatMessage]>>>,
     instance: std::sync::OnceLock<u64>,
+    // A title task retains the actor for shutdown but is independent of
+    // foreground admission. Its compare-and-set cannot overwrite a rename.
+    pub(crate) titling: std::sync::atomic::AtomicBool,
+    pub(crate) compacting: std::sync::atomic::AtomicBool,
     pub(crate) settling: std::sync::atomic::AtomicBool,
     pub(crate) sequence: std::sync::atomic::AtomicU64,
     parked_at: Mutex<Option<std::time::Instant>>,
@@ -35,15 +65,15 @@ impl Lifecycle {
             .get_or_init(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
-    pub(crate) fn conflict(&self, history: Vec<agent_llm::ChatMessage>) {
-        *self.conflict.lock().unwrap() = Some(history);
+    pub(crate) fn conflict(&self, history: Vec<husk_llm::ChatMessage>) {
+        *self.conflict.lock().unwrap() = Some(history.into());
     }
 
     pub(crate) fn conflicted(&self) -> bool {
         self.conflict.lock().unwrap().is_some()
     }
 
-    pub(crate) fn local_history(&self) -> Option<Vec<agent_llm::ChatMessage>> {
+    pub(crate) fn local_history(&self) -> Option<std::sync::Arc<[husk_llm::ChatMessage]>> {
         self.conflict.lock().unwrap().clone()
     }
 
@@ -75,10 +105,10 @@ impl Lifecycle {
     // first running event. Only poll under the guard, never await input there.
     pub(super) async fn receive<T>(&self, rx: &mut tokio::sync::mpsc::Receiver<T>) -> Option<T> {
         std::future::poll_fn(|cx| {
-            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
             let polled = rx.poll_recv(cx);
             if matches!(polled, std::task::Poll::Ready(Some(_))) {
-                *busy = true;
+                progress.activity = Activity::Processing;
             }
             polled
         })
@@ -86,7 +116,60 @@ impl Lifecycle {
     }
 
     pub(crate) fn idle(&self, empty: impl FnOnce() -> bool) -> bool {
-        self.busy.lock().is_ok_and(|busy| !*busy && empty())
+        self.progress
+            .lock()
+            .is_ok_and(|p| p.activity == Activity::Idle && empty())
+    }
+
+    pub(crate) fn terminal_event(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.activity == Activity::Processing {
+            progress.activity = Activity::Finishing;
+        }
+    }
+
+    pub(crate) fn queue_status(&self) {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_status += 1;
+    }
+
+    pub(super) fn finish_status(&self) {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_status -= 1;
+        self.settled.notify_all();
+    }
+
+    /// A read-only execution probe may already be queued when the previous
+    /// reply reaches the renderer. Wait for both, without bypassing admission.
+    pub(crate) fn wait_for_window(&self) {
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            self.settled
+                .wait_timeout_while(progress, std::time::Duration::from_secs(1), |p| {
+                    p.activity == Activity::Finishing || p.pending_status != 0
+                }),
+        );
+    }
+
+    pub(crate) fn can_resolve_history(&self, empty: impl FnOnce() -> bool) -> bool {
+        // Admission locks the lifecycle before rechecking its handle in the
+        // manager. Never wait for it in the reverse order.
+        let Ok(_admission) = self.admissions.try_lock() else {
+            return false;
+        };
+        self.progress.lock().is_ok_and(|p| {
+            matches!(p.activity, Activity::Idle | Activity::UnsavedHistory) && empty()
+        })
+    }
+
+    pub(crate) fn settings_pending(&self) -> bool {
+        self.progress
+            .lock()
+            .is_ok_and(|p| p.activity == Activity::UnsavedSettings)
     }
 
     pub(crate) fn live(&self) -> bool {
@@ -98,6 +181,7 @@ impl Lifecycle {
     }
 
     pub(crate) fn close(&self) {
+        self.devices.revoke();
         let mut phase = self.phase();
         *phase = match *phase {
             Phase::Retired | Phase::Stopped => Phase::Stopped,
@@ -107,6 +191,7 @@ impl Lifecycle {
     }
 
     pub(crate) fn stopped(&self) {
+        self.devices.revoke();
         let mut phase = self.phase();
         *phase = match *phase {
             Phase::Closing | Phase::Stopped => Phase::Stopped,
@@ -149,6 +234,81 @@ impl SessionActor {
         }
     }
 
+    /// A freeze runs in the actor's own command pump. Temporary grants and
+    /// undo buffers expire on shutdown. Unpublished or failed writes must not.
+    pub(super) async fn freeze_ready(&mut self) -> Result<(), String> {
+        use agent_kernel::tools::delegate::{active_children, pending_child_approvals};
+        use agent_tools_shell::{bg::BgJobState, services::ServiceRegistrySlot};
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint.drain().await;
+        }
+        if self.lifecycle.conflicted() || self.dirty_history || self.request.is_some() {
+            return Err("unsaved history".into());
+        }
+        if self.settings_retry.is_some() {
+            self.persist_settings();
+        }
+        if self.settings_retry.is_some() {
+            return Err("unsaved settings".into());
+        }
+        if self.state.is_active()
+            || self.turn_started_at.is_some()
+            || !self.titles.is_empty()
+            || self.cmd_rx.capacity() != self.cmd_rx.max_capacity()
+            || !self.io.steer_rx.is_empty()
+            || !self.wake_rx.is_empty()
+            || !self.queued.lock().is_ok_and(|q| q.is_empty())
+        {
+            return Err("pending work".into());
+        }
+        if self.lifecycle.plugin_approval.pending().is_some()
+            || self.approvals().pending().is_some()
+            || self.ask_channel.pending_question().is_some()
+            || !pending_child_approvals(self.child_owner()).is_empty()
+            || !active_children(self.child_owner()).is_empty()
+        {
+            return Err("approval or delegate".into());
+        }
+        if self
+            .bg_jobs
+            .jobs()
+            .iter()
+            .any(|j| matches!(j.state, BgJobState::Running | BgJobState::Paused))
+        {
+            return Err("background job".into());
+        }
+        if let Some(registry) = self.ctx.ext.get::<ServiceRegistrySlot>() {
+            if registry.0.services().await.iter().any(|s| s.active) {
+                return Err("service".into());
+            }
+        }
+        if self
+            .code_mode
+            .as_ref()
+            .is_some_and(|h| h.has_unresolved_view())
+        {
+            return Err("execution view".into());
+        }
+        if let Some(store) = &self.store {
+            if store
+                .execution_view_control(self.session_id)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|v| v.phase != husk_store::ExecutionViewPhase::Closed)
+            {
+                return Err("stored execution view".into());
+            }
+            if !self.bg_jobs.jobs().is_empty() {
+                store
+                    .save_bg_jobs(
+                        self.session_id,
+                        &super::bg_record(&self.bg_restored, &self.bg_jobs),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     async fn retained_by(&self) -> Option<&'static str> {
         use agent_kernel::tools::delegate::{active_children, pending_child_approvals};
         use agent_tools_shell::services::ServiceRegistrySlot;
@@ -159,7 +319,8 @@ impl SessionActor {
         if self.state.is_active() || self.turn_started_at.is_some() {
             return Some("turn");
         }
-        if self.approvals().pending().is_some()
+        if self.lifecycle.plugin_approval.pending().is_some()
+            || self.approvals().pending().is_some()
             || self.ask_channel.pending_question().is_some()
             || !pending_child_approvals(self.child_owner()).is_empty()
         {
@@ -178,7 +339,7 @@ impl SessionActor {
         if let Some(store) = &self.store {
             match store.execution_view_control(self.session_id) {
                 Ok(None) => {}
-                Ok(Some(view)) if view.phase == agent_store::ExecutionViewPhase::Closed => {}
+                Ok(Some(view)) if view.phase == husk_store::ExecutionViewPhase::Closed => {}
                 _ => return Some("stored execution view"),
             }
         }
@@ -197,16 +358,27 @@ impl SessionActor {
         if self.dirty_history || !self.titles.is_empty() || self.hunks.lock().total_hunks() != 0 {
             return Some("unpublished state");
         }
-        self.resident
+        self.settings_retry.map(|_| "unsaved settings")
     }
 
     pub(super) async fn retire_if_idle(&mut self) -> bool {
-        *self
-            .lifecycle
-            .busy
+        self.lifecycle.titling.store(
+            !self.titles.is_empty(),
+            std::sync::atomic::Ordering::Release,
+        );
+        let state = if self.settings_retry.is_some() {
+            Activity::UnsavedSettings
+        } else if self.dirty_history {
+            Activity::UnsavedHistory
+        } else {
+            Activity::Idle
+        };
+        self.lifecycle
+            .progress
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            self.dirty_history || self.resident.is_some() || !self.titles.is_empty();
+            .unwrap_or_else(|e| e.into_inner())
+            .activity = state;
+        self.lifecycle.settled.notify_all();
         if *self.lifecycle.phase() != Phase::Parked {
             return false;
         }
@@ -230,7 +402,7 @@ impl SessionActor {
         let mut phase = self.lifecycle.phase();
         if *phase != Phase::Parked
             || self.cmd_rx.capacity() != self.cmd_rx.max_capacity()
-            || !self.io.steer_rx.is_empty()
+            || self.io.steer_rx.capacity() != self.io.steer_rx.max_capacity()
             || !self.io.notice_rx.is_empty()
             || !self.wake_rx.is_empty()
             || !self.queued.lock().is_ok_and(|q| q.is_empty())

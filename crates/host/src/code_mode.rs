@@ -13,6 +13,7 @@ use std::{
 use agent_capabilities::WorkspaceCtx;
 mod native;
 mod script;
+pub use script::tools_only_source;
 
 use agent_code_mode::{
     BridgeRequestContext, CodeModeError, CodeModeLimits, ControllerStopCause, ErrorKind,
@@ -31,7 +32,6 @@ use agent_kernel::{
     invocation_scope::{InvocationIdentity, InvocationScope, ScopedChildServices},
     tools::registry::{ToolContext, ToolCtx},
 };
-use agent_llm::types::ToolCall;
 use agent_sandbox::{
     process::ManagedChild,
     snapshot::{
@@ -40,13 +40,14 @@ use agent_sandbox::{
     },
     spawn::{spawn_isolated, ExecutionKind, IsolatedSpawn, MemoryEnforcement},
 };
-use agent_store::{
-    ExecutionLimits, ExecutionScope, ExecutionStatus, ExecutionViewAuthority, ExecutionViewControl,
-    ExecutionViewPhase, NativePath, SessionStore,
-};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
+use husk_llm::types::ToolCall;
+use husk_store::{
+    ExecutionLimits, ExecutionScope, ExecutionStatus, ExecutionViewAuthority, ExecutionViewControl,
+    ExecutionViewPhase, NativePath, SessionStore,
+};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
@@ -55,6 +56,8 @@ use crate::execution_view::{PublicationApproval, SessionExecutionView};
 /// Trusted launch grants. The application locates its installed worker and runtime.
 #[derive(Clone, Debug)]
 pub struct HostCodeModeConfig {
+    /// Only set by the profile installer. External runtimes remain disjoint.
+    pub installation: Option<crate::runtime::InstalledRuntime>,
     pub worker: IsolatedSpawn,
     pub storage_root: PathBuf,
     pub snapshot_budget: SnapshotBudget,
@@ -77,8 +80,14 @@ impl std::fmt::Display for RuntimePathConflict {
 
 impl std::error::Error for RuntimePathConflict {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerAccess {
+    ToolsOnly,
+    WorkspaceSnapshot,
+}
+
 impl HostCodeModeConfig {
-    fn validate(&self, ctx: &ToolCtx) -> Result<()> {
+    fn validate(&self, ctx: &ToolCtx, access: WorkerAccess) -> Result<()> {
         self.limits
             .validate()
             .map_err(|e| anyhow::anyhow!(e.message))?;
@@ -116,23 +125,43 @@ impl HostCodeModeConfig {
         if self.worker.linux_launcher.is_none() || self.worker.linux_cgroup_parent.is_none() {
             bail!("Linux Code Mode requires an explicit trusted launcher and delegated cgroup");
         }
-        let mut sources = vec![ctx.root()?.canonicalize()?];
-        sources.extend(ctx.linked_roots().iter().map(|r| r.path.clone()));
         let storage = self.storage_root.canonicalize()?;
-        for source in sources {
+        let roots = ctx.linked_roots();
+        if let Some(installation) = &self.installation {
+            installation.verify_paths(self)?;
+        }
+        for source in std::iter::once(ctx.root()?).chain(roots.iter().map(|r| r.path.as_path())) {
             let source = source.canonicalize()?;
-            for grant in std::iter::once(&self.worker.executable).chain(&self.worker.read_only) {
+            // The standard script VM gets an empty directory and a host tool
+            // bridge. It never mounts or copies the containing workspace.
+            // Only an installed pair can be nested, never arbitrary grants,
+            // storage itself as a workspace, or any workspace snapshot.
+            let nested = access == WorkerAccess::ToolsOnly
+                && self.installation.is_some()
+                && storage
+                    .parent()
+                    .is_some_and(|data| data.starts_with(&source));
+            let binaries = std::iter::once(&self.worker.executable)
+                .chain(&self.worker.linux_launcher)
+                .map(|path| (path, nested));
+            let grants = self
+                .worker
+                .read_only
+                .iter()
+                .chain(&self.worker.linux_cgroup_parent)
+                .map(|path| (path, false));
+            for (grant, staged) in binaries.chain(grants) {
                 if !grant.is_absolute() {
                     bail!("worker runtime grants must be absolute");
                 }
                 let grant = grant.canonicalize()?;
-                if overlaps(&source, &grant) || overlaps(&storage, &grant) {
+                if overlaps(&storage, &grant) || (!staged && overlaps(&source, &grant)) {
                     bail!(RuntimePathConflict(
                         "worker runtime grants overlap a workspace or private storage",
                     ));
                 }
             }
-            if overlaps(&source, &storage) {
+            if !nested && overlaps(&source, &storage) {
                 bail!(RuntimePathConflict(
                     "Code Mode storage must be outside every workspace root",
                 ));
@@ -141,6 +170,23 @@ impl HostCodeModeConfig {
         // Preparation also checks private-directory ownership and permissions.
         drop(WorkerScope::prepare(&self.storage_root)?);
         Ok(())
+    }
+
+    fn spawn_worker(
+        &self,
+        scope: WorkerScope,
+        access: WorkerAccess,
+    ) -> Result<agent_sandbox::spawn::SandboxedChild> {
+        let mut worker = self.worker.clone();
+        if access == WorkerAccess::ToolsOnly {
+            worker.args.push("--tools-only".into());
+        }
+        // The same staged binaries serve all sessions, even sessions whose
+        // own workspace doesn't contain the profile.
+        if let Some(installation) = &self.installation {
+            installation.verify_executables()?;
+        }
+        spawn_isolated(scope, &worker)
     }
 
     fn effective_limits(
@@ -173,36 +219,7 @@ fn overlaps(a: &std::path::Path, b: &std::path::Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UserPublicationDecision {
-    Publish,
-    Discard,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionStrategy {
-    React,
-    CodeMode,
-}
-
-impl ExecutionStrategy {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "react" => Ok(Self::React),
-            "code_mode" => Ok(Self::CodeMode),
-            _ => bail!("unknown execution_strategy: {value}"),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::React => "react",
-            Self::CodeMode => "code_mode",
-        }
-    }
-}
+pub use husk_ipc::execution::{ExecutionStrategy, UserPublicationDecision};
 
 #[derive(Debug)]
 pub enum HostExecutionAction {
@@ -468,7 +485,7 @@ impl HostCodeModeHandler {
         plugins: Option<PluginHandle>,
         restore: bool,
     ) -> Result<Self> {
-        config.validate(ctx)?;
+        config.validate(ctx, WorkerAccess::ToolsOnly)?;
         if !store.is_durable() {
             bail!("Code Mode requires an actual durable session database");
         }
@@ -748,7 +765,8 @@ impl HostCodeModeHandler {
             }
             release_finished_view(&self.store, self.session_id)?;
         }
-        self.config.validate(ctx.tool_ctx)?;
+        self.config
+            .validate(ctx.tool_ctx, WorkerAccess::WorkspaceSnapshot)?;
         let limits = self
             .config
             .effective_limits(&request, ctx.remaining_tool_calls)?;
@@ -936,8 +954,8 @@ impl HostCodeModeHandler {
             bound
                 .ext
                 .insert(Arc::new(agent_tools_fs::commit::WriteObserverSlot(
-                    Arc::new(agent_coding::tracker::WriteTracker::new(
-                        agent_context::TrackingMode::AgentOnly,
+                    Arc::new(husk_coding::tracker::WriteTracker::new(
+                        husk_context::TrackingMode::AgentOnly,
                     )),
                 )));
             let lease = bound
@@ -1012,7 +1030,10 @@ impl HostCodeModeHandler {
             None,
         );
         let runtime_started = Instant::now();
-        let child = match spawn_isolated(private_worker, &self.config.worker) {
+        let child = match self
+            .config
+            .spawn_worker(private_worker, WorkerAccess::WorkspaceSnapshot)
+        {
             Ok(child) => child,
             Err(error) => {
                 return Err(error.context(stage_context("runtime_initialization", &execution_id)));
@@ -1291,7 +1312,13 @@ impl HostCodeModeHandler {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let timed_out = response.is_err();
-            (response.ok(), cause, close, timed_out, ran_unreviewed_writer)
+            (
+                response.ok(),
+                cause,
+                close,
+                timed_out,
+                ran_unreviewed_writer,
+            )
         };
         let mut state = self.state.lock().await;
         if timed_out {
@@ -1665,8 +1692,23 @@ impl Drop for HostCodeModeHandler {
         if self.borrowed.is_some() {
             return;
         }
-        let _ = settle_open_launches(&self.store, self.session_id);
         let state = self.state.get_mut();
+        // A handler is created even for an unused composer. On its final
+        // drop there can be no launch to reconcile if the handler never
+        // ran and no state directory exists. Do not queue a blocking read
+        // behind another writer just to establish that again.
+        let runs = self.runs.get_mut();
+        if state.view.is_none()
+            && state.view_id.is_none()
+            && state.pending.is_none()
+            && state.revision == 0
+            && runs.inflight.is_none()
+            && runs.done.is_empty()
+            && matches!(self.store.has_session_state_dir(self.session_id), Ok(false))
+        {
+            return;
+        }
+        let _ = settle_open_launches(&self.store, self.session_id);
         let Some(view) = state.view.take() else {
             return;
         };
@@ -1736,7 +1778,7 @@ fn restore_retained_view(store: &SessionStore, session_id: i64) -> RestoredView 
         .execution_view_manifest(session_id, name)
         .and_then(|value| {
             decode_retained_view(&value)
-                .map_err(|error| agent_store::ExecutionError::Corrupt(error.to_string()))
+                .map_err(|error| husk_store::ExecutionError::Corrupt(error.to_string()))
         }) {
         Ok(mut view) => {
             view.retain_for_user_decision();
@@ -1830,7 +1872,7 @@ fn mark_view_recovery(
     store: &SessionStore,
     session_id: i64,
     current: &ExecutionViewControl,
-) -> Result<(), agent_store::ExecutionError> {
+) -> Result<(), husk_store::ExecutionError> {
     if current.phase == ExecutionViewPhase::RecoveryRequired {
         return Ok(());
     }
@@ -1840,7 +1882,7 @@ fn mark_view_recovery(
         revision: current
             .revision
             .checked_add(1)
-            .ok_or_else(|| agent_store::ExecutionError::Invalid("view revision overflow".into()))?,
+            .ok_or_else(|| husk_store::ExecutionError::Invalid("view revision overflow".into()))?,
         ..current.clone()
     };
     store.compare_exchange_execution_view(
@@ -2860,7 +2902,7 @@ mod trace_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(SessionStore::open(dir.path()).unwrap());
         store
-            .upsert_meta(agent_store::SessionMeta {
+            .upsert_meta(husk_store::SessionMeta {
                 id: 1,
                 ..Default::default()
             })
@@ -2910,7 +2952,7 @@ mod trace_tests {
         let temp = tempfile::tempdir().unwrap();
         let store = SessionStore::open_at(temp.path(), &temp.path().join("store")).unwrap();
         store
-            .upsert_meta(agent_store::SessionMeta {
+            .upsert_meta(husk_store::SessionMeta {
                 id: 1,
                 ..Default::default()
             })
@@ -3293,8 +3335,8 @@ impl WorkerProcess for IsolatedWorker {
 }
 
 fn session_limit(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<agent_store::ExecutionError>(),
-        Some(agent_store::ExecutionError::Limit { resource, .. }) if *resource == "execution_count" || resource.starts_with("session_"))
+    matches!(error.downcast_ref::<husk_store::ExecutionError>(),
+        Some(husk_store::ExecutionError::Limit { resource, .. }) if *resource == "execution_count" || resource.starts_with("session_"))
 }
 
 struct AuditState {

@@ -3,9 +3,9 @@ use crate::{
     command::UiCommand,
     session::{SessionActor, SessionConfig},
 };
-use agent_llm::{config::orch::RoleConfig, ToolCall};
-use agent_llm::{ModelCost, ModelEntry, PromptCache, ProviderConfig, StreamChunk};
 use agent_testkit::ScriptedProvider;
+use husk_llm::{config::orch::RoleConfig, ToolCall};
+use husk_llm::{ModelCost, ModelEntry, PromptCache, ProviderConfig, StreamChunk};
 use std::time::Duration;
 
 fn model(id: &str, reasoning: bool, rate: f64) -> ModelConfig {
@@ -341,11 +341,91 @@ async fn direct_reply_streams_once_without_an_internal_request_or_price_signal()
 }
 
 #[tokio::test]
-async fn repeated_read_reduces_evidence_copies_without_adding_requests_or_changing_history() {
+async fn execution_deployment_window_triggers_compaction_before_routed_fitting() {
     let dir = tempfile::tempdir().unwrap();
+    let stub = Arc::new(ScriptedProvider::new());
+    let (mut actor, _channels) = spawn(dir.path(), stub.clone());
+    let mut cfg = app(policy("test", "small"));
+    let mut small = model("small", false, 1.);
+    small.context_window = Some(20_000);
+    cfg.providers.get_mut("test").unwrap().models[1] = small.into();
+    actor.orch.configure_app(&cfg);
+    let early = (0..1600)
+        .map(|i| format!("original evidence {i:05}"))
+        .collect::<String>();
+    stub.script_text(&early);
+    run(&mut actor).await;
+    stub.script_text("condensed evidence");
+    stub.script_text("final response");
+    run(&mut actor).await;
+    let history = actor.history();
+    assert!(
+        history.iter().any(|m| m.content.as_ref() == Some(&early)),
+        "calls: {:?} sizes: {:?}",
+        stub.calls.lock().unwrap(),
+        history
+            .iter()
+            .map(|m| m.content.as_ref().map(String::len))
+            .collect::<Vec<_>>()
+    );
+    let marker = history
+        .iter()
+        .find(|m| m.notice == Some(husk_llm::types::NoticeKind::Compacted))
+        .unwrap();
+    let meta: Value = serde_json::from_str(marker.content.as_deref().unwrap()).unwrap();
+    assert_eq!(meta["context_window"], 20_000);
+    let calls = stub.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| (c.0.as_str(), c.2))
+            .collect::<Vec<_>>(),
+        [("small", true), ("main", false), ("small", true)]
+    );
+    let final_input = stub.seen_messages.lock().unwrap()[2].join("\n");
+    assert!(final_input.contains("condensed evidence") && !final_input.contains(&early));
+}
+
+#[tokio::test]
+async fn session_cost_follows_each_routed_deployment_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Arc::new(ScriptedProvider::new());
+    let (mut actor, mut channels) = spawn(dir.path(), stub.clone());
+    let mut p = policy("test", "main");
+    p.roles.get_mut(&Function::Browse).unwrap().target = target("test", "small");
+    actor.orch.configure_app(&app(p));
+    discover(&stub, "sources");
+    stub.push_script(vec![
+        StreamChunk::ContentDelta("done".into()),
+        StreamChunk::Done {
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(150),
+            cached_tokens: None,
+        },
+    ]);
+    run(&mut actor).await;
+    let mut snapshots = vec![];
+    while let Some(event) = channels.event_rx.try_recv() {
+        if let UiEvent::Custom { kind, payload } = event {
+            if kind == "husk:session_cost" {
+                assert_eq!(payload["partial"], false);
+                snapshots.push(payload["total"].as_f64().unwrap());
+            }
+        }
+    }
+    // Main: (2800 fresh + 30 output) * 3 + 1200 cached * 0.3.
+    // Browse: (1000 fresh + 150 output) * 1.
+    assert_eq!(snapshots.len(), 2);
+    assert!((snapshots[0] - 0.00885).abs() < 1e-10);
+    assert!((snapshots[1] - 0.01000).abs() < 1e-10);
+}
+
+#[tokio::test]
+async fn repeated_read_reduces_evidence_copies_without_adding_requests_or_changing_history() {
     let marker = "one-distinct-evidence-fragment";
-    std::fs::write(dir.path().join("source.txt"), marker).unwrap();
     for (mode, copies) in [(Mode::Off, vec![0, 1, 2, 3]), (Mode::On, vec![0, 1, 1, 1])] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("source.txt"), marker).unwrap();
         let stub = Arc::new(ScriptedProvider::new());
         let (mut actor, _channels) = spawn(dir.path(), stub.clone());
         *actor.orch.mode.write().unwrap() = mode;
@@ -479,7 +559,7 @@ async fn ordinary_retries_use_the_role_backup_before_output_without_restarting()
         .fallbacks
         .push(target("test", "small"));
     actor.orch.configure_app(&app(p));
-    for _ in 0..agent_llm::sampler::MAX_RETRIES {
+    for _ in 0..husk_llm::sampler::MAX_RETRIES {
         stub.push_script(vec![StreamChunk::Error(
             "provider HTTP 429: rate limit".into(),
         )]);
@@ -490,7 +570,7 @@ async fn ordinary_retries_use_the_role_backup_before_output_without_restarting()
     run(&mut actor).await;
     let reports = actor.orch.report();
     assert_eq!(reports.len(), 3, "{:?} {reports:?}", actor.state());
-    assert_eq!(reports[0]["retries"], agent_llm::sampler::MAX_RETRIES - 1);
+    assert_eq!(reports[0]["retries"], husk_llm::sampler::MAX_RETRIES - 1);
     assert_eq!(reports[1]["model"], "small");
     assert_eq!(reports[1]["success"], true);
     assert_eq!(reports[2]["model"], "small");
@@ -597,7 +677,7 @@ async fn obsolete_limits_and_an_invalid_handoff_cannot_stop_an_ordinary_tool_gro
 
 #[tokio::test]
 async fn manual_and_routed_turns_follow_the_same_plan_goal_and_project_policy() {
-    use agent_llm::types::NoticeKind;
+    use husk_llm::types::NoticeKind;
     for mode in ["plan", "goal", "build"] {
         for routing in [Mode::Off, Mode::On] {
             let dir = tempfile::tempdir().unwrap();
@@ -1425,7 +1505,7 @@ async fn required_images_exclude_text_only_and_undersized_targets_before_samplin
         let mut primary = model("main", true, 3.);
         if supports_image {
             primary.input = vec!["image".into()];
-            primary.input_limits = Some(agent_llm::config::InputLimits {
+            primary.input_limits = Some(husk_llm::config::InputLimits {
                 max_request_bytes: Some(120 * 1024),
                 ..Default::default()
             });
@@ -1463,7 +1543,7 @@ fn script_history_keeps_error_images_and_excludes_stale_calls_in_routed_views() 
         name: "codemode".into(),
         arguments: "{}".into(),
     }]);
-    ask.provider_state = Some(agent_llm::ProviderState {
+    ask.provider_state = Some(husk_llm::ProviderState {
         origin: "test".into(),
         model: "main".into(),
         data: json!([{"id":"s","name":"codemode","arguments":"{}","signature":"opaque"}])
@@ -1472,7 +1552,7 @@ fn script_history_keeps_error_images_and_excludes_stale_calls_in_routed_views() 
     let mut result = ChatMessage::tool_result_err("s", "Empty program");
     result
         .images
-        .push(agent_llm::types::ImageRef::for_path("proof.png".into()).unwrap());
+        .push(husk_llm::types::ImageRef::for_path("proof.png".into()).unwrap());
     let mut stale = ChatMessage::assistant("Checking the next file.");
     stale.tool_calls = Some(vec![ToolCall {
         id: "s".into(),
@@ -1503,7 +1583,7 @@ fn script_history_keeps_error_images_and_excludes_stale_calls_in_routed_views() 
         .unwrap();
     assert_eq!(view.messages.len(), 3);
     let report = &view.messages[1];
-    assert_eq!(report.notice, Some(agent_llm::types::NoticeKind::Host));
+    assert_eq!(report.notice, Some(husk_llm::types::NoticeKind::Host));
     assert_eq!(report.is_error, Some(true));
     assert!(report.content.as_deref().unwrap().contains("Empty program"));
     assert_eq!(report.images, result.images);
@@ -1610,7 +1690,7 @@ async fn routed_recall_and_search_are_request_only_and_follow_the_memory_switch(
     let data = std::env::temp_dir().join(format!("husk-test-{}", std::process::id()));
     std::fs::create_dir_all(&data).unwrap();
     let store =
-        agent_context::memory::MemoryStore::open(&data.join("memory.db"), dir.path()).unwrap();
+        husk_context::memory::MemoryStore::open(&data.join("memory.db"), dir.path()).unwrap();
     let fact = "zzorchprobe alpha convention";
     store.upsert_fact(fact, 0.6).unwrap();
     actor
@@ -1634,7 +1714,7 @@ async fn routed_recall_and_search_are_request_only_and_follow_the_memory_switch(
     assert!(actor
         .history()
         .iter()
-        .any(|m| m.content.as_deref() == Some(agent_coding::remember::SEARCH_REFERENCE)));
+        .any(|m| m.content.as_deref() == Some(husk_coding::remember::SEARCH_REFERENCE)));
     assert!(actor.history().iter().all(|m| !m
         .content
         .as_deref()
@@ -1658,7 +1738,7 @@ async fn routed_recall_and_search_are_request_only_and_follow_the_memory_switch(
     for messages in seen.iter() {
         let text = messages.join(" ");
         assert_eq!(text.matches("## Current session state").count(), 1);
-        assert!(!text.contains(agent_coding::remember::SEARCH_REFERENCE));
+        assert!(!text.contains(husk_coding::remember::SEARCH_REFERENCE));
     }
 }
 
@@ -1676,7 +1756,7 @@ fn routed_budget_counts_resolved_searches_and_pins_preferences_before_optional_f
             ChatMessage::system("host"),
             ChatMessage::user("task"),
             call,
-            ChatMessage::tool_result("search", agent_coding::remember::SEARCH_REFERENCE),
+            ChatMessage::tool_result("search", husk_coding::remember::SEARCH_REFERENCE),
         ])
         .unwrap();
     let mut model = model("main", true, 1.);
@@ -1814,7 +1894,7 @@ fn manual_and_orch_retain_the_same_mandatory_evidence() {
             })
             .to_vec(),
     );
-    let task = ChatMessage::user("current task").with_images(vec![agent_llm::types::ImageRef {
+    let task = ChatMessage::user("current task").with_images(vec![husk_llm::types::ImageRef {
         path: "image.png".into(),
         media_type: "image/png".into(),
     }]);

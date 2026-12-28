@@ -1,6 +1,6 @@
 //! Workspace and user preferences — the settings the UI owns.
 //!
-//! Stored in the session repository's database (`agent-store` global rows), but
+//! Stored in the session repository's database (`husk-store` global rows), but
 //! they are the host's concern, not the kernel's: the repository persists
 //! conversations, this module persists the choices that shape them (model,
 //! thinking level, permission mode, sandbox / memory switches,
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use agent_store::{global_get, global_put, global_update, SessionStore};
+use husk_store::{global_get, global_put, global_update, SessionStore};
 
 use crate::office::is_office_root;
 
@@ -279,14 +279,7 @@ fn default_execution_strategy() -> String {
 // The frontend reads it at boot and applies `dark` class + CSS vars.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReplyDisplay {
-    #[default]
-    Auto,
-    Visual,
-    Markdown,
-}
+pub use husk_ipc::appearance::{AppearanceSettings, ReplyDisplay, StatusStripSettings};
 
 // Only the desktop shell installs a renderer. Other hosts keep plain responses.
 pub(crate) static REPLY_DISPLAY: std::sync::RwLock<Option<ReplyDisplay>> =
@@ -294,108 +287,6 @@ pub(crate) static REPLY_DISPLAY: std::sync::RwLock<Option<ReplyDisplay>> =
 
 pub fn set_reply_display(value: ReplyDisplay) {
     *REPLY_DISPLAY.write().unwrap_or_else(|e| e.into_inner()) = Some(value);
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppearanceSettings {
-    #[serde(default)]
-    pub reply_display: ReplyDisplay,
-    /// "system" | "light" | "dark" — `system` follows the OS via
-    /// `prefers-color-scheme`, the others pin the class directly.
-    #[serde(default = "default_theme_mode")]
-    pub theme_mode: String,
-    /// Active light/dark theme id (reserved — theme packs land later).
-    #[serde(default)]
-    pub theme_id: Option<String>,
-    #[serde(default = "default_accent")]
-    pub accent: String,
-    #[serde(default = "default_bg")]
-    pub background: String,
-    #[serde(default = "default_fg")]
-    pub foreground: String,
-    /// Dark-mode overrides — when set, `applyAppearance` uses these while
-    /// the effective mode is dark; absent → the `.dark` palette defaults.
-    #[serde(default)]
-    pub dark_accent: Option<String>,
-    #[serde(default)]
-    pub dark_background: Option<String>,
-    #[serde(default)]
-    pub dark_foreground: Option<String>,
-    #[serde(default = "default_ui_font")]
-    pub ui_font: String,
-    #[serde(default = "default_code_font")]
-    pub code_font: String,
-    /// 0–100 contrast slider value (UI hint, maps to a subtle text boost).
-    #[serde(default = "default_contrast")]
-    pub contrast: u32,
-    /// Cost display currency — "usd" | "cny". A display hint only: the
-    /// title-bar chip renders the same number with `$` or `¥`; no FX
-    /// conversion happens anywhere.
-    #[serde(default = "default_currency")]
-    pub currency: String,
-    /// Saved status-strip layout. Absent uses the built-in modules.
-    #[serde(default)]
-    pub status_strip: Option<StatusStripSettings>,
-}
-
-/// App-wide status-strip ordering and visibility.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct StatusStripSettings {
-    /// Module ids in display order. An id this build does not know is skipped on
-    /// render and kept on write, so a layout survives a version that lost a
-    /// module and comes back with it.
-    #[serde(default)]
-    pub items: Vec<String>,
-    /// Ids the reader switched off. Kept apart from `items` so switching a
-    /// module back on restores its place instead of appending it.
-    #[serde(default)]
-    pub hidden: Vec<String>,
-}
-
-fn default_theme_mode() -> String {
-    "system".into()
-}
-fn default_accent() -> String {
-    "#339CFF".into()
-}
-fn default_bg() -> String {
-    "#FFFFFF".into()
-}
-fn default_fg() -> String {
-    "#1A1C1F".into()
-}
-fn default_ui_font() -> String {
-    "-apple-system, BlinkMacSystemFont, \"Segoe UI\"".into()
-}
-fn default_code_font() -> String {
-    "ui-monospace, \"SFMono-Regular\", monospace".into()
-}
-fn default_contrast() -> u32 {
-    45
-}
-fn default_currency() -> String {
-    "usd".into()
-}
-
-impl Default for AppearanceSettings {
-    fn default() -> Self {
-        Self {
-            reply_display: ReplyDisplay::default(),
-            theme_mode: default_theme_mode(),
-            theme_id: None,
-            accent: default_accent(),
-            background: default_bg(),
-            foreground: default_fg(),
-            dark_accent: None,
-            dark_background: None,
-            dark_foreground: None,
-            ui_font: default_ui_font(),
-            code_font: default_code_font(),
-            contrast: default_contrast(),
-            currency: default_currency(),
-            status_strip: None,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -514,7 +405,7 @@ pub fn known_workspaces() -> Vec<RecentWorkspace> {
 
 /// Settings must distinguish a missing row from a failed read.
 pub fn checked_defaults() -> std::io::Result<DefaultPreferences> {
-    let mut prefs = agent_store::try_global_get::<DefaultPreferences>("default_preferences")?
+    let mut prefs = husk_store::try_global_get::<DefaultPreferences>("default_preferences")?
         .unwrap_or_default();
     migrate_default_preferences(&mut prefs);
     Ok(prefs)
@@ -566,7 +457,7 @@ impl From<&DefaultPreferences> for MemoryPreferences {
 
 /// Do not present corrupt/unreadable storage as a successful default read.
 pub fn memory_preferences() -> std::io::Result<MemoryPreferences> {
-    let prefs = agent_store::try_global_get::<DefaultPreferences>("default_preferences")?
+    let prefs = husk_store::try_global_get::<DefaultPreferences>("default_preferences")?
         .unwrap_or_default();
     Ok(MemoryPreferences::from(&prefs))
 }
@@ -594,7 +485,7 @@ pub fn set_memory_preferences(
 /// product default. Storage or decoding errors must not enable notifications.
 pub fn desktop_notifications_enabled() -> std::io::Result<bool> {
     Ok(
-        agent_store::try_global_get::<DefaultPreferences>("default_preferences")?
+        husk_store::try_global_get::<DefaultPreferences>("default_preferences")?
             .unwrap_or_default()
             .desktop_notifications,
     )

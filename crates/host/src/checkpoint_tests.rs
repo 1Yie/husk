@@ -35,6 +35,270 @@ fn call(id: &str, arguments: &str) -> ToolCall {
     }
 }
 
+#[test]
+fn recovery_rows_keep_the_source_timestamp_on_meter_only_flushes() {
+    let mut row = ChatMessage::assistant("draft");
+    row.ts = Some(42);
+    row.tool_calls = Some(vec![call("pending", "{}")]);
+    let (saved, synthetic) = recovery_history(&[row]);
+    assert_eq!(synthetic, [1, 2]);
+    for index in synthetic {
+        assert_eq!(saved[index].ts, Some(42));
+    }
+}
+
+fn priced_app(input: f64) -> Arc<husk_llm::AppConfig> {
+    use husk_llm::{AppConfig, ModelConfig, ModelCost, ProviderConfig};
+    let model = ModelConfig {
+        id: "m".into(),
+        cost: Some(ModelCost {
+            input: Some(input),
+            output: Some(250.),
+            tiers: vec![husk_llm::config::CostTier {
+                input_tokens_above: 1000,
+                input: Some(200.),
+                cache_read: Some(50.),
+                cache_write: Some(300.),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    Arc::new(AppConfig {
+        providers: [(
+            "priced".into(),
+            ProviderConfig {
+                models: vec![model.into()],
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn costs_survive_recovery_and_use_each_requests_tier_cache_and_deployment() {
+    use husk_store::SessionCost;
+    let (_dir, store, checkpoint, mut events) = setup();
+    let system = [ChatMessage::system("system")];
+    let observer = Arc::new(husk_llm::UsageObserver::default());
+    checkpoint.set_usage_observer(observer.clone());
+    checkpoint.set_cost_config(Some(priced_app(125.)));
+    checkpoint.begin(&system, "task", meta(), 0, 16_000);
+    // Exactly the threshold, no explicit cache rates: all input uses $125/M.
+    observer.set_cache_write(150);
+    checkpoint.record_usage(
+        checkpoint.generation(),
+        Some("priced"),
+        "m",
+        Some((1000, 500, 300)),
+        &Purpose::Foreground,
+    );
+    // The second request crosses the threshold. 500 fresh, 500 cached,
+    // 500 written and 900 generated cost 0.1 + 0.025 + 0.15 + 0.225.
+    observer.set_cache_write(500);
+    checkpoint.record_usage(
+        checkpoint.generation(),
+        Some("priced"),
+        "m",
+        Some((1500, 900, 500)),
+        &Purpose::Foreground,
+    );
+    checkpoint.drain().await;
+    let mut amounts = vec![];
+    while let Some(event) = events.try_recv() {
+        if let agent_ipc::UiEvent::Custom { kind, payload } = event {
+            if kind == "husk:session_cost" {
+                amounts.push(payload["total"].as_f64().unwrap());
+            }
+        }
+    }
+    assert_eq!(amounts, [0.25, 0.75]);
+    let saved = store.meta(1).unwrap();
+    let sample = saved.usage.as_ref().unwrap();
+    assert_eq!((sample.prompt, sample.cache_write), (1500, 500));
+    assert_eq!(
+        sample.session_cost,
+        Some(SessionCost {
+            total: Some(0.75),
+            partial: false
+        })
+    );
+    let revision = checkpoint.revision();
+    checkpoint.end(&system).await;
+    let (ui, events) = UiSink::channel();
+    let (forward, _output) = UiSink::channel();
+    let reopened = TurnCheckpoint::new(store, revision, ui, events, forward);
+    reopened.set_cost_config(Some(priced_app(500.)));
+    reopened.begin(&system, "next", saved, 0, 16_000);
+    // Same model id at a different, unpriced provider must never borrow rates.
+    reopened.record_usage(
+        reopened.generation(),
+        Some("unpriced"),
+        "m",
+        Some((500, 0, 0)),
+        &Purpose::Foreground,
+    );
+    reopened.record_usage(
+        reopened.generation(),
+        Some("priced"),
+        "m",
+        Some((500, 0, 0)),
+        &Purpose::Foreground,
+    );
+    reopened.record_usage(
+        reopened.generation(),
+        Some("priced"),
+        "m",
+        Some((0, 0, 0)),
+        &Purpose::Foreground,
+    );
+    reopened.drain().await;
+    let sample = reopened.latest_usage().unwrap();
+    assert_eq!(sample.prompt, 500);
+    assert_eq!(
+        sample.session_cost,
+        Some(SessionCost {
+            total: Some(1.),
+            partial: true
+        })
+    );
+}
+
+#[tokio::test]
+async fn dropped_output_marks_a_gap_but_never_carries_over_to_the_next_turn() {
+    use futures::StreamExt;
+    use husk_store::{SessionCost, SessionUsage};
+    let (_dir, store, checkpoint, _events) = setup();
+    let system = [ChatMessage::system("system")];
+    let mut initial = meta();
+    let known = SessionCost {
+        total: Some(1.25),
+        partial: false,
+    };
+    initial.usage = Some(SessionUsage {
+        prompt: 500,
+        session_cost: Some(known),
+        ..Default::default()
+    });
+    checkpoint.begin(&system, "task", initial.clone(), 0, 16_000);
+    let output = || {
+        checkpoint.meter_stream(
+            Box::pin(futures::stream::iter([Ok(StreamChunk::ContentDelta(
+                "partial".into(),
+            ))])),
+            checkpoint.generation(),
+            None,
+            "m",
+            Purpose::Routed(16_000),
+        )
+    };
+    let mut cancelled = output();
+    cancelled.next().await.unwrap().unwrap();
+    drop(cancelled);
+    checkpoint.drain().await;
+    let sample = store.meta(1).unwrap().usage.unwrap();
+    assert_eq!(sample.prompt, 500);
+    assert_eq!(
+        sample.session_cost,
+        Some(SessionCost {
+            partial: true,
+            ..known
+        })
+    );
+
+    let mut stale = output();
+    stale.next().await.unwrap().unwrap();
+    checkpoint.end(&system).await;
+    checkpoint.begin(&system, "new", initial, 0, 16_000);
+    drop(stale);
+    checkpoint.drain().await;
+    assert_eq!(
+        store.meta(1).unwrap().usage.unwrap().session_cost,
+        Some(known)
+    );
+}
+
+#[tokio::test]
+async fn pre_meter_editor_history_is_partial_even_without_a_token_sample() {
+    let (_dir, _store, checkpoint, _events) = setup();
+    let mut legacy = meta();
+    legacy.runs = Some(2);
+    checkpoint.set_cost_config(Some(priced_app(125.)));
+    checkpoint.begin(&[], "again", legacy, 0, 16_000);
+    checkpoint.record_usage(
+        checkpoint.generation(),
+        Some("priced"),
+        "m",
+        Some((1000, 500, 0)),
+        &Purpose::Foreground,
+    );
+    checkpoint.drain().await;
+    assert_eq!(
+        checkpoint.latest_usage().unwrap().session_cost,
+        Some(husk_store::SessionCost {
+            total: Some(0.25),
+            partial: true
+        })
+    );
+}
+
+#[tokio::test]
+async fn interrupted_fallback_is_charged_once_and_legacy_cost_is_incomplete() {
+    use futures::StreamExt;
+    let (_dir, store, checkpoint, _events) = setup();
+    let system = ChatMessage::system("system");
+    let mut legacy = meta();
+    legacy.provider = Some("original".into());
+    legacy.usage = Some(husk_store::SessionUsage {
+        prompt: 999,
+        ..Default::default()
+    });
+    checkpoint.set_cost_config(Some(priced_app(125.)));
+    checkpoint.begin(std::slice::from_ref(&system), "task", legacy, 0, 16_000);
+    let scripted = Arc::new(agent_testkit::ScriptedProvider::new());
+    scripted.push_script(vec![
+        StreamChunk::Interrupted {
+            reason: "interrupted".into(),
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(500),
+            cached_tokens: None,
+        },
+        StreamChunk::Done {
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(500),
+            cached_tokens: None,
+        },
+    ]);
+    let provider = checkpoint.wrap_recovery_as(scripted, Some("priced".into()));
+    let mut stream = provider
+        .chat_stream(
+            "m",
+            &[system, ChatMessage::user("task")],
+            None,
+            0.,
+            None,
+            &ModelParams::EMPTY,
+        )
+        .await
+        .unwrap();
+    while let Some(chunk) = stream.next().await {
+        chunk.unwrap();
+    }
+    checkpoint.drain().await;
+    let usage = store.meta(1).unwrap().usage.unwrap();
+    assert_eq!(usage.provider.as_deref(), Some("priced"));
+    assert_eq!(
+        usage.session_cost,
+        Some(husk_store::SessionCost {
+            total: Some(0.25),
+            partial: true
+        })
+    );
+}
+
 #[tokio::test]
 async fn recovery_only_stamps_new_compaction_markers() {
     let (_dir, store, checkpoint, _output) = setup();
@@ -65,7 +329,7 @@ async fn tool_images_follow_the_current_result_once_including_turn_end() {
     ask.tool_calls = Some(vec![call("same", "{}")]);
     let image = |name: &str| {
         ChatMessage::tool_result("same", "result").tool_result_with_images(vec![
-            agent_llm::types::ImageRef::for_path(name.into()).unwrap(),
+            husk_llm::types::ImageRef::for_path(name.into()).unwrap(),
         ])
     };
     let first = image("one.png");
@@ -128,7 +392,7 @@ async fn live_display_hides_recovery_only_rows_until_the_turn_commits() {
 #[tokio::test]
 async fn usage_events_forward_the_cache_write_counter() {
     let (_dir, _store, checkpoint, mut output) = setup();
-    let observer = Arc::new(agent_llm::UsageObserver::default());
+    let observer = Arc::new(husk_llm::UsageObserver::default());
     observer.set_cache_write(42);
     checkpoint.set_usage_observer(observer);
 
@@ -277,6 +541,114 @@ async fn a_transient_write_failure_retries_without_another_model_chunk() {
     let state = checkpoint.state.lock().unwrap();
     assert_eq!(state.failures, 0);
     assert!(!state.failed);
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_stops_the_next_model_and_tool_until_a_new_turn() {
+    let (dir, store, checkpoint, _output) = setup();
+    let path = dir
+        .path()
+        .join("database")
+        .join(store.dir_name().unwrap())
+        .join("1.recovery.json");
+    let ctx = agent_capabilities::WorkspaceCtx::with_workspace(
+        agent_kernel::tools::registry::ToolCtx::new().with_session(1),
+        dir.path(),
+    );
+    let system = [ChatMessage::system("system")];
+    let messages = [system[0].clone(), ChatMessage::user("task")];
+    let provider = checkpoint.wrap(Arc::new(SilentThenAnswer));
+    let hooks = checkpoint.hooks(HookChain::new());
+    std::fs::create_dir(&path).unwrap();
+    checkpoint.begin(&system, "task", meta(), 0, 16000);
+    let result = provider
+        .chat_stream("m", &messages, None, 0.0, None, &ModelParams::EMPTY)
+        .await;
+    assert!(result.is_err());
+    assert!(hooks
+        .run_before_tool(&ctx, &mut call("blocked", "{}"))
+        .await
+        .is_err());
+    checkpoint.end(&messages).await;
+    std::fs::remove_dir(path).unwrap();
+    checkpoint.begin(&system, "task", meta(), 0, 16000);
+    assert!(provider
+        .chat_stream("m", &messages, None, 0.0, None, &ModelParams::EMPTY)
+        .await
+        .is_ok());
+    hooks
+        .run_before_tool(&ctx, &mut call("next", "{}"))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn dropping_durable_keeps_the_checkpoint_until_fsync_returns() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_dir, _store, checkpoint, _output) = setup();
+        checkpoint.begin(&[], "draft", meta(), 0, 0);
+        checkpoint.drain().await;
+        let (release, blocked) = oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+        {
+            let sync = checkpoint.durable();
+            tokio::pin!(sync);
+            assert!(futures::poll!(&mut sync).is_pending());
+            // Observe the relay barrier and then poll through to spawn_blocking.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !checkpoint.barriers.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(futures::poll!(&mut sync).is_pending());
+        }
+        let owner = Arc::downgrade(&checkpoint);
+        drop(checkpoint);
+        assert!(owner.upgrade().is_some());
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert!(owner.upgrade().is_none());
+    });
+}
+
+#[tokio::test]
+async fn a_blocked_checkpoint_vetoes_before_the_kernel_can_time_out_the_hook() {
+    let (dir, store, checkpoint, _output) = setup();
+    let path = dir
+        .path()
+        .join("database")
+        .join(store.dir_name().unwrap())
+        .join("1.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.lock_exclusive().unwrap();
+    let ctx = agent_capabilities::WorkspaceCtx::with_workspace(
+        agent_kernel::tools::registry::ToolCtx::new().with_session(1),
+        dir.path(),
+    );
+    checkpoint.begin(&[ChatMessage::system("system")], "task", meta(), 0, 16000);
+    let decision = checkpoint
+        .hooks(HookChain::new())
+        .run_before_tool(&ctx, &mut call("one", "{}"))
+        .await;
+    fs2::FileExt::unlock(&file).unwrap();
+    checkpoint.drain().await;
+    assert!(
+        decision.is_err(),
+        "a timed-out hook was treated as permission"
+    );
 }
 
 #[tokio::test]
@@ -509,7 +881,7 @@ impl LlmProvider for SilentThenAnswer {
             Ok(StreamChunk::Keepalive),
             Ok(StreamChunk::Keepalive),
             Ok(StreamChunk::ContentDelta("the answer".into())),
-            Ok(StreamChunk::ProviderState(agent_llm::ProviderState {
+            Ok(StreamChunk::ProviderState(husk_llm::ProviderState {
                 origin: "fixture-origin".into(),
                 model: "m".into(),
                 data: "opaque-snapshot-fixture".into(),
@@ -532,7 +904,7 @@ async fn a_completed_opaque_only_round_is_preserved_for_recovery() {
     let request = vec![system.clone(), ChatMessage::user("task")];
     checkpoint.begin(std::slice::from_ref(&system), "task", meta(), 0, 16000);
     checkpoint.drain().await;
-    let state = agent_llm::ProviderState {
+    let state = husk_llm::ProviderState {
         origin: "fixture-origin".into(),
         model: "m".into(),
         data: "opaque-only-fixture".into(),
@@ -767,4 +1139,96 @@ async fn batch_display_record_matches_long_results_and_keeps_rejected_items() {
     assert_eq!(replay.calls[0].content, "one");
     assert_eq!(replay.calls[1].ui_type.as_deref(), Some("rejected"));
     assert_eq!(replay.calls[1].parent_id.as_deref(), Some("outer"));
+}
+
+#[tokio::test]
+async fn device_dispatch_requires_a_saved_matching_unclaimed_call() {
+    for block_save in [true, false] {
+        let (dir, store, checkpoint, _output) = setup();
+        if block_save {
+            // Prevent atomic replacement through the entire retry window.
+            let recovery = dir
+                .path()
+                .join("database")
+                .join(store.dir_name().unwrap())
+                .join("1.recovery.json");
+            std::fs::create_dir(recovery).unwrap();
+        }
+        let mut device = call("device-1", r#"{"action":"wait"}"#);
+        device.name = "computer".into();
+        let mut assistant = ChatMessage::assistant("");
+        assistant.tool_calls = Some(vec![device.clone()]);
+        checkpoint.begin(
+            &[ChatMessage::system("system"), assistant],
+            "task",
+            meta(),
+            0,
+            16000,
+        );
+        let args = serde_json::json!({"action":"wait"});
+        assert!(!checkpoint.reserve_call("computer", &args).await);
+        checkpoint.dispatch(&device);
+        assert!(!checkpoint.reserve_call("ui_snapshot", &args).await);
+        assert!(
+            !checkpoint
+                .reserve_call("computer", &serde_json::json!({"action":"click"}))
+                .await
+        );
+        assert_eq!(checkpoint.state.lock().unwrap().failed, block_save);
+        assert_eq!(
+            checkpoint.reserve_call("computer", &args).await,
+            !block_save
+        );
+        assert!(!checkpoint.reserve_call("computer", &args).await);
+    }
+}
+
+#[tokio::test]
+async fn stop_after_summary_before_next_request_persists_both_boundary_and_estimate() {
+    let (_dir, store, checkpoint, _events) = setup();
+    let mut history = vec![
+        ChatMessage::system("system"),
+        ChatMessage::user("early original"),
+        ChatMessage::assistant("early answer"),
+    ];
+    checkpoint.set_cost_config(Some(priced_app(125.)));
+    checkpoint.begin(&history, "next", meta(), 0, 16_000);
+    let generation = checkpoint.generation();
+    checkpoint.record_usage(
+        generation,
+        Some("priced"),
+        "m",
+        Some((1000, 500, 0)),
+        &Purpose::Foreground,
+    );
+    let summary = Arc::new(husk_llm::UsageObserver::default());
+    summary.set_cache_write(500);
+    for _ in 0..2 {
+        checkpoint.record_usage(
+            generation,
+            Some("priced"),
+            "m",
+            Some((1500, 900, 500)),
+            &Purpose::Summary(summary.clone()),
+        );
+    }
+    history.extend([
+        ChatMessage::compacted_memory("summary"),
+        ChatMessage::user("next"),
+        ChatMessage::compaction(13000, 2000, 2, false),
+    ]);
+    checkpoint.record_compaction(2000);
+    checkpoint.drain().await;
+    // A still-pending estimate must never be paired with the earlier draft.
+    assert_eq!(store.meta(1).unwrap().usage.unwrap().compacted_prompt, None);
+    checkpoint.end(&history).await;
+    let saved = store.load_history(1).unwrap();
+    assert!(saved.starts_with(&history[..5]));
+    let usage = store.meta(1).unwrap().usage.unwrap();
+    assert_eq!(usage.compacted_prompt, Some(2000));
+    assert_eq!(
+        (usage.prompt, usage.completion, usage.cache_write),
+        (1000, 500, 0)
+    );
+    assert_eq!(usage.session_cost.unwrap().total, Some(1.25));
 }

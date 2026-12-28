@@ -2,8 +2,8 @@
 //! execute or parse a script to infer which operations ran.
 use agent_ipc::UiEvent;
 use agent_kernel::code_mode::SCRIPT_TOOL_NAME;
-use agent_llm::types::{now_ms, ChatMessage};
-use agent_store::{ScriptCall, ScriptReplay, SessionStore};
+use husk_llm::types::{now_ms, ChatMessage};
+use husk_store::{ScriptCall, ScriptReplay, SessionStore};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -170,7 +170,7 @@ impl Scripts {
         let mut rows = history
             .iter()
             .rev()
-            .take_while(|m| !agent_store::counts_as_turn(m));
+            .take_while(|m| !husk_store::counts_as_turn(m));
         for script in self.completed.iter_mut().rev() {
             let Some(row) = rows.find(|m| {
                 m.tool_call_id.as_ref() == Some(&script.id)

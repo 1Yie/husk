@@ -69,24 +69,16 @@ pub fn install<C: agent_capabilities::SandboxCtx>(
 ) {
     ctx.install_sandbox_limits_provider(current);
     ctx.install_sandbox(std::sync::Arc::new(
-        SwitchableSandbox::new(real).with_deny_read(protected_paths(paths)),
+        SwitchableSandbox::new(real).with_private_roots(protected_paths(paths)),
     ));
 }
 
 /// Current and historical product configuration paths. The sandbox library
 /// keeps generic secret defaults; the host supplies its own private state.
 pub fn protected_paths(paths: &agent_paths::AppPaths) -> Vec<PathBuf> {
-    let mut denied = Vec::new();
-    if !paths.config_dir.as_os_str().is_empty() {
+    let mut denied = husk_private_fs::application_roots();
+    if !paths.config_dir.as_os_str().is_empty() && !denied.contains(&paths.config_dir) {
         denied.push(paths.config_dir.clone());
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for name in [".config/husk", ".config/agent-rs"] {
-            let path = home.join(name);
-            if !denied.contains(&path) {
-                denied.push(path);
-            }
-        }
     }
     denied
 }
@@ -101,7 +93,7 @@ pub fn protected_paths(paths: &agent_paths::AppPaths) -> Vec<PathBuf> {
 pub struct SwitchableSandbox {
     real: std::sync::Arc<dyn agent_sandbox::SandboxBackend>,
     limits: std::sync::Arc<dyn Fn() -> SandboxLimits + Send + Sync>,
-    deny_read: Vec<PathBuf>,
+    private_roots: Vec<PathBuf>,
 }
 
 impl SwitchableSandbox {
@@ -119,19 +111,20 @@ impl SwitchableSandbox {
         Self {
             real,
             limits: std::sync::Arc::new(limits),
-            deny_read: Vec::new(),
+            private_roots: Vec::new(),
         }
     }
 
-    /// Protect host-owned paths on both short commands and persistent spawns.
-    pub fn with_deny_read(mut self, paths: Vec<PathBuf>) -> Self {
-        self.deny_read = paths;
+    /// Hide host state from ambient reads. Shell grants can select a workspace
+    /// or mount inside it. Leased execution keeps the stricter isolation below.
+    pub fn with_private_roots(mut self, paths: Vec<PathBuf>) -> Self {
+        self.private_roots = paths;
         self
     }
 
-    fn config(&self, cfg: &SandboxConfig) -> SandboxConfig {
+    fn command_config(&self, cfg: &SandboxConfig) -> SandboxConfig {
         let mut cfg = cfg.clone();
-        cfg.deny_read.extend(self.deny_read.iter().cloned());
+        cfg.private_roots.extend(self.private_roots.iter().cloned());
         cfg
     }
 
@@ -198,7 +191,25 @@ impl agent_sandbox::SandboxBackend for SwitchableSandbox {
         cmd: &str,
         args: &[&str],
     ) -> anyhow::Result<agent_sandbox::spawn::SandboxedChild> {
-        self.real.spawn_leased(lease, &self.config(cfg), cmd, args)
+        #[cfg(target_os = "macos")]
+        let lease = {
+            // Only the host's own storage deny precedes the private copies.
+            // User policy and every other host deny retain final precedence.
+            let (workspace, _) = lease.map_source(&cfg.workspace_dir)?;
+            let working = lease.working_root(workspace)?;
+            let guard = self.private_roots.iter().find(|path| {
+                path.file_name() == Some(".husk".as_ref()) && working.starts_with(path)
+            });
+            match guard {
+                Some(path) => std::sync::Arc::new(lease.for_guarded_launch(path)?),
+                None => lease,
+            }
+        };
+        // Private views never grant a direct mount of the user's source tree.
+        let mut cfg = cfg.clone();
+        cfg.deny_read.append(&mut cfg.private_roots);
+        cfg.deny_read.extend(self.private_roots.iter().cloned());
+        self.real.spawn_leased(lease, &cfg, cmd, args)
     }
 
     async fn run_command(
@@ -207,7 +218,7 @@ impl agent_sandbox::SandboxBackend for SwitchableSandbox {
         args: &[&str],
         cfg: &SandboxConfig,
     ) -> anyhow::Result<agent_sandbox::CommandOutput> {
-        let cfg = self.config(cfg);
+        let cfg = self.command_config(cfg);
         let backend = self.checked_backend(&cfg)?;
         backend.validate_config(&cfg)?;
         backend.run_command(cmd, args, &cfg).await
@@ -219,7 +230,7 @@ impl agent_sandbox::SandboxBackend for SwitchableSandbox {
         cmd: &str,
         args: &[&str],
     ) -> Option<tokio::process::Command> {
-        let cfg = self.config(cfg);
+        let cfg = self.command_config(cfg);
         let backend = self.checked_backend(&cfg).ok()?;
         backend.validate_config(&cfg).ok()?;
         backend.wrap_spawn(&cfg, cmd, args)
@@ -234,7 +245,7 @@ impl agent_sandbox::SandboxBackend for SwitchableSandbox {
         // Select once: a live switch must not change the backend between
         // checking confinement and constructing the command.
         self.checked_backend(cfg)?
-            .wrap_spawn_sandboxed(&self.config(cfg), cmd, args)
+            .wrap_spawn_sandboxed(&self.command_config(cfg), cmd, args)
     }
 }
 
@@ -311,36 +322,29 @@ pub fn stored_limits(prefs: &crate::prefs::DefaultPreferences) -> SandboxLimits 
     }
 }
 
-/// Validate before writing. Only the keys supplied by this window belong to it.
-pub fn save_patch(patch: &serde_json::Value) -> Result<(), String> {
-    let Some(lim) = parse_patch(patch)? else {
-        return Ok(());
-    };
-    let mut saved = None;
-    crate::prefs::update_defaults(|prefs| {
-        if patch.get("sandbox_enabled").is_some() {
-            prefs.sandbox_enabled = lim.enabled;
-        }
-        if patch.get("sandbox_network").is_some() {
-            prefs.sandbox_network = Some(lim.network_label().into());
-        }
-        if patch.get("sandbox_max_memory_mb").is_some() {
-            prefs.sandbox_max_memory_mb = lim.max_memory_mb;
-        }
-        if patch.get("sandbox_max_processes").is_some() {
-            prefs.sandbox_max_processes = lim.max_processes;
-        }
-        if patch.get("sandbox_allowed_domains").is_some() {
-            prefs.sandbox_allowed_domains = Some(lim.allowed_domains);
-        }
-        if patch.get("sandbox_denied_domains").is_some() {
-            prefs.sandbox_denied_domains = Some(lim.denied_domains);
-        }
-        saved = Some(stored_limits(prefs));
-    })
-    .map_err(|e| e.to_string())?;
-    if let Some(limits) = saved {
-        set(limits);
+/// Apply the validated subset in the same transaction as the rest of
+/// a desktop patch. Preserve runtime mounts and all fields from other windows.
+pub fn merge_patch(
+    prefs: &mut crate::prefs::DefaultPreferences,
+    patch: &serde_json::Value,
+    lim: SandboxLimits,
+) {
+    if patch.get("sandbox_enabled").is_some() {
+        prefs.sandbox_enabled = lim.enabled;
     }
-    Ok(())
+    if patch.get("sandbox_network").is_some() {
+        prefs.sandbox_network = Some(lim.network_label().into());
+    }
+    if patch.get("sandbox_max_memory_mb").is_some() {
+        prefs.sandbox_max_memory_mb = lim.max_memory_mb;
+    }
+    if patch.get("sandbox_max_processes").is_some() {
+        prefs.sandbox_max_processes = lim.max_processes;
+    }
+    if patch.get("sandbox_allowed_domains").is_some() {
+        prefs.sandbox_allowed_domains = Some(lim.allowed_domains);
+    }
+    if patch.get("sandbox_denied_domains").is_some() {
+        prefs.sandbox_denied_domains = Some(lim.denied_domains);
+    }
 }

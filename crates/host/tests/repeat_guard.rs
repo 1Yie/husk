@@ -8,8 +8,8 @@ use agent_capabilities::WorkspaceCtx;
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::hooks::{AgentHook, HookChain};
 use agent_kernel::tools::{ToolCtx, ToolRegistry};
-use agent_llm::types::{ChatMessage, StreamChunk};
 use agent_testkit::ScriptedProvider;
+use husk_llm::types::{ChatMessage, StreamChunk};
 
 fn read_round(round: usize, path: &str) -> Vec<StreamChunk> {
     vec![
@@ -69,7 +69,7 @@ async fn a_repeated_identical_call_is_refused_before_it_runs_again() {
 
     let results: Vec<String> = history
         .iter()
-        .filter(|m| m.role == agent_llm::Role::Tool)
+        .filter(|m| m.role == husk_llm::Role::Tool)
         .filter_map(|m| m.content.clone())
         .collect();
     assert!(

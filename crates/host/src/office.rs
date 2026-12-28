@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 /// Initialize the session repository with Husk's stable office namespace.
 /// Ordinary workspace roots keep the repository's canonical-path hash.
 pub fn init_store(data_dir: PathBuf) {
-    agent_store::init_data_dir_with_namespaces(data_dir, &[("office", "office")]);
+    husk_store::init_data_dir_with_namespaces(data_dir, &[("office", "office")]);
 }
 
 /// The office-mode pseudo-workspace root: `<data dir>/office`.
@@ -15,7 +15,7 @@ pub fn init_store(data_dir: PathBuf) {
 /// Created lazily — `SessionManager::switch_workspace` makes it on the
 /// first switch.
 pub fn office_root() -> Option<PathBuf> {
-    agent_store::app_data_dir().map(|d| d.join("office"))
+    husk_store::app_data_dir().map(|d| d.join("office"))
 }
 
 /// Tauri installs external binaries beside the main executable, including

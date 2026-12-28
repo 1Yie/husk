@@ -1,6 +1,6 @@
 //! Adapters between Husk's plugin runtime and the generic kernel contracts.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -8,8 +8,47 @@ use agent_ipc::AgentState;
 use agent_kernel::hooks::{AgentHook, HookAction, HookChain};
 use agent_kernel::plugins::{PluginHandle, PluginRouter};
 use agent_kernel::tools::ToolResult;
-use agent_llm::types::ToolCall;
 use async_trait::async_trait;
+use husk_llm::types::ToolCall;
+
+/// Managed grants are bound to a manifest's original path. Keep older project
+/// sources discoverable unless the same installation exists in the new tree.
+pub(crate) fn discover_manifests(root: &Path, paths: &agent_paths::AppPaths) -> Vec<PathBuf> {
+    let mut found = agent_plugin::discover(root, paths);
+    let current = paths.workspace_dir(root);
+    for kind in ["mcp", "plugins"] {
+        let dirs =
+            husk_private_fs::profile::workspace_read_dirs(root, &paths.workspace_dir_name, kind);
+        let mut seen = std::collections::HashSet::new();
+        for dir in dirs.into_iter().filter(|d| !d.starts_with(&current)) {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path().join("manifest.json");
+                if path.is_file()
+                    && seen.insert(entry.file_name())
+                    && !current
+                        .join(kind)
+                        .join(entry.file_name())
+                        .join("manifest.json")
+                        .exists()
+                {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// HOME may itself be the workspace. Only direct children of the two
+/// configured install trees are eligible for private connector credentials.
+pub(crate) fn private_manifest(dir: &Path, paths: &agent_paths::AppPaths) -> bool {
+    dir.parent().is_some_and(|base| {
+        base == paths.config_file("mcp") || base == paths.config_file("plugins")
+    })
+}
 
 /// Match the UI selection against discovery before reading or removing its file.
 pub fn selected_manifest(
@@ -18,21 +57,200 @@ pub fn selected_manifest(
     id: &str,
     source: &str,
 ) -> Result<(PathBuf, serde_json::Value), String> {
-    let path = agent_plugin::discover(root, paths)
+    let path = discover_manifests(root, paths)
         .into_iter()
         .find(|p| p.parent().and_then(Path::to_str) == Some(source))
         .ok_or("插件来源已变更，请刷新列表")?;
-    if path.ancestors().take(3).any(Path::is_symlink)
-        || (path.starts_with(paths.workspace_dir(root)) && paths.workspace_dir(root).is_symlink())
-    {
+    if path.ancestors().take(4).any(Path::is_symlink) {
         return Err("无法修改链接指向的插件".into());
     }
-    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    husk_private_fs::read_file(&path)
+        .map_err(|e| e.to_string())?
+        .take(65537)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > 65536 {
+        return Err("清单过大".into());
+    }
     let value: serde_json::Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
     if value["id"].as_str() != Some(id) {
         return Err("插件 ID 已变更，请刷新列表".into());
     }
     Ok((path, value))
+}
+
+/// Validate at save time and again before connecting, including manifests
+/// supplied outside the settings UI. Redirects are disabled by McpClient.
+pub(crate) fn http_entry(
+    entry: &serde_json::Map<String, serde_json::Value>,
+    local: bool,
+) -> Result<(), String> {
+    use std::collections::HashSet;
+    if !entry
+        .keys()
+        .all(|k| matches!(k.as_str(), "url" | "headers" | "oauth"))
+    {
+        return Err("不支持混合 MCP 传输".into());
+    }
+    let raw = entry
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or("无效 MCP URL")?;
+    let url = url::Url::parse(raw).map_err(|_| "无效 MCP URL")?;
+    let host = url.host_str().ok_or("缺少 MCP 主机名")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https"
+            || url.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+    {
+        return Err("远程 MCP 须使用不含凭据、查询和片段的 HTTPS 地址".into());
+    }
+    if let Some(headers) = entry.get("headers") {
+        let mut names = HashSet::new();
+        for (key, v) in headers.as_object().ok_or("无效请求头")? {
+            let v = v.as_str().ok_or("无效请求头")?;
+            let name = key.to_ascii_lowercase();
+            if local
+                || v.starts_with("env:")
+                || v.chars().any(char::is_control)
+                || key.is_empty()
+                || key.len() > 64
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                || matches!(
+                    name.as_str(),
+                    "host"
+                        | "connection"
+                        | "cookie"
+                        | "proxy-authorization"
+                        | "content-length"
+                        | "transfer-encoding"
+                )
+                || (name == "authorization" && entry.contains_key("oauth"))
+                || !names.insert(name)
+            {
+                return Err("仅允许私有配置使用安全的请求头，禁止重复名称和宿主环境引用".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) const MASK: &str = "••••••••";
+
+/// CLI arguments can contain inline code, headers or secrets. Display switches
+/// and script paths, never their masked payloads. The executor keeps the original.
+pub(crate) fn display_args(args: &[String]) -> Vec<String> {
+    let mut hide_next = false;
+    args.iter()
+        .map(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            let name = lower
+                .split(['=', ':'])
+                .next()
+                .unwrap_or_default()
+                .replace(['_', '-'], "");
+            let sensitive = matches!(name.as_str(), "eval" | "key" | "env" | "pass" | "pwd")
+                || [
+                    "token",
+                    "secret",
+                    "password",
+                    "passwd",
+                    "apikey",
+                    "authorization",
+                    "credential",
+                    "cookie",
+                    "privatekey",
+                    "accesskey",
+                    "bearer",
+                    "passphrase",
+                    "header",
+                    "auth",
+                    "signature",
+                    "sessionkey",
+                ]
+                .iter()
+                .any(|key| name.contains(key));
+            let flag = arg.starts_with('-') && !arg.contains(['=', ':', ' ']);
+            // A short switch may have a directly attached value. Environment
+            // assignments can use arbitrary names, including non-secret names.
+            let attached = ["-H", "-p", "-k", "-c", "-e"]
+                .iter()
+                .any(|prefix| arg.starts_with(prefix) && arg.len() > prefix.len());
+            let assignment = arg.split_once('=').is_some_and(|(key, _)| {
+                !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+            let hide = hide_next
+                || attached
+                || assignment
+                || (sensitive && !flag)
+                || lower.starts_with("env:")
+                || lower.starts_with("sk-")
+                || lower.starts_with("ghp_")
+                || lower.contains("://") && (arg.contains(['@', '?', '#']))
+                || arg.chars().any(char::is_control);
+            hide_next = !hide_next
+                && flag
+                && (sensitive || matches!(arg.as_str(), "-H" | "-p" | "-k" | "-c" | "-e"));
+            if hide {
+                MASK.to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn plugin_arguments_hide_inline_and_separate_values_without_losing_the_entrypoint() {
+    let args = [
+        "./plugin.py",
+        "--port",
+        "3000",
+        "--key=value",
+        "--pass:value",
+        "--env=FOO=value",
+        "FOO=value",
+        "-Hvalue",
+        "-pvalue",
+        "--api-key",
+        "value",
+        "--eval",
+        "value",
+        "--url",
+        "https://localhost/path?x=value",
+        "-c",
+        "print('value')",
+        "--verbose",
+    ]
+    .map(String::from);
+    assert_eq!(
+        display_args(&args),
+        [
+            "./plugin.py",
+            "--port",
+            "3000",
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            "--api-key",
+            MASK,
+            "--eval",
+            MASK,
+            "--url",
+            MASK,
+            "-c",
+            MASK,
+            "--verbose",
+        ]
+    );
 }
 
 /// Persist a validated form submission, retaining fields owned by the manifest author.
@@ -44,11 +262,39 @@ pub fn save_connector(
 ) -> Result<PathBuf, String> {
     let id = form["id"].as_str().ok_or("缺少插件 ID")?;
     if id.is_empty()
+        || id.len() > 64
+        || id.contains("__")
+        || id.ends_with('_')
         || !id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
     {
         return Err("插件 ID 无效".into());
+    }
+    let has_masked_args = form["entry"]["args"]
+        .as_array()
+        .is_some_and(|args| args.iter().any(|a| a == MASK));
+    if has_masked_args && source.is_none() {
+        return Err("请重新填写已隐藏的参数".into());
+    }
+    let private = paths.config_file("mcp");
+    let headers = form["entry"]
+        .get("headers")
+        .and_then(serde_json::Value::as_object);
+    if let Some(fields) = headers {
+        if source.is_some_and(|dir| !private_manifest(Path::new(dir), paths)) {
+            return Err("仓库内的清单不能保存请求头，请在私有配置中添加连接器".into());
+        }
+        if fields.values().any(|value| {
+            value
+                .as_str()
+                .is_none_or(|s| s.starts_with("env:") || s.chars().any(char::is_control))
+        }) {
+            return Err("无效的请求头".into());
+        }
+        if source.is_none() && fields.values().any(|v| v == MASK) {
+            return Err("请重新填写凭据".into());
+        }
     }
     let (path, value) = if let Some(dir) = source {
         let (path, mut value) = selected_manifest(root, paths, id, dir)?;
@@ -56,7 +302,39 @@ pub fn save_connector(
             return Err("请选择 MCP 连接器".into());
         }
         let entry = value["entry"].as_object_mut().ok_or("无效的 MCP 入口")?;
+        if has_masked_args {
+            let original = entry.get("args").ok_or("原有参数不存在")?;
+            let args = serde_json::from_value::<Vec<String>>(original.clone())
+                .map_err(|_| "无效的原有参数")?;
+            if entry.get("command") != form["entry"].get("command")
+                || form["entry"]["args"] != serde_json::json!(display_args(&args))
+            {
+                return Err("命令或参数已变化，请重新填写已隐藏的参数".into());
+            }
+            form["entry"]["args"] = original.clone();
+        }
         let was_http = entry.contains_key("url");
+        let same = entry.get("url") == form["entry"].get("url");
+        if !same {
+            entry.remove("oauth");
+        }
+        if let Some(headers) = form["entry"]
+            .get_mut("headers")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for (name, v) in headers.iter_mut() {
+                if *v == MASK {
+                    if !same {
+                        return Err("服务地址已变化，请重新填写请求头".into());
+                    }
+                    *v = entry
+                        .get("headers")
+                        .and_then(|h| h.get(name))
+                        .cloned()
+                        .ok_or("原有请求头不存在，请重新填写")?;
+                }
+            }
+        }
         for key in ["command", "args", "url", "headers"] {
             entry.remove(key);
         }
@@ -68,25 +346,40 @@ pub fn save_connector(
         value["name"] = form["name"].take();
         (path, value)
     } else {
-        let dir = paths.config_file("mcp").join(id);
+        let dir = private.join(id);
         if dir.is_symlink() || paths.config_file("mcp").is_symlink() {
             return Err("无法写入链接指向的连接器目录".into());
         }
         (dir.join("manifest.json"), form)
     };
+    let dir = path.parent().ok_or("缺少连接器目录")?;
+    if let Some(entry) = value["entry"].as_object().filter(|e| e.contains_key("url")) {
+        http_entry(entry, !private_manifest(dir, paths))?;
+    }
     let manifest: agent_plugin::PluginManifest =
         serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
     manifest.validate()?;
-    let dir = path.parent().ok_or("缺少连接器目录")?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if source.is_none() {
+        for p in [private.as_path(), dir] {
+            husk_private_fs::private_dir(p).map_err(|e| e.to_string())?;
+        }
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+    if bytes.len() > 65536 {
+        return Err("清单过大".into());
+    }
     tmp.write_all(&bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     if source.is_some() {
         tmp.persist(&path).map_err(|e| e.to_string())?;
     } else {
         tmp.persist_noclobber(&path).map_err(|e| e.to_string())?;
     }
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -252,7 +545,7 @@ impl AgentHook for CommandAgentHook {
 
 /// How a state is named to a hook filter/payload — the variant name, without
 /// the payload (`Failed("…")` → `Failed`, so a filter can actually match it).
-fn state_key(state: &AgentState) -> String {
+pub(crate) fn state_key(state: &AgentState) -> String {
     match state {
         AgentState::Idle => "Idle",
         AgentState::ScanningWorkspace => "ScanningWorkspace",

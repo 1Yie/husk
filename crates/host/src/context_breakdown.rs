@@ -6,9 +6,9 @@
 //! ~1100/image). The UI scales the shares to the reported total, so only
 //! the proportions have to be right.
 
-use agent_llm::types::{ChatMessage, NoticeKind, Role};
-use agent_llm::{BoxStream, Capabilities, LlmProvider, ModelParams, StreamChunk};
-use agent_store::ContextBreakdown;
+use husk_llm::types::{ChatMessage, NoticeKind, Role};
+use husk_llm::{BoxStream, Capabilities, LlmProvider, ModelParams, StreamChunk};
+use husk_store::ContextBreakdown;
 use std::sync::{Arc, Mutex};
 
 /// UI-only extension accompanying a `Usage` event: the estimated prompt
@@ -264,7 +264,7 @@ pub(crate) fn est_text(s: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_llm::types::ToolCall;
+    use husk_llm::types::ToolCall;
 
     #[test]
     fn live_details_track_removed_sources_without_disclosing_payloads() {

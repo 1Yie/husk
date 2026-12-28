@@ -5,9 +5,8 @@
 //! The sidebar, approval cards and link tool share one hub.
 //!
 //! - a grant is validated before it is stored ([`crate::link_policy::validate`])
-//!   and validated again when it is read back — a hand-edited prefs file, an
-//!   older build, or a directory replaced by a symlink to `~/.ssh` must not
-//!   become reachable just because it is on disk;
+//!   and on reload. Replacing the granted directory with a symlink must not
+//!   transfer access to the new target.
 //! - every write is a locked read-modify-write, so a grant from the approval
 //!   card cannot overwrite one the sidebar just made;
 //! - a change refreshes **every live session of that workspace**, not only the
@@ -23,8 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use agent_capabilities::{LinkedRoot, LinkedRoots, RootAccess};
-use agent_paths::AppPaths;
-use agent_store::{LinkedRootPref, SessionStore};
+use husk_store::{LinkedRootPref, SessionStore};
 
 use crate::link_policy;
 
@@ -45,7 +43,6 @@ pub struct LinkEntry {
 /// The grants of one workspace, and the sessions reaching through them.
 pub struct LinkHub {
     root: PathBuf,
-    paths: AppPaths,
     live: Mutex<Vec<Live>>,
 }
 
@@ -53,7 +50,7 @@ impl LinkHub {
     /// The hub for `root`, shared with everyone else asking for the same
     /// workspace. A `Weak` registry: a hub nobody holds any more is rebuilt
     /// (with no sessions in it) rather than kept alive by the map.
-    pub fn for_workspace(root: &Path, paths: &AppPaths) -> Arc<Self> {
+    pub fn for_workspace(root: &Path) -> Arc<Self> {
         static HUBS: OnceLock<Mutex<HashMap<PathBuf, Weak<LinkHub>>>> = OnceLock::new();
         let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let map = HUBS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -63,7 +60,6 @@ impl LinkHub {
         }
         let hub = Arc::new(Self {
             root: canon.clone(),
-            paths: paths.clone(),
             live: Mutex::new(Vec::new()),
         });
         // Workspaces come and go over a long-lived process; drop the hubs
@@ -125,11 +121,21 @@ impl LinkHub {
         Ok((prefs.project_name, self.rows(&prefs.linked_roots)))
     }
 
+    // Persisted paths were canonical at approval time. A redirect requires
+    // a new grant, and the old row remains available for revocation.
+    fn saved_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let actual = link_policy::validate(path, &self.root)?;
+        if actual != path {
+            return Err("关联目录已重定向，请重新授权".into());
+        }
+        Ok(actual)
+    }
+
     fn rows(&self, prefs: &[LinkedRootPref]) -> Vec<LinkEntry> {
         let mut rows = Vec::<LinkEntry>::new();
         let mut valid = Vec::new();
         for pref in prefs {
-            let path = match link_policy::validate(&pref.path, &self.root, &self.paths) {
+            let path = match self.saved_path(&pref.path) {
                 Ok(path) => {
                     valid.push(LinkedRoot {
                         path: path.clone(),
@@ -170,7 +176,7 @@ impl LinkHub {
                 if !matches!(access, "read" | "readwrite") {
                     return Err("无效的目录权限".into());
                 }
-                let path = link_policy::validate(&entry.path, &self.root, &self.paths)?;
+                let path = link_policy::validate(&entry.path, &self.root)?;
                 if next.iter().any(|r: &LinkedRootPref| r.path == path) {
                     return Err("目录已关联".into());
                 }
@@ -219,13 +225,14 @@ impl LinkHub {
                 if action != "link:workspace" {
                     return Err("仅支持工作区授权".into());
                 }
-                hub.grant_directory(&link_policy::grant_target(Path::new(path)), access)
+                let target = hub.root.join(path);
+                hub.grant_directory(&link_policy::grant_target(&target), access)
             })
         }));
     }
 
     pub fn grant_directory(&self, path: &Path, access: &str) -> Result<(), String> {
-        let canon = link_policy::validate(path, &self.root, &self.paths)?;
+        let canon = link_policy::validate(path, &self.root)?;
         let access = link_policy::access_from_label(access);
         self.update(|links| {
             set_link(links, &canon, access);
@@ -242,14 +249,12 @@ impl LinkHub {
     }
 
     pub fn set_access(&self, path: &Path, access: &str) -> Result<(), String> {
-        let canon = link_policy::validate(path, &self.root, &self.paths)?;
+        let canon = link_policy::validate(path, &self.root)?;
         let access = link_policy::access_from_label(access);
         self.update(|links| {
             let mut found = false;
-            for link in links
-                .iter_mut()
-                .filter(|l| link_policy::same_path(&l.path, &canon))
-            {
+            // A stale row pointing at a new target needs a fresh grant.
+            for link in links.iter_mut().filter(|l| l.path == canon) {
                 link.access = access.as_str().to_string();
                 found = true;
             }
@@ -310,22 +315,20 @@ impl LinkHub {
     /// how a stale file becomes a hole.
     fn kept<'a>(&self, prefs: impl Iterator<Item = &'a LinkedRootPref>) -> Vec<LinkedRoot> {
         prefs
-            .filter_map(
-                |pref| match link_policy::validate(&pref.path, &self.root, &self.paths) {
-                    Ok(canon) => Some(LinkedRoot {
-                        path: canon,
-                        access: link_policy::access_from_label(&pref.access),
-                    }),
-                    Err(reason) => {
-                        tracing::warn!(
-                            path = %pref.path.display(),
-                            %reason,
-                            "ignoring a stored linked workspace that no longer validates"
-                        );
-                        None
-                    }
-                },
-            )
+            .filter_map(|pref| match self.saved_path(&pref.path) {
+                Ok(canon) => Some(LinkedRoot {
+                    path: canon,
+                    access: link_policy::access_from_label(&pref.access),
+                }),
+                Err(reason) => {
+                    tracing::warn!(
+                        path = %pref.path.display(),
+                        %reason,
+                        "ignoring a stored linked workspace that no longer validates"
+                    );
+                    None
+                }
+            })
             .collect()
     }
 }
@@ -338,6 +341,7 @@ pub fn set_link(links: &mut Vec<LinkedRootPref>, canon: &Path, access: RootAcces
         .iter_mut()
         .find(|l| link_policy::same_path(&l.path, canon))
     {
+        existing.path = canon.to_path_buf();
         existing.access = label;
         return;
     }
@@ -349,6 +353,6 @@ pub fn set_link(links: &mut Vec<LinkedRootPref>, canon: &Path, access: RootAcces
 
 /// The hub of `root`. A free function so the manager and an actor being
 /// assembled reach the same instance without passing one through every call.
-pub fn hub_for(root: &Path, paths: &AppPaths) -> Arc<LinkHub> {
-    LinkHub::for_workspace(root, paths)
+pub fn hub_for(root: &Path) -> Arc<LinkHub> {
+    LinkHub::for_workspace(root)
 }

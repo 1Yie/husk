@@ -2,11 +2,11 @@
 //! queued tasks. The real actor path also verifies durable /clear behavior.
 
 use agent_ipc::UiEvent;
-use agent_llm::types::StreamChunk;
-use agent_store::SessionStore;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
+use husk_store::SessionStore;
 use std::sync::Arc;
 use std::time::Duration;
 

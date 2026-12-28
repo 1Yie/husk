@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use agent_capabilities::{SandboxCtx, WorkspaceCtx};
-use agent_coding::observe::ObservationLedger;
 use agent_kernel::tools::registry::ToolCtx;
 use agent_kernel::tools::ToolRegistry;
+use husk_coding::observe::ObservationLedger;
 use husk_host::session::{base_registries, SYSTEM_PROMPT_TEMPLATE};
 
 fn workspace() -> tempfile::TempDir {
@@ -54,6 +54,7 @@ fn description(reg: &ToolRegistry, tool: &str) -> String {
 }
 
 const IDENTICAL: &str = "identical to the output this same call returned earlier";
+#[cfg(unix)]
 const ROUTING: &str = "[routing: this command only looked at workspace files";
 
 /// Reading, searching and listing are claimed by the file tools; the shell is
@@ -102,12 +103,16 @@ fn the_prompt_separates_observation_from_execution_and_asks_for_reuse() {
         "Reserve `bash` for execution",
         "Never retry a denied read through the shell",
         "Await dependencies and serialize effects",
-        "independent observations",
-        "`batch_execute` for full results",
-        "`codemode` for filtering",
+        "Use `batch_execute` only for independent observations",
+        "Use `codemode` to combine available tools",
+        "edit code",
+        "browser actions",
+        "update `todo`",
+        "Completed changes survive script errors",
     ] {
         assert!(p.contains(rule), "missing {rule}");
     }
+    assert!(!p.contains("`codemode` for filtering"));
 }
 
 #[test]
@@ -187,7 +192,7 @@ async fn a_batch_shares_the_ledger_with_direct_calls() {
     let out = engine
         .invocation_gateway(&io, &turn, None)
         .invoke(agent_kernel::invocation::InvocationRequest::new(
-            agent_llm::types::ToolCall {
+            husk_llm::types::ToolCall {
                 id: "batch-ledger".into(),
                 name: "batch_execute".into(),
                 arguments: serde_json::json!({"calls": [

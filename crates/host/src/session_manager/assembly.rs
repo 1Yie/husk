@@ -2,6 +2,10 @@
 use super::*;
 
 pub(super) struct Assembly {
+    // Register before spawning. A closing or already retired actor may no
+    // longer be in the handle map while it is still finishing writes.
+    pub(super) runtime_lifetime: Option<Arc<()>>,
+    pub(super) managed_plugins: Option<Arc<super::Connectors>>,
     pub(super) code_mode_runtime: Option<crate::code_mode::HostCodeModeConfig>,
     pub(super) paths: AppPaths,
     pub(super) store: Arc<SessionStore>,
@@ -30,6 +34,8 @@ impl Assembly {
             provider_cfg: mgr.provider_cfg.clone(),
             event_tx: mgr.event_tx.clone(),
             plugins: mgr.plugins.clone(),
+            managed_plugins: None,
+            runtime_lifetime: None,
             provider_name: mgr.provider_name.clone(),
             model_name: mgr.model_name.clone(),
             active_thinking_level: mgr.active_thinking_level.clone(),
@@ -86,7 +92,7 @@ impl Assembly {
         &self,
         id: i64,
         meta: Option<SessionMeta>,
-        history: Option<Vec<agent_llm::ChatMessage>>,
+        history: Option<ResumeHistory>,
     ) -> Box<dyn FnOnce() -> SessionHandle> {
         // Per-session overrides — present only after the session itself made a
         // choice (or ran a turn that stamped them). Absent → workspace default.
@@ -126,7 +132,7 @@ impl Assembly {
         // Per-session cache-write accounting. The provider publishes
         // Anthropic's cache_creation tokens here; the checkpoint relay and the
         // turn-end persistence read the same counter.
-        let usage_observer = Arc::new(agent_llm::UsageObserver::default());
+        let usage_observer = Arc::new(husk_llm::UsageObserver::default());
         // One identity for this conversation, shared by the session provider,
         // the fallback chain and every rebuild the actor does later.
         let conversation = crate::session::conversation_key(id, &self.workspace_root);
@@ -203,11 +209,10 @@ impl Assembly {
         };
 
         let office_cli = crate::office::officecli_available();
-        let (mut actor, channels) = match history {
-            Some(hist) => SessionActor::resume_with_office_cli(cfg, id, hist, office_cli),
-            // Fresh session — caller-assigned id so store + sidebar agree.
-            None => SessionActor::spawn_with_id_and_office_cli(cfg, id, office_cli),
-        };
+        let (mut actor, channels) = SessionActor::spawn_inner(cfg, history, id, office_cli);
+        if let Some(router) = &self.managed_plugins {
+            actor.set_managed_plugins(router.clone());
+        }
         if let Some(config) = &self.code_mode_runtime {
             actor.initialize_code_mode(config.clone());
         }
@@ -227,6 +232,8 @@ impl Assembly {
         }
         let cmd_tx = actor.command_sender();
         actor.orch.configure_app(&self.provider_cfg);
+        actor.configure_compaction(&self.provider_cfg, &sess_provider, fast_mode);
+        let compact_at = actor.compact_at_writer();
         let orch = actor.orch.mode.clone();
         *orch.write().unwrap() = orch_mode;
         let fast_mode_slot = actor.fast_mode_writer();
@@ -277,6 +284,7 @@ impl Assembly {
         let crash_sink = ui.clone();
         let lifecycle = actor.lifecycle.clone();
         let runtime_lifecycle = lifecycle.clone();
+        let lifetime = self.runtime_lifetime.clone();
         let mut rx = channels.event_rx;
         let tx = self.event_tx.clone();
         let root = self.workspace_root.to_string_lossy().into_owned();
@@ -292,6 +300,7 @@ impl Assembly {
             std::thread::Builder::new()
                 .name(format!("session-{id}-rt"))
                 .spawn(move || {
+                    let _lifetime = lifetime;
                     // `Runtime::new()` sizes the worker pool to the core count;
                     // with one runtime per live session that multiplies into
                     // hundreds of idle threads. Two workers are enough for one
@@ -351,6 +360,7 @@ impl Assembly {
                 code_mode,
                 id,
                 cmd_tx,
+                compact_at,
                 approvals,
                 ask,
                 permissions,

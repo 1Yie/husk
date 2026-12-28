@@ -8,14 +8,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 impl SessionHandle {
+    /// The event relay may already have published Idle while the actor still
+    /// owns the command, commits a checkpoint or hands off a queued prompt.
+    /// Keep the two submission paths and the window snapshot consistent.
+    pub(super) fn busy_for_turn(&self) -> bool {
+        self.running
+            || self.lifecycle.settling.load(Ordering::Acquire)
+            || !self
+                .lifecycle
+                .idle(|| self.cmd_tx.capacity() == self.cmd_tx.max_capacity())
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+
+    pub(super) fn parent_approval(&self) -> Option<UiEvent> {
+        self.lifecycle
+            .plugin_approval
+            .pending()
+            .or_else(|| self.approvals.pending())
     }
 
     pub fn pending_interactions(&self) -> (Vec<UiEvent>, Option<UiEvent>, Option<UiEvent>) {
         (
             delegate::pending_child_approvals(self.child_owner),
-            self.approvals.pending(),
+            self.parent_approval(),
             self.ask.pending_question(),
         )
     }
@@ -55,18 +73,48 @@ impl SessionManager {
         target: &SessionTarget,
         cmd: UiCommand,
     ) -> Result<(), String> {
+        Self::submit_checked(state, target, None, cmd)
+    }
+
+    pub(super) fn submit_checked(
+        state: &Mutex<Self>,
+        target: &SessionTarget,
+        instance: Option<u64>,
+        cmd: UiCommand,
+    ) -> Result<(), String> {
         let mgr = state.lock().map_err(|e| e.to_string())?;
-        if !mgr.workspace_active || !target.matches(&mgr.workspace_root, mgr.active_id) {
+        let id = if instance.is_some() {
+            target.id
+        } else {
+            mgr.active_id
+        };
+        if !mgr.workspace_active || !target.matches(&mgr.workspace_root, id) {
             return Err("当前会话已切换，请确认目标会话后重新发送".into());
         }
-        let h = mgr.active().ok_or("no active session")?;
+        let h = mgr.handles.get(&id).ok_or("no active session")?;
+        if let Some(expected) = instance {
+            if h.lifecycle.instance() != expected {
+                return Err("stale session instance".into());
+            }
+            if matches!(
+                cmd,
+                UiCommand::Internal(crate::command::Internal::DevicePrompt { .. })
+                    | UiCommand::Prompt { .. }
+                    | UiCommand::Retry
+                    | UiCommand::UndoLastTurn
+            ) && h.busy_for_turn()
+            {
+                return Err("session busy".into());
+            }
+        }
         if h.cmd_tx.is_closed() || !h.lifecycle.live() {
             return Err("会话已关闭".into());
         }
         if h.lifecycle.conflicted()
             && matches!(
                 cmd,
-                UiCommand::Prompt { .. }
+                UiCommand::Internal(crate::command::Internal::DevicePrompt { .. })
+                    | UiCommand::Prompt { .. }
                     | UiCommand::Retry
                     | UiCommand::UndoLastTurn
                     | UiCommand::Steer { .. }
@@ -77,10 +125,23 @@ impl SessionManager {
         {
             return Err("历史已变更，请先保留本地副本或重新加载会话".into());
         }
+        if matches!(
+            &cmd,
+            UiCommand::Cancel
+                | UiCommand::SetPermissionMode { .. }
+                | UiCommand::SetAgentMode { .. }
+                | UiCommand::RevokeSessionTool { .. }
+        ) {
+            h.lifecycle.devices.revoke();
+        }
         match cmd {
             UiCommand::Enqueue { .. }
             | UiCommand::SetQueued { .. }
-            | UiCommand::SetQueuedAt { .. } => mgr.submit_queue(cmd),
+            | UiCommand::SetQueuedAt { .. } => {
+                let commit = mgr.prepare_queue_edit(h, cmd)?;
+                drop(mgr);
+                commit()
+            }
             UiCommand::Cancel => {
                 h.cancel.store(true, Ordering::Release);
                 h.background_cancel.store(true, Ordering::Release);
@@ -93,7 +154,13 @@ impl SessionManager {
                 }
                 h.steer_tx.try_send(text).map_err(|e| e.to_string())
             }
-            UiCommand::SteerChild { child_id, text } => mgr.steer_active_child(child_id, text),
+            UiCommand::PromoteQueued { .. } => Err("提升队列消息需要请求编号".into()),
+            UiCommand::SteerChild { child_id, text } => {
+                if !CommandRegistry::can_steer(&text) {
+                    return Err("指令不能插入子代理回合".into());
+                }
+                delegate::steer_child(h.child_owner, child_id, text)
+            }
             UiCommand::StopChild { child_id } => delegate::abort_child(h.child_owner, child_id)
                 .then_some(())
                 .ok_or_else(|| format!("子代理 #{child_id} 已结束")),
@@ -118,6 +185,13 @@ impl SessionManager {
                 approved,
                 action,
             } => {
+                if let Some(result) =
+                    h.lifecycle
+                        .plugin_approval
+                        .decide(request_id, approved, action.as_deref())
+                {
+                    return result;
+                }
                 let inbox = h.approvals.clone();
                 drop(mgr);
                 inbox.deliver(request_id, ToolVerdict { approved, action }, None)
@@ -157,10 +231,15 @@ impl SessionManager {
                 });
                 Ok(())
             }
-            UiCommand::HostExecution(_)
-            | UiCommand::SetFastMode
-            | UiCommand::PersistPermissionMode
-            | UiCommand::DrainQueue => Err("该命令仅限宿主内部使用".into()),
+            UiCommand::Internal(crate::command::Internal::Freeze(_))
+            | UiCommand::Internal(crate::command::Internal::SettingsApplied(_))
+            | UiCommand::Internal(crate::command::Internal::HostExecution(_))
+            | UiCommand::Internal(crate::command::Internal::Admitted { .. })
+            | UiCommand::Internal(crate::command::Internal::SetFastMode)
+            | UiCommand::Internal(crate::command::Internal::PersistPermissionMode)
+            | UiCommand::Internal(crate::command::Internal::DrainQueue) => {
+                Err("该命令仅限宿主内部使用".into())
+            }
             _ => mgr.submit_to_actor(h, cmd),
         }
     }
@@ -206,7 +285,9 @@ impl SessionManager {
                     });
                 }
                 // An older queued mode must never undo a more recent restriction.
-                permit.send(UiCommand::PersistPermissionMode);
+                permit.send(UiCommand::Internal(
+                    crate::command::Internal::PersistPermissionMode,
+                ));
                 return Ok(());
             }
             UiCommand::SetAgentMode { mode } => {
@@ -214,6 +295,9 @@ impl SessionManager {
                     crate::mode::AgentMode::from_str(mode).as_str().to_string();
             }
             _ => {}
+        }
+        if let UiCommand::Internal(crate::command::Internal::DevicePrompt { link, .. }) = &cmd {
+            h.lifecycle.devices.bind(link.clone());
         }
         permit.send(cmd);
         Ok(())
@@ -246,7 +330,16 @@ impl SessionEvent {
             return false;
         };
         match &self.event {
-            UiEvent::StateChanged(s) => h.running = s.is_active(),
+            UiEvent::StateChanged(s) => {
+                if h.running && !s.is_active() {
+                    h.lifecycle.terminal_event();
+                }
+                h.running = s.is_active();
+                h.lifecycle.compacting.store(
+                    matches!(s, agent_ipc::AgentState::Compacting),
+                    Ordering::Release,
+                );
+            }
             UiEvent::AssistantMessage(t) => h.preview = t.chars().take(60).collect(),
             _ if cleared => h.preview.clear(),
             _ => {}
@@ -294,37 +387,11 @@ impl Controlled {
         action: &str,
         observation: Option<(&str, bool)>,
     ) -> Option<(agent_kernel::permissions::PermissionMode, bool)> {
-        use agent_kernel::permissions::{CallRisk, Decision};
-        use agent_kernel::tools::registry::ToolClass;
         if self.cancel.load(Ordering::Acquire) {
             return None;
         }
         let gate = self.permissions.read().ok()?;
-        if let Some((tool, scoped)) = observation {
-            let risk = if scoped {
-                CallRisk::Critical
-            } else {
-                CallRisk::Normal
-            };
-            if matches!(
-                gate.decide(tool, Some(ToolClass::Observation), true, risk, ""),
-                Decision::Deny { .. }
-            ) {
-                return None;
-            }
-        }
-        let decision = gate.decide(
-            "computer",
-            Some(ToolClass::Process),
-            false,
-            CallRisk::Normal,
-            "",
-        );
-        match gate.escalate("computer", action, decision, "") {
-            Decision::Deny { .. } => None,
-            Decision::Allow => Some((gate.mode(), true)),
-            Decision::Ask { .. } => Some((gate.mode(), false)),
-        }
+        crate::desktop::input_permission(&gate, action, observation)
     }
 
     pub fn is(&self, owner: delegate::ChildOwner) -> bool {
@@ -401,6 +468,19 @@ fn full_mailbox_rejects_live_changes_but_allows_instance_controls() {
     let old = h.cancel.clone();
     let state = Mutex::new(mgr);
     let submit = |cmd| SessionManager::submit(&state, &target, cmd);
+    // A full mailbox cannot drop the saved threshold.
+    state.lock().unwrap().broadcast_compact_at(0.7);
+    assert_eq!(
+        *state
+            .lock()
+            .unwrap()
+            .active()
+            .unwrap()
+            .compact_at
+            .read()
+            .unwrap(),
+        0.7
+    );
     for cmd in [
         UiCommand::SetModel {
             provider: "other".into(),
@@ -517,6 +597,17 @@ fn queue_admission_publishes_only_committed_items() {
     assert!(enqueue().is_err());
     assert!(store.meta(id).unwrap().queued_prompts.is_empty());
     kernel.lock().unwrap().handle_mut(id).unwrap().cmd_tx = tx.clone();
+    // The empty queue event reports a claim, not its completion. Wait for
+    // the actor to finish /diff before exercising deletion and stale writes.
+    let (reply, ready) = std::sync::mpsc::sync_channel(1);
+    tx.try_send(UiCommand::Internal(crate::command::Internal::Freeze(reply)))
+        .unwrap();
+    let frozen = ready
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert!(store.meta(id).unwrap().queue_claim.is_none());
+    drop(frozen);
     store.remove(id).unwrap();
     assert!(enqueue().is_err());
     assert_eq!(tx.capacity(), tx.max_capacity());

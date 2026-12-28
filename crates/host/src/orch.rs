@@ -7,7 +7,7 @@ use agent_kernel::{
     engine::{RoundModel, RoundRouter},
     tools::{ToolCtx, ToolRegistry},
 };
-use agent_llm::{
+use husk_llm::{
     config::orch::{Function, OrchConfig, Target, ToolAccess},
     AppConfig, ChatMessage, LlmProvider, ModelConfig, ProviderFactory, Role, UsageObserver,
 };
@@ -23,22 +23,22 @@ mod routing;
 use context::Views;
 use routing::Attempt;
 
-pub use agent_llm::config::OrchMode as Mode;
+pub use husk_llm::config::OrchMode as Mode;
 pub(crate) const NEED_MODELS: &str = "请在设置 → 模型 → 编排器中配置角色的模型和权限。";
 const KEY: &str = "husk:orch";
 const ROUNDS_KEY: &str = "husk:orch_rounds";
 pub type Preference = Arc<RwLock<Mode>>;
-type Store = (Arc<agent_store::SessionStore>, i64);
+type Store = (Arc<husk_store::SessionStore>, i64);
 
 pub(crate) fn configured(cfg: &AppConfig) -> bool {
     cfg.orch.as_ref().is_some_and(|p| p.validate(cfg).is_ok())
 }
 
-pub(crate) fn write(store: &agent_store::SessionStore, id: i64, mode: Mode) -> std::io::Result<()> {
+pub(crate) fn write(store: &husk_store::SessionStore, id: i64, mode: Mode) -> std::io::Result<()> {
     store.write_state(id, KEY, &serde_json::to_vec(&mode)?)
 }
 
-pub(crate) fn read(store: &agent_store::SessionStore, id: i64) -> Mode {
+pub(crate) fn read(store: &husk_store::SessionStore, id: i64) -> Mode {
     store
         .read_state(id, KEY)
         .ok()

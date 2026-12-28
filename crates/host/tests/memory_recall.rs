@@ -1,17 +1,17 @@
 //! Verify actual provider requests and the separate persistent transcript.
 use std::sync::Arc;
 
-use agent_llm::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 /// Every test in this binary shares one `memory.db` (one per process), so each
 /// writes facts and keys under a token no other test uses.
-fn store_for(workspace: &std::path::Path) -> agent_context::memory::MemoryStore {
+fn store_for(workspace: &std::path::Path) -> husk_context::memory::MemoryStore {
     let dir = std::env::temp_dir().join(format!("husk-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    agent_context::memory::MemoryStore::open(&dir.join("memory.db"), workspace).unwrap()
+    husk_context::memory::MemoryStore::open(&dir.join("memory.db"), workspace).unwrap()
 }
 
 fn session(workspace: &std::path::Path, stub: Arc<ScriptedProvider>) -> SessionActor {
@@ -113,7 +113,7 @@ async fn model_preference_needs_confirmation_and_revocation_applies_mid_session(
         .review(
             proposal.id,
             proposal.tx,
-            agent_context::memory::Decision::Confirm,
+            husk_context::memory::Decision::Confirm,
             None,
         )
         .unwrap();
@@ -190,7 +190,7 @@ async fn verbatim_user_preference_reaches_next_request_without_review() {
 
 #[tokio::test]
 async fn wiki_sources_are_rechecked_between_samples_and_never_copied_to_history() {
-    use agent_context::memory::{PageDraft, PageKind};
+    use husk_context::memory::{PageDraft, PageKind};
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("routes.txt");
     std::fs::write(&source, "v1").unwrap();

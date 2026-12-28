@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use agent_llm::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 fn test_paths() -> agent_paths::AppPaths {
     let base = std::env::temp_dir().join("husk-plugin-test");
@@ -141,7 +141,7 @@ async fn builtin_failure_is_not_masked_by_plugin_no_owner_message() {
     let results: Vec<String> = actor
         .history()
         .iter()
-        .filter(|m| m.role == agent_llm::types::Role::Tool)
+        .filter(|m| m.role == husk_llm::types::Role::Tool)
         .filter_map(|m| m.content.clone())
         .collect();
     assert!(!results.is_empty(), "delegate produced no tool result");

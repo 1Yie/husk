@@ -3,7 +3,7 @@ use husk_host::session::{SessionActor, SessionConfig};
 
 #[tokio::test]
 async fn only_completed_calls_dispatch_with_final_arguments() {
-    use agent_llm::{ProviderConfig, ProviderFactory, ProviderKind};
+    use husk_llm::{ProviderConfig, ProviderFactory, ProviderKind};
     use serde_json::json;
     use std::io::{Read, Write};
     for case in ["differs", "whole", "incomplete", "failed"] {

@@ -10,7 +10,7 @@ use agent_ipc::UiEvent;
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::permissions::{PermissionGate, PermissionMode};
 use agent_kernel::tools::ToolCtx;
-use agent_llm::types::{ChatMessage, StreamChunk};
+use husk_llm::types::{ChatMessage, StreamChunk};
 
 use agent_testkit::ScriptedProvider;
 
@@ -157,7 +157,7 @@ fn rig_with(
         .with_ui_backend(desk.clone())
         .with_desktop(desk.clone());
     ctx.ext
-        .insert_shared(Arc::new(agent_coding::control::ControlScope::new(|| true)));
+        .insert_shared(Arc::new(husk_device::control::ControlScope::new(|| true)));
     let ctx = Arc::new(ctx);
     let mut engine = Engine::new(
         stub,
@@ -167,10 +167,10 @@ fn rig_with(
         0.0,
     );
     // Use the same product policy as a live session.
-    engine.set_policy(Box::new(agent_coding::policy::CodingPolicy::from_ctx(&ctx)));
+    engine.set_policy(Box::new(husk_coding::policy::CodingPolicy::from_ctx(&ctx)));
     let mut gate = PermissionGate::from_mode_str(mode).with_policy(
         "computer",
-        Arc::new(agent_coding::computer_policy::ComputerPolicy),
+        Arc::new(husk_coding::computer_policy::ComputerPolicy),
     );
     for g in grant {
         gate.allow_tool_for_session(g);
@@ -251,7 +251,7 @@ fn actions(r: &Rig) -> Vec<String> {
 
 fn tool_results(h: &[ChatMessage]) -> Vec<String> {
     h.iter()
-        .filter(|m| m.role == agent_llm::Role::Tool)
+        .filter(|m| m.role == husk_llm::Role::Tool)
         .map(|m| m.content.clone().unwrap_or_default())
         .collect()
 }

@@ -14,8 +14,8 @@ use agent_capabilities::{DesktopCtx, WorkspaceCtx, WorkspacePaths};
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::tools::ToolCtx;
 
-use agent_llm::types::{ChatMessage, StreamChunk};
 use agent_testkit::ScriptedProvider;
+use husk_llm::types::{ChatMessage, StreamChunk};
 
 /// A desktop backend that always succeeds and writes a real 4×4 PNG.
 struct FakeDesktop;
@@ -114,11 +114,11 @@ async fn run_one_turn(dir: &std::path::Path, model_input: Vec<String>) -> Vec<Ch
         "test-model",
         0.0,
     );
-    engine.set_policy(Box::new(agent_coding::policy::CodingPolicy::from_ctx(&ctx)));
+    engine.set_policy(Box::new(husk_coding::policy::CodingPolicy::from_ctx(&ctx)));
     engine.set_permissions(
         agent_kernel::permissions::PermissionGate::from_mode_str("auto").with_policy(
             "computer",
-            Arc::new(agent_coding::computer_policy::ComputerPolicy),
+            Arc::new(husk_coding::computer_policy::ComputerPolicy),
         ),
     );
     engine.set_agent_mode("build");
@@ -149,7 +149,7 @@ async fn screenshot_frame_rides_the_tool_row_for_a_vision_model() {
 
     let tool_row = history
         .iter()
-        .find(|m| m.role == agent_llm::Role::Tool)
+        .find(|m| m.role == husk_llm::Role::Tool)
         .expect("a tool result row must be persisted");
     // The model-facing text carries the coordinate contract…
     let text = tool_row.content.as_deref().unwrap_or("");
@@ -177,7 +177,7 @@ async fn text_only_model_keeps_the_tool_frame_off_the_message() {
 
     let tool_row = history
         .iter()
-        .find(|m| m.role == agent_llm::Role::Tool)
+        .find(|m| m.role == husk_llm::Role::Tool)
         .expect("tool row");
     assert!(
         tool_row.images.is_empty(),

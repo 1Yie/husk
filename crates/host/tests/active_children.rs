@@ -13,7 +13,7 @@ use agent_testkit::ScriptedProvider;
 use husk_host::command::{SessionTarget, UiCommand};
 use husk_host::session_manager::SessionManager;
 
-fn spawner(provider: Arc<dyn agent_llm::LlmProvider>) -> SubagentSpawner {
+fn spawner(provider: Arc<dyn husk_llm::LlmProvider>) -> SubagentSpawner {
     let full = husk_host::session::base_registries().1;
     let readonly = full.readonly_only();
     let route = Arc::new(std::sync::RwLock::new(ChildRoute {
@@ -23,7 +23,7 @@ fn spawner(provider: Arc<dyn agent_llm::LlmProvider>) -> SubagentSpawner {
         context_window: 256_000,
         thinking_level: None,
         thinking_level_map: None,
-        model_params: agent_llm::ModelParams::default(),
+        model_params: husk_llm::ModelParams::default(),
         model_input: Vec::new(),
         models: std::collections::HashMap::new(),
     }));

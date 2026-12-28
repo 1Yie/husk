@@ -1,5 +1,4 @@
 use agent_paths::AppPaths;
-use agent_store::SessionStore;
 use agent_testkit::ScriptedProvider;
 use husk_host::{
     command::{SessionTarget, UiCommand},
@@ -7,6 +6,7 @@ use husk_host::{
     session::{SessionActor, SessionConfig},
     session_manager::SessionManager,
 };
+use husk_store::SessionStore;
 use std::{
     fs,
     sync::{Arc, Mutex},
@@ -65,8 +65,11 @@ fn shared_managers_and_actor_requests_use_committed_state() {
         .set_default_model(Some("p".into()), Some("m".into()))
         .unwrap();
     prefs::update_defaults(|p| p.sandbox_max_processes = Some(17)).unwrap();
-    husk_host::sandbox_prefs::save_patch(&serde_json::json!({"sandbox_max_memory_mb":256}))
+    let patch = serde_json::json!({"sandbox_max_memory_mb":256});
+    let limits = husk_host::sandbox_prefs::parse_patch(&patch)
+        .unwrap()
         .unwrap();
+    prefs::update_defaults(|p| husk_host::sandbox_prefs::merge_patch(p, &patch, limits)).unwrap();
     let saved = prefs::checked_defaults().unwrap();
     assert_eq!(saved.sandbox_max_processes, Some(17));
     assert_eq!(saved.sandbox_max_memory_mb, Some(256));
@@ -86,7 +89,7 @@ fn shared_managers_and_actor_requests_use_committed_state() {
     // Simulate a newer journal in the other window and follow the recovery prompt.
     let owner = b.lock().unwrap().active().unwrap().child_owner;
     store
-        .snapshot(id, &[agent_llm::types::ChatMessage::user("external turn")])
+        .snapshot(id, &[husk_llm::types::ChatMessage::user("external turn")])
         .unwrap();
     for pass in 1..=2 {
         SessionManager::submit(
@@ -172,14 +175,14 @@ fn shared_managers_and_actor_requests_use_committed_state() {
         let id = store.next_id().unwrap();
         // Capture the tool list on the wire with a scripted in-process provider.
         use husk_host::browser;
-        browser::init(paths.config_dir.join("browser.json"), Box::new(|_| {}));
+        browser::init(Default::default(), Box::new(|_| {}));
         let mut config = browser::Config::default();
         config.enabled = true;
         config.block_agent = true;
-        browser::configure("save", config.clone()).await.unwrap();
+        browser::apply(config.clone()).unwrap();
         let (mut actor, _channels) = SessionActor::spawn_with_id(cfg(), id);
         config.block_agent = false;
-        browser::configure("save", config.clone()).await.unwrap();
+        browser::apply(config.clone()).unwrap();
         actor
             .handle(UiCommand::Prompt {
                 text: "test after enabling".into(),
@@ -193,7 +196,7 @@ fn shared_managers_and_actor_requests_use_committed_state() {
             })
             .await;
         config.block_agent = true;
-        browser::configure("save", config).await.unwrap();
+        browser::apply(config).unwrap();
         provider.script_text("disabled");
         new_actor
             .handle(UiCommand::Prompt {
@@ -233,7 +236,7 @@ fn shared_managers_and_actor_requests_use_committed_state() {
 
 #[test]
 fn queue_claim_is_exclusive_and_interruption_needs_review() {
-    use agent_store::QueueEdit;
+    use husk_store::QueueEdit;
     let dir = tempfile::tempdir().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();
     let id = store.next_id().unwrap();

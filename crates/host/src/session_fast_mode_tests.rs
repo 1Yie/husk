@@ -28,9 +28,9 @@ models = [
 "#,
     )
     .unwrap();
-    let store = agent_store::SessionStore::open(&root).unwrap();
+    let store = husk_store::SessionStore::open(&root).unwrap();
     store
-        .upsert_meta(agent_store::SessionMeta {
+        .upsert_meta(husk_store::SessionMeta {
             id: 71,
             ..Default::default()
         })
@@ -85,6 +85,19 @@ async fn slash_model_validates_the_target_before_disabling_routing() {
 }
 
 #[tokio::test]
+async fn a_preference_refresh_does_not_republish_the_previous_model() {
+    let (_temp, _paths, mut actor) = fixture();
+    *actor.fast_mode_writer().write().unwrap() = FastTier::Fast;
+    // A preference wakeup is not a new model selection.
+    *actor.model_slot.write().unwrap() = ("test".into(), "b".into());
+    actor
+        .handle(UiCommand::Internal(crate::command::Internal::SetFastMode))
+        .await;
+    assert_eq!(actor.applied_fast_mode, FastTier::Fast);
+    assert_eq!(actor.model_slot.read().unwrap().1, "b");
+}
+
+#[tokio::test]
 async fn legacy_restore_defaults_off_and_supported_model_switch_preserves_preference() {
     let (_temp, _paths, mut actor) = fixture();
     assert_eq!(*actor.fast_mode_writer().read().unwrap(), FastTier::Off);
@@ -92,7 +105,9 @@ async fn legacy_restore_defaults_off_and_supported_model_switch_preserves_prefer
     // Manager's durable-accept seam: the command only wakes the pump.
     write_fast_mode(actor.store.as_ref().unwrap(), 71, FastTier::Fast).unwrap();
     *actor.fast_mode_writer().write().unwrap() = FastTier::Fast;
-    actor.handle(UiCommand::SetFastMode).await;
+    actor
+        .handle(UiCommand::Internal(crate::command::Internal::SetFastMode))
+        .await;
     assert_eq!(actor.applied_fast_mode, FastTier::Fast);
     actor
         .handle(UiCommand::SetModel {
@@ -135,7 +150,9 @@ async fn reload_removing_capability_clears_live_and_persisted_fast_mode() {
     let (_temp, paths, mut actor) = fixture();
     *actor.fast_mode_writer().write().unwrap() = FastTier::UltraFast;
     write_fast_mode(actor.store.as_ref().unwrap(), 71, FastTier::UltraFast).unwrap();
-    actor.handle(UiCommand::SetFastMode).await;
+    actor
+        .handle(UiCommand::Internal(crate::command::Internal::SetFastMode))
+        .await;
     let config = paths.config_dir.join("config.toml");
     let without_fast = std::fs::read_to_string(&config).unwrap().replace(
         r#", ultraFastMode = { mode = "model", model = "rapid" }"#,

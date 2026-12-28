@@ -1,12 +1,12 @@
 //! A running turn must survive the actor disappearing before its final save.
 
 use agent_ipc::UiEvent;
-use agent_llm::types::{ChatMessage, Role, StreamChunk};
-use agent_llm::{BoxStream, LlmProvider, ModelParams};
-use agent_store::SessionStore;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::{ChatMessage, Role, StreamChunk};
+use husk_llm::{BoxStream, LlmProvider, ModelParams};
+use husk_store::SessionStore;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -93,6 +93,7 @@ async fn wait_for_approval(channels: &mut agent_kernel::channels::UiChannels<UiC
     .unwrap();
 }
 
+#[cfg(unix)]
 fn pending_write(provider: &ScriptedProvider) {
     provider.push_script(vec![
         StreamChunk::ContentDelta("progress before the crash".into()),
@@ -477,7 +478,7 @@ async fn another_window_commit_stops_saving_and_reports_once() {
         .commit_turn_checked(
             &other,
             meta,
-            agent_store::SessionStore::history_revision_of(&saved),
+            husk_store::SessionStore::history_revision_of(&saved),
         )
         .unwrap();
 

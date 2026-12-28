@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use agent_capabilities::{WorkspaceCtx, WorkspacePaths};
 use agent_kernel::tools::delegate::{ChildSpec, SubagentHost};
 use agent_kernel::tools::registry::ToolCtx;
-use agent_llm::types::ChatMessage;
+use husk_llm::types::ChatMessage;
 
 pub struct HuskSubagents;
 
@@ -37,6 +37,9 @@ impl SubagentHost for HuskSubagents {
         };
         if !spec.readonly && has("serena") {
             out.push_str("For main-root source navigation when permitted, discover Serena schemas via `serena_list_tools`. Consider symbol and reference queries when useful. Call Serena separately even for reads.\n");
+        }
+        if has("skill") {
+            out.push_str("Discover procedures with `skill(list=true, query=...)` first. Load only an exact name returned for this role. If absent, continue with available tools.\n");
         }
         if has("smart_read") {
             out.push_str(
@@ -176,11 +179,10 @@ pub const BUILTIN_SUBAGENTS: &[(&str, &str, &str)] = &[
 /// for trees other tools already write (`.agents/` = agentskills convention,
 /// `.claude/` = Claude Code).
 fn workspace_agent_dirs(root: &Path, paths: &agent_paths::AppPaths) -> Vec<PathBuf> {
-    vec![
-        paths.workspace_dir(root).join("agents"),
-        root.join(".agents/agents"),
-        root.join(".claude/agents"),
-    ]
+    let mut dirs =
+        husk_private_fs::profile::workspace_read_dirs(root, &paths.workspace_dir_name, "agents");
+    dirs.extend([root.join(".agents/agents"), root.join(".claude/agents")]);
+    dirs
 }
 
 /// Where a project-scoped agent manifest belongs.
@@ -225,7 +227,7 @@ pub fn discover_subagents(root: &Path, paths: &agent_paths::AppPaths) -> Vec<Sub
                 let Ok(rel) = p.strip_prefix(base) else {
                     continue;
                 };
-                let Ok(Some(content)) = agent_context::git::read_context_file(base, rel) else {
+                let Ok(Some(content)) = husk_context::git::read_context_file(base, rel) else {
                     continue;
                 };
                 let (fm_name, fm_desc, body) = split_agent(&content);
@@ -384,6 +386,12 @@ pub fn transcript_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("subagents")
 }
 
+/// Read old transcripts where they were saved. Reserve their child IDs too,
+/// so creating a new transcript never hides an older child of this session.
+pub fn transcript_dirs(root: &Path, paths: &agent_paths::AppPaths) -> Vec<PathBuf> {
+    husk_private_fs::profile::workspace_read_dirs(root, &paths.workspace_dir_name, "subagents")
+}
+
 /// The largest child id any saved transcript in `dir` carries, or 0 when there is
 /// none. Covers both naming forms of [`find_transcript`]; a name that matches
 /// neither is ignored, as a read would ignore it.
@@ -513,7 +521,11 @@ const TRANSCRIPT_MAX_MESSAGES: usize = 2000;
 /// Read one transcript file back. A blank or unparsable line is skipped — one
 /// torn write must not cost the whole transcript.
 pub fn load_transcript(path: &Path) -> Result<Vec<ChatMessage>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    use std::io::Read as _;
+    let file = husk_private_fs::read_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.len() > TRANSCRIPT_MAX_BYTES {
         return Err(format!(
             "transcript is {} bytes, over the {} byte cap",
@@ -521,7 +533,13 @@ pub fn load_transcript(path: &Path) -> Result<Vec<ChatMessage>, String> {
             TRANSCRIPT_MAX_BYTES
         ));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = String::new();
+    file.take(TRANSCRIPT_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() as u64 > TRANSCRIPT_MAX_BYTES {
+        return Err("transcript grew past the read limit".into());
+    }
     let mut out = Vec::new();
     for line in text.lines() {
         if out.len() >= TRANSCRIPT_MAX_MESSAGES {
@@ -1156,6 +1174,37 @@ mod tests {
         assert!(ws.ends_with(".husk/agents"), "{ws:?}");
         let global = global_agent_dir(&paths);
         assert!(global.ends_with("husk/agents"), "{global:?}");
+    }
+
+    #[test]
+    fn old_project_agents_and_transcripts_are_read_without_moving_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let paths = agent_paths::AppPaths::new(root.join("config"), root.join("data"), ".husk");
+        let old = root.join(".husk-core");
+        std::fs::create_dir_all(old.join("agents")).unwrap();
+        let agent = old.join("agents/legacy-agent.md");
+        std::fs::write(&agent, "old prompt").unwrap();
+        let history = vec![ChatMessage::user("saved in the original project")];
+        persist_transcript(&transcript_dir(&old), 3, 92, &history);
+        let find = || {
+            discover_subagents(&root, &paths)
+                .into_iter()
+                .find(|s| s.name == "legacy-agent")
+                .unwrap()
+        };
+        assert_eq!(find().prompt, "old prompt");
+        assert!(!paths.workspace_dir(&root).exists());
+        let current = workspace_agent_dir(&root, &paths);
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("legacy-agent.md"), "new prompt").unwrap();
+        assert_eq!(find().prompt, "new prompt");
+        assert_eq!(std::fs::read_to_string(agent).unwrap(), "old prompt");
+        persist_transcript(&transcript_dir(&paths.workspace_dir(&root)), 3, 2, &history);
+        let dirs = transcript_dirs(&root, &paths);
+        assert_eq!(dirs.iter().map(|d| max_child_id(d)).max(), Some(92));
+        let old_file = dirs.iter().find_map(|d| find_transcript(d, 3, 92)).unwrap();
+        assert_eq!(load_transcript(&old_file).unwrap(), history);
     }
 
     /// A saved child transcript is found again by its own (session, child) pair

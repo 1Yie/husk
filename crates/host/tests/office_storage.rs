@@ -1,9 +1,9 @@
 //! The office namespace is host policy, but existing sessions must keep the
 //! same storage key through the extraction, including symlink spellings.
 
-use agent_llm::ChatMessage;
-use agent_store::SessionStore;
 use husk_host::office::{init_store, is_office_root, office_root};
+use husk_llm::ChatMessage;
+use husk_store::SessionStore;
 
 #[test]
 fn office_sessions_keep_their_namespace_and_reopen() {

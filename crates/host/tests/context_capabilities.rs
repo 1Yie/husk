@@ -104,7 +104,7 @@ fn child_inherits_the_sandbox_and_its_limits() {
             ..Default::default()
         });
     // A slot the host installed (the contract controllers live in
-    // agent-coding now — a marker stands in for the scoping check).
+    // husk-coding now — a marker stands in for the scoping check).
     parent.ext.insert(Arc::new(Marker));
     let mut child = ToolCtx::new().with_workspace(std::env::temp_dir());
     child.ext = parent.ext.inheritable();

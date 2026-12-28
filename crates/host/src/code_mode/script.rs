@@ -5,6 +5,15 @@ use super::*;
 const STORE: &str = "codemode-store";
 const STORE_LIMIT: usize = 16 * 1024;
 
+/// Build the exact source passed to a tools-only Worker, including stored values.
+pub fn tools_only_source(code: &str, values: &[u8]) -> Result<String> {
+    let values = serde_json::to_string(std::str::from_utf8(values)?)?;
+    let body = include_str!("script.js").replacen("/* USER_SCRIPT */", code, 1);
+    Ok(format!(
+        "const initialValues = JSON.parse({values});\n{body}"
+    ))
+}
+
 // Preserve the error and the end of a long result inside the kernel budget.
 fn bound_output(result: String) -> String {
     const MAX: usize = agent_kernel::code_mode::MAX_MODEL_RESULT_BYTES;
@@ -70,7 +79,8 @@ impl HostCodeModeHandler {
         accounting: &mut Accounting,
         output: &mut Vec<String>,
     ) -> Result<bool> {
-        self.config.validate(ctx.tool_ctx)?;
+        self.config
+            .validate(ctx.tool_ctx, WorkerAccess::ToolsOnly)?;
         let mut limits = self
             .config
             .effective_limits(&request, ctx.remaining_tool_calls)?;
@@ -85,14 +95,11 @@ impl HostCodeModeHandler {
         if values.len() > STORE_LIMIT || request.code.len() > limits.max_source_bytes {
             bail!("Script or stored values exceed the configured size limit")
         }
-        let values = serde_json::to_string(std::str::from_utf8(&values)?)?;
-        let body = include_str!("script.js").replacen("/* USER_SCRIPT */", &request.code, 1);
-        let source = format!("const initialValues = JSON.parse({values});\n{body}");
+        let source = tools_only_source(&request.code, &values)?;
         limits.max_source_bytes = limits.max_source_bytes.max(source.len()).min(1024 * 1024);
-        let mut worker = self.config.worker.clone();
-        worker.args.push("--tools-only".into());
         let private = WorkerScope::prepare(&self.config.storage_root)?;
-        let mut child = ManagedChild::from(spawn_isolated(private, &worker)?);
+        let mut child =
+            ManagedChild::from(self.config.spawn_worker(private, WorkerAccess::ToolsOnly)?);
         let endpoint = ProcessEndpoint {
             stdin: child.stdin.take().context("worker stdin missing")?,
             stdout: child.stdout.take().context("worker stdout missing")?,

@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use agent_ipc::{AgentState, UiEvent};
-use agent_llm::types::StreamChunk;
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::StreamChunk;
 
 fn collect_script_tool_call_then_answer() -> Vec<Vec<StreamChunk>> {
     // Script 1: model emits a tool call to `list_dir` + Done.
@@ -392,16 +392,22 @@ async fn subagent_catalog_is_in_the_prompt_and_refreshes() {
 #[tokio::test]
 async fn skill_catalog_is_in_the_prompt_and_refreshes() {
     let dir = tempfile::tempdir().unwrap();
-    let write_skill = |name: &str, desc: &str| {
+    let write_skill = |name: &str, desc: &str, body: &str| {
         let p = dir.path().join(".agents/skills").join(name);
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(
             p.join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: {desc}\n---\n\nDo the {name} thing.\n"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n\n{body}\n"),
         )
         .unwrap();
     };
-    write_skill("demo-skill", "a demo skill for the stage-4 suite");
+    let demo_body = "Private steps for the stage-4 suite.";
+    let later_body = "Use apply_patch to write skill-output.txt.";
+    write_skill(
+        "demo-skill",
+        "a demo skill for the stage-4 suite",
+        demo_body,
+    );
 
     let stub = Arc::new(ScriptedProvider::new());
     stub.script_text("ok");
@@ -437,25 +443,81 @@ async fn skill_catalog_is_in_the_prompt_and_refreshes() {
             text: "hello".into(),
         })
         .await;
-    let system = stub.seen_messages.lock().unwrap()[0].join(" ");
-    assert!(
-        system.contains("`demo-skill`"),
-        "catalog misses the skill:\n{system}"
-    );
-    assert!(system.contains("a demo skill for the stage-4 suite"));
-    // The load-on-demand rule has to be stated, or the model may guess.
-    assert!(system.contains("skill` tool"), "{system}");
+    // The fixed instructions explain discovery. The disposable index carries
+    // metadata only, and must agree with the tools offered on this request.
+    let request = |i: usize| stub.seen_messages.lock().unwrap()[i].join("\n");
+    let first = request(0);
+    assert!(first.contains("`skill`") && first.contains("`skill(list=true"));
+    assert!(stub.tool_names.lock().unwrap()[0]
+        .iter()
+        .any(|n| n == "skill"));
+    assert!(first.contains("`demo-skill`") && first.contains("a demo skill for the stage-4 suite"));
+    assert!(!first.contains(demo_body) && !first.contains("`later-skill`"));
 
-    // A skill added mid-session shows up after the next turn: the block is
-    // re-rendered only when the skill dirs change (the stamp gate).
-    write_skill("later-skill", "added after the session started");
+    // A skill added mid-session must appear on the very next turn.
+    write_skill("later-skill", "added after the session started", later_body);
     actor.handle(UiCommand::Prompt { text: "hi".into() }).await;
-    let system = stub.seen_messages.lock().unwrap()[1].join(" ");
+    let second = request(1);
     assert!(
-        system.contains("`later-skill`"),
-        "catalog did not refresh:\n{system}"
+        second.contains("`later-skill`") && second.contains("added after the session started"),
+        "catalog did not refresh:\n{second}"
     );
-    assert!(system.contains("`demo-skill`"), "{system}");
+    assert!(second.contains("`demo-skill`") && !second.contains(demo_body));
+    assert!(!second.contains(later_body));
+
+    // Reading the new procedure is allowed. Following its write instruction
+    // still requires permission from the live gate.
+    actor
+        .handle(UiCommand::SetPermissionMode {
+            mode: "readOnly".into(),
+        })
+        .await;
+    for (name, args) in [
+        ("skill", serde_json::json!({"name": "later-skill"})),
+        (
+            "apply_patch",
+            serde_json::json!({
+                "patch": "*** Begin Patch\n*** Add File: skill-output.txt\n+written\n*** End Patch\n"
+            }),
+        ),
+    ] {
+        stub.push_script(vec![
+            StreamChunk::ToolCallDelta {
+                slot: 0,
+                id: Some(format!("call_{name}")),
+                name: Some(name.into()),
+                args_delta: args.to_string(),
+            },
+            StreamChunk::Done {
+                prompt_tokens: None,
+                completion_tokens: None,
+                cached_tokens: None,
+            },
+        ]);
+    }
+    stub.script_text("done");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        actor.handle(UiCommand::Prompt {
+            text: "Inspect the new procedure".into(),
+        }),
+    )
+    .await
+    .expect("a read-only skill load and a denied write require no approval");
+    assert!(!request(2).contains(later_body));
+    assert!(request(3).contains(later_body));
+    let denied = actor
+        .history()
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_apply_patch"))
+        .expect("the write must reach the permission gate");
+    assert_eq!(denied.is_error, Some(true));
+    assert!(denied
+        .content
+        .as_deref()
+        .unwrap_or_default()
+        .contains("readOnly"));
+    assert!(!dir.path().join("skill-output.txt").exists());
 }
 
 /// The composer's parked queue lives in the actor: `SetQueued` replaces it

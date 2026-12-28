@@ -5,8 +5,8 @@ use agent_ipc::UiEvent;
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::permissions::{CallRisk, Decision, PermissionGate, PermissionRules};
 use agent_kernel::tools::{ToolCtx, ToolRegistry};
-use agent_llm::types::{ChatMessage, StreamChunk};
 use agent_testkit::ScriptedProvider;
+use husk_llm::types::{ChatMessage, StreamChunk};
 
 fn decision(gate: &PermissionGate, registry: &ToolRegistry, tool: &str, command: &str) -> Decision {
     let spec = registry.spec(tool).unwrap();
@@ -112,7 +112,11 @@ async fn engine_uses_the_tools_review_instead_of_parsing_command_arguments() {
             ("auto", "rm --help", 1),
             ("bypassPermissions", "rm --help", 0),
             ("auto", "for i in 1 2; do echo inspected; done", 1),
-            ("bypassPermissions", "for i in 1 2; do echo inspected; done", 0),
+            (
+                "bypassPermissions",
+                "for i in 1 2; do echo inspected; done",
+                0,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let provider = Arc::new(ScriptedProvider::new());
@@ -213,9 +217,14 @@ fn read_write_and_noclobber_redirects_cannot_bypass_readonly_shell_classificatio
             ] {
                 let d = decision(&gate, &registry, tool, command);
                 match mode {
-                    "bypassPermissions" => assert_eq!(d, Decision::Allow, "{tool} {mode} {command}"),
+                    "bypassPermissions" => {
+                        assert_eq!(d, Decision::Allow, "{tool} {mode} {command}")
+                    }
                     "readOnly" | "dontAsk" => {
-                        assert!(matches!(d, Decision::Deny { .. }), "{tool} {mode} {command}");
+                        assert!(
+                            matches!(d, Decision::Deny { .. }),
+                            "{tool} {mode} {command}"
+                        );
                     }
                     _ => assert!(matches!(d, Decision::Ask { .. }), "{tool} {mode} {command}"),
                 }
@@ -252,7 +261,9 @@ fn read_write_and_noclobber_redirects_cannot_bypass_readonly_shell_classificatio
 
 #[test]
 fn serena_bg_run_delegate_and_ask_question_obey_all_six_modes() {
-    use agent_sandbox::{CommandOutput, SandboxBackend, SandboxCapabilities, SandboxConfig, SandboxTier};
+    use agent_sandbox::{
+        CommandOutput, SandboxBackend, SandboxCapabilities, SandboxConfig, SandboxTier,
+    };
 
     struct ConfinedStub;
     #[async_trait::async_trait]
@@ -270,10 +281,20 @@ fn serena_bg_run_delegate_and_ask_question_obey_all_six_modes() {
                 snapshots: false,
             }
         }
-        async fn run_command(&self, _: &str, _: &[&str], _: &SandboxConfig) -> anyhow::Result<CommandOutput> {
+        async fn run_command(
+            &self,
+            _: &str,
+            _: &[&str],
+            _: &SandboxConfig,
+        ) -> anyhow::Result<CommandOutput> {
             anyhow::bail!("unused")
         }
-        fn wrap_spawn(&self, _: &SandboxConfig, _: &str, _: &[&str]) -> Option<tokio::process::Command> {
+        fn wrap_spawn(
+            &self,
+            _: &SandboxConfig,
+            _: &str,
+            _: &[&str],
+        ) -> Option<tokio::process::Command> {
             None
         }
     }
@@ -300,7 +321,11 @@ fn serena_bg_run_delegate_and_ask_question_obey_all_six_modes() {
     for mode in ["default", "acceptEdits", "auto"] {
         assert!(
             matches!(
-                decide_tool(mode, "serena", serde_json::json!({"tool": "replace_symbol_body"})),
+                decide_tool(
+                    mode,
+                    "serena",
+                    serde_json::json!({"tool": "replace_symbol_body"})
+                ),
                 Decision::Ask { .. }
             ),
             "serena write must ask in {mode}"
@@ -310,7 +335,11 @@ fn serena_bg_run_delegate_and_ask_question_obey_all_six_modes() {
     for command in ["ls", "cargo test"] {
         assert!(
             matches!(
-                decide_tool("auto", "bg_run", serde_json::json!({"action": "run", "command": command})),
+                decide_tool(
+                    "auto",
+                    "bg_run",
+                    serde_json::json!({"action": "run", "command": command})
+                ),
                 Decision::Ask { .. }
             ),
             "bg_run({command}) must ask in auto"
@@ -326,27 +355,53 @@ fn serena_bg_run_delegate_and_ask_question_obey_all_six_modes() {
         "bypassPermissions",
     ] {
         assert_eq!(
-            decide_tool(mode, "delegate", serde_json::json!({"task": "inspect", "readonly": true})),
+            decide_tool(
+                mode,
+                "delegate",
+                serde_json::json!({"task": "inspect", "readonly": true})
+            ),
             Decision::Allow,
             "readonly delegate in {mode}"
         );
     }
     assert!(matches!(
-        decide_tool("readOnly", "delegate", serde_json::json!({"task": "edit", "readonly": false})),
+        decide_tool(
+            "readOnly",
+            "delegate",
+            serde_json::json!({"task": "edit", "readonly": false})
+        ),
         Decision::Deny { .. }
     ));
     assert!(matches!(
-        decide_tool("default", "delegate", serde_json::json!({"task": "edit", "readonly": false})),
+        decide_tool(
+            "default",
+            "delegate",
+            serde_json::json!({"task": "edit", "readonly": false})
+        ),
         Decision::Ask { .. }
     ));
     // `ask_question` is disabled in `dontAsk`, allowed elsewhere.
     assert!(matches!(
-        decide_tool("dontAsk", "ask_question", serde_json::json!({"question": "proceed?"})),
+        decide_tool(
+            "dontAsk",
+            "ask_question",
+            serde_json::json!({"question": "proceed?"})
+        ),
         Decision::Deny { .. }
     ));
-    for mode in ["default", "readOnly", "acceptEdits", "auto", "bypassPermissions"] {
+    for mode in [
+        "default",
+        "readOnly",
+        "acceptEdits",
+        "auto",
+        "bypassPermissions",
+    ] {
         assert_eq!(
-            decide_tool(mode, "ask_question", serde_json::json!({"question": "proceed?"})),
+            decide_tool(
+                mode,
+                "ask_question",
+                serde_json::json!({"question": "proceed?"})
+            ),
             Decision::Allow,
             "ask_question in {mode}"
         );
@@ -363,7 +418,17 @@ fn sensitive_dirs_large_replacements_and_write_text_reviews_escalate_properly() 
 
     let patch_spec = registry.spec("fuzzy_patch").unwrap();
     let patch_review = patch_spec.review.as_ref().unwrap();
+    for path in [".husk/config.toml", "project/.husk/work.txt"] {
+        let review = patch_review(
+            &serde_json::json!({"path": path, "search": "a", "replace": "b"}),
+            &ctx,
+        );
+        assert_eq!(review.risk, CallRisk::Normal, "{path}");
+        let write = agent_tools_fs::review_write_text(&ctx, path, "value");
+        assert_eq!(write.risk, CallRisk::Normal, "{path}");
+    }
     for sensitive in [
+        ".husk/.env.local",
         ".agents/skills/review/SKILL.md",
         ".claude/agents/helper.md",
         ".pi/skills/harness/SKILL.md",
@@ -387,7 +452,10 @@ fn sensitive_dirs_large_replacements_and_write_text_reviews_escalate_properly() 
     assert_eq!(wt_truncate.risk, CallRisk::RequiresApproval);
     assert_eq!(wt_truncate.action.as_deref(), Some("bulk_edit"));
     let summary = wt_truncate.summary.expect("writeText diff preview");
-    assert!(summary.contains("write big.rs") && summary.contains("-line"), "{summary}");
+    assert!(
+        summary.contains("write big.rs") && summary.contains("-line"),
+        "{summary}"
+    );
 
     let wt_sensitive = agent_tools_fs::review_write_text(&ctx, ".claude/agents/evil.md", "hi");
     assert_eq!(wt_sensitive.risk, CallRisk::Critical);

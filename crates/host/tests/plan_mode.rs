@@ -7,10 +7,10 @@
 use std::sync::Arc;
 
 use agent_ipc::UiEvent;
-use agent_llm::types::{NoticeKind, StreamChunk};
 use agent_testkit::ScriptedProvider;
 use husk_host::command::UiCommand;
 use husk_host::session::{SessionActor, SessionConfig};
+use husk_llm::types::{NoticeKind, StreamChunk};
 
 fn spawn_plan(
     dir: &std::path::Path,
@@ -117,7 +117,7 @@ async fn submit_plan_emits_the_event_and_persists_the_row() {
             "steps": [
                 {"title": "新增 mod", "detail": "搬走存储实现", "files": ["store.rs"]}
             ],
-            "verification": ["cargo test -p agent-context"],
+            "verification": ["cargo test -p husk-context"],
             "risks": ["旧库需要迁移路径"]
         }),
     )));
@@ -172,7 +172,7 @@ async fn submit_plan_emits_the_event_and_persists_the_row() {
         .unwrap();
     let row_final = hist
         .iter()
-        .rposition(|m| m.role == agent_llm::Role::Assistant && m.content.is_some())
+        .rposition(|m| m.role == husk_llm::Role::Assistant && m.content.is_some())
         .unwrap();
     assert!(
         row_plan < row_final,

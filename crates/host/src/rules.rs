@@ -53,6 +53,10 @@ pub fn global_rules_dir(paths: &AppPaths) -> PathBuf {
     paths.config_file("rules")
 }
 
+fn project_rules_dirs(root: &Path, paths: &AppPaths) -> Vec<PathBuf> {
+    husk_private_fs::profile::workspace_read_dirs(root, &paths.workspace_dir_name, "rules")
+}
+
 /// `<name>.md` in one scope. The file may not exist; this is the path the
 /// settings editor writes and deletes.
 pub fn rule_file(root: &Path, paths: &AppPaths, name: &str, global: bool) -> PathBuf {
@@ -67,9 +71,13 @@ pub fn rule_file(root: &Path, paths: &AppPaths, name: &str, global: bool) -> Pat
 /// The file a name currently resolves to — workspace first, which is the same
 /// order [`discover_rules`] lets that copy shadow the global one.
 pub fn find_rule_file(root: &Path, paths: &AppPaths, name: &str) -> Option<PathBuf> {
-    [false, true]
+    if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+        return None;
+    }
+    project_rules_dirs(root, paths)
         .into_iter()
-        .map(|global| rule_file(root, paths, name, global))
+        .chain([global_rules_dir(paths)])
+        .map(|dir| dir.join(format!("{name}.md")))
         .find(|p| p.is_file())
 }
 
@@ -78,10 +86,11 @@ pub fn find_rule_file(root: &Path, paths: &AppPaths, name: &str) -> Option<PathB
 pub fn discover_rules(root: &Path, paths: &AppPaths) -> Vec<Rule> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (dir, global) in [
-        (workspace_rules_dir(root, paths), false),
-        (global_rules_dir(paths), true),
-    ] {
+    let dirs = project_rules_dirs(root, paths)
+        .into_iter()
+        .map(|dir| (dir, false))
+        .chain([(global_rules_dir(paths), true)]);
+    for (dir, global) in dirs {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -105,7 +114,7 @@ pub fn discover_rules(root: &Path, paths: &AppPaths) -> Vec<Rule> {
             let Ok(rel) = p.strip_prefix(base) else {
                 continue;
             };
-            let content = agent_context::git::read_context_file(base, rel)
+            let content = husk_context::git::read_context_file(base, rel)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| {
@@ -245,6 +254,22 @@ pub fn save_rule(
     }
     let target = rule_file(root, paths, name, global);
     let other = rule_file(root, paths, name, !global);
+    if global
+        && project_rules_dirs(root, paths).into_iter().any(|dir| {
+            dir != workspace_rules_dir(root, paths) && dir.join(format!("{name}.md")).is_file()
+        })
+    {
+        return Err(std::io::Error::other(
+            "旧版项目目录中仍有同名规则，变更范围前请先移走旧文件",
+        ));
+    }
+    if paths.workspace_dir(root).is_symlink()
+        || [target.as_path(), other.as_path()]
+            .iter()
+            .any(|p| p.is_symlink() || p.parent().is_some_and(Path::is_symlink))
+    {
+        return Err(std::io::Error::other("规则目录或文件不可使用链接"));
+    }
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -304,6 +329,28 @@ mod tests {
     fn write_rule(dir: &Path, name: &str, text: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(format!("{name}.md")), text).unwrap();
+    }
+
+    #[test]
+    fn old_project_rules_are_found_before_global_rules_and_shadowed_by_new_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let paths = app_paths(&root);
+        let old = root.join(".husk-core-dev/rules");
+        write_rule(&global_rules_dir(&paths), "style", "global");
+        write_rule(&old, "style", "original");
+        assert_eq!(discover_rules(&root, &paths)[0].body, "original");
+        assert_eq!(
+            find_rule_file(&root, &paths, "style"),
+            Some(old.join("style.md"))
+        );
+        assert!(!paths.workspace_dir(&root).exists());
+        write_rule(&workspace_rules_dir(&root, &paths), "style", "current");
+        assert_eq!(discover_rules(&root, &paths)[0].body, "current");
+        assert_eq!(
+            std::fs::read_to_string(old.join("style.md")).unwrap(),
+            "original"
+        );
     }
 
     /// `always` follows the globs unless the file says otherwise — that default

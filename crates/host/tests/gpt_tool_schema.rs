@@ -1,8 +1,8 @@
 //! Exercise the GPT adapters with the actual host registry. A successful
 //! local JSON Schema validation alone doesn't mean a function can be declared.
-use agent_llm::{ChatMessage, ProviderConfig, ProviderFactory, ProviderKind};
 use futures::StreamExt;
 use husk_host::session::base_registries;
+use husk_llm::{ChatMessage, ProviderConfig, ProviderFactory, ProviderKind};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;

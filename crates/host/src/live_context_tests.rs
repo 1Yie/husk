@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use agent_capabilities::LinkedRoot;
-use agent_llm::types::NoticeKind;
 use futures::StreamExt;
+use husk_llm::types::NoticeKind;
 
 fn context(prompt: &ChatMessage) -> Arc<LiveContext> {
     let context = LiveContext::new(
@@ -347,7 +347,7 @@ async fn budget_fitting_only_trims_the_wire_and_keeps_the_task_state_and_tool_pa
         },
     ]);
     let mut assistant = ChatMessage::assistant("");
-    assistant.tool_calls = Some(vec![agent_llm::ToolCall {
+    assistant.tool_calls = Some(vec![husk_llm::ToolCall {
         id: "old-read".into(),
         name: "smart_read".into(),
         arguments: "{}".into(),
@@ -397,7 +397,7 @@ fn assistant_calls(ids: &[&str]) -> ChatMessage {
     let mut assistant = ChatMessage::assistant("");
     assistant.tool_calls = Some(
         ids.iter()
-            .map(|id| agent_llm::ToolCall {
+            .map(|id| husk_llm::ToolCall {
                 id: (*id).into(),
                 name: "smart_read".into(),
                 arguments: "{}".into(),
@@ -605,7 +605,7 @@ async fn budget_fitting_can_trim_an_old_round_of_the_current_task_and_keep_the_l
     assert!(agent_kernel::compaction::estimate_tokens(wire) <= 1_800);
     assert!(wire.ends_with(&messages[4..]));
     assert_eq!(
-        wire.iter().rfind(|m| agent_store::counts_as_turn(m)),
+        wire.iter().rfind(|m| husk_store::counts_as_turn(m)),
         Some(&messages[1])
     );
     assert!(!wire
@@ -771,4 +771,42 @@ fn optional_observations_never_displace_current_work_or_advertise_hidden_tools()
     assert!(hint.contains("workspace:") && hint.contains("[budget limited]"));
     assert!(!hint.contains("hidden"));
     assert!(agent_kernel::compaction::estimate_tokens(&view) <= 4000);
+}
+
+#[tokio::test]
+async fn device_skill_hints_follow_the_tools_on_each_request() {
+    let live = context(&ChatMessage::system("required"));
+    live.set_observations(vec![
+        ("computer", "computer-control".into()),
+        ("browser_snapshot", "browser-control".into()),
+    ]);
+    let overlay = live.request_memory(&[]).await.unwrap();
+    for (names, desktop, browser) in [
+        (vec!["skill"], false, false),
+        (vec!["computer", "browser_snapshot"], false, false),
+        (vec!["skill", "computer"], true, false),
+        (vec!["skill", "browser_snapshot"], false, true),
+        (vec!["skill", "browser_snapshot", "computer"], true, true),
+    ] {
+        let tools: Vec<_> = names
+            .iter()
+            .map(|name| serde_json::json!({"function":{"name":name}}))
+            .collect();
+        let mut view = Vec::new();
+        overlay.add_observations(&mut view, 16_000, Some(&serde_json::Value::Array(tools)));
+        let hint = view
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("");
+        assert_eq!(
+            hint.contains("skill: \"computer-control\""),
+            desktop,
+            "{names:?}"
+        );
+        assert_eq!(
+            hint.contains("skill: \"browser-control\""),
+            browser,
+            "{names:?}"
+        );
+    }
 }

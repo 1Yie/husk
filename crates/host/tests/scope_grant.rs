@@ -9,9 +9,9 @@ use agent_capabilities::{LinkedRoots, WorkspaceCtx};
 use agent_ipc::UiEvent;
 use agent_kernel::engine::{Engine, EngineIo};
 use agent_kernel::tools::{ToolCtx, ToolRegistry};
-use agent_llm::types::{ChatMessage, StreamChunk};
-use agent_store::SessionStore;
 use agent_testkit::ScriptedProvider;
+use husk_llm::types::{ChatMessage, StreamChunk};
+use husk_store::SessionStore;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -20,10 +20,6 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    // The macOS user temp tree lives below a protected system root.
-    #[cfg(target_os = "macos")]
-    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
-    #[cfg(not(target_os = "macos"))]
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let [ws, other] = ["app", "kernel"].map(|n| base.join(n));
@@ -38,26 +34,16 @@ fn fixture() -> Fixture {
     }
 }
 
-/// The app-wide paths for a fixture workspace — what every hub in these tests
-/// validates against.
-fn app_paths(f: &Fixture) -> agent_paths::AppPaths {
-    agent_paths::AppPaths::new(f.ws.join(".config"), f.ws.join(".data"), ".husk")
-}
-
 /// The context a real session builds: the grant callback hands the question to
 /// the workspace's link hub — exactly what `SessionActor` installs, so a broken
 /// retry shows up here rather than in the app.
-fn session_ctx(f: &Fixture, _store: Arc<SessionStore>) -> (Arc<ToolCtx>, Arc<LinkedRoots>) {
+fn session_ctx(f: &Fixture) -> (Arc<ToolCtx>, Arc<LinkedRoots>) {
     let roots = Arc::new(LinkedRoots::default());
-    let hub = husk_host::links::hub_for(&f.ws, &app_paths(f));
-    roots.set(hub.effective());
+    let hub = husk_host::links::hub_for(&f.ws);
     // The actor registers itself, so a grant refreshed by the hub lands in
     // this handle — without it the handle would only ever hold the list it
     // started with.
-    let (notice_tx, notice_rx) = tokio::sync::mpsc::channel(8);
-    // The receiver belongs to the actor, which these tests do not run: leak it
-    // so `try_send` from a refresh has somewhere to land instead of failing.
-    std::mem::forget(notice_rx);
+    let (notice_tx, _notice_rx) = tokio::sync::mpsc::channel(8);
     hub.register(1, &roots, &notice_tx);
     let mut ctx = ToolCtx::new().with_workspace(&f.ws);
     ctx.install_linked_roots(roots.clone());
@@ -69,8 +55,14 @@ fn session_ctx(f: &Fixture, _store: Arc<SessionStore>) -> (Arc<ToolCtx>, Arc<Lin
 /// path, answering the card with `verdict`. Returns (cards seen, the actions
 /// offered on the first card, the finished history).
 async fn run_once(f: &Fixture, approve: Option<&str>) -> (usize, Vec<String>, Vec<ChatMessage>) {
-    let store = Arc::new(SessionStore::open(&f.ws).unwrap());
-    let (ctx, _roots) = session_ctx(f, store);
+    read_with_approval(session_ctx(f).0, &f.other.join("lib.rs"), approve).await
+}
+
+async fn read_with_approval(
+    ctx: Arc<ToolCtx>,
+    path: &std::path::Path,
+    approve: Option<&str>,
+) -> (usize, Vec<String>, Vec<ChatMessage>) {
     let provider = Arc::new(ScriptedProvider::new());
     provider.push_script(vec![
         StreamChunk::ToolCallDelta {
@@ -78,7 +70,7 @@ async fn run_once(f: &Fixture, approve: Option<&str>) -> (usize, Vec<String>, Ve
             id: Some("read-1".into()),
             name: Some("smart_read".into()),
             args_delta: serde_json::json!({
-                "path": f.other.join("lib.rs").to_string_lossy(),
+                "path": path.to_string_lossy(),
             })
             .to_string(),
         },
@@ -145,7 +137,7 @@ async fn an_accepted_grant_retries_the_same_call() {
     assert_eq!(offered, vec!["link:workspace".to_string()]);
     let results: String = history
         .iter()
-        .filter(|m| m.role == agent_llm::Role::Tool)
+        .filter(|m| m.role == husk_llm::Role::Tool)
         .filter_map(|m| m.content.clone())
         .collect();
     assert!(
@@ -162,6 +154,67 @@ async fn an_accepted_grant_retries_the_same_call() {
     );
 }
 
+#[tokio::test]
+async fn a_configuration_directory_requires_approval_and_can_be_revoked_live() {
+    let f = fixture();
+    let config = f.ws.parent().unwrap().join(".husk");
+    std::fs::create_dir(&config).unwrap();
+    let target = config.join("config.toml");
+    std::fs::write(&target, "theme = 'fixture-blue'\n").unwrap();
+    let (ctx, roots) = session_ctx(&f);
+    let hub = husk_host::links::hub_for(&f.ws);
+    let (cards, _, _) = read_with_approval(ctx.clone(), &target, None).await;
+    assert_eq!(cards, 1);
+    assert!(roots.snapshot().is_empty());
+    assert!(hub.listing().unwrap().is_empty());
+
+    let (cards, actions, history) =
+        read_with_approval(ctx.clone(), &target, Some("link:workspace")).await;
+    assert_eq!(cards, 1);
+    assert_eq!(actions, ["link:workspace"]);
+    assert!(history.iter().any(|m| m.role == husk_llm::Role::Tool
+        && m.content
+            .as_deref()
+            .is_some_and(|s| s.contains("fixture-blue"))));
+    let entries = hub.listing().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, config);
+    assert_eq!(entries[0].access.as_deref(), Some("read"));
+
+    let tools = husk_host::session::base_registries().0;
+    let patch = serde_json::json!({
+        "path": target,
+        "search": "theme = 'fixture-blue'",
+        "replace": "theme = 'fixture-green'",
+    });
+    let denied = tools
+        .dispatch("fuzzy_patch", patch.clone(), ctx.clone())
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("read-only"));
+    hub.set_access(&config, "readwrite").unwrap();
+    tools
+        .dispatch("fuzzy_patch", patch, ctx.clone())
+        .await
+        .unwrap()
+        .commit
+        .unwrap()
+        .apply
+        .await
+        .unwrap();
+    assert!(std::fs::read_to_string(&target)
+        .unwrap()
+        .contains("fixture-green"));
+
+    hub.revoke(&config).unwrap();
+    assert!(roots.snapshot().is_empty());
+    assert!(hub.listing().unwrap().is_empty());
+    assert!(tools
+        .dispatch("smart_read", serde_json::json!({"path": target}), ctx)
+        .await
+        .is_err());
+}
+
 /// Refusing it leaves the call failed and grants nothing — no silent widening.
 #[tokio::test]
 async fn a_declined_grant_grants_nothing_and_the_call_stays_failed() {
@@ -170,7 +223,7 @@ async fn a_declined_grant_grants_nothing_and_the_call_stays_failed() {
     assert_eq!(cards, 1);
     let results: String = history
         .iter()
-        .filter(|m| m.role == agent_llm::Role::Tool)
+        .filter(|m| m.role == husk_llm::Role::Tool)
         .filter_map(|m| m.content.clone())
         .collect();
     assert!(
@@ -191,7 +244,7 @@ async fn a_declined_grant_grants_nothing_and_the_call_stays_failed() {
 #[tokio::test]
 async fn a_granted_root_takes_a_patch_through_the_same_context() {
     let f = fixture();
-    let (ctx, _roots) = session_ctx(&f, Arc::new(SessionStore::open(&f.ws).unwrap()));
+    let (ctx, _roots) = session_ctx(&f);
     // Before the grant the patch refuses…
     let registry = husk_host::session::base_registries().0;
     let target = f.other.join("lib.rs");
@@ -231,7 +284,7 @@ async fn a_read_refusal_grants_read_only() {
     assert_eq!(links[0].access, "read", "a read grants read: {links:?}");
 
     // …and the file tools hold that line: reading works, writing does not.
-    let (ctx, _roots) = session_ctx(&f, Arc::new(SessionStore::open(&f.ws).unwrap()));
+    let (ctx, _roots) = session_ctx(&f);
     ctx.grant_scope(
         "link:workspace",
         &f.other.join("lib.rs").to_string_lossy(),
@@ -267,10 +320,47 @@ async fn a_read_refusal_grants_read_only() {
 }
 
 #[tokio::test]
+async fn link_workspace_accepts_a_parent_and_a_nested_husk_grant_in_either_order() {
+    for parent_first in [false, true] {
+        let f = fixture();
+        let parent = f.ws.parent().unwrap();
+        let config = parent.join(".husk");
+        std::fs::create_dir(&config).unwrap();
+        let file = config.join("config.toml");
+        std::fs::write(&file, "theme = 'blue'").unwrap();
+        let (ctx, _) = session_ctx(&f);
+        let registry = husk_host::session::base_registries().0;
+        let link = registry.spec("link_workspace").unwrap();
+        let mut grants = [(parent, "readwrite"), (config.as_path(), "read")];
+        if !parent_first {
+            grants.reverse();
+        }
+        for (path, access) in grants {
+            (link.exec)(
+                serde_json::json!({ "path": path, "access": access }),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        // A new session must pick up the same scope as the one that requested it.
+        for session in [ctx, session_ctx(&f).0] {
+            let sibling = f.other.join("lib.rs");
+            assert_eq!(
+                session.resolve(&sibling.to_string_lossy()).unwrap(),
+                sibling
+            );
+            assert_eq!(session.resolve_read(&file.to_string_lossy()).unwrap(), file);
+            assert!(session.resolve(&file.to_string_lossy()).is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn explicit_link_tool_grants_only_the_workspace_and_rejects_legacy_session_requests() {
     let f = fixture();
-    let store = Arc::new(SessionStore::open(&f.ws).unwrap());
-    let (ctx, _) = session_ctx(&f, store.clone());
+    let store = SessionStore::open(&f.ws).unwrap();
+    let (ctx, _) = session_ctx(&f);
     let registry = husk_host::session::base_registries().0;
     let spec = registry.spec("link_workspace").unwrap();
     let args = serde_json::json!({"path":f.other,"access":"read"});

@@ -235,9 +235,9 @@ fn completion_notice_is_pushed() {
 /// carrying the notice the model gets.
 #[test]
 fn the_session_streams_its_jobs_to_the_ui() {
-    use agent_llm::types::StreamChunk;
     use husk_host::command::UiCommand;
     use husk_host::session::{SessionActor, SessionConfig, BG_JOBS};
+    use husk_llm::types::StreamChunk;
 
     let dir = tempfile::tempdir().unwrap();
     let provider = Arc::new(agent_testkit::ScriptedProvider::new().with_script(vec![
@@ -332,9 +332,9 @@ fn the_session_streams_its_jobs_to_the_ui() {
 /// prompt opens it.
 #[test]
 fn an_idle_session_wakes_when_its_job_finishes() {
-    use agent_llm::types::StreamChunk;
     use husk_host::command::UiCommand;
     use husk_host::session::{SessionActor, SessionConfig};
+    use husk_llm::types::StreamChunk;
 
     let dir = tempfile::tempdir().unwrap();
     let provider =
@@ -432,9 +432,9 @@ fn an_idle_session_wakes_when_its_job_finishes() {
 /// waits for the user, and the user is told once.
 #[test]
 fn wake_ups_stop_after_the_cap() {
-    use agent_llm::types::StreamChunk;
     use husk_host::command::UiCommand;
     use husk_host::session::{SessionActor, SessionConfig};
+    use husk_llm::types::StreamChunk;
 
     let start_job = |call: &str| {
         vec![
@@ -521,9 +521,9 @@ fn wake_ups_stop_after_the_cap() {
 /// believing it still runs.
 #[test]
 fn a_kill_from_the_ui_wakes_the_model() {
-    use agent_llm::types::StreamChunk;
     use husk_host::command::UiCommand;
     use husk_host::session::{SessionActor, SessionConfig};
+    use husk_llm::types::StreamChunk;
 
     let dir = tempfile::tempdir().unwrap();
     let provider = Arc::new(agent_testkit::ScriptedProvider::new().with_script(vec![
@@ -613,13 +613,13 @@ fn a_kill_from_the_ui_wakes_the_model() {
 /// record with only what ran since.
 #[test]
 fn a_respawned_session_keeps_the_earlier_jobs() {
-    use agent_llm::types::StreamChunk;
     use husk_host::command::UiCommand;
     use husk_host::session::{SessionActor, SessionConfig, BG_JOBS};
+    use husk_llm::types::StreamChunk;
 
     const ID: i64 = 4242;
     let dir = tempfile::tempdir().unwrap();
-    let store = agent_store::SessionStore::open(dir.path()).unwrap();
+    let store = husk_store::SessionStore::open(dir.path()).unwrap();
     // What an earlier process wrote: one job it ran to the end, one it was
     // still running when the app closed.
     store
@@ -722,7 +722,7 @@ fn a_respawned_session_keeps_the_earlier_jobs() {
     assert_ne!(jobs[0]["id"], jobs[2]["id"]);
 
     // The record on disk is the merged list, so the next restart keeps all three.
-    let saved = agent_store::SessionStore::open(dir.path())
+    let saved = husk_store::SessionStore::open(dir.path())
         .unwrap()
         .load_bg_jobs(ID)
         .unwrap();
