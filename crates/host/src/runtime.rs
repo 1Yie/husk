@@ -112,10 +112,7 @@ pub fn installed_code_mode_runtime(
 
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
-        use agent_sandbox::{
-            snapshot::{SnapshotBudget, SnapshotPreference},
-            spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement},
-        };
+        use agent_sandbox::spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement};
         let executable = std::env::current_exe().map_err(|_| "无法定位核心可执行文件。")?;
         let built = executable
             .parent()
@@ -176,18 +173,10 @@ pub fn installed_code_mode_runtime(
                 tool_policy: None,
             },
             storage_root,
-            snapshot_budget: SnapshotBudget {
-                max_bytes: 256 * 1024 * 1024,
-                max_entries: 65536,
-                max_depth: 64,
-            },
-            snapshot_preference: SnapshotPreference::NativePreferred,
             limits: agent_code_mode::CodeModeLimits {
                 deadline_ms: 30_000,
                 ..Default::default()
             },
-            audit_limits: Default::default(),
-            drain_timeout: std::time::Duration::from_secs(5),
         })
     }
 }

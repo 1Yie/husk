@@ -33,6 +33,36 @@ pub async fn code_mode_state(
 }
 
 #[tauri::command]
+pub async fn script_tool_set(
+    state: State<'_, KernelState>,
+    root: String,
+    session_id: i64,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    execution_control(
+        &state,
+        root,
+        session_id,
+        "script_tool",
+        Some(serde_json::json!({"enabled": enabled})),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn script_tool_default_set(
+    state: State<'_, KernelState>,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let client = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        client.session("script_tool_default", None, None, Some(enabled.into()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn execution_strategy_set(
     state: State<'_, KernelState>,
     root: String,

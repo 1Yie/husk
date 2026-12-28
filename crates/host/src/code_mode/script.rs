@@ -79,8 +79,7 @@ impl HostCodeModeHandler {
         accounting: &mut Accounting,
         output: &mut Vec<String>,
     ) -> Result<bool> {
-        self.config
-            .validate(ctx.tool_ctx, WorkerAccess::ToolsOnly)?;
+        self.config.validate(ctx.tool_ctx)?;
         let mut limits = self
             .config
             .effective_limits(&request, ctx.remaining_tool_calls)?;
@@ -98,8 +97,7 @@ impl HostCodeModeHandler {
         let source = tools_only_source(&request.code, &values)?;
         limits.max_source_bytes = limits.max_source_bytes.max(source.len()).min(1024 * 1024);
         let private = WorkerScope::prepare(&self.config.storage_root)?;
-        let mut child =
-            ManagedChild::from(self.config.spawn_worker(private, WorkerAccess::ToolsOnly)?);
+        let mut child = ManagedChild::from(self.config.spawn_worker(private)?);
         let endpoint = ProcessEndpoint {
             stdin: child.stdin.take().context("worker stdin missing")?,
             stdout: child.stdout.take().context("worker stdout missing")?,
@@ -107,15 +105,11 @@ impl HostCodeModeHandler {
             process: Box::new(IsolatedWorker {
                 kill: child.cancellation(),
                 child: Arc::new(AsyncMutex::new(child)),
-                reaped: Arc::new(AtomicBool::new(false)),
-                exit_check: None,
             }),
         };
         let observer = StopObserver {
             execution_id: format!("script-{}", ctx.request_id),
-            scope: None,
             cancel: Arc::new(AtomicBool::new(false)),
-            cause: Mutex::new(None),
             accepting: AtomicBool::new(true),
         };
         // Includes early returns during projection validation and persistence.
@@ -207,7 +201,7 @@ impl HostCodeModeHandler {
                     let _ = reply.send(result);
                 }
                 Some(mut call) = rx.recv() => {
-                    if call.native.is_some() || !observer.accepting.load(Ordering::Acquire) || reserved >= call_limit {
+                    if !observer.accepting.load(Ordering::Acquire) || reserved >= call_limit {
                         let _ = call.reply.send(Err(tool_error("Script tool admission denied")));
                         continue;
                     }

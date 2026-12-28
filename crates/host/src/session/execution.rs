@@ -23,10 +23,12 @@ impl SessionActor {
 
     /// Keep the stored preference compatible with existing sessions. The engine
     /// always runs its ordinary turn loop, with an optional extra tool.
-    pub(crate) fn apply_workspace_execution(&mut self) {
+    pub(crate) fn refresh_script_tool(&mut self) {
+        let mode = self.engine.agent_mode();
         self.engine.enable_script_tool(
-            self.engine.agent_mode() != "office"
-                && self.requested_strategy == crate::code_mode::ExecutionStrategy::CodeMode,
+            self.script_tool_requested
+                && mode != "office"
+                && crate::tool_text::entry("codemode").available(&mode),
         );
     }
 
@@ -55,26 +57,16 @@ impl SessionActor {
             .store
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Code Mode requires durable session storage"))?;
-        let local: Vec<Arc<dyn agent_kernel::hooks::AgentHook>> = vec![self.repeat_guard.clone()];
-        let layered = HookChain::layered(local, &self.hooks);
-        let hooks = self.checkpoint.as_ref().map_or_else(
-            || layered.clone(),
-            |checkpoint| checkpoint.hooks(layered.clone()),
-        );
         let handler = Arc::new(crate::code_mode::HostCodeModeHandler::new(
             config,
             store,
             self.session_id,
             &self.ctx,
-            hooks,
-            self.managed_plugins
-                .clone()
-                .or_else(|| self.plugins.clone().map(crate::plugins::router_handle)),
         )?);
         self.runtime_path_conflict = false;
         self.engine.set_code_mode_handler(handler.clone());
         self.code_mode = Some(handler.clone());
-        self.apply_workspace_execution();
+        self.refresh_script_tool();
         Ok(handler)
     }
 
@@ -93,23 +85,19 @@ impl SessionActor {
         self.code_mode.clone()
     }
 
-    pub async fn set_execution_strategy(
-        &mut self,
-        strategy: crate::code_mode::ExecutionStrategy,
-    ) -> anyhow::Result<()> {
-        use crate::code_mode::ExecutionStrategy;
+    pub fn set_script_tool_enabled(&mut self, enabled: bool) -> anyhow::Result<()> {
         if self
             .code_mode
             .as_ref()
             .is_some_and(|h| h.has_unresolved_view())
         {
-            anyhow::bail!("resolve the private view before switching execution_strategy");
+            anyhow::bail!("resolve the private view before changing the script tool");
         }
-        if strategy == ExecutionStrategy::CodeMode && self.code_mode.is_none() {
+        if enabled && self.code_mode.is_none() {
             anyhow::bail!("Code Mode runtime has not been installed");
         }
-        self.requested_strategy = strategy;
-        self.apply_workspace_execution();
+        self.script_tool_requested = enabled;
+        self.refresh_script_tool();
         self.persist_settings();
         Ok(())
     }
@@ -120,17 +108,19 @@ impl SessionActor {
             None => serde_json::json!({"root":self.workspace_root,"session_id":self.session_id,
                 "view_id":null,"revision":0,"view":{"publication":"none"},"drain_pending":false}),
         };
-        // The legacy wire values encode a tool preference, never a loop switch.
+        use crate::code_mode::ExecutionStrategy;
+        status["script_tool_requested"] = self.script_tool_requested.into();
+        // Older clients read the same two booleans as strategy strings.
         let enabled = self.engine.script_tool_enabled();
         status["script_tool_enabled"] = serde_json::json!(enabled);
         status["execution_strategy"] =
-            serde_json::json!(if enabled { "code_mode" } else { "react" });
+            serde_json::json!(ExecutionStrategy::from_script_tool(enabled));
         use agent_capabilities::SandboxCtx;
-        status["requested_strategy"] = serde_json::json!(self.requested_strategy);
+        status["requested_strategy"] = serde_json::json!(ExecutionStrategy::from_script_tool(
+            self.script_tool_requested
+        ));
         status["command_backend"] = serde_json::json!(self.ctx.sandbox().ok().map(|s| s.id()));
-        status["fallback_reason"] = serde_json::json!(if self.requested_strategy
-            == crate::code_mode::ExecutionStrategy::React
-        {
+        status["fallback_reason"] = serde_json::json!(if !self.script_tool_requested {
             None
         } else if self.engine.agent_mode() == "office" {
             Some("office")
@@ -164,8 +154,8 @@ impl SessionActor {
             HostExecutionAction::InstallRuntime(config) => {
                 self.install_code_mode(config.clone())?;
             }
-            HostExecutionAction::SetStrategy(strategy) => {
-                self.set_execution_strategy(*strategy).await?
+            HostExecutionAction::SetScriptTool(enabled) => {
+                self.set_script_tool_enabled(*enabled)?
             }
             HostExecutionAction::Resolve {
                 view_id,
@@ -188,7 +178,7 @@ impl SessionActor {
             status["resolution"] = result;
         }
         let kind = match &request.action {
-            HostExecutionAction::SetStrategy(_) => "execution_strategy.changed",
+            HostExecutionAction::SetScriptTool(_) => "execution_strategy.changed",
             _ => "code_mode.publication",
         };
         let _ = self.io.ui_tx.send(UiEvent::Custom {

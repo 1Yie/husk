@@ -770,12 +770,12 @@ output=250.0
         # The clean profile requests Code Mode. With no delegation this
         # must take the explicit fallback path, never an unconfined worker.
         assert "HUSK_CODE_MODE_CGROUP" in (runtime["worker_issue"] or ""), runtime
-        assert status["requested_strategy"] == "code_mode", status
+        assert status["requested_strategy"] == "codemode", status
         assert status["fallback_reason"] == "runtime_unavailable", status
         print("Missing cgroup delegation reported before Worker startup")
     if runtime["worker_issue"]:
         assert not status["runtime_available"]
-        if status["requested_strategy"]=="code_mode":
+        if status["requested_strategy"]=="codemode":
             assert status["execution_strategy"]=="react" and status["fallback_detail"]==runtime["worker_issue"]
         a.call("strategy",path=str(root),id=active,payload={"strategy":"code_mode"},error=True)
     else:

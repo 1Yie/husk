@@ -745,7 +745,7 @@ pub struct SessionActor {
     pub(crate) orch: crate::orch::Session,
     code_mode: Option<Arc<crate::code_mode::HostCodeModeHandler>>,
     runtime_path_conflict: bool,
-    requested_strategy: crate::code_mode::ExecutionStrategy,
+    script_tool_requested: bool,
     history: Vec<ChatMessage>,
     engine: Engine,
     base_registry: Arc<ToolRegistry>,
@@ -1329,10 +1329,7 @@ impl SessionActor {
             |checkpoint| checkpoint.hooks(layered.clone()),
         );
         self.hooks = chain;
-        self.engine.set_hooks(engine_chain.clone());
-        if let Some(handler) = &self.code_mode {
-            handler.set_hooks(engine_chain);
-        }
+        self.engine.set_hooks(engine_chain);
     }
 
     pub(crate) fn compact_at_writer(&self) -> Arc<std::sync::RwLock<f32>> {

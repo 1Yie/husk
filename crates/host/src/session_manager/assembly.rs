@@ -217,7 +217,7 @@ impl Assembly {
             actor.initialize_code_mode(config.clone());
         }
         actor.follow_memory_preferences();
-        actor.apply_workspace_execution();
+        actor.refresh_script_tool();
         let code_mode = actor.code_mode_handler();
         actor.set_usage_observer(usage_observer.clone());
 

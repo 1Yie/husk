@@ -754,6 +754,7 @@ impl Window {
                 | "set_appearance"
                 | "desktop_preferences"
                 | "execution_default"
+                | "script_tool_default"
         )
         .then(|| core.settings.lock().map_err(|e| e.to_string()))
         .transpose()?;
@@ -876,16 +877,22 @@ impl Window {
                 husk_host::profile::model_dir(&core.paths.config_dir)
             ))),
             "ui_stats" => Ok(json!(selected.manager()?.ui_stats())),
-            "execution" | "strategy" | "resolve" => {
+            "execution" | "strategy" | "script_tool" | "resolve" => {
                 use husk_host::code_mode::HostExecutionAction;
                 let view = selected.check(path.as_deref(), id, instance)?;
                 let args = payload.unwrap_or_default();
                 selected.project.as_ref().ok_or("No project")?.execution(
                     view,
                     match op.as_str() {
-                        "strategy" => HostExecutionAction::SetStrategy(
-                            serde_json::from_value(args["strategy"].clone())
-                                .map_err(|e| e.to_string())?,
+                        "script_tool" => HostExecutionAction::SetScriptTool(
+                            args["enabled"].as_bool().ok_or("Missing enabled")?,
+                        ),
+                        "strategy" => HostExecutionAction::SetScriptTool(
+                            serde_json::from_value::<husk_host::code_mode::ExecutionStrategy>(
+                                args["strategy"].clone(),
+                            )
+                            .map_err(|e| e.to_string())?
+                            .script_tool_enabled(),
                         ),
                         "resolve" => HostExecutionAction::Resolve {
                             view_id: args["view_id"].as_str().ok_or("Missing view")?.into(),
@@ -897,14 +904,18 @@ impl Window {
                     },
                 )
             }
-            "execution_default" => {
-                let strategy = payload
-                    .as_ref()
-                    .and_then(|v| v.as_str())
-                    .ok_or("Missing strategy")?;
-                husk_host::code_mode::ExecutionStrategy::parse(strategy)
-                    .map_err(|e| e.to_string())?;
-                husk_host::prefs::update_defaults(|d| d.execution_strategy = strategy.into())
+            "script_tool_default" | "execution_default" => {
+                let value = payload.ok_or("Missing preference")?;
+                let enabled = if op == "script_tool_default" {
+                    value.as_bool().ok_or("Expected boolean")?
+                } else {
+                    husk_host::code_mode::ExecutionStrategy::parse(
+                        value.as_str().ok_or("Missing strategy")?,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .script_tool_enabled()
+                };
+                husk_host::prefs::update_defaults(|d| d.script_tool_enabled = enabled)
                     .map_err(|e| e.to_string())?;
                 Ok(json!(husk_host::prefs::load_default_preferences()))
             }

@@ -797,7 +797,7 @@ impl SessionActor {
                     return;
                 }
                 self.engine.set_agent_mode(new.as_str());
-                self.apply_workspace_execution();
+                self.refresh_script_tool();
                 self.persist_settings();
                 if let Ok(payload) = self.execution_status().await {
                     let _ = self.io.ui_tx.send(UiEvent::Custom {

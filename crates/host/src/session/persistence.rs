@@ -161,7 +161,11 @@ impl SessionActor {
             model: (!model.is_empty()).then_some(model),
             provider: (!provider.is_empty()).then_some(provider),
             permission_mode: Some(self.current_permission_mode()),
-            execution_strategy: Some(self.requested_strategy.as_str().into()),
+            execution_strategy: Some(
+                crate::code_mode::ExecutionStrategy::from_script_tool(self.script_tool_requested)
+                    .as_str()
+                    .into(),
+            ),
             agent_mode: Some(self.engine.agent_mode()),
             thinking_level: self.engine.thinking_level(),
             queued_prompts: self.queued.lock().unwrap().iter().cloned().collect(),
@@ -316,7 +320,11 @@ impl SessionActor {
             model: (!model.is_empty()).then_some(model),
             provider: (!provider.is_empty()).then_some(provider),
             permission_mode: Some(self.current_permission_mode()),
-            execution_strategy: Some(self.requested_strategy.as_str().into()),
+            execution_strategy: Some(
+                crate::code_mode::ExecutionStrategy::from_script_tool(self.script_tool_requested)
+                    .as_str()
+                    .into(),
+            ),
             agent_mode: Some(self.engine.agent_mode()),
             thinking_level: self.engine.thinking_level(),
             queued_prompts: self.queued.lock().unwrap().iter().cloned().collect(),

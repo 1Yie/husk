@@ -1200,7 +1200,7 @@ async fn adapters_keep_live_contract_trusted_and_job_output_at_user_privilege() 
 }
 
 #[tokio::test]
-async fn orch_read_only_role_rejects_the_code_mode_entry_before_host_execution() {
+async fn orch_read_only_role_rejects_codemode_before_host_execution() {
     use crate::orch::{self, Mode};
     use husk_llm::config::orch::{Function, ToolAccess};
     let f = Fixture::new();
@@ -1208,7 +1208,7 @@ async fn orch_read_only_role_rejects_the_code_mode_entry_before_host_execution()
     let mut policy = orch::tests::policy("test", "test-model");
     policy.roles.get_mut(&Function::Execution).unwrap().tools = ToolAccess::ReadOnly;
     let (url,requests)=wire_responses(vec![{
-        let frame=serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"script","index":0,"type":"function","function":{"name":"code_mode","arguments":"{}"}}]},"finish_reason":null}]});
+        let frame=serde_json::json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"script","index":0,"type":"function","function":{"name":"codemode","arguments":"{}"}}]},"finish_reason":null}]});
         let body=format!("data: {frame}\n\ndata: [DONE]\n\n");
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
     }, completion_response()]).await;
@@ -1229,9 +1229,19 @@ async fn orch_read_only_role_rejects_the_code_mode_entry_before_host_execution()
         ..Default::default()
     });
     *actor.orch.mode.write().unwrap() = Mode::On;
-    actor
-        .engine
-        .set_strategy(agent_kernel::code_mode::EngineStrategy::CodeMode);
+    struct MustNotExecute;
+    #[async_trait::async_trait]
+    impl agent_kernel::code_mode::CodeModeHandler for MustNotExecute {
+        async fn execute(
+            &self,
+            _: agent_kernel::code_mode::CodeModeRequest,
+            _: agent_kernel::code_mode::CodeModeContext<'_>,
+        ) -> agent_kernel::code_mode::CodeModeOutcome {
+            panic!("read-only route executed a script")
+        }
+    }
+    actor.engine.set_code_mode_handler(Arc::new(MustNotExecute));
+    actor.engine.enable_script_tool(true);
     actor
         .handle(UiCommand::Prompt {
             text: "inspect".into(),
@@ -1245,7 +1255,10 @@ async fn orch_read_only_role_rejects_the_code_mode_entry_before_host_execution()
     );
     let requests = requests.await.unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|r| r.get("tools").is_none()));
+    for request in requests {
+        let tools = crate::capabilities::Capabilities::from_schema(request.get("tools"));
+        assert!(!tools.has("codemode") && !tools.has("code_mode"));
+    }
     assert!(
         actor
             .history()

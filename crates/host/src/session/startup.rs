@@ -503,7 +503,6 @@ impl SessionActor {
             )
             .with_policy(husk_coding::policy::coding_policy_factory())
             .with_host(Arc::new(crate::subagents::HuskSubagents))
-            .with_scoped_services(Arc::new(crate::code_mode::scoped_child_services))
             // A child runs under this session's gate, and an escalation it hits
             // is answered by the person reading this stream.
             .with_parent_gate(permissions.clone())
@@ -753,18 +752,13 @@ impl SessionActor {
             cancel: cancel.clone(),
         };
 
-        let requested_strategy = store
+        let script_tool_requested = store
             .as_ref()
             .and_then(|s| s.meta(session_id))
             .and_then(|m| m.execution_strategy)
             .and_then(|v| crate::code_mode::ExecutionStrategy::parse(&v).ok())
-            .or_else(|| {
-                crate::code_mode::ExecutionStrategy::parse(
-                    &crate::prefs::load_default_preferences().execution_strategy,
-                )
-                .ok()
-            })
-            .unwrap_or(crate::code_mode::ExecutionStrategy::CodeMode);
+            .map(|v| v.script_tool_enabled())
+            .unwrap_or_else(|| crate::prefs::load_default_preferences().script_tool_enabled);
         let initial_fast_mode = store
             .as_ref()
             .map(|store| read_fast_mode(store, session_id))
@@ -796,7 +790,7 @@ impl SessionActor {
                 titles: tokio::task::JoinSet::new(),
                 code_mode: None,
                 runtime_path_conflict: false,
-                requested_strategy,
+                script_tool_requested,
                 history,
                 engine,
                 base_registry: registry,

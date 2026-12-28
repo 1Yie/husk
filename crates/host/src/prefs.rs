@@ -23,8 +23,12 @@ use crate::office::is_office_root;
 /// Global user default preferences for fresh/new sessions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DefaultPreferences {
-    #[serde(default = "default_execution_strategy")]
-    pub execution_strategy: String,
+    #[serde(
+        default = "default_script_tool",
+        alias = "execution_strategy",
+        deserialize_with = "read_script_tool"
+    )]
+    pub script_tool_enabled: bool,
     /// Default model for sessions whose workspace saved no model —
     /// a (provider, model) pair validated against `providers` at resolve
     /// time; absent → the config's own `active_provider`/`active_model`.
@@ -239,7 +243,7 @@ fn default_pref_thinking_level() -> Option<String> {
 impl Default for DefaultPreferences {
     fn default() -> Self {
         Self {
-            execution_strategy: default_execution_strategy(),
+            script_tool_enabled: default_script_tool(),
             active_provider: None,
             active_model: None,
             subagent_provider: None,
@@ -270,8 +274,21 @@ impl Default for DefaultPreferences {
     }
 }
 
-fn default_execution_strategy() -> String {
-    "code_mode".into()
+fn default_script_tool() -> bool {
+    true
+}
+
+fn read_script_tool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Preference {
+        Enabled(bool),
+        Legacy(crate::code_mode::ExecutionStrategy),
+    }
+    Ok(match Preference::deserialize(d)? {
+        Preference::Enabled(value) => value,
+        Preference::Legacy(strategy) => strategy.script_tool_enabled(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -435,8 +452,6 @@ pub fn update_defaults(patch: impl FnOnce(&mut DefaultPreferences)) -> std::io::
 }
 
 pub fn save_default_preferences(prefs: &DefaultPreferences) -> std::io::Result<()> {
-    crate::code_mode::ExecutionStrategy::parse(&prefs.execution_strategy)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     global_put("default_preferences", prefs)
 }
 
@@ -611,6 +626,20 @@ pub fn should_auto_show_onboarding(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_script_tool_defaults_round_trip_as_booleans() {
+        for (old, enabled) in [("react", false), ("code_mode", true)] {
+            let prefs: super::DefaultPreferences =
+                serde_json::from_value(serde_json::json!({"execution_strategy":old})).unwrap();
+            assert_eq!(prefs.script_tool_enabled, enabled);
+            let saved = serde_json::to_value(prefs).unwrap();
+            assert_eq!(saved["script_tool_enabled"], enabled);
+            assert!(saved.get("execution_strategy").is_none());
+            let restored: super::DefaultPreferences = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.script_tool_enabled, enabled);
+        }
+    }
+
     use super::*;
 
     #[test]

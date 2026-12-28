@@ -203,12 +203,9 @@ impl Core {
         view: &SessionView,
         action: husk_host::code_mode::HostExecutionAction,
     ) -> Result<Value, String> {
-        use husk_host::code_mode::{ExecutionStrategy, HostExecutionAction};
+        use husk_host::code_mode::HostExecutionAction;
         let detail = self.info["worker_issue"].as_str();
-        if matches!(
-            action,
-            HostExecutionAction::SetStrategy(ExecutionStrategy::CodeMode)
-        ) {
+        if matches!(action, HostExecutionAction::SetScriptTool(true)) {
             if let Some(reason) = detail {
                 return Err(reason.into());
             }
@@ -983,6 +980,9 @@ enum Request {
         answer: String,
     },
     Execution,
+    ScriptTool {
+        enabled: bool,
+    },
     Strategy {
         strategy: husk_host::code_mode::ExecutionStrategy,
     },
@@ -1425,10 +1425,18 @@ fn dispatch(
                 Execution => {
                     return core.execution(view, husk_host::code_mode::HostExecutionAction::Status)
                 }
+                ScriptTool { enabled } => {
+                    return core.execution(
+                        view,
+                        husk_host::code_mode::HostExecutionAction::SetScriptTool(enabled),
+                    )
+                }
                 Strategy { strategy } => {
                     return core.execution(
                         view,
-                        husk_host::code_mode::HostExecutionAction::SetStrategy(strategy),
+                        husk_host::code_mode::HostExecutionAction::SetScriptTool(
+                            strategy.script_tool_enabled(),
+                        ),
                     )
                 }
                 Resolve {

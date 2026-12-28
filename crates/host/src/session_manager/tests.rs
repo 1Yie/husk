@@ -4,10 +4,7 @@ use super::*;
 #[test]
 fn startup_runtime_reaches_first_actor_and_running_control_is_rejected() {
     use crate::code_mode::{HostCodeModeConfig, HostExecutionAction};
-    use agent_sandbox::{
-        snapshot::{SnapshotBudget, SnapshotPreference},
-        spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement},
-    };
+    use agent_sandbox::spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement};
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
@@ -35,15 +32,7 @@ fn startup_runtime_reaches_first_actor_and_running_control_is_rejected() {
             tool_policy: None,
         },
         storage_root,
-        snapshot_budget: SnapshotBudget {
-            max_bytes: 1024 * 1024,
-            max_entries: 128,
-            max_depth: 16,
-        },
-        snapshot_preference: SnapshotPreference::PrivateCopy,
         limits: Default::default(),
-        audit_limits: Default::default(),
-        drain_timeout: std::time::Duration::from_secs(2),
     };
     let mut conflicting = config.clone();
     conflicting.storage_root = root.join("private");
@@ -104,9 +93,10 @@ fn startup_runtime_reaches_first_actor_and_running_control_is_rejected() {
         .unwrap()
         .unwrap();
     assert_eq!(status["runtime_available"], false);
+    assert_eq!(status["script_tool_requested"], true);
     assert_eq!(status["script_tool_enabled"], false);
     assert_eq!(status["execution_strategy"], "react");
-    assert_eq!(status["requested_strategy"], "code_mode");
+    assert_eq!(status["requested_strategy"], "codemode");
     assert_eq!(status["fallback_reason"], "runtime_path_conflict");
     while let Ok(event) = events.try_recv() {
         if let UiEvent::Error(message) = event.event {

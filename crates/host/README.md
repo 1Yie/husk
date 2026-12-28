@@ -183,9 +183,8 @@ explicit stops, confirmed cleanup and publication into the original workspace.
 
 Programming sessions keep the normal agent loop and expose an additional
 `codemode` tool when the installed worker and preference allow it. Office
-sessions and sessions without a worker retain direct tools. The persisted
-`execution_strategy` values `code_mode` and `react` enable and disable this
-extra tool. Existing session settings take priority over defaults.
+sessions and sessions without a worker retain direct tools. The stored setting uses `codemode` or `react` to enable or disable the tool.
+Older `code_mode` settings still load. Existing session settings take priority over defaults.
 
 The tool takes a single `code` string containing an async JavaScript body.
 
@@ -240,8 +239,7 @@ Tauri's `code_mode_state`, `execution_strategy_set` and `code_mode_resolve`
 address an idle actor by root/session and await its actual result. Publication
 decisions also match the view identity and revision. Host-only command messages
 have no deserializable `UiCommand` representation. `code_mode.publication`
-and `execution_strategy.changed` carry Host state independently of program
-`code_mode.finished`.
+and `execution_strategy.changed` carry Host state for compatibility with existing clients.
 Resolve results include the full publication report in `resolution`; status
 exposes the durable `publication_report` and control phase. Applied paths,
 conflicts, cancellation and native recovery locations remain available after
@@ -265,8 +263,8 @@ new view can take ownership. A sealed conflict or permission refusal permits a
 new user decision; an interrupted publication remains recovery required.
 
 The [runtime tests](../../apps/worker/tests/code_mode_runtime.rs) exercise real macOS isolation,
-Engine gateway dispatch, successful publication, failure retention, real human
-refusal and cancellation audit, exact actor controls and explicit service stops.
+gateway dispatch, human refusal, cancellation, delegation and rejection of the
+retired protocol. The worker accepts only the `--tools-only` launch mode.
 The same suite can exercise a prepared app sidecar:
 
 ```sh

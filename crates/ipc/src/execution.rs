@@ -14,22 +14,46 @@ pub enum UserPublicationDecision {
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStrategy {
     React,
+    #[serde(rename = "codemode", alias = "code_mode")]
     CodeMode,
 }
 
 impl ExecutionStrategy {
+    pub fn from_script_tool(enabled: bool) -> Self {
+        if enabled {
+            Self::CodeMode
+        } else {
+            Self::React
+        }
+    }
+
+    pub fn script_tool_enabled(self) -> bool {
+        self == Self::CodeMode
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "react" => Ok(Self::React),
-            "code_mode" => Ok(Self::CodeMode),
+            "codemode" | "code_mode" => Ok(Self::CodeMode),
             _ => bail!("unknown execution_strategy: {value}"),
         }
     }
 
+    /// Canonical value for persistence and IPC.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::React => "react",
-            Self::CodeMode => "code_mode",
+            Self::CodeMode => "codemode",
         }
+    }
+}
+
+#[test]
+fn old_and_current_settings_select_one_script_tool() {
+    for id in ["code_mode", "codemode"] {
+        let strategy = ExecutionStrategy::parse(id).unwrap();
+        assert!(strategy.script_tool_enabled());
+        assert_eq!(strategy.as_str(), "codemode");
+        assert_eq!(serde_json::to_value(strategy).unwrap(), "codemode");
     }
 }

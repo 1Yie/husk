@@ -388,6 +388,7 @@ impl Window {
                     "command"
                         | "execution"
                         | "strategy"
+                        | "script_tool"
                         | "resolve"
                         | "set_fast_mode"
                         | "set_orch"

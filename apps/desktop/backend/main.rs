@@ -862,6 +862,8 @@ fn main() {
             ipc::commands::agent_cmd,
             ipc::commands::code_mode_state,
             ipc::commands::code_mode_resolve,
+            ipc::commands::script_tool_set,
+            ipc::commands::script_tool_default_set,
             ipc::commands::execution_strategy_set,
             ipc::commands::execution_strategy_default_set,
             ipc::commands::get_ui_stats,

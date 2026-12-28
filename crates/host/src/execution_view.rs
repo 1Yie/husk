@@ -152,10 +152,6 @@ impl SessionExecutionView {
         self.requires_publication_decision.load(Ordering::Acquire)
     }
 
-    pub(crate) fn decision_flag(&self) -> Arc<AtomicBool> {
-        self.requires_publication_decision.clone()
-    }
-
     /// Seal only after every file, invocation and process lease has been released.
     pub fn seal(&mut self) -> Result<&[SnapshotChange]> {
         self.snapshot.seal()
