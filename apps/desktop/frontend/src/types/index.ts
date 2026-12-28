@@ -172,6 +172,7 @@ export type UiCommand =
 			};
 	  }
 	| { SteerChild: { child_id: number; text: string } }
+	| { PromoteQueued: { expected: string[]; index: number; revision?: number } }
 	| {
 			ToolDecision: {
 				request_id: number;
@@ -199,6 +200,8 @@ export type UiCommand =
  * parked workspace's still-running actors from colliding with a
  * same-numbered session in the active one. */
 export interface AgentEventEnvelope {
+	/** Core elects one subscribed window for OS notifications and sounds. */
+	native_feedback?: boolean;
 	instance?: number;
 	session_seq?: number;
 	/** Same sequence on retransmission by the single native forwarder. */
@@ -277,7 +280,7 @@ export interface SidebarPage {
 	next_cursor: string | null;
 }
 
-/** Persisted message — mirrors `agent_llm::types::ChatMessage` on the wire.
+/** Persisted message — mirrors `husk_llm::types::ChatMessage` on the wire.
  * `content` serializes as a plain string (None → ""), `tool_calls` uses the
  * OpenAI wire shape `{id, type:"function", function:{name, arguments}}`. */
 export interface ChatMessage {

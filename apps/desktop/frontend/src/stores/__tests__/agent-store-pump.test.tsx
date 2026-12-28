@@ -23,7 +23,8 @@ vi.mock('@/lib/notifications', async (importOriginal) => {
 
 import { activeViewNow, initAgentStore, useAgentStore } from '../agent-store';
 import { clearAll } from '@/lib/notifications';
-import { emitAgentEvent } from '@/test/tauri';
+import { emitAgentEvent, emitTauriEvent } from '@/test/tauri';
+import { emptyView } from '@/features/chat/hooks/stream-view';
 import type { UiEvent } from '@/types';
 import type { CodeModeState } from '@/lib/agent-ipc/code-mode';
 
@@ -51,6 +52,55 @@ async function flush() {
 		await vi.advanceTimersByTimeAsync(16);
 	});
 }
+
+test.each(['shutdown', 'disconnected', 'upgrading'])(
+	'%s drops old approvals and pending events without blanking queue or history',
+	async (state) => {
+		dispose = initAgentStore();
+		const view = emptyView();
+		view.queuedPrompts = ['later'];
+		view.queueRevision = 3;
+		view.items.push(
+			{ kind: 'user', text: 'retained' },
+			{
+				kind: 'approval',
+				requestId: 8,
+				toolName: 'write_file',
+				fuzzy: false,
+				diff: 'pending',
+			},
+			{
+				kind: 'tool',
+				name: 'write_file',
+				args: '{}',
+				approval: { requestId: 7 },
+			},
+			{
+				kind: 'approval',
+				requestId: 6,
+				toolName: 'write_file',
+				fuzzy: false,
+				diff: 'done',
+				resolved: true,
+			}
+		);
+		view.pendingQuestion = { requestId: 9, question: 'proceed?', options: [] };
+		useAgentStore.getState().loadView('/project', 1, view);
+		emit({ UserPrompt: 'discard pending' });
+		emitTauriEvent('core://connection', state);
+		await flush();
+		expect(activeViewNow()).toMatchObject({
+			items: [
+				{ kind: 'user', text: 'retained' },
+				{ kind: 'tool', approval: undefined },
+				{ kind: 'approval', resolved: true },
+			],
+			pendingQuestion: undefined,
+			queuedPrompts: ['later'],
+			queueRevision: 3,
+		});
+	}
+);
 
 test('a throwing notification leaves the event pump alive', async () => {
 	const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});

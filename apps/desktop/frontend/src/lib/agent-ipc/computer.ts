@@ -1,7 +1,8 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from './invoke';
 
 export interface ComputerSettings {
 	enabled: boolean;
+	revision?: string;
 	showCursor: boolean;
 	smooth: boolean;
 	clickFeedback: boolean;

@@ -1,3 +1,4 @@
+import { preferences } from '@/lib/desktop-preferences';
 import { create } from 'zustand';
 
 const STORAGE_KEY = 'husk.layout.v1';
@@ -20,7 +21,7 @@ const defaults: SavedLayout = {
 
 function loadLayout(): SavedLayout {
 	try {
-		const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}');
+		const saved = JSON.parse(preferences.getItem(STORAGE_KEY) ?? '{}');
 		return {
 			sidebarOpen: saved.sidebarOpen !== false,
 			activityPlacement:
@@ -33,21 +34,20 @@ function loadLayout(): SavedLayout {
 	}
 }
 
-function saveLayout({
-	sidebarOpen,
-	activityPlacement,
-	activityTodos,
-	activityJobs,
-}: SavedLayout) {
+function saveLayout(
+	{ sidebarOpen, activityPlacement, activityTodos, activityJobs }: SavedLayout,
+	fields: string[]
+) {
 	try {
-		localStorage.setItem(
+		preferences.setFields(
 			STORAGE_KEY,
-			JSON.stringify({
+			{
 				sidebarOpen,
 				activityPlacement,
 				activityTodos,
 				activityJobs,
-			})
+			},
+			fields
 		);
 	} catch {
 		/* optional preference */
@@ -69,13 +69,15 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
 	terminalOpen: false,
 	setSidebarOpen: (sidebarOpen) => {
 		set({ sidebarOpen });
-		saveLayout(get());
+		saveLayout(get(), ['sidebarOpen']);
 	},
 	setActivity: (patch) => {
 		set(patch);
-		saveLayout(get());
+		saveLayout(get(), Object.keys(patch));
 	},
 	toggleSidebar: () => get().setSidebarOpen(!get().sidebarOpen),
 	setTerminalOpen: (terminalOpen) => set({ terminalOpen }),
 	toggleTerminal: () => set({ terminalOpen: !get().terminalOpen }),
 }));
+
+preferences.onRefresh(STORAGE_KEY, () => useLayoutStore.setState(loadLayout()));

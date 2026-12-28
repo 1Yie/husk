@@ -30,3 +30,32 @@ test('a late frame or stale recovery cannot replace a newer actor or snapshot', 
 	expect(s.accept('a', event(2, 1))).toBe(true);
 	expect(s.accept('b', event(1, 1))).toBe(true);
 });
+
+test('a cold history fold keeps only flushed events newer than its own page', () => {
+	const s = new SessionStreams();
+	const status = { instance: 4, sequence: 8, running: false, conflict: false };
+	const event = (instance: number, session_seq: number) => ({
+		session: 1,
+		instance,
+		session_seq,
+		event: { UserPrompt: String(session_seq) },
+	});
+	const fold = s.beginFold('a', status);
+	s.recordApplied('b', event(4, 9));
+	s.recordApplied('a', event(3, 9));
+	s.recordApplied('a', event(4, 8));
+	s.recordApplied('a', event(4, 9));
+	fold.dispose();
+	s.recordApplied('a', event(4, 10));
+	expect(fold.events).toEqual([{ UserPrompt: '9' }]);
+	s.accept('a', event(4, 10));
+	s.coverPrefix('a', status);
+	expect(s.pending('a', event(4, 8))).toBe(false);
+	expect(s.pending('a', event(4, 10))).toBe(true);
+	expect(s.newer('a', status)).toBe(true);
+	expect(s.missing('a', { ...status, sequence: 10 })).toBe(true);
+	s.accept('a', event(5, 1));
+	expect(s.newerInstance('a', status)).toBe(true);
+	s.coverPrefix('a', status);
+	expect(s.pending('a', event(5, 1))).toBe(true);
+});

@@ -3,7 +3,8 @@
 // Every function maps one semantic operation to one `UiCommand` variant.
 // Callers pass plain arguments; the enum wiring stays inside.
 
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as nativeInvoke } from '@tauri-apps/api/core';
+import { desktopError, invoke } from './invoke';
 import type { UiCommand } from '@/types';
 
 export type SessionTarget = { root: string; id: number };
@@ -12,20 +13,87 @@ function send(cmd: UiCommand, target: SessionTarget) {
 	return invoke('agent_cmd', { cmd, target });
 }
 
+export class UnconfirmedRequest extends Error {
+	constructor(readonly requestId: string) {
+		super('未确认本次请求的结果，请核对会话记录，避免重复发送。');
+	}
+}
+
+function sendWork(cmd: UiCommand, target: SessionTarget, retryText?: string) {
+	const requestId = crypto.randomUUID();
+	// An intent has one identity. A dropped reply is never grounds for
+	// resubmitting the prompt or replaying an external tool.
+	return nativeInvoke<{
+		device?: { key: number; root: string; id: number; browser: boolean };
+	} | null>('agent_cmd', {
+		cmd,
+		target,
+		requestId,
+		...(retryText ? { retryText } : {}),
+	})
+		.then((receipt) => {
+			if (receipt?.device)
+				window.dispatchEvent(
+					new CustomEvent('husk:native-device', { detail: receipt.device })
+				);
+			return receipt;
+		})
+		.catch(async (error: unknown) => {
+			if (
+				!error ||
+				typeof error !== 'object' ||
+				!('code' in error) ||
+				error.code !== 'outcome_unknown'
+			)
+				throw desktopError(error);
+			const receipt = await invoke<{ state: string }>('agent_session', {
+				op: 'receipt',
+				path: target.root,
+				id: target.id,
+				payload: { request_id: requestId },
+			}).catch(() => null);
+			if (
+				receipt &&
+				['accepted', 'queued', 'dispatched', 'completed'].includes(
+					receipt.state
+				)
+			)
+				return receipt;
+			throw new UnconfirmedRequest(requestId);
+		});
+}
+
+export const promoteQueued = (
+	expected: string[],
+	index: number,
+	target: SessionTarget,
+	revision?: number
+) =>
+	sendWork(
+		{
+			PromoteQueued: {
+				expected,
+				index,
+				...(revision == null ? {} : { revision }),
+			},
+		},
+		target
+	);
+
 /** A fresh user prompt — starts a turn. */
 export const sendPrompt = (text: string, target: SessionTarget) =>
-	send({ Prompt: { text } }, target);
+	sendWork({ Prompt: { text } }, target);
 
 /** Mid-turn steering text — injected into the running turn. */
 export const steer = (text: string, target: SessionTarget) =>
-	send({ Steer: { text } }, target);
+	sendWork({ Steer: { text } }, target);
 
 /** Mid-run steering for one child of the addressed session. */
 export const steerChild = (
 	childId: number,
 	text: string,
 	target: SessionTarget
-) => send({ SteerChild: { child_id: childId, text } }, target);
+) => sendWork({ SteerChild: { child_id: childId, text } }, target);
 
 /** Replace only the ordered snapshot on which the action was based. */
 export const setQueued = (
@@ -45,7 +113,7 @@ export const setQueued = (
  * already idle, drains it immediately (closes the "turn ended between the
  * user's keystroke and this command" race). */
 export const enqueue = (text: string, target: SessionTarget) =>
-	send({ Enqueue: { text } }, target);
+	sendWork({ Enqueue: { text } }, target);
 
 /** Resolve a pending approval card. `action` names one of the grants the card
  *  offered (`actions` on `ApprovalRequested`): the kernel hands it to the host,
@@ -113,7 +181,7 @@ export const cancelTurn = (target: SessionTarget) => send('Cancel', target);
  *  slash command's programmatic form). Files modified externally after
  *  the agent's write are skipped, not clobbered. */
 export const undoLastTurn = (target: SessionTarget) =>
-	send('UndoLastTurn', target);
+	sendWork('UndoLastTurn', target);
 
 /** Hot-swap provider/model for the next turn. */
 export const setModel = (
@@ -139,7 +207,8 @@ export const setThinkingLevel = (target: SessionTarget, level: string) =>
 
 /** Regenerate the last turn — the kernel rewinds history to the last
  * user prompt and re-runs it (slash intercept + hooks included). */
-export const retryTurn = (target: SessionTarget) => send('Retry', target);
+export const retryTurn = (target: SessionTarget, text?: string) =>
+	sendWork('Retry', target, text);
 
 /** Kernel UI-event queue counters — one `get_ui_stats` read for the status
  * chip. Cheap: atomics on the Rust side, no locking of session actors. */

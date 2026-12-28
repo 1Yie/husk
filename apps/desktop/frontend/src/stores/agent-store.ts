@@ -29,9 +29,8 @@ import {
 	type SessionView,
 	type StreamItem,
 } from '@/features/chat/hooks/stream-view';
-import { markSessionRead, notifyForEvent } from '@/lib/notifications';
+import { notifyForEvent } from '@/lib/notifications';
 import { streams } from './session-stream';
-import { isAppInFront, onAppFront } from '@/lib/desktop-notify';
 import { toast } from '@/lib/toast';
 
 /** Composite view key — workspace root + per-workspace session id. Internal:
@@ -51,10 +50,10 @@ const provisionalView = (): SessionView => ({
 	provisional: true,
 });
 
-/** Running-session keys. `AgentState::is_active` mirror — everything except
- *  Idle/Finished/Failed; a parked workspace's turn counts too, so its sidebar
- *  row keeps the orb while it streams in the background. */
-function isRunningState(state: SessionView['state']): boolean {
+/** A recovery snapshot can confirm a running turn before its next
+ *  StateChanged. Otherwise mirror `AgentState::is_active`. */
+function isRunningView({ state, streaming }: SessionView): boolean {
+	if (streaming) return true;
 	return (
 		state !== null &&
 		state !== 'Idle' &&
@@ -66,7 +65,7 @@ function isRunningState(state: SessionView['state']): boolean {
 function runningKeysOf(views: Map<string, SessionView>): Set<string> {
 	const out = new Set<string>();
 	for (const [k, v] of views) {
-		if (isRunningState(v.state)) out.add(k);
+		if (isRunningView(v)) out.add(k);
 	}
 	return out;
 }
@@ -104,6 +103,7 @@ interface AgentStore {
 	// Header chips.
 	gitInfo: agent.GitInfo | null;
 	ctxWindow: number;
+	orchActive: boolean;
 	modelCost: agent.ModelItem['cost'];
 	routeModels?: agent.ModelItem[];
 
@@ -124,7 +124,8 @@ interface AgentStore {
 			runTotal?: number;
 			taskTotal?: number;
 		},
-		replace?: boolean
+		replace?: boolean,
+		flushed?: UiEvent[]
 	) => void;
 	/** Prepend an older-history page — `items` are folded StreamItems already
 	 *  stamped with global `hi`s. Idempotent: a stale `before` resolves to a page
@@ -210,6 +211,32 @@ function pendingEvents(view: SessionView): UiEvent[] {
 	return events;
 }
 
+/** Status can recover a missed phase transition without replaying an event
+ * or creating a new turn. The caller has checked the snapshot sequence. */
+export function restoreCompaction(
+	root: string,
+	id: number,
+	status: agent.StreamStatus
+) {
+	if (!status.running || status.conflict) return;
+	useAgentStore.setState((s) => {
+		const key = viewKey(root, id);
+		const view = s.views.get(key);
+		if (!view || (view.instance != null && view.instance !== status.instance))
+			return s;
+		const compacting = status.compacting === true;
+		if ((view.state === 'Compacting') === compacting) return s;
+		const views = new Map(s.views);
+		views.set(key, {
+			...view,
+			state: compacting ? 'Compacting' : null,
+			streaming: true,
+			compactionStartedAt: undefined,
+		});
+		return { views, runningKeys: runningKeysOf(views) };
+	});
+}
+
 export function restoreInteractions(
 	root: string,
 	id: number,
@@ -254,39 +281,61 @@ export const useAgentStore = create<AgentStore>((set) => ({
 	activeId: 0,
 	gitInfo: null,
 	ctxWindow: 0,
+	orchActive: false,
 	modelCost: undefined,
 
 	setWorkspaceRoot: (root) => set({ workspaceRoot: root }),
 	setActiveId: (id) => set({ activeId: id }),
 
-	loadView: (root, id, view, meta, replace = false) =>
+	loadView: (root, id, view, meta, replace = false, flushed) =>
 		set((s) => {
 			const k = viewKey(root, id);
-			const existing = replace ? undefined : s.views.get(k);
-			// A buffer the pump minted for a session that had no view yet holds only
-			// the events that streamed in — a fragment, and nothing would ever
-			// complete it. The fold in `view` is the record, so it REPLACES it; the
-			// events it held are persisted already (committed rows or the checkpoint
-			// draft), so none are replayed on top. The live status a fold cannot know
-			// — running state, the turn clock, a parked question — is carried over:
-			// without it the sidebar orb and the streaming header blink off until the
-			// session's next event.
-			if (existing?.provisional) {
+			const cached = s.views.get(k);
+			const existing = replace ? undefined : cached;
+			// A status read can finish before the page, even on a forced reload.
+			if (
+				cached?.codeMode &&
+				(cached.instance == null || cached.instance === view.instance)
+			)
+				view = { ...view, codeMode: cached.codeMode };
+			if (flushed?.length) {
+				// Apply live counts and queue revisions after the persisted totals.
+				view = foldBatch({ ...view, ...meta }, flushed);
+				meta = undefined;
+			}
+			const streaming = existing?.streaming || view.streaming;
+			// A checkpoint can lag a live cost update, even on a provisional
+			// buffer. Authoritative replacements start from their own balance.
+			const sessionCost = existing?.sessionCost ?? view.sessionCost;
+			// An empty cache cannot supply rows for a nonempty page. Preserve
+			// live state (clocks, pending interactions) when filling in history.
+			if (
+				existing &&
+				(existing.provisional ||
+					(!existing.items.length &&
+						view.items.length > 0 &&
+						!existing.historyConflict))
+			) {
 				const next = new Map(s.views);
 				next.set(k, {
 					...applyEvents(
 						meta ? { ...view, ...meta } : view,
 						pendingEvents(existing)
 					),
+					sessionCost,
+					// A provisional view may also be the disconnected actor's last
+					// frame. Only its newer stream tail can override the checkpoint.
+					compactedPrompt: flushed
+						? (existing.compactedPrompt ?? view.compactedPrompt)
+						: view.compactedPrompt,
 					interactionRevision: existing.interactionRevision,
 					attempt: existing.attempt,
 					state: existing.state,
-					streaming: existing.streaming,
+					streaming,
 					turnOpen: existing.turnOpen,
 					turnStartedAt: existing.turnStartedAt,
 					compactionStartedAt: existing.compactionStartedAt,
 					pendingQuestion: existing.pendingQuestion,
-					codeMode: existing.codeMode,
 					// The `bg_list` seed writes a list history never had; a live
 					// `husk:bg_jobs` snapshot is newer than the persisted record.
 					bgJobs: existing.bgJobs,
@@ -318,8 +367,12 @@ export const useAgentStore = create<AgentStore>((set) => ({
 					inc.cacheWriteTokens > 0 ||
 					inc.contextWindow > 0;
 				const usage = !hasReading && incomingReading ? inc : cur;
-				const contextBreakdown =
-					existing.contextBreakdown ?? view.contextBreakdown;
+				const contextBreakdown = hasReading
+					? existing.contextBreakdown
+					: view.contextBreakdown;
+				const compactedPrompt = hasReading
+					? existing.compactedPrompt
+					: (existing.compactedPrompt ?? view.compactedPrompt);
 				// The 子代理 list's whole-log snapshot is not derived from the live
 				// rows and does not go stale with them: a buffer minted before `open`
 				// answered has none, and without seeding it the sidebar would list only
@@ -347,7 +400,10 @@ export const useAgentStore = create<AgentStore>((set) => ({
 				const taskTotal =
 					existing.taskTotal ?? meta?.taskTotal ?? view.taskTotal;
 				if (
+					streaming === existing.streaming &&
 					usage === existing.usage &&
+					sessionCost === existing.sessionCost &&
+					compactedPrompt === existing.compactedPrompt &&
 					contextBreakdown === existing.contextBreakdown &&
 					feedChildren === existing.feedChildren &&
 					historyStart === existing.historyStart &&
@@ -362,7 +418,10 @@ export const useAgentStore = create<AgentStore>((set) => ({
 				const next = new Map(s.views);
 				next.set(k, {
 					...existing,
+					streaming,
 					usage,
+					sessionCost,
+					compactedPrompt,
 					contextBreakdown,
 					feedChildren,
 					historyStart,
@@ -372,7 +431,13 @@ export const useAgentStore = create<AgentStore>((set) => ({
 					runTotal,
 					taskTotal,
 				});
-				return { views: next };
+				return {
+					views: next,
+					runningKeys:
+						streaming && !s.runningKeys.has(k)
+							? new Set(s.runningKeys).add(k)
+							: s.runningKeys,
+				};
 			}
 			const next = new Map(s.views);
 			next.set(k, meta ? { ...view, ...meta } : view);
@@ -697,7 +762,7 @@ export function viewNow(root: string, id: number): SessionView | undefined {
  *  died with the process when nothing is running any more. */
 export function isRunningNow(root: string, id: number): boolean {
 	const v = useAgentStore.getState().views.get(viewKey(root, id));
-	return v ? isRunningState(v.state) : false;
+	return v ? isRunningView(v) : false;
 }
 
 /** Whether a session has a delegated subagent still running — a boolean, so a
@@ -744,7 +809,9 @@ export function useAgentChips(usage: SessionView['usage']): {
 	modelCost: agent.ModelItem['cost'];
 } {
 	const gitInfo = useAgentStore((s) => s.gitInfo);
-	const ctxWindow = useAgentStore((s) => s.ctxWindow);
+	const ctxWindow = useAgentStore((s) =>
+		s.orchActive && usage.contextWindow > 0 ? usage.contextWindow : s.ctxWindow
+	);
 	const modelCost = useAgentStore((s) => usageCost(s.routeModels, usage));
 	return { gitInfo, ctxWindow, modelCost };
 }
@@ -769,11 +836,15 @@ let chipsSeq = 0;
 
 /** Refresh after the actor confirms a deployment or the selection changes. */
 export function refreshAgentChips() {
+	const seq = ++chipsSeq;
+	const root = useAgentStore.getState().workspaceRoot;
 	void agent
 		.getGitInfo()
-		.then((g) => useAgentStore.setState({ gitInfo: g }))
+		.then((g) => {
+			if (seq === chipsSeq && useAgentStore.getState().workspaceRoot === root)
+				useAgentStore.setState({ gitInfo: g });
+		})
 		.catch(() => {});
-	const seq = ++chipsSeq;
 	void agent
 		.getModelInfo()
 		.then((info) => {
@@ -786,12 +857,9 @@ export function refreshAgentChips() {
 						m.model === info.active_model && m.provider === info.active_provider
 				) ?? info.models.find((m) => m.model === info.active_model);
 			useAgentStore.setState({
-				// A model with no declared window (a bare id in `config.toml`, or one
-				// whose provider was since removed) must NOT inherit the previous
-				// model's — that is what pinned the header to a stale window while the
-				// session actually ran something else. Clearing lets `TitleBar` fall
-				// back to THIS session's own recorded usage.
-				ctxWindow: cur?.context_window ?? 0,
+				// Match the engine default for a direct model with no declared window.
+				ctxWindow: cur?.context_window || 256_000,
+				orchActive: info.active_orch === 'on',
 				modelCost: cur?.cost,
 				routeModels: info.models,
 			});
@@ -952,6 +1020,7 @@ export function initAgentStore(): () => void {
 					}
 					continue;
 				}
+				streams.recordApplied(k, env);
 				const g = byView.get(k);
 				if (g) g.push(event);
 				else byView.set(k, [event]);
@@ -975,6 +1044,72 @@ export function initAgentStore(): () => void {
 			console.error('agent event batch failed:', error);
 		}
 	};
+
+	let stopConnection: (() => void) | undefined;
+	void agent
+		.onCoreConnection((state) => {
+			if (disposed) return;
+			const disconnected =
+				state === 'disconnected' ||
+				state === 'shutdown' ||
+				state === 'upgrading';
+			if (
+				disconnected ||
+				state === 'reconnected' ||
+				state === 'resync' ||
+				state === 'selection_removed'
+			) {
+				if (timer != null) clearTimeout(timer);
+				timer = null;
+				queue.length = 0;
+				streams.clear();
+				++chipsSeq;
+				if (disconnected) {
+					// Pending approval and question cards belong to the old binding.
+					// The composer's unsent drafts live separately from these buffers.
+					useAgentStore.setState(({ views, workspaceRoot, activeId }) => {
+						const visible = viewKey(workspaceRoot, activeId);
+						const retained = new Map<string, SessionView>();
+						for (const [key, view] of views) {
+							if (key !== visible && !view.historyConflict) continue;
+							// Keep the visible transcript until the new snapshot arrives.
+							// Only conflicts must survive an ordinary history reload.
+							retained.set(key, {
+								...view,
+								state: null,
+								turnOpen: false,
+								streaming: false,
+								provisional: !view.historyConflict,
+								instance: undefined,
+								conflictId: undefined,
+								codeMode: undefined,
+								pendingSteers: [],
+								pendingQuestion: undefined,
+								interactionRevision: (view.interactionRevision ?? 0) + 1,
+								items: view.items.flatMap((row): StreamItem[] => {
+									if (row.kind === 'approval' && !row.resolved) return [];
+									if (
+										row.kind === 'tool' &&
+										row.approval &&
+										!row.approval.resolved
+									)
+										return [{ ...row, approval: undefined }];
+									return [row];
+								}),
+							});
+						}
+						return { views: retained, runningKeys: EMPTY_KEYS };
+					});
+				}
+			}
+			window.dispatchEvent(
+				new CustomEvent('husk:core-connection', { detail: state })
+			);
+		})
+		.then((stop) => {
+			if (disposed) stop();
+			else stopConnection = stop;
+		});
 
 	void agent
 		.onAgentEvent((env) => {
@@ -1060,15 +1195,6 @@ export function initAgentStore(): () => void {
 	// at the now-stale chip and the 改动 pill.
 	window.addEventListener('focus', refreshAgentChips);
 
-	// A foreground session that rang while the window was away is on screen
-	// again the moment the window is — its rows count as read, the same as
-	// opening it from the sidebar.
-	const readForeground = () => {
-		if (!isAppInFront()) return;
-		const s = useAgentStore.getState();
-		markSessionRead(s.workspaceRoot, s.activeId);
-	};
-	const stopFront = onAppFront(readForeground);
 	disposeStore = () => {
 		if (disposed) return;
 		disposed = true;
@@ -1076,10 +1202,10 @@ export function initAgentStore(): () => void {
 		if (timer !== null) clearTimeout(timer);
 		queue.length = 0;
 		unlisten?.();
+		stopConnection?.();
 		unsubscribe();
 		window.removeEventListener(agent.CONFIG_CHANGED_EVENT, refreshAgentChips);
 		window.removeEventListener('focus', refreshAgentChips);
-		stopFront();
 		++chipsSeq; // pending model reads from a disposed subscription are stale
 		disposeStore = null;
 	};

@@ -1,4 +1,4 @@
-import type { AgentEventEnvelope } from '@/types';
+import type { AgentEventEnvelope, UiEvent } from '@/types';
 import type { StreamStatus } from '@/lib/agent-ipc/sessions';
 
 // Session-local sequence numbers are assigned before native delivery. Keep the
@@ -8,11 +8,41 @@ export class SessionStreams {
 		string,
 		{ instance: number; sequence: number; cutoff: number; gap: boolean }
 	>();
+	// Only retain events already flushed while a cold page is being folded.
+	// Events still waiting in the frame queue will land on the page normally.
+	private folds = new Map<
+		string,
+		{ status: StreamStatus; events: UiEvent[] }
+	>();
+	beginFold(key: string, status: StreamStatus) {
+		const fold = { status, events: [] as UiEvent[] };
+		this.folds.set(key, fold);
+		return {
+			events: fold.events,
+			dispose: () => {
+				if (this.folds.get(key) === fold) this.folds.delete(key);
+			},
+		};
+	}
+	recordApplied(key: string, env: AgentEventEnvelope) {
+		const fold = this.folds.get(key);
+		if (
+			fold &&
+			fold.status.instance === env.instance &&
+			(env.session_seq ?? 0) > fold.status.sequence
+		)
+			fold.events.push(env.event);
+	}
+	newerInstance(key: string, status: StreamStatus) {
+		return (this.cursors.get(key)?.instance ?? 0) > status.instance;
+	}
 	clear() {
+		this.folds.clear();
 		this.cursors.clear();
 	}
 	drop(key: string) {
 		this.cursors.delete(key);
+		this.folds.delete(key);
 	}
 	accept(key: string, env: AgentEventEnvelope) {
 		const { instance, session_seq: sequence } = env;
@@ -72,6 +102,13 @@ export class SessionStreams {
 				cursor.instance !== status.instance ||
 				cursor.sequence < status.sequence)
 		);
+	}
+	// A page can supply the missing base below newer events. Mark the
+	// covered prefix without moving the live cursor back or hiding a gap.
+	coverPrefix(key: string, status: StreamStatus) {
+		const cursor = this.cursors.get(key);
+		if (cursor?.instance === status.instance)
+			cursor.cutoff = Math.max(cursor.cutoff, status.sequence);
 	}
 	snapshot(key: string, status: StreamStatus) {
 		if (this.newer(key, status)) return false;

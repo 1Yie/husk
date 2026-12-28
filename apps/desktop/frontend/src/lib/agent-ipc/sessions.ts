@@ -1,6 +1,6 @@
 // Agent session ops — `agent_session` invokes (sidebar list/new/open).
 
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from './invoke';
 import type { SessionTarget } from './commands';
 import type {
 	ChatMessage,
@@ -12,6 +12,10 @@ import type {
 	SidebarSummary,
 } from '@/types';
 import type { BgJob } from '@/features/chat/hooks/stream-view';
+
+export function resumeCore() {
+	return invoke<void>('agent_session', { op: 'resume_core' });
+}
 
 /** Sidebar project tree — every recent workspace with its full conversation
  * list; the active workspace is first and carries the live running flags. */
@@ -74,6 +78,10 @@ export function sessionTitle(root: string, id: number) {
 	});
 }
 
+export function enterDraft(root: string) {
+	return invoke<void>('agent_session', { op: 'draft', path: root });
+}
+
 export async function newSession(root: string) {
 	const r = await invoke<{ active: number }>('agent_session', {
 		op: 'new',
@@ -82,9 +90,18 @@ export async function newSession(root: string) {
 	return r.active;
 }
 
-/** Persisted last-turn usage — rides along on ops that return history so
- * a rebuilt view seeds the header meter instead of showing zeros. */
+/** Absolute amount priced by Core across the whole session. */
+export interface SessionCost {
+	total: number | null;
+	partial: boolean;
+}
+
+/** Persisted latest usage and session bill, independent of the history page. */
 export interface SessionUsage {
+	/** Estimate after compaction, until the next measured request. */
+	compacted_prompt?: number;
+	/** Older recordings only have a single usage sample. */
+	session_cost?: SessionCost;
 	provider?: string;
 	model?: string;
 	prompt: number;
@@ -106,20 +123,52 @@ export interface StreamStatus {
 	instance: number;
 	sequence: number;
 	running: boolean;
+	compacting?: boolean;
 	conflict: boolean;
+	conflict_id?: string;
 }
+export interface InterruptedRequest {
+	client_id: string;
+	request_id: string;
+	turn: string;
+	operation?: string;
+	input?: string | null;
+	remaining?: number;
+}
+
+export function acknowledgeRequest(
+	root: string,
+	id: number,
+	{ client_id, request_id, turn }: InterruptedRequest
+) {
+	return invoke('agent_session', {
+		op: 'ack_request',
+		path: root,
+		id,
+		payload: { client_id, request_id, turn },
+	});
+}
+
 export interface StreamSnapshot {
 	stream?: StreamStatus;
 	queue_revision?: number;
+	interrupted_requests?: InterruptedRequest[];
+	interrupted_request_turns?: string[];
+	editor_active?: boolean;
 	interrupted?: { id: number; text: string } | null;
 	revision?: string;
 }
 
-export function streamStatus(root: string, id: number) {
+export function streamStatus(
+	root: string,
+	id: number,
+	reviews: InterruptedRequest[] = []
+) {
 	return invoke<StreamSnapshot>('agent_session', {
 		op: 'stream_status',
 		path: root,
 		id,
+		payload: { review_turns: reviews.map((row) => row.turn) },
 	});
 }
 export function acknowledgeQueue(root: string, id: number, claim: number) {
@@ -133,7 +182,8 @@ export function acknowledgeQueue(root: string, id: number, claim: number) {
 export async function openSession(
 	root: string,
 	id: number,
-	op: 'open' | 'recover_view' | 'reload_conflict' = 'open'
+	op: 'open' | 'recover_view' | 'reload_conflict' = 'open',
+	conflictId?: string
 ) {
 	const r = await invoke<
 		StreamSnapshot & {
@@ -151,7 +201,15 @@ export async function openSession(
 	>(
 		'agent_session',
 		op === 'reload_conflict'
-			? { op: 'open', path: root, id, payload: { discard_conflict: true } }
+			? {
+					op: 'open',
+					path: root,
+					id,
+					payload: {
+						discard_conflict: true,
+						conflict_id: conflictId,
+					},
+				}
 			: { op, path: root, id }
 	);
 	return r;
@@ -239,6 +297,40 @@ export async function historyPage({ root, id }: SessionTarget, before: number) {
 	});
 }
 
+type FeedCursor = { from: number; snapshot: string };
+
+async function readFeed<T>(
+	op: 'changes_feed' | 'tool_rows_feed',
+	{ root, id }: SessionTarget,
+	tools: readonly string[]
+) {
+	const rows: T[] = [];
+	let cursor: FeedCursor | undefined;
+	for (;;) {
+		const page: { rows: T[]; next_cursor?: FeedCursor | null } = await invoke(
+			'agent_session',
+			{
+				op,
+				path: root,
+				id,
+				payload: { tools, paged: true, ...(cursor ? { cursor } : {}) },
+			}
+		);
+		// Filtered pages may be empty, so only the server cursor tells us
+		// when the complete, single-revision summary has been received.
+		for (const row of page.rows) rows.push(row);
+		const next = page.next_cursor;
+		if (!next) return { rows };
+		if (
+			!Number.isSafeInteger(next.from) ||
+			next.from <= (cursor?.from ?? 0) ||
+			!next.snapshot
+		)
+			throw new Error('工具记录分页无效，请刷新会话');
+		cursor = next;
+	}
+}
+
 /** One write-tool result from the WHOLE persisted log. `content` is the tool's
  *  own result text (a unified diff); `args` is the raw call arguments, which
  *  name the file for artifact writers. */
@@ -252,16 +344,8 @@ export interface ChangeFeedRow {
  *  `open` returns the newest slice only, so the changes panel and the
  *  artifacts dock rebuild from here — otherwise a long session reopens with
  *  fewer files than it wrote. */
-export async function changesFeed(
-	{ root, id }: SessionTarget,
-	tools: readonly string[]
-) {
-	return invoke<{ rows: ChangeFeedRow[] }>('agent_session', {
-		op: 'changes_feed',
-		path: root,
-		id,
-		payload: { tools },
-	});
+export function changesFeed(target: SessionTarget, tools: readonly string[]) {
+	return readFeed<ChangeFeedRow>('changes_feed', target, tools);
 }
 
 /** One result of a named tool from the WHOLE persisted log. Unlike
@@ -280,17 +364,12 @@ export interface ToolFeedRow {
  *  子代理 sidebar lists the whole session while `open` returns only its newest
  *  slice, so it rebuilds from here; `index` lets the caller point at the row the
  *  view already holds instead of duplicating its card. */
-export async function toolRowsFeed(
+export function toolRowsFeed(
 	id: number,
 	tools: readonly string[],
 	root: string
 ) {
-	return invoke<{ rows: ToolFeedRow[] }>('agent_session', {
-		op: 'tool_rows_feed',
-		path: root,
-		id,
-		payload: { tools },
-	});
+	return readFeed<ToolFeedRow>('tool_rows_feed', { root, id }, tools);
 }
 
 /** A delegated child's own history — the body its card replays after a reopen.
@@ -364,10 +443,23 @@ export function workspaceChanges(root?: string) {
 
 /** Duplicate a session's history into a fresh session (which becomes the
  * active one) — returns the new id + the copied history. */
-export async function forkSession({ root, id }: SessionTarget) {
+export async function forkSession(
+	{ root, id }: SessionTarget,
+	conflictId?: string
+) {
 	return invoke<Awaited<ReturnType<typeof openSession>> & { id: number }>(
 		'agent_session',
-		{ op: 'fork', path: root, id }
+		conflictId != null
+			? {
+					op: 'fork',
+					path: root,
+					id,
+					payload: {
+						preserve_conflict: true,
+						conflict_id: conflictId,
+					},
+				}
+			: { op: 'fork', path: root, id }
 	);
 }
 
@@ -454,8 +546,7 @@ export interface WorkspaceInfo {
 	name: string;
 	/** Authoritative office-mode flag from the host (canonicalized). */
 	is_office?: boolean;
-	/** `~/.local/share/husk/office` — the office pseudo-workspace root; fallback
-	 *  for callers without `is_office`. */
+	/** Active profile's data/office directory. Fallback when is_office is absent. */
 	office_root?: string;
 	/** Present when sessions/settings use process-local, non-durable storage. */
 	storage_warning?: string | null;
@@ -618,8 +709,7 @@ export interface ModelItem {
 	supports_fast_mode?: boolean;
 	supports_ultra_fast_mode?: boolean;
 	context_window?: number;
-	/** $/1M tokens — from the model's config `cost` block. Absent when the
-	 * model carries no pricing; the header cost chip hides itself then. */
+	/** $/1M tokens from the model's config `cost` block, when declared. */
 	cost?: {
 		input?: number;
 		output?: number;
@@ -672,6 +762,16 @@ export function getModelInfo(opts?: { defaults?: boolean }) {
 	});
 }
 
+/** First-send only. Unlike a picker refresh this waits for prior actor commands. */
+export function confirmedModelInfo(root: string, id: number) {
+	return invoke<ModelInfo>('agent_session', {
+		op: 'model_info',
+		path: root,
+		id,
+		payload: { after_changes: true },
+	});
+}
+
 /** Acknowledged by the host after applying the session preference. */
 export function setFastMode(tier: FastTier, id: number, root: string) {
 	return invoke<{ fast_mode: FastTier }>('agent_session', {
@@ -684,7 +784,16 @@ export function setFastMode(tier: FastTier, id: number, root: string) {
 
 /** A discovered MCP/plugin manifest (listing only — the server is never
  * spawned for the settings display). */
+export type PluginScope = 'once' | 'client' | 'session' | 'workspace';
 export interface PluginItem {
+	grantTarget?: string;
+	revision?: string;
+	epoch?: number;
+	scope?: PluginScope | 'process' | null;
+	contexts?: number;
+	supported?: boolean;
+	inUseElsewhere?: boolean;
+	oneShotInFlight?: boolean;
 	id: string;
 	name: string;
 	/** Manifest version — "" for servers added through the UI (a remote server
@@ -694,6 +803,8 @@ export interface PluginItem {
 	 *  runtime to describe). The UI never filters on this: what a manifest IS
 	 *  is decided by its shape — `entry` makes a bridge, `hooks` make a plugin. */
 	kind?: string | null;
+	/** Original stdio spelling, safe to prefill without persisting a machine-specific binding. */
+	editEntry?: { command: string; args: string[] } | null;
 	/** The bridge to a server — absent entirely for a pure plugin. */
 	entry?:
 		| {
@@ -710,14 +821,12 @@ export interface PluginItem {
 	/** Lifecycle hooks the plugin declares — a local command per event name
 	 *  (`before_tool_execute`, `on_user_input`, …). Present even when the plugin
 	 *  never loaded, so an untrusted manifest still shows what it would run. */
-	hooks?: { event: string; command: string }[];
+	hooks?: { event: string; command: string | null; args?: string[] }[];
 	/** Consent state for a repo-local manifest. Untrusted repo-local plugins
 	 *  never load (their hooks are local code), so the card offers to trust one. */
 	trusted?: boolean;
 	repoLocal?: boolean;
-	/** The user's persisted on/off intent — `plugin-state.json`. NOT the live
-	 *  load state: a failed or untrusted plugin still reads `enabled: true`
-	 *  (it would run once the blocker clears). */
+	/** Current availability to this window and selected session. */
 	enabled?: boolean;
 	commands: number;
 	/** Declared slash commands — name/qualified/description — so a tool or
@@ -779,6 +888,7 @@ export interface RuleItem {
  * read-only: system-prompt template, live model info, skills, MCP
  * plugins, subagent specs and rules. */
 export interface AgentOverview {
+	grantTarget?: string;
 	instructions: string;
 	model: ModelInfo;
 	skills: SkillItem[];
@@ -855,6 +965,9 @@ export function getUsageStats() {
 }
 
 export function addMcp(p: {
+	grantTarget?: string;
+	revision?: string;
+	epoch?: number;
 	id: string;
 	source?: string;
 	name: string;
@@ -879,43 +992,49 @@ export interface McpProbe {
 }
 
 /** Replace the live connection and return the status published by the router. */
-export function probeMcp({ id, dir: source }: PluginItem) {
-	return invoke<McpProbe>('mcp_probe', { id, source });
-}
-
-/** Re-read the plugin dirs and swap the live router. Sessions share the handle
- *  the engine reads per request, so a server added in settings reaches the agent
- *  on the next turn — no restart. */
-export function reloadMcp() {
-	return invoke<{ plugins: unknown[] }>('agent_session', { op: 'reload_mcp' });
-}
-
-/** Grant a repo-local plugin consent to load, then reload the router so it
- *  comes up without a restart. A plugin hook runs a local command, so this is
- *  the gate between a cloned repo and code execution. */
-export function trustMcp({ id, dir: source }: PluginItem) {
-	return invoke<{ plugins: PluginItem[] }>('agent_session', {
-		op: 'trust_mcp',
-		payload: { id, source },
+export function probeMcp({
+	id,
+	dir: source,
+	revision,
+	epoch,
+	grantTarget,
+}: PluginItem) {
+	return invoke<McpProbe>('mcp_probe', {
+		id,
+		source,
+		revision,
+		epoch,
+		grantTarget,
 	});
 }
 
-/** Persist a plugin/MCP's on/off toggle (`plugin-state.json`) and reload —
- *  hooks stop firing / tools stop advertising on the next turn. */
+export function reloadMcp() {
+	return invoke<{ plugins: PluginItem[] }>('agent_session', {
+		op: 'reload_mcp',
+	});
+}
+
 export function setPluginEnabled(
-	{ id, dir: source }: PluginItem,
-	enabled: boolean
+	{ id, dir: source, revision, epoch, grantTarget }: PluginItem,
+	enabled: boolean,
+	scope: PluginScope = 'client'
 ) {
 	return invoke<{ plugins: PluginItem[] }>('agent_session', {
 		op: 'set_plugin_enabled',
-		payload: { id, source, enabled },
+		payload: { id, source, revision, epoch, enabled, scope, grantTarget },
 	});
 }
 
-export function removeMcp({ id, dir: source }: PluginItem) {
+export function removeMcp({
+	id,
+	dir: source,
+	revision,
+	epoch,
+	grantTarget,
+}: PluginItem) {
 	return invoke<{ success: boolean }>('agent_session', {
 		op: 'remove_mcp',
-		payload: { id, source },
+		payload: { id, source, revision, epoch, grantTarget },
 	});
 }
 
@@ -1076,10 +1195,24 @@ export function notifyDesktop(
 	attention = false,
 	target?: NotificationTarget
 ) {
-	return invoke<{ success: boolean }>('agent_session', {
+	return invoke<{ success: boolean; key?: string | null }>('agent_session', {
 		op: 'notify',
 		payload: { title, body, attention, target },
 	});
+}
+
+export function dismissDesktopNotification(key: string) {
+	return invoke<void>('agent_session', {
+		op: 'dismiss_notification',
+		payload: { key },
+	});
+}
+
+export function notificationPermission() {
+	return invoke<'denied' | 'pending' | 'authorized' | 'unavailable'>(
+		'agent_session',
+		{ op: 'notification_permission' }
+	);
 }
 
 /** Ask the shell for one cue tone. The webview owns the rule (which event,
@@ -1205,6 +1338,7 @@ export function relaunchApp() {
 }
 
 export interface AppConfigData {
+	revision: string;
 	path?: string;
 	config: Record<string, unknown>;
 	/** Set when the file on disk exists but does not parse. The editor must
@@ -1236,10 +1370,13 @@ export function getProviderApiKey(provider: string) {
 	});
 }
 
-export function saveAppConfig(payload: any) {
-	return invoke<{ success: boolean }>('agent_session', {
+export function saveAppConfig(
+	config: Record<string, unknown>,
+	revision: string
+) {
+	return invoke<{ success: boolean; revision: string }>('agent_session', {
 		op: 'save_app_config',
-		payload,
+		payload: { config, revision },
 	}).then((r) => {
 		notifyConfigChanged();
 		return r;
@@ -1457,6 +1594,12 @@ export function memoryPageRevision(
 	});
 }
 export interface MemoryOverview {
+	runtime?: {
+		profile: string;
+		path: string | null;
+		pid: number;
+		version: string;
+	};
 	page_workspace?: string;
 	auto_pages?: boolean;
 	pages?: MemoryPage[];
@@ -1561,11 +1704,11 @@ export function clearMemory(table: string, workspace?: string) {
 	});
 }
 
-/** User-level developer overrides — `~/.config/husk/settings.toml`. Each
+/** Desktop overrides in the active native directory's `settings.toml`. Each
  *  field is `null` when unset (falls back to the compiled default). These
  *  can break the GUI (`renderer = "wayland"` on a driver that can't do
  *  it, `gpu_acceleration = false` on a stack that needs hardware GL) —
- *  the recovery path is a single obvious file beside `config.toml`. */
+ *  the file can be edited by hand even if the GUI won't start. */
 export interface DevConfig {
 	/** "x11" | "wayland" — GTK/WebKitGTK backend. null = follow the session. */
 	renderer?: 'x11' | 'wayland' | null;
@@ -1583,7 +1726,7 @@ export interface DevConfig {
 	devtools?: boolean | null;
 	/** `true` → the "开发者选项" settings entry shows in the left nav.
 	 *  Hidden by default — opting in is a manual edit of
-	 *  `~/.config/husk/settings.toml` (`developer_ui = true`) + relaunch. */
+	 *  `settings.toml` (`developer_ui = true`) + relaunch. */
 	developer_ui?: boolean | null;
 }
 
@@ -1752,7 +1895,7 @@ export function listPluginCommands() {
  * prompt payload inlines it: `text` carries `content` (32KB-capped),
  * `image` rides the wire as a real image part when the model declares
  * vision, `binary` stays a path reference. `path` is the staged copy
- * inside `.husk/attachments/` — sandbox-visible; `data_url` is the
+ * inside the workspace’s `.husk/attachments/`. `data_url` is the
  * image's inline preview (chips + user bubble). */
 export interface Attachment {
 	path: string;

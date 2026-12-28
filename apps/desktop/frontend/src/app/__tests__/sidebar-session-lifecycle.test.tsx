@@ -11,8 +11,17 @@ import { beforeEach, expect, test, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useSshProjects } from '@/features/terminal/stores/ssh-projects';
 import { App } from '../App';
+import { useDockStore } from '@/features/chat/components/dock/state';
+import { useBrowserDock } from '@/features/chat/components/dock/use-browser-dock';
+import { sendPrompt } from '@/lib/agent-ipc/commands';
+import {
+	notify as addNotice,
+	clearAll,
+	notificationsNow,
+} from '@/lib/notifications';
+import { toast } from '@/lib/toast';
 import { streams } from '@/stores/session-stream';
-import { useAgentStore } from '@/stores/agent-store';
+import { initAgentStore, useAgentStore } from '@/stores/agent-store';
 import { emptyView } from '@/features/chat/hooks/stream-view';
 import { deferred, emitTauriEvent, mockCommand, tauri } from '@/test/tauri';
 import type { ProjectSessionRow, SidebarSummary } from '@/types';
@@ -47,6 +56,9 @@ vi.mock(
 			SessionSidebar: (props: ComponentProps<typeof actual.SessionSidebar>) => (
 				<>
 					<button onClick={props.onNew}>new session</button>
+					<button onClick={() => props.onSwitchMode?.('/b')}>
+						switch to b
+					</button>
 					<button onClick={() => props.onOpenSession('/a', 70)}>open 70</button>
 					<button onClick={() => props.onOpenSession('/b', 41)}>
 						open b 41
@@ -65,26 +77,38 @@ vi.mock('@/components/title-bar', () => ({
 }));
 vi.mock('@/features/chat/components/chat-stream', () => ({
 	ChatStream: ({
+		view,
 		loading,
 		onLoadOlder,
 	}: {
+		view: ReturnType<typeof emptyView>;
 		loading: boolean;
 		onLoadOlder?: () => Promise<boolean>;
 	}) => (
 		<div data-testid="chat-stream" data-loading={String(loading)}>
+			{view.items.map((item) =>
+				item.kind === 'user' || item.kind === 'assistant' ? item.text : null
+			)}
 			<button onClick={onLoadOlder}>load older</button>
 		</div>
 	),
 }));
 vi.mock('@/features/chat/components/composer-bar', () => ({
 	ComposerBar: ({
+		view,
 		onEnsureSession,
+		onSendBlocked,
 	}: {
-		onEnsureSession?: (
-			draft: Record<string, unknown>
-		) => Promise<number | null>;
+		view: { streaming: boolean };
+		onSendBlocked?: () => void;
+		onEnsureSession?: import('@/features/chat/components/composer-bar').EnsureDraftSession;
 	}) => (
-		<button data-testid="composer" onClick={() => void onEnsureSession?.({})}>
+		<button
+			data-testid="composer"
+			data-streaming={String(view.streaming)}
+			data-blocked={String(!!onSendBlocked)}
+			onClick={onSendBlocked ?? (() => void onEnsureSession?.({}, () => true))}
+		>
 			send
 		</button>
 	),
@@ -118,11 +142,19 @@ const row = (id: number): ProjectSessionRow => ({
 	archived: false,
 });
 beforeEach(() => {
+	clearAll();
 	streams.clear();
 	useAgentStore.setState(useAgentStore.getInitialState(), true);
 });
 function install() {
+	mockCommand('agent_session', () => null, 'draft');
 	const state = { active: 2, generation: '1' };
+	mockCommand('agent_session', () => ({ rows: [] }), 'tool_rows_feed');
+	mockCommand(
+		'agent_session',
+		() => ({ children: [], approvals: [] }),
+		'active_children'
+	);
 	mockCommand(
 		'agent_session',
 		() => ({ root: '/a', name: 'a', active: state.active, recents: [] }),
@@ -529,6 +561,10 @@ test('new session stays in draft mode until the first send creates it', async ()
 	await flush();
 	fireEvent.click(screen.getByText('new session'));
 	await flush();
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'draft',
+		path: '/a',
+	});
 	expect(tauri.invoke.mock.calls.some(([, args]) => args?.op === 'new')).toBe(
 		false
 	);
@@ -1204,6 +1240,158 @@ test('Remote waits for a folder selection after handing SMB sign-in to the syste
 	expect(activate).not.toHaveBeenCalled();
 });
 
+test('reviewing interrupted work advances the saved list without resubmission', async () => {
+	vi.useFakeTimers();
+	const { open } = install();
+	const stream = { instance: 4, sequence: 7, running: false, conflict: false };
+	const rows = ['first', 'next'].map((turn) => ({
+		client_id: 'window',
+		request_id: 'id-' + turn,
+		turn,
+		input: 'review ' + turn,
+	}));
+	mockCommand(
+		'agent_session',
+		() => ({
+			stream,
+			interrupted_request_turns: rows.slice(0, 1).map((r) => r.turn),
+		}),
+		'stream_status'
+	);
+	const recover = vi.fn(() => ({
+		active: 2,
+		history: [],
+		stream,
+		interrupted_requests: rows.length
+			? [{ ...rows[0], remaining: rows.length - 1 }]
+			: [],
+	}));
+	mockCommand('agent_session', recover, 'recover_view');
+	const acknowledge = vi.fn(() => {
+		rows.shift();
+	});
+	mockCommand('agent_session', acknowledge, 'ack_request');
+	const send = vi.fn();
+	mockCommand('agent_cmd', send);
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	streams.snapshot('/a:2', stream);
+	fireEvent.focus(window);
+	await flush();
+	expect(screen.getByText('review first')).toBeInTheDocument();
+	expect(screen.getByText(/还有 1 条记录待核对/)).toBeInTheDocument();
+	fireEvent.focus(window);
+	await flush();
+	expect(recover).toHaveBeenCalledTimes(1);
+	fireEvent.click(screen.getByRole('button', { name: '已核对' }));
+	await flush();
+	expect(acknowledge).toHaveBeenCalledWith({
+		op: 'ack_request',
+		path: '/a',
+		id: 2,
+		payload: { client_id: 'window', request_id: 'id-first', turn: 'first' },
+	});
+	expect(screen.getByText('review next')).toBeInTheDocument();
+	expect(screen.queryByText(/还有 .* 条记录待核对/)).toBeNull();
+	expect(open).toHaveBeenCalledTimes(1);
+	expect(send).not.toHaveBeenCalled();
+});
+
+test.each([false, true])(
+	'cold open and focus recover compaction without replaying a prompt (editor=%s)',
+	async (editor_active) => {
+		vi.useFakeTimers();
+		install();
+		const stream = {
+			instance: 4,
+			sequence: 1,
+			running: true,
+			compacting: true,
+			conflict: false,
+		};
+		mockCommand(
+			'agent_session',
+			() => ({
+				active: 2,
+				history: [{ role: 'user', content: 'keep me' }],
+				editor_active,
+				stream,
+			}),
+			'open'
+		);
+		mockCommand(
+			'agent_session',
+			() => ({ stream, editor_active }),
+			'stream_status'
+		);
+		render(<App />);
+		await flush();
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(100);
+		});
+		const view = () => useAgentStore.getState().views.get('/a:2');
+		expect(view()).toMatchObject({
+			state: 'Compacting',
+			streaming: true,
+			turnOpen: false,
+		});
+		expect(useAgentStore.getState().runningKeys.has('/a:2')).toBe(true);
+		expect(screen.getByTestId('composer')).toHaveAttribute(
+			'data-blocked',
+			String(editor_active)
+		);
+		stream.sequence++;
+		stream.compacting = false;
+		fireEvent.focus(window);
+		await flush();
+		expect(view()?.state).not.toBe('Compacting');
+		expect(view()?.streaming).toBe(true);
+		stream.sequence++;
+		stream.compacting = true;
+		fireEvent.focus(window);
+		await flush();
+		expect(view()?.state).toBe('Compacting');
+		expect(view()?.items).toMatchObject([{ kind: 'user', text: 'keep me' }]);
+		expect(screen.getByTestId('composer')).toHaveAttribute(
+			'data-blocked',
+			String(editor_active)
+		);
+	}
+);
+
+test('focus refreshes a completed ACP turn without a local stream event', async () => {
+	vi.useFakeTimers();
+	const { open } = install();
+	const stream = { instance: 4, sequence: 7, running: false, conflict: false };
+	const status = { stream, revision: 'acp1' };
+	mockCommand('agent_session', () => status, 'stream_status');
+	const recover = vi.fn(() => ({
+		active: 2,
+		history: [{ role: 'assistant', content: status.revision }],
+		...status,
+	}));
+	mockCommand('agent_session', recover, 'recover_view');
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	streams.snapshot('/a:2', stream);
+	for (const revision of ['acp1', 'acp2', 'acp2']) {
+		status.revision = revision;
+		fireEvent.focus(window);
+		await flush();
+		expect(useAgentStore.getState().views.get('/a:2')?.historyRevision).toBe(
+			revision
+		);
+	}
+	expect(recover).toHaveBeenCalledTimes(2);
+	expect(open).toHaveBeenCalledTimes(1);
+});
+
 test('focus repairs a lost terminal event without selecting or restarting the actor', async () => {
 	vi.useFakeTimers();
 	const { open } = install();
@@ -1250,7 +1438,189 @@ test('focus repairs a lost terminal event without selecting or restarting the ac
 	expect(recover).toHaveBeenCalledTimes(1);
 });
 
+test('an unsaved result can be reviewed without replacing the local transcript', async () => {
+	vi.useFakeTimers();
+	install();
+	const stream = { instance: 4, sequence: 7, running: false, conflict: true };
+	const rows = [
+		{
+			turn: 'uncertain',
+			client_id: 'window',
+			request_id: 'device',
+			input: 'check the device',
+		},
+	];
+	mockCommand(
+		'agent_session',
+		() => ({
+			active: 2,
+			history: [{ role: 'user', content: 'local transcript' }],
+			stream,
+		}),
+		'open'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({
+			stream,
+			interrupted_request_turns: rows.map((r) => r.turn),
+			interrupted_requests: [...rows],
+		}),
+		'stream_status'
+	);
+	const recover = vi.fn(() => Promise.reject('unreadable snapshot'));
+	mockCommand('agent_session', recover, 'recover_view');
+	mockCommand('agent_session', () => rows.shift(), 'ack_request');
+	const send = vi.fn();
+	mockCommand('agent_cmd', send);
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	expect(screen.getByText('check the device')).toBeVisible();
+	expect(screen.getByText(/另一窗口已更新历史/)).toBeVisible();
+	fireEvent.click(screen.getByRole('button', { name: '已核对' }));
+	await flush();
+	expect(screen.queryByText('check the device')).toBeNull();
+	const view = useAgentStore.getState().views.get('/a:2');
+	expect(view?.historyConflict).toBe(true);
+	expect(view?.items[0]).toMatchObject({ text: 'local transcript' });
+	expect(send).not.toHaveBeenCalled();
+	expect(recover).not.toHaveBeenCalled();
+});
+
+test('an interrupted queue claim can be reviewed while saved history is unavailable', async () => {
+	vi.useFakeTimers();
+	install();
+	const stream = { instance: 6, sequence: 9, running: false, conflict: true };
+	let claim: { id: number; text: string } | null = {
+		id: 13,
+		text: 'parked input',
+	};
+	mockCommand(
+		'agent_session',
+		() => ({
+			active: 2,
+			history: [{ role: 'assistant', content: 'unsaved reply' }],
+			stream,
+		}),
+		'open'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({
+			stream,
+			interrupted: claim,
+			interrupted_request_turns: [],
+		}),
+		'stream_status'
+	);
+	const recover = vi.fn(() => Promise.reject('unreadable snapshot'));
+	mockCommand('agent_session', recover, 'recover_view');
+	const ack = vi.fn(() => {
+		claim = null;
+	});
+	mockCommand('agent_session', ack, 'ack_queue');
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	expect(screen.getByText('parked input')).toBeVisible();
+	fireEvent.click(screen.getByRole('button', { name: '已核对队列任务' }));
+	await flush();
+	expect(ack).toHaveBeenCalledWith(
+		expect.objectContaining({ payload: { claim: 13 } })
+	);
+	expect(screen.queryByText('parked input')).toBeNull();
+	expect(useAgentStore.getState().views.get('/a:2')?.historyConflict).toBe(
+		true
+	);
+	expect(recover).not.toHaveBeenCalled();
+});
+
+test('conflict controls require a review id from the same session instance', async () => {
+	vi.useFakeTimers();
+	install();
+	const stream = { instance: 4, sequence: 7, running: false, conflict: true };
+	mockCommand(
+		'agent_session',
+		() => ({
+			active: 2,
+			history: [{ role: 'user', content: 'local' }],
+			stream,
+		}),
+		'open'
+	);
+	let current = { ...stream, instance: 5, conflict_id: 'other:5' };
+	mockCommand('agent_session', () => ({ stream: current }), 'stream_status');
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	const keep = screen.getByRole('button', { name: '保留本地副本' });
+	const reload = screen.getByRole('button', { name: '放弃本地更改并重新加载' });
+	expect(keep).toBeDisabled();
+	expect(reload).toBeDisabled();
+	current = { ...stream, conflict_id: 'owner:4' };
+	fireEvent.focus(window);
+	await flush();
+	expect(keep).toBeEnabled();
+	expect(reload).toBeEnabled();
+});
+
+test('keeping an unsaved transcript resolves only the visible conflict and selects its copy', async () => {
+	vi.useFakeTimers();
+	install();
+	mockCommand(
+		'agent_session',
+		() => ({
+			active: 2,
+			history: [{ role: 'user', content: 'saved state' }],
+			stream: {
+				instance: 4,
+				sequence: 0,
+				running: false,
+				conflict: true,
+				conflict_id: 'owner:4',
+			},
+		}),
+		'open'
+	);
+	const save = vi.fn(() => ({
+		active: 3,
+		id: 3,
+		history: [{ role: 'user', content: 'local transcript' }],
+		stream: { instance: 5, sequence: 0, running: false, conflict: false },
+	}));
+	mockCommand('agent_session', save, 'fork');
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	const keep = screen.getByRole('button', { name: '保留本地副本' });
+	expect(keep).toBeEnabled();
+	fireEvent.click(keep);
+	await flush();
+	expect(useAgentStore.getState().activeId).toBe(3);
+	expect(save).toHaveBeenCalledWith(
+		expect.objectContaining({
+			id: 2,
+			path: '/a',
+			payload: { preserve_conflict: true, conflict_id: 'owner:4' },
+		})
+	);
+	expect(useAgentStore.getState().views.get('/a:3')?.items[0]).toMatchObject({
+		text: 'local transcript',
+	});
+	expect(screen.queryByText('保留本地副本')).toBeNull();
+});
+
 test('a conflict needs an explicit discard and replaces the stale buffer', async () => {
+	vi.useFakeTimers();
 	install();
 	let conflict = true;
 	const open = vi.fn((args?: Record<string, unknown>) => {
@@ -1261,6 +1631,7 @@ test('a conflict needs an explicit discard and replaces the stale buffer', async
 			history: [{ role: 'user', content: conflict ? 'stale' : 'new history' }],
 			stream: {
 				instance: conflict ? 4 : 5,
+				conflict_id: conflict ? 'owner:4' : undefined,
 				sequence: 0,
 				running: false,
 				conflict,
@@ -1269,14 +1640,22 @@ test('a conflict needs an explicit discard and replaces the stale buffer', async
 	});
 	mockCommand('agent_session', open, 'open');
 	render(<App />);
-	expect(
-		await screen.findByRole('button', { name: '保留本地副本' })
-	).toBeVisible();
-	fireEvent.click(
-		screen.getByRole('button', { name: '放弃本地更改并重新加载' })
-	);
-	await waitFor(() =>
-		expect(useAgentStore.getState().views.get('/a:2')?.instance).toBe(5)
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	expect(screen.getByRole('button', { name: '保留本地副本' })).toBeVisible();
+	const reload = screen.getByRole('button', { name: '放弃本地更改并重新加载' });
+	expect(reload).toBeEnabled();
+	fireEvent.click(reload);
+	await flush();
+	expect(useAgentStore.getState().views.get('/a:2')?.instance).toBe(5);
+	expect(open).toHaveBeenCalledWith(
+		expect.objectContaining({
+			id: 2,
+			path: '/a',
+			payload: { discard_conflict: true, conflict_id: 'owner:4' },
+		})
 	);
 	expect(useAgentStore.getState().views.get('/a:2')?.items[0]).toMatchObject({
 		text: 'new history',
@@ -1396,4 +1775,760 @@ test('re-clicking new session enters draft mode without reloading or creating on
 		false
 	);
 	expect(useAgentStore.getState().activeId).toBe(0);
+});
+
+test('a failed native activation leaves the row unread and offers retry without blocking the queue', async () => {
+	const { notify, ack } = await confirmSessionAction('delete');
+	addNotice({ kind: 'error', title: '会话出错', root: '/b', session: 2 });
+	const error = vi.spyOn(toast, 'error').mockReturnValue('failed');
+	mockCommand(
+		'agent_session',
+		() => {
+			throw new Error('offline');
+		},
+		'open'
+	);
+	await notify();
+	expect(ack).toHaveBeenCalledOnce();
+	expect(error).toHaveBeenCalledWith(
+		expect.stringContaining('切换会话失败'),
+		expect.objectContaining({
+			action: expect.objectContaining({ label: '重试' }),
+		})
+	);
+	expect(notificationsNow()[0].read).toBe(false);
+});
+
+test('the main conversation follows the editor on the same core without switching clients', async () => {
+	vi.useFakeTimers();
+	const { open } = install();
+	open.mockImplementation(() => ({
+		active: 2,
+		history: [],
+		editor_active: true,
+	}));
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	expect(screen.queryByLabelText('托管会话')).toBeNull();
+	expect(screen.queryByText(/正在查看编辑器会话/)).toBeNull();
+	const composer = screen.getByTestId('composer');
+	expect(composer).toBeVisible();
+	expect(composer.closest('[data-chat-drop-surface]')).toBeTruthy();
+	expect(composer).toHaveAttribute('data-blocked', 'true');
+	mockCommand(
+		'agent_session',
+		() => ({ active: 2, history: [], editor_active: false }),
+		'recover_view'
+	);
+	await act(async () => vi.advanceTimersByTimeAsync(100));
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'false'
+	);
+	expect(composer).toHaveAttribute('data-blocked', 'true');
+	act(() =>
+		emitTauriEvent('core://change', {
+			control: 'editor',
+			root: '/a',
+			session: 2,
+		})
+	);
+	await flush();
+	expect(composer).toHaveAttribute('data-blocked', 'false');
+	expect(screen.getByTestId('composer')).toBe(composer);
+	expect(screen.getByTestId('chat-stream')).toBeVisible();
+	expect(useAgentStore.getState().activeId).toBe(2);
+});
+
+test('short and long reconnects keep the same conversation visible without a banner', async () => {
+	vi.useFakeTimers();
+	install();
+	mockCommand(
+		'agent_session',
+		() => ({ active: 2, history: [] }),
+		'recover_view'
+	);
+	render(<App />);
+	await flush();
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(100);
+	});
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'false'
+	);
+	const connection = (detail: string) =>
+		act(() => {
+			window.dispatchEvent(new CustomEvent('husk:core-connection', { detail }));
+		});
+	connection('disconnected');
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(200);
+	});
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'false'
+	);
+	expect(screen.queryByText(/重新连接|核心/)).toBeNull();
+	connection('reconnected');
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(1200);
+	});
+	expect(screen.queryByText(/重新连接|核心/)).toBeNull();
+	connection('disconnected');
+	await act(async () => {
+		await vi.advanceTimersByTimeAsync(1200);
+	});
+	expect(screen.queryByText('正在重新连接…')).toBeNull();
+	const composer = screen.getByTestId('composer');
+	expect(composer).toHaveAttribute('data-blocked', 'true');
+	const page = deferred<unknown>();
+	mockCommand('agent_session', () => page.promise, 'recover_view');
+	connection('reconnected');
+	await flush();
+	expect(composer).toHaveAttribute('data-blocked', 'true');
+	await act(async () => page.resolve({ active: 2, history: [] }));
+	await flush();
+	expect(composer).toHaveAttribute('data-blocked', 'false');
+	expect(screen.queryByText('正在重新连接…')).toBeNull();
+});
+
+test.each(['reconnected', 'resync'])(
+	'%s restores queue mode before any new turn event, then accepts the terminal event',
+	async (state) => {
+		vi.useFakeTimers();
+		install();
+		const stream = { instance: 4, sequence: 0, running: true, conflict: false };
+		mockCommand(
+			'agent_session',
+			() => ({ active: 2, history: [], stream }),
+			'recover_view'
+		);
+		const dispose = initAgentStore();
+		try {
+			render(<App />);
+			await flush();
+			await act(async () => vi.advanceTimersByTimeAsync(100));
+			const composer = screen.getByTestId('composer');
+			if (state === 'reconnected') {
+				act(() => emitTauriEvent('core://connection', 'disconnected'));
+				expect(useAgentStore.getState().views.get('/a:2')?.provisional).toBe(
+					true
+				);
+			}
+			act(() => emitTauriEvent('core://connection', state));
+			await flush();
+			expect(composer).toHaveAttribute('data-blocked', 'false');
+			expect(composer).toHaveAttribute('data-streaming', 'true');
+			expect(useAgentStore.getState().runningKeys.has('/a:2')).toBe(true);
+			act(() =>
+				emitTauriEvent('agent://event', {
+					root: '/a',
+					session: 2,
+					instance: 4,
+					session_seq: 1,
+					event: { StateChanged: 'Finished' },
+				})
+			);
+			await act(async () => vi.advanceTimersByTimeAsync(20));
+			expect(composer).toHaveAttribute('data-streaming', 'false');
+			expect(useAgentStore.getState().runningKeys.has('/a:2')).toBe(false);
+		} finally {
+			dispose();
+		}
+	}
+);
+
+test('a newer terminal event wins over a delayed running snapshot', async () => {
+	vi.useFakeTimers();
+	install();
+	const page = deferred<unknown>();
+	mockCommand('agent_session', () => page.promise, 'recover_view');
+	const dispose = initAgentStore();
+	try {
+		render(<App />);
+		await flush();
+		await act(async () => vi.advanceTimersByTimeAsync(100));
+		act(() => emitTauriEvent('core://connection', 'disconnected'));
+		act(() => emitTauriEvent('core://connection', 'reconnected'));
+		await flush();
+		act(() =>
+			emitTauriEvent('agent://event', {
+				root: '/a',
+				session: 2,
+				instance: 4,
+				session_seq: 1,
+				event: { StateChanged: 'Finished' },
+			})
+		);
+		await act(async () => vi.advanceTimersByTimeAsync(20));
+		await act(async () =>
+			page.resolve({
+				active: 2,
+				history: [],
+				stream: { instance: 4, sequence: 0, running: true, conflict: false },
+			})
+		);
+		await flush();
+		expect(screen.getByTestId('composer')).toHaveAttribute(
+			'data-streaming',
+			'false'
+		);
+		expect(useAgentStore.getState().views.get('/a:2')?.state).toBe('Finished');
+	} finally {
+		dispose();
+	}
+});
+
+test('deliberate shutdown waits for an explicit restart without launching on a status update', async () => {
+	install();
+	const resume = vi.fn();
+	mockCommand('agent_session', resume, 'resume_core');
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	act(() =>
+		window.dispatchEvent(
+			new CustomEvent('husk:core-connection', { detail: 'shutdown' })
+		)
+	);
+	await flush();
+	expect(resume).not.toHaveBeenCalled();
+	expect(screen.queryByText(/Husk Core|核心|会话已断开|重新连接/)).toBeNull();
+	fireEvent.focus(window);
+	await flush();
+	expect(resume).not.toHaveBeenCalled();
+	fireEvent.click(screen.getByTestId('composer'));
+	await flush();
+	expect(resume).toHaveBeenCalledOnce();
+	expect(screen.queryByRole('button', { name: '重新连接' })).toBeNull();
+});
+
+test('a failed recovery retries the read, never the work, and a later selection wins', async () => {
+	vi.useFakeTimers();
+	install();
+	vi.spyOn(console, 'warn').mockImplementation(() => {});
+	const recover = vi
+		.fn()
+		.mockRejectedValueOnce(new Error('offline'))
+		.mockRejectedValueOnce(new Error('still offline'))
+		.mockResolvedValue({ active: 2, history: [] });
+	mockCommand('agent_session', recover, 'recover_view');
+	const send = vi.fn();
+	mockCommand('agent_cmd', send);
+	render(<App />);
+	await flush();
+	await act(async () => vi.advanceTimersByTimeAsync(100));
+	const composer = screen.getByTestId('composer');
+	const resync = () =>
+		act(() => {
+			window.dispatchEvent(
+				new CustomEvent('husk:core-connection', { detail: 'resync' })
+			);
+		});
+	resync();
+	await flush();
+	expect(composer).toHaveAttribute('data-blocked', 'true');
+	await act(async () => vi.advanceTimersByTimeAsync(3100));
+	expect(composer).toHaveAttribute('data-blocked', 'true');
+	await act(async () => vi.advanceTimersByTimeAsync(3100));
+	expect(recover).toHaveBeenCalledTimes(3);
+	expect(composer).toHaveAttribute('data-blocked', 'false');
+	const pending = deferred<unknown>();
+	recover.mockReturnValueOnce(pending.promise);
+	resync();
+	await flush();
+	fireEvent.click(screen.getByText('open 70'));
+	await flush();
+	await act(async () => pending.resolve({ active: 2, history: [] }));
+	await act(async () => vi.advanceTimersByTimeAsync(100));
+	expect(useAgentStore.getState().activeId).toBe(70);
+	expect(composer).toHaveAttribute('data-blocked', 'false');
+	expect(send).not.toHaveBeenCalled();
+});
+
+test('a disconnect closes stale confirmations and releases a cancelled workspace switch', async () => {
+	const { confirm } = await confirmSessionAction('delete');
+	const remove = vi.fn();
+	mockCommand('agent_session', remove, 'delete');
+	const connection = (detail: string) =>
+		act(() => {
+			window.dispatchEvent(new CustomEvent('husk:core-connection', { detail }));
+		});
+	connection('disconnected');
+	await flush();
+	expect(screen.queryByRole('dialog')).toBeNull();
+	fireEvent.click(confirm);
+	expect(remove).not.toHaveBeenCalled();
+	mockCommand(
+		'agent_session',
+		() => ({ active: 2, history: [] }),
+		'recover_view'
+	);
+	connection('reconnected');
+	await flush();
+	const pending = deferred<unknown>();
+	mockCommand('agent_session', () => pending.promise, 'switch_workspace');
+	fireEvent.click(screen.getByText('switch to b'));
+	await flush();
+	expect(screen.getByTestId('switch-veil')).toBeVisible();
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'true'
+	);
+	connection('shutdown');
+	await flush();
+	expect(screen.queryByTestId('switch-veil')).toBeNull();
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'false'
+	);
+	await act(async () =>
+		pending.resolve({ root: '/b', name: 'b', active: 2, history: [] })
+	);
+	expect(useAgentStore.getState().workspaceRoot).toBe('/a');
+});
+
+test('a browser task waits for the matching page to open before changing the dock', async () => {
+	install();
+	vi.stubGlobal('__TAURI_INTERNALS__', {});
+	useDockStore.setState({ tab: 'tools', open: false });
+	const driver = vi.fn(() => ({}));
+	mockCommand('managed_device', driver);
+	const browser = vi.fn(() => null);
+	mockCommand('browser_control', browser);
+	// The surrounding suite mocks SessionDock. Exercise its real listener here.
+	function BrowserEvents() {
+		useBrowserDock('/a', 2, false, 'tools');
+		return null;
+	}
+	render(
+		<TooltipProvider>
+			<App />
+			<BrowserEvents />
+		</TooltipProvider>
+	);
+	await flush();
+	const send = (key: number, id: number) =>
+		act(async () => {
+			const target = { root: '/a', id };
+			mockCommand('agent_cmd', () => ({
+				device: { ...target, key, browser: true },
+			}));
+			await sendPrompt('打开哔哩哔哩随便刷些视频', target);
+		});
+	await send(-10, 70);
+	expect(useDockStore.getState().open).toBe(false);
+	await send(-11, 2);
+	await waitFor(() =>
+		expect(driver).toHaveBeenCalledWith({ action: { op: 'poll', key: -11 } })
+	);
+	expect(useDockStore.getState()).toMatchObject({ tab: 'tools', open: false });
+	act(() => useDockStore.setState({ tab: 'changes', open: true }));
+	await send(-12, 2);
+	await waitFor(() =>
+		expect(driver).toHaveBeenCalledWith({ action: { op: 'poll', key: -12 } })
+	);
+	expect(useDockStore.getState()).toMatchObject({ tab: 'changes', open: true });
+	expect(screen.queryByRole('region', { name: '本机设备任务' })).toBeNull();
+	expect(screen.queryByRole('button', { name: '停止操作' })).toBeNull();
+	const activity = (id: number, data: Record<string, unknown>) =>
+		act(() => emitTauriEvent('browser-activity', { root: '/a', id, ...data }));
+	activity(2, { status: 'pageIntent', request: 42 });
+	expect(browser).toHaveBeenCalledWith({
+		root: '/a',
+		id: 2,
+		action: 'pageAccept',
+		args: { request: 42 },
+	});
+	activity(70, { status: 'pages', open: true });
+	expect(useDockStore.getState()).toMatchObject({ tab: 'changes', open: true });
+	activity(2, { status: 'pages', open: true });
+	expect(useDockStore.getState()).toMatchObject({ tab: 'browser', open: true });
+	useDockStore.setState({ tab: 'tools', open: false });
+});
+
+test('chat keeps the device heartbeat without a second confirmation and stops on navigation', async () => {
+	install();
+	const driver = vi.fn((args?: Record<string, unknown>) =>
+		(args?.action as { op: string })?.op === 'poll'
+			? { pending: { request: 4, name: 'ui_snapshot', args: {} } }
+			: {}
+	);
+	mockCommand('managed_device', driver);
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	const receive = (key: number, id: number) =>
+		act(() => {
+			window.dispatchEvent(
+				new CustomEvent('husk:native-device', {
+					detail: { key, root: '/a', id, browser: false },
+				})
+			);
+		});
+	receive(-1, 70);
+	expect(driver).toHaveBeenCalledWith({ action: { op: 'stop', key: -1 } });
+	receive(-2, 2);
+	await waitFor(() =>
+		expect(driver).toHaveBeenCalledWith({ action: { op: 'poll', key: -2 } })
+	);
+	expect(screen.queryByRole('region', { name: '本机设备任务' })).toBeNull();
+	expect(screen.queryByText('确认操作 · 读取界面')).toBeNull();
+	expect(screen.queryByText('{}')).toBeNull();
+	expect(screen.queryByText('在本机执行一次')).toBeNull();
+	expect(driver).not.toHaveBeenCalledWith(
+		expect.objectContaining({
+			action: expect.objectContaining({ op: 'decide' }),
+		})
+	);
+	fireEvent.click(screen.getByText('open 70'));
+	await waitFor(() =>
+		expect(driver).toHaveBeenCalledWith({ action: { op: 'stop', key: -2 } })
+	);
+	expect(screen.queryByRole('region', { name: '本机设备任务' })).toBeNull();
+});
+
+test('removing a session in a second window clears the old target without opening another session', async () => {
+	const { state, open } = install();
+	render(
+		<TooltipProvider>
+			<App />
+		</TooltipProvider>
+	);
+	await flush();
+	expect(useAgentStore.getState().activeId).toBe(2);
+	open.mockClear();
+	state.active = 0;
+	act(() => {
+		window.dispatchEvent(
+			new CustomEvent('husk:core-connection', { detail: 'selection_removed' })
+		);
+	});
+	await waitFor(() => expect(useAgentStore.getState().activeId).toBe(0));
+	expect(useAgentStore.getState().views.has('/a:2')).toBe(false);
+	expect(open).not.toHaveBeenCalled();
+});
+
+const savedSession = (id: number) => ({
+	active: id,
+	queue_revision: 2,
+	queued_prompts: ['next'],
+	stream: { instance: 7, sequence: 1, running: false, conflict: false },
+	history: [
+		{ role: 'user', content: 'original prompt' },
+		{ role: 'assistant', content: 'persisted answer' },
+	],
+});
+
+test.each([
+	['system message', { SystemMessage: 'notice' }],
+	['idle', { StateChanged: 'Idle' }],
+	[
+		'publication',
+		{
+			Custom: {
+				kind: 'code_mode.publication',
+				payload: {
+					root: '/a',
+					session_id: 70,
+					revision: 5,
+					view_id: null,
+					execution_strategy: 'react',
+					runtime_available: true,
+					view: { publication: 'none' },
+					drain_pending: false,
+				},
+			},
+		},
+	],
+	['live prompt', { UserPrompt: 'new prompt' }],
+	['live delta', { TextDelta: { text: 'new draft' } }],
+] as const)(
+	'first click mounts history when a %s arrives during the fold',
+	async (kind, event) => {
+		vi.useFakeTimers();
+		install();
+		const dispose = initAgentStore();
+		try {
+			render(<App />);
+			await flush();
+			await act(async () => vi.advanceTimersByTimeAsync(100));
+			const children = deferred<unknown>();
+			mockCommand('agent_session', () => children.promise, 'active_children');
+			const page = savedSession(70);
+			page.stream.running = kind === 'live delta';
+			const open = vi.fn(() => page);
+			mockCommand('agent_session', open, 'open');
+			fireEvent.click(screen.getByText('open 70'));
+			await flush();
+			expect(useAgentStore.getState().activeId).toBe(70);
+			act(() =>
+				emitTauriEvent('agent://event', {
+					root: '/a',
+					session: 70,
+					instance: 7,
+					session_seq: 2,
+					event,
+				})
+			);
+			await act(async () => vi.advanceTimersByTimeAsync(20));
+			await act(async () => children.resolve({ children: [], approvals: [] }));
+			await act(async () => vi.advanceTimersByTimeAsync(100));
+			const chat = screen.getByTestId('chat-stream');
+			expect(chat).toHaveAttribute('data-loading', 'false');
+			expect(chat).toHaveTextContent('persisted answer');
+			expect(open).toHaveBeenCalledOnce();
+			const view = useAgentStore.getState().views.get('/a:70')!;
+			expect(view.provisional).toBeFalsy();
+			expect(view.queuedPrompts).toEqual(['next']);
+			if (kind === 'publication') expect(view.codeMode?.revision).toBe(5);
+			if (kind === 'live delta') {
+				act(() =>
+					emitTauriEvent('agent://event', {
+						root: '/a',
+						session: 70,
+						instance: 7,
+						session_seq: 3,
+						event: { AssistantMessage: 'final reply' },
+					})
+				);
+				await act(async () => vi.advanceTimersByTimeAsync(20));
+				expect(chat).toHaveTextContent('persisted answer');
+				expect(chat).toHaveTextContent('final reply');
+				expect(chat).not.toHaveTextContent('new draft');
+			}
+			if (kind === 'live prompt') {
+				expect(view.items).toHaveLength(3);
+				expect(view.items.at(-1)).toMatchObject({ text: 'new prompt' });
+			}
+		} finally {
+			dispose();
+		}
+	}
+);
+
+test('an empty cache cannot mask a saved transcript when the stream is current', async () => {
+	install();
+	render(<App />);
+	await flush();
+	const snapshot = savedSession(70);
+	streams.snapshot('/a:70', snapshot.stream);
+	useAgentStore
+		.getState()
+		.loadView('/a', 70, { ...emptyView(), queueRevision: 2 });
+	mockCommand('agent_session', () => snapshot, 'open');
+	fireEvent.click(screen.getByText('open 70'));
+	await flush();
+	expect(screen.getByTestId('chat-stream')).toHaveTextContent(
+		'persisted answer'
+	);
+});
+
+test('a lost open reply after selection recovers the first page without opening twice', async () => {
+	vi.useFakeTimers();
+	const { state } = install();
+	render(<App />);
+	await flush();
+	const open = vi.fn(() => {
+		state.active = 70;
+		throw new Error('response lost');
+	});
+	const recover = vi.fn(() => savedSession(70));
+	mockCommand('agent_session', open, 'open');
+	mockCommand('agent_session', recover, 'recover_view');
+	fireEvent.click(screen.getByText('open 70'));
+	await flush();
+	await act(async () => vi.advanceTimersByTimeAsync(100));
+	expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+		'data-loading',
+		'false'
+	);
+	expect(screen.getByTestId('chat-stream')).toHaveTextContent(
+		'persisted answer'
+	);
+	expect(screen.getByTestId('composer')).toHaveAttribute(
+		'data-blocked',
+		'false'
+	);
+	expect(open).toHaveBeenCalledOnce();
+	expect(recover).toHaveBeenCalledExactlyOnceWith(
+		expect.objectContaining({ path: '/a', id: 70 })
+	);
+});
+
+test('a failed first page stays unresolved until a read for the selected session succeeds', async () => {
+	vi.useFakeTimers();
+	const { state } = install();
+	render(<App />);
+	await flush();
+	const open = vi.fn(() => {
+		state.active = 70;
+		throw new Error('response lost');
+	});
+	const recover = vi
+		.fn(() => savedSession(70))
+		.mockReturnValueOnce(savedSession(2));
+	mockCommand('agent_session', open, 'open');
+	mockCommand('agent_session', recover, 'recover_view');
+	fireEvent.click(screen.getByText('open 70'));
+	await flush();
+	await act(async () => vi.advanceTimersByTimeAsync(100));
+	const chat = screen.getByTestId('chat-stream');
+	expect(chat).toHaveAttribute('data-loading', 'true');
+	expect(chat).not.toHaveTextContent('persisted answer');
+	fireEvent.focus(window);
+	await flush();
+	await act(async () => vi.advanceTimersByTimeAsync(100));
+	expect(chat).toHaveAttribute('data-loading', 'false');
+	expect(chat).toHaveTextContent('persisted answer');
+	expect(open).toHaveBeenCalledOnce();
+	expect(recover).toHaveBeenCalledTimes(2);
+});
+
+test('reconnect with no mounted view keeps the recovered page under a newer event', async () => {
+	vi.useFakeTimers();
+	const { state } = install();
+	const dispose = initAgentStore();
+	try {
+		render(<App />);
+		await flush();
+		await act(async () => vi.advanceTimersByTimeAsync(100));
+		const children = deferred<unknown>();
+		mockCommand('agent_session', () => children.promise, 'active_children');
+		mockCommand('agent_session', () => savedSession(70), 'recover_view');
+		state.active = 70;
+		act(() => emitTauriEvent('core://connection', 'disconnected'));
+		act(() => emitTauriEvent('core://connection', 'reconnected'));
+		await flush();
+		act(() =>
+			emitTauriEvent('agent://event', {
+				root: '/a',
+				session: 70,
+				instance: 7,
+				session_seq: 2,
+				event: { StateChanged: 'Finished' },
+			})
+		);
+		await act(async () => vi.advanceTimersByTimeAsync(20));
+		await act(async () => children.resolve({ children: [], approvals: [] }));
+		await act(async () => vi.advanceTimersByTimeAsync(100));
+		const chat = screen.getByTestId('chat-stream');
+		expect(chat).toHaveAttribute('data-loading', 'false');
+		expect(chat).toHaveTextContent('persisted answer');
+		expect(useAgentStore.getState().views.get('/a:70')?.state).toBe('Finished');
+	} finally {
+		dispose();
+	}
+});
+
+test('a later clear during an open wins over the page it invalidated', async () => {
+	vi.useFakeTimers();
+	install();
+	const dispose = initAgentStore();
+	try {
+		render(<App />);
+		await flush();
+		await act(async () => vi.advanceTimersByTimeAsync(100));
+		const children = deferred<unknown>();
+		mockCommand('agent_session', () => children.promise, 'active_children');
+		mockCommand('agent_session', () => savedSession(70), 'open');
+		fireEvent.click(screen.getByText('open 70'));
+		await flush();
+		act(() =>
+			emitTauriEvent('agent://event', {
+				root: '/a',
+				session: 70,
+				instance: 7,
+				session_seq: 2,
+				event: { Custom: { kind: 'husk:history_cleared', payload: null } },
+			})
+		);
+		await act(async () => vi.advanceTimersByTimeAsync(20));
+		await act(async () => children.resolve({ children: [], approvals: [] }));
+		await act(async () => vi.advanceTimersByTimeAsync(100));
+		expect(screen.getByTestId('chat-stream')).toHaveAttribute(
+			'data-loading',
+			'false'
+		);
+		expect(useAgentStore.getState().views.get('/a:70')).toMatchObject({
+			items: [],
+			historyTotal: 0,
+		});
+	} finally {
+		dispose();
+	}
+});
+
+test('a late eviction check cannot remove a reopened conversation', async () => {
+	install();
+	const check = deferred<unknown>();
+	const lookup = vi.fn(() => check.promise);
+	mockCommand('agent_session', lookup, 'sidebar_row');
+	mockCommand(
+		'agent_session',
+		({ id } = {}) => savedSession(Number(id)),
+		'open'
+	);
+	render(<App />);
+	await flush();
+	fireEvent.click(screen.getByText('open 70'));
+	await flush();
+	expect(lookup).toHaveBeenCalledWith(expect.objectContaining({ id: 2 }));
+	const button = screen
+		.getAllByText('session 2')
+		.find((node) => node.closest('[role="button"]'))!;
+	fireEvent.click(button);
+	await flush();
+	expect(useAgentStore.getState().activeId).toBe(2);
+	await act(async () => check.resolve({ known_project: true, row: null }));
+	expect(screen.getByTestId('chat-stream')).toHaveTextContent(
+		'persisted answer'
+	);
+});
+
+test('cold open running regular turn restores streaming', async () => {
+	vi.useFakeTimers();
+	install();
+	const stream = {
+		instance: 4,
+		sequence: 1,
+		running: true,
+		compacting: false,
+		conflict: false,
+	};
+	mockCommand(
+		'agent_session',
+		() => ({
+			active: 2,
+			history: [{ role: 'user', content: 'still running' }],
+			editor_active: false,
+			stream,
+		}),
+		'open'
+	);
+	mockCommand(
+		'agent_session',
+		() => ({ stream, editor_active: false }),
+		'stream_status'
+	);
+	render(<App />);
+	await flush();
+	await act(async () => vi.advanceTimersByTimeAsync(100));
+	expect(screen.getByTestId('chat-stream')).toHaveTextContent('still running');
+	await act(async () => vi.advanceTimersByTimeAsync(3400));
+	expect(screen.getByTestId('composer')).toHaveAttribute(
+		'data-streaming',
+		'true'
+	);
 });

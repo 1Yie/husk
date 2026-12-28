@@ -3,10 +3,11 @@
 // below the title bar, so it never covers the window controls.
 import { cn } from '@/lib/utils';
 import { framedShell } from '@/lib/platform';
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
+import { cancelDragsWithin } from '@/lib/pointer-drag';
 import { useSidebarGlass } from './sidebar-glass';
 import { useLayoutStore } from '../layout-store';
-import { beginLayoutResize } from '@/lib/layout-resize';
+import { beginLayoutResize, captureResizePointer } from '@/lib/layout-resize';
 import { useAppShortcuts } from '@/lib/use-app-shortcuts';
 
 const SIDEBAR_DEFAULT_WIDTH = 240;
@@ -39,7 +40,6 @@ function installSidebarResize(shell: HTMLElement) {
 		Math.round(Math.min(maximum(), Math.max(SIDEBAR_MIN_WIDTH, width)));
 	let drag:
 		| {
-				pointer: number;
 				x: number;
 				initial: number;
 				next: number;
@@ -64,8 +64,6 @@ function installSidebarResize(shell: HTMLElement) {
 		navigation.getBoundingClientRect();
 		navigation.removeAttribute('data-resizing');
 		handle.removeAttribute('data-resizing');
-		if (handle.hasPointerCapture(current.pointer))
-			handle.releasePointerCapture(current.pointer);
 		current.release();
 	};
 	const down = (event: PointerEvent) => {
@@ -77,20 +75,23 @@ function installSidebarResize(shell: HTMLElement) {
 		)
 			return;
 		event.preventDefault();
-		handle.setPointerCapture(event.pointerId);
+		const release = captureResizePointer(handle, event.pointerId, cancel, {
+			move,
+			up,
+		});
+		if (!release) return;
 		const initial = clamp(readWidth());
 		drag = {
-			pointer: event.pointerId,
 			x: event.clientX,
 			initial,
 			next: initial,
-			release: beginLayoutResize(),
+			release,
 		};
 		navigation.setAttribute('data-resizing', '');
 		handle.setAttribute('data-resizing', '');
 	};
 	const move = (event: PointerEvent) => {
-		if (!drag || drag.pointer !== event.pointerId) return;
+		if (!drag) return;
 		drag.next = clamp(drag.initial + event.clientX - drag.x);
 		if (!frame)
 			frame = requestAnimationFrame(() => {
@@ -99,18 +100,17 @@ function installSidebarResize(shell: HTMLElement) {
 			});
 	};
 	const up = (event: PointerEvent) => {
-		if (!drag || drag.pointer !== event.pointerId) return;
+		if (!drag) return;
 		drag.next = clamp(drag.initial + event.clientX - drag.x);
 		finish(true);
 	};
 	const cancel = () => finish(false);
 	const key = (event: KeyboardEvent) => {
-		if (event.key === 'Escape' && drag) {
-			event.preventDefault();
-			cancel();
-			return;
-		}
-		if (event.target !== handle || !useLayoutStore.getState().sidebarOpen)
+		if (
+			drag ||
+			event.target !== handle ||
+			!useLayoutStore.getState().sidebarOpen
+		)
 			return;
 		const next =
 			event.key === 'ArrowLeft'
@@ -140,7 +140,8 @@ function installSidebarResize(shell: HTMLElement) {
 		} else {
 			const target = clamp(preferred);
 			if (readWidth() !== target) {
-				const release = beginLayoutResize();
+				// A window drag can clamp the sidebar on every ResizeObserver frame.
+				const release = beginLayoutResize('window');
 				navigation.setAttribute('data-resizing', '');
 				paint(target);
 				navigation.getBoundingClientRect();
@@ -158,27 +159,18 @@ function installSidebarResize(shell: HTMLElement) {
 		if (!state.sidebarOpen) cancel();
 	});
 	handle.addEventListener('pointerdown', down);
-	handle.addEventListener('lostpointercapture', cancel);
-	window.addEventListener('pointermove', move);
-	window.addEventListener('pointerup', up);
-	window.addEventListener('pointercancel', cancel);
-	window.addEventListener('blur', cancel);
 	window.addEventListener('keydown', key, true);
 	return () => {
 		cancel();
 		observer.disconnect();
 		unsubscribe();
 		handle.removeEventListener('pointerdown', down);
-		handle.removeEventListener('lostpointercapture', cancel);
-		window.removeEventListener('pointermove', move);
-		window.removeEventListener('pointerup', up);
-		window.removeEventListener('pointercancel', cancel);
-		window.removeEventListener('blur', cancel);
 		window.removeEventListener('keydown', key, true);
 	};
 }
 
 interface MainLayoutProps {
+	workspaceCovered?: boolean;
 	sidebar: React.ReactNode;
 	children: React.ReactNode;
 	terminal?: React.ReactNode;
@@ -186,6 +178,7 @@ interface MainLayoutProps {
 }
 
 export function MainLayout({
+	workspaceCovered = false,
 	sidebar,
 	children,
 	terminal,
@@ -193,6 +186,9 @@ export function MainLayout({
 }: MainLayoutProps) {
 	const shell = useRef<HTMLDivElement>(null);
 	useSidebarGlass(shell);
+	useLayoutEffect(() => {
+		if (workspaceCovered && shell.current) cancelDragsWithin(shell.current);
+	}, [workspaceCovered]);
 	useAppShortcuts();
 	const sidebarOpen = useLayoutStore((state) => state.sidebarOpen);
 	const prevSidebarOpen = useRef(sidebarOpen);

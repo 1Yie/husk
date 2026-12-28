@@ -4,7 +4,6 @@ import { App } from '@/app/App';
 import { AppProviders } from '@/app/provider';
 import { ErrorBoundary } from '@/app/error-boundary';
 import '@/lib/frame-probe';
-import '@/index.css';
 // Boot splash handoff — #husk-splash is a SIBLING of #root (never inside it),
 // so this commit does not touch the node: same parent, same stacking context,
 // no animation restart. The effect waits two frames — one for this commit to

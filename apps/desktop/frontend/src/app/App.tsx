@@ -1,3 +1,7 @@
+import { applyDraftSettings } from './draft-session';
+import { useCoreDevice } from './core-device';
+import { MacMenuBridge } from './macos-menu';
+import { isMac } from '@/lib/platform';
 import {
 	startTransition,
 	useCallback,
@@ -10,12 +14,13 @@ import {
 import { streams } from '@/stores/session-stream';
 import {
 	acknowledgeQueue,
+	acknowledgeRequest,
+	resumeCore,
 	streamStatus,
+	enterDraft,
 	newSession as createNewSession,
 	notifyConfigChanged,
 	openSession as readSessionView,
-	setFastMode,
-	setOrch,
 	type StreamSnapshot,
 } from '@/lib/agent-ipc/sessions';
 import { useLayoutStore } from '@/app/layout/layout-store';
@@ -27,6 +32,7 @@ import {
 	activeViewNow,
 	isRunningNow,
 	refreshAgentChips,
+	restoreCompaction,
 	restoreInteractions,
 	useAgentStore,
 	useRunningKeys,
@@ -51,8 +57,8 @@ import {
 } from '@/features/chat/hooks/stream-view';
 import { loadReset, loadStamp } from '@/lib/load-probe';
 import {
-	forgetToldFailures,
-	markSessionRead,
+	forgetSessionNotifications,
+	useNotificationVisibility,
 	setSessionTitles,
 } from '@/lib/notifications';
 import {
@@ -78,16 +84,14 @@ import {
 	sessionTitle as readSessionTitle,
 	exportSession,
 	historyPage,
-	setAgentMode,
-	setModel,
-	setPermissionMode,
-	setThinkingLevel,
 	changesFeed,
 	toolRowsFeed,
 	subagentTranscript,
 	activeChildren,
 	onNotificationClick,
+	onCoreChange,
 	sidebarRow,
+	type CoreConnection,
 	type WorkspaceInfo,
 	type SessionTarget,
 } from '@/lib/agent-ipc/index';
@@ -144,7 +148,7 @@ function isEditableTarget(e: Event): boolean {
  *  - right-click belongs to app menus (sidebar rows, chat stream); the
  *    native webview menu is suppressed everywhere except editable fields
  *  - devtools shortcuts are dead keys in production builds UNLESS the
- *    user opted in via `~/.config/husk/settings.toml` `devtools = true`
+ *    user opted in via `devtools = true` in the desktop's `settings.toml`
  *    (read once into `window.__huskDevToolsEnabled` by `frame-probe.ts`'s
  *    sibling bootstrap in `main.tsx`).
  * Dev (`vite dev`) keeps both for debugging. */
@@ -271,6 +275,20 @@ async function hydrateRunningChildTranscripts(
 	);
 }
 
+type ConnectionPause =
+	| 'disconnected'
+	| 'shutdown'
+	| 'upgrading'
+	| 'draining'
+	| 'recovering'
+	| 'failed';
+
+async function readSelectedView(root: string, id: number) {
+	const page = await readSessionView(root, id, 'recover_view');
+	if (page.active !== id) throw new Error('当前会话已切换');
+	return page;
+}
+
 export function App() {
 	useAppChromeGuards();
 	const [workspace, setWorkspace] = useState<WorkspaceInfo>({
@@ -293,6 +311,15 @@ export function App() {
 	const activeId = useAgentStore((s) => s.activeId);
 	const conflict = useAgentStore(
 		(s) => s.views.get(`${s.workspaceRoot}:${s.activeId}`)?.historyConflict
+	);
+	const conflictId = useAgentStore(
+		(s) => s.views.get(`${s.workspaceRoot}:${s.activeId}`)?.conflictId
+	);
+	const editorActive = useAgentStore(
+		(s) => s.views.get(s.workspaceRoot + ':' + s.activeId)?.editorActive
+	);
+	const uncertain = useAgentStore(
+		(s) => s.views.get(`${s.workspaceRoot}:${s.activeId}`)?.interruptedRequests
 	);
 	const interrupted = useAgentStore(
 		(s) => s.views.get(`${s.workspaceRoot}:${s.activeId}`)?.interrupted
@@ -331,8 +358,7 @@ export function App() {
 		active: sidebarActive,
 		paging,
 	} = useAgentSession();
-	// The notification center names sessions in the bell AND in desktop toasts,
-	// which fire outside any render — it keeps its own copy of the titles.
+	// Snapshot the title for in-app notifications raised outside React.
 	useEffect(
 		() =>
 			setSessionTitles(
@@ -358,6 +384,7 @@ export function App() {
 	// Starts true: before the boot load raises it, an unloaded view would paint
 	// the empty-greeting (a greeting flash) for a session that does have turns.
 	const [viewLoading, setViewLoading] = useState(true);
+	const [connection, setConnection] = useState<ConnectionPause>();
 	// True after clicking「新建会话」and before the first prompt is sent —
 	// the real backend session is created lazily on send.
 	const [draftSession, setDraftSession] = useState(false);
@@ -365,16 +392,18 @@ export function App() {
 	// Delete, fork and boot keep their in-pane skeleton (boot already has the
 	// home splash), so a small action never blanks the whole window.
 	const [switchVeil, setSwitchVeil] = useState(false);
-	// Drop the loading veil only AFTER the mounted tree has committed and
-	// painted — session loads full-mount every turn in one synchronous
-	// commit, and if the veil lifts inside that same commit the app shows
-	// a frozen half-frame instead of "loading → ready". Two rAFs carries
-	// the flag past the next paint boundary.
+	// Only retries of the same draft may reuse its allocated session.
+	const pendingDraft = useRef<SessionTarget | null>(null);
 	const navigation = useRef({
 		seq: 0,
 		tail: Promise.resolve(),
 		hostRoot: undefined as string | undefined,
 	});
+	// Drop the loading veil only AFTER the mounted tree has committed and
+	// painted — session loads full-mount every turn in one synchronous
+	// commit, and if the veil lifts inside that same commit the app shows
+	// a frozen half-frame instead of "loading → ready". Two rAFs carries
+	// the flag past the next paint boundary.
 	const releaseLoading = useCallback(() => {
 		const seq = navigation.current.seq;
 		refreshAgentChips();
@@ -396,7 +425,7 @@ export function App() {
 	/** Fold the returned page + mount it, then lift the veil after the
 	 * commit has painted. */
 	const mountLoadedView = useCallback(
-		async (
+		async function mount(
 			root: string,
 			id: number,
 			r: {
@@ -410,14 +439,36 @@ export function App() {
 				queued_prompts?: string[];
 			} & StreamSnapshot,
 			seq = navigation.current.seq,
-			recovering = false
-		) => {
+			recovering = false,
+			retried = false
+		): Promise<void> {
+			if (seq !== navigation.current.seq) return;
+			const key = `${root}:${id}`;
+			const status = r.stream;
+			const initial = viewNow(root, id);
+			const cold = !initial || initial.provisional;
+			const reread = async () => {
+				if (retried) throw new Error('当前会话已切换');
+				const page = await readSelectedView(root, id);
+				return mount(root, id, page, seq, recovering, true);
+			};
+			// The event pump can get ahead even before open returns. A fragment
+			// predating this fold cannot safely be spliced onto an older page.
+			if (
+				status &&
+				cold &&
+				!retried &&
+				initial?.items.length &&
+				streams.newer(key, status)
+			)
+				return reread();
+			const tail = status && cold ? streams.beginFold(key, status) : undefined;
 			// A subagent still running when the webview reloaded lost every event
 			// that drew its card, and history keeps no row for a child that has not
 			// reported — the kernel's live registry is the only description left.
 			// Read before the fold: a `delegate` call history never answered is an
 			// interrupted child only when nothing is still running.
-			const revision = viewNow(root, id)?.interactionRevision ?? 0;
+			const revision = initial?.interactionRevision ?? 0;
 			const live = await activeChildren(root, id).catch(() => ({
 				children: [],
 				approvals: [],
@@ -440,13 +491,21 @@ export function App() {
 			// churn).
 			const historyStart =
 				(r.history_total ?? r.history.length) - r.history.length;
+			const failedFeeds: string[] = [];
+			const feedError = (label: string) => (error: unknown) => {
+				failedFeeds.push(label);
+				console.warn('Could not restore ' + label, error);
+				return null;
+			};
 			const [folded, feed, childRows] = await Promise.all([
 				viewFromHistoryChunked(r.history, r.usage, historyStart, {
 					dangling: !running,
 					liveChildIds,
 				}),
 				paged
-					? changesFeed({ root, id }, SUMMARY_TOOLS).catch(() => null)
+					? changesFeed({ root, id }, SUMMARY_TOOLS).catch(
+							feedError('文件改动')
+						)
 					: null,
 				// The 子代理 sidebar is a session-level list, and the page is only the
 				// newest slice: asked even when the page holds the whole log, because a
@@ -457,8 +516,12 @@ export function App() {
 					id,
 					['delegate', 'answer_child', 'subagent_notice'],
 					root
-				).catch(() => null),
-			]);
+				).catch(feedError('子代理记录')),
+			]).finally(tail?.dispose);
+			if (seq === navigation.current.seq && failedFeeds.length)
+				toast.warning(
+					failedFeeds.join('、') + '未完整加载，请重新打开会话重试'
+				);
 			if (feed) applyChangesFeed(folded, feed.rows);
 			if (childRows)
 				folded.feedChildren = childrenFromFeed(childRows.rows, liveChildIds);
@@ -470,30 +533,66 @@ export function App() {
 			folded.historyRevision = r.revision;
 			folded.instance = r.stream?.instance;
 			folded.interrupted = r.interrupted;
+			folded.interruptedRequests = r.interrupted_requests;
+			folded.editorActive = r.editor_active;
 			folded.historyConflict = r.stream?.conflict;
+			folded.conflictId = r.stream?.conflict_id;
 			loadStamp('fold');
 			if (seq !== navigation.current.seq) return;
-			const key = `${root}:${id}`;
 			const before = viewNow(root, id);
-			const status = r.stream;
-			const replace =
-				!!status &&
-				!status.running &&
-				!status.conflict &&
-				(recovering ||
-					before?.historyConflict ||
+			const newer = status && streams.newer(key, status);
+			const needsBase = !before || before.provisional;
+			// A new actor owns a different stream, even for the same session.
+			if (status && needsBase && streams.newerInstance(key, status))
+				return reread();
+			// Keep a complete newer transcript (including an explicit clear).
+			// A newer sequence alone says nothing about whether history is mounted.
+			if (newer && !needsBase) {
+				// An existing empty cache may predate a remote turn. Ask for
+				// the current page once so a later clear still wins.
+				if (
+					!cold &&
+					!retried &&
+					!before.items.length &&
+					folded.items.length &&
+					!before.historyConflict
+				)
+					return reread();
+				if (!recovering) releaseLoading();
+				return;
+			}
+			const changed =
+				status &&
+				(before?.historyConflict ||
 					(before?.instance != null && before.instance !== status.instance) ||
 					(before?.historyRevision != null &&
 						before.historyRevision !== r.revision) ||
 					(before?.queueRevision ?? 0) !== (r.queue_revision ?? 0) ||
 					before?.interrupted?.id !== r.interrupted?.id ||
 					streams.missing(key, status));
-			if (status && streams.newer(key, status) && (recovering || replace)) {
-				if (!recovering) releaseLoading();
-				return;
+			const replace =
+				!newer &&
+				!status?.conflict &&
+				!status?.running &&
+				(recovering ||
+					changed ||
+					Boolean(before?.editorActive) !== Boolean(folded.editorActive));
+			// A cold mount or reconnect can miss the parent's opening StateChanged. Restore
+			// queue mode without inventing a turn clock or counting live children.
+			if (
+				(recovering || cold) &&
+				!newer &&
+				status?.running &&
+				!status.conflict &&
+				!r.editor_active &&
+				(before?.interactionRevision ?? 0) === revision
+			)
+				folded.streaming = true;
+			// A running checkpoint can lag behind the live prompt and attempt.
+			if (status && !status.running && !status.conflict) {
+				if (newer) streams.coverPrefix(key, status);
+				else streams.snapshot(key, status);
 			}
-			if (status && !status.running && !status.conflict)
-				streams.snapshot(key, status);
 			if (replace) folded.interactionRevision = revision;
 			loadView(
 				root,
@@ -507,9 +606,12 @@ export function App() {
 					runTotal: r.run_total,
 					taskTotal: r.task_total,
 				},
-				replace
+				replace,
+				newer && needsBase ? tail?.events : undefined
 			);
 			const currentRevision = viewNow(root, id)?.interactionRevision ?? 0;
+			if (status && !newer && revision === currentRevision)
+				restoreCompaction(root, id, status);
 			if (revision === currentRevision)
 				restoreInteractions(root, id, revision, live);
 			else {
@@ -522,7 +624,7 @@ export function App() {
 					})
 					.catch(() => {});
 			}
-			releaseLoading();
+			if (!recovering) releaseLoading();
 			// A delegated child's own stream was live-only: the rebuilt page carries
 			// its report, and its body arrives from the kernel afterwards. Off the
 			// veil — the page never waits on it.
@@ -579,6 +681,20 @@ export function App() {
 		seq: number;
 	} | null>(null);
 	const [renameDraft, setRenameDraft] = useState('');
+	// A confirmation belongs to one navigation revision. Close it when a
+	// reconnect or a later selection invalidates its captured recipient.
+	const beginNavigation = useCallback(() => {
+		pendingDraft.current = null;
+		setPendingDelete(null);
+		setPendingFork(null);
+		setPendingArchive(null);
+		setPendingRename(null);
+		setPendingRemoveWs(null);
+		setConnection((state) =>
+			state === 'recovering' || state === 'failed' ? undefined : state
+		);
+		return ++navigation.current.seq;
+	}, []);
 	// Settings is an overlay layer, not a page swap — the workspace stays
 	// mounted underneath, so closing it costs nothing (the old takeover
 	// unmounted ChatPage and remounted the whole stream on return).
@@ -637,7 +753,7 @@ export function App() {
 	useEffect(() => {
 		void getWorkspaceInfo()
 			.then((ws) => {
-				if (!ws) return;
+				if (!ws) throw new Error('无法读取工作区');
 				if (navigation.current.seq === 0) {
 					setWorkspace(ws);
 				} else {
@@ -674,12 +790,50 @@ export function App() {
 	const [workspaceSetup, setWorkspaceSetup] = useState<boolean | PrimaryDraft>(
 		false
 	);
+	const [failedOpen, setFailedOpen] = useState(false);
+	const mounted = useAgentStore((s) => {
+		const view = s.views.get(`${workspace.root}:${s.activeId}`);
+		return !!view && !view.provisional;
+	});
+	// A failed or interrupted load has no evidence that the conversation
+	// is empty. Keep any already visible transcript during reconnect.
+	const missingHistory = useAgentStore((s) => {
+		if (!s.activeId) return false;
+		const view = s.views.get(`${workspace.root}:${s.activeId}`);
+		return (
+			!view || (!!view.provisional && !view.items.length && !view.streaming)
+		);
+	});
+	useNotificationVisibility(
+		workspace.root,
+		activeId,
+		failedOpen ||
+			!mounted ||
+			viewLoading ||
+			!wsReady ||
+			settingsOpen ||
+			onboardingOpen ||
+			!!workspaceSetup ||
+			switchVeil
+	);
+	// A deliberate shutdown stays stopped until an explicit user action. The
+	// forwarder will signal a new binding. Never replay the triggering write.
+	const wakeOnDemand = useCallback(() => {
+		if (connection !== 'shutdown') return false;
+		setConnection('disconnected');
+		void resumeCore().catch((error) => {
+			setConnection((state) => (state === 'disconnected' ? 'shutdown' : state));
+			toast.error(String(error));
+		});
+		toast.info('正在恢复会话，请稍后重试');
+		return true;
+	}, [connection]);
 	const navigate = (request: {
 		root: string | null;
 		id?: number;
 		veil?: boolean;
 		mutation?: 'delete' | 'fork';
-		discardConflict?: boolean;
+		resolveConflict?: string;
 		confirmation?: Confirmation;
 		boot?: boolean;
 		links?: WorkspaceLinkDraft;
@@ -692,13 +846,9 @@ export function App() {
 				target.root !== useAgentStore.getState().workspaceRoot)
 		)
 			return Promise.resolve();
-		const seq = ++nav.seq;
+		if (!request.boot && wakeOnDemand()) return Promise.resolve();
+		const seq = beginNavigation();
 		setDraftSession(false);
-		setPendingDelete(null);
-		setPendingFork(null);
-		setPendingArchive(null);
-		setPendingRename(null);
-		setPendingRemoveWs(null);
 		const current = () => seq === nav.seq;
 		bootLoaded.current = true;
 		invalidate();
@@ -707,9 +857,24 @@ export function App() {
 			target != null &&
 			target.id !== useAgentStore.getState().activeId;
 		if (!isDeletingOther) {
+			setFailedOpen(false);
 			setViewLoading(true);
 			setSwitchVeil(!!request.veil);
 		}
+		// The host can commit a selection before the page reply is lost.
+		// Only read the confirmed target. Never repeat the navigation or mutation.
+		const restoreSelection = async (root: string, id: number) => {
+			try {
+				const page = await readSelectedView(root, id);
+				if (!current()) return false;
+				await mountLoadedView(root, id, page, seq, true);
+				return current();
+			} catch (error) {
+				if (current())
+					console.warn('Could not restore selected session', error);
+				return false;
+			}
+		};
 		const run = async () => {
 			if (!current()) return;
 			const { workspaceRoot: previousRoot, activeId: previousId } =
@@ -722,12 +887,12 @@ export function App() {
 					const result =
 						request.mutation === 'delete'
 							? await deleteSession(target)
-							: await forkSession(target);
+							: await forkSession(target, request.resolveConflict);
 					if ('deleted' in result) {
 						if (result.deleted !== target.id)
 							throw new Error('删除结果与目标会话不符');
 						dropView(target.root, target.id);
-						forgetToldFailures(target.root, target.id);
+						forgetSessionNotifications(target.root, target.id);
 						for (const warning of result.warnings) toast.error(warning);
 					}
 					if (!current()) return;
@@ -740,6 +905,11 @@ export function App() {
 					}
 					setActiveId(result.active);
 					if ('view_failed' in result && result.view_failed) {
+						const failed =
+							result.active > 0 &&
+							!(await restoreSelection(target.root, result.active));
+						if (!current()) return;
+						setFailedOpen(failed);
 						releaseLoading();
 						return;
 					}
@@ -760,6 +930,11 @@ export function App() {
 						activeId: ws.active ?? 0,
 					});
 					setWorkspace(ws);
+					if (ws.root && ws.active) {
+						const restored = await restoreSelection(ws.root, ws.active);
+						if (!current()) return;
+						setFailedOpen(!restored);
+					}
 					await refresh({ force: true });
 					if (current()) releaseLoading();
 					return;
@@ -775,8 +950,13 @@ export function App() {
 				const id = request.id;
 				const result =
 					id !== undefined
-						? request.discardConflict
-							? await readSessionView(selected, id, 'reload_conflict')
+						? request.resolveConflict != null
+							? await readSessionView(
+									selected,
+									id,
+									'reload_conflict',
+									request.resolveConflict
+								)
 							: await openSession(selected, id)
 						: switched;
 				if (!current()) return;
@@ -785,7 +965,6 @@ export function App() {
 				}
 				if (id !== undefined && !request.boot) {
 					loadStamp('ipc:openSession');
-					markSessionRead(selected, id);
 				}
 				if (previousRoot !== selected || previousId !== result.active) {
 					evictDiscarded(previousRoot, previousId);
@@ -826,13 +1005,42 @@ export function App() {
 				const ws = await getWorkspaceInfo().catch(() => null);
 				nav.hostRoot = ws?.root;
 				if (!current()) return;
-				if (ws) setWorkspace(ws);
-				useAgentStore.setState({
-					workspaceRoot: ws?.root ?? previousRoot,
-					activeId: ws?.active ?? 0,
-				});
+				const selectedTarget =
+					ws?.root === request.root && ws?.active === request.id;
+				const changed = ws?.root !== previousRoot || ws?.active !== previousId;
+				if (ws) {
+					setWorkspace(ws);
+					useAgentStore.setState({
+						workspaceRoot: ws.root,
+						activeId: ws.active ?? 0,
+					});
+				}
 				void refresh({ force: true });
-				toast.error(request.links ? String(e) : `切换会话失败：${e}`);
+				if (ws?.root && ws.active && (changed || selectedTarget)) {
+					const restored = await restoreSelection(ws.root, ws.active);
+					if (!current()) return;
+					setFailedOpen(!restored);
+					if (restored && selectedTarget && request.resolveConflict == null) {
+						releaseLoading();
+						return;
+					}
+				} else setFailedOpen(!ws);
+				const { root: retryRoot, id: retryId } = request;
+				// A desktop activation must not block later clicks if its target is
+				// unavailable. Offer a retry separately and leave the inbox unread.
+				if (
+					retryRoot &&
+					retryId &&
+					!request.boot &&
+					request.resolveConflict == null
+				) {
+					toast.error(`切换会话失败：${e}`, {
+						action: {
+							label: '重试',
+							onClick: () => void openSessionRef.current(retryRoot, retryId),
+						},
+					});
+				} else toast.error(request.links ? String(e) : `切换会话失败：${e}`);
 				releaseLoading();
 			}
 		};
@@ -840,38 +1048,269 @@ export function App() {
 		return nav.tail;
 	};
 
+	useEffect(() => {
+		let stopped = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const stop = onCoreChange(({ root, session, control }) => {
+			if (stopped) return;
+			if (control === 'plugins') return;
+			if (control === 'settings') {
+				notifyConfigChanged();
+				refreshAgentChips();
+				return;
+			}
+			if (timer) clearTimeout(timer);
+			timer = setTimeout(() => void refresh(), 75);
+			if (
+				control === 'editor' &&
+				!connection &&
+				!viewLoading &&
+				workspace.root === root &&
+				session === activeId
+			) {
+				const seq = navigation.current.seq;
+				void readSelectedView(root, session)
+					.then((page) => {
+						if (
+							!stopped &&
+							seq === navigation.current.seq &&
+							!page.stream?.running
+						)
+							return mountLoadedView(root, session, page, seq, true);
+					})
+					.catch((e) => console.warn('Editor refresh failed', e));
+			}
+		});
+		return () => {
+			stopped = true;
+			if (timer) clearTimeout(timer);
+			void stop.then((unlisten) => unlisten());
+		};
+	}, [
+		workspace.root,
+		activeId,
+		refresh,
+		mountLoadedView,
+		connection,
+		viewLoading,
+	]);
+
+	const recover = useCallback(
+		async (removed = false) => {
+			const seq = beginNavigation();
+			const current = () => seq === navigation.current.seq;
+			setConnection('recovering');
+			void refresh({ force: true });
+			try {
+				const ws = await getWorkspaceInfo();
+				if (!current()) return;
+				if (!ws) throw new Error('无法读取工作区');
+				const { workspaceRoot, activeId } = useAgentStore.getState();
+				if (removed && !ws.active) {
+					if (activeId && workspaceRoot && ws.root === workspaceRoot) {
+						dropView(workspaceRoot, activeId);
+						forgetSessionNotifications(workspaceRoot, activeId);
+					}
+					toast.info(
+						ws.root
+							? '此会话已在其他窗口删除，请重新选择会话。'
+							: '工作区已移走，请重新选择。'
+					);
+				}
+				const draft = draftSession && !!ws.root && ws.root === workspaceRoot;
+				const id = draft ? 0 : (ws.active ?? 0);
+				navigation.current.hostRoot = ws.root;
+				if (ws.root && id > 0) {
+					const page = await readSelectedView(ws.root, id);
+					if (!current()) return;
+					await mountLoadedView(ws.root, id, page, seq, true);
+					if (!current()) return;
+				}
+				// Publish the selection and enable its controls only after the page
+				// and any live approvals belong to the new binding.
+				bootLoaded.current = true;
+				setWorkspace(ws);
+				setDraftSession(draft);
+				useAgentStore.setState({ workspaceRoot: ws.root, activeId: id });
+				setFailedOpen(false);
+				setConnection((state) => (state === 'recovering' ? undefined : state));
+				notifyConfigChanged();
+			} catch (error) {
+				if (!current()) return;
+				console.warn('Session recovery failed', error);
+				setConnection('failed');
+			} finally {
+				if (current()) {
+					setWsReady(true);
+					releaseLoading();
+				}
+			}
+		},
+		[
+			beginNavigation,
+			draftSession,
+			dropView,
+			mountLoadedView,
+			refresh,
+			releaseLoading,
+		]
+	);
+
+	useEffect(() => {
+		const update = (e: Event) => {
+			const state = (e as CustomEvent<CoreConnection>).detail;
+			switch (state) {
+				case 'draining':
+					setConnection(state);
+					break;
+				case 'disconnected':
+				case 'upgrading':
+				case 'shutdown':
+					// A request on the old binding may never settle. It cannot
+					// own the next binding's navigation queue or host selection.
+					navigation.current = {
+						seq: beginNavigation(),
+						tail: Promise.resolve(),
+						hostRoot: undefined,
+					};
+					bootSessionLoad.current = Promise.resolve();
+					invalidate();
+					// An invalidated load can no longer run its reveal callback.
+					setViewLoading(false);
+					setSwitchVeil(false);
+					setWsReady(true);
+					setConnection(state);
+					break;
+				case 'reconnected':
+				case 'resync':
+				case 'resumed':
+				case 'selection_removed':
+					void recover(state === 'selection_removed');
+					break;
+			}
+		};
+		window.addEventListener('husk:core-connection', update);
+		return () => window.removeEventListener('husk:core-connection', update);
+	}, [beginNavigation, invalidate, recover]);
+
+	// A failed read is retryable even if the transport stays connected and
+	// never emits another state change. A user navigation supersedes the retry.
+	useEffect(() => {
+		const retryOpen = !connection && failedOpen && !mounted;
+		if (connection !== 'failed' && !retryOpen) return;
+		const retry = () => void recover();
+		const timer = window.setInterval(retry, 3000);
+		window.addEventListener('focus', retry);
+		return () => {
+			window.clearInterval(timer);
+			window.removeEventListener('focus', retry);
+		};
+	}, [connection, recover, failedOpen, mounted]);
+
+	const explainBlockedSend = useCallback(() => {
+		if (wakeOnDemand()) return;
+		if (connection === 'failed' || (!connection && failedOpen)) void recover();
+		if (!connection && editorActive) {
+			toast.info('请先在编辑器中关闭会话再继续');
+			return;
+		}
+		toast.info(
+			connection === 'draining' || connection === 'upgrading'
+				? '正在准备更新，请稍后重试'
+				: '正在恢复会话，请稍后重试'
+		);
+	}, [connection, editorActive, failedOpen, recover, wakeOnDemand]);
+
 	// Recover only the selected stream. Never restart an actor as a side effect
 	// of polling, or replace an in-flight draft with a partial checkpoint.
 	useEffect(() => {
 		const root = workspace.root,
 			id = activeId;
-		if (!root || !id || viewLoading) return;
+		if (
+			!root ||
+			!id ||
+			viewLoading ||
+			failedOpen ||
+			(connection && connection !== 'draining')
+		)
+			return;
 		const key = `${root}:${id}`;
 		let disposed = false,
-			busy = false;
+			busy = false,
+			pendingGap = false;
 		const check = async () => {
 			if (disposed || busy || document.hidden) return;
 			busy = true;
 			const seq = navigation.current.seq;
 			const current = () => !disposed && seq === navigation.current.seq;
 			try {
-				const snapshot = await streamStatus(root, id);
+				const cached = viewNow(root, id);
+				if (!cached || cached.provisional) {
+					const page = await readSelectedView(root, id);
+					if (current()) await mountLoadedView(root, id, page, seq, true);
+					return;
+				}
+				const snapshot = await streamStatus(
+					root,
+					id,
+					viewNow(root, id)?.interruptedRequests
+				);
 				const status = snapshot?.stream;
-				if (!current() || !status || streams.newer(key, status)) return;
+				if (!current()) return;
+				if (
+					!status &&
+					viewNow(root, id)?.editorActive &&
+					!snapshot.editor_active
+				) {
+					const page = await readSelectedView(root, id);
+					if (current()) await mountLoadedView(root, id, page, seq, true);
+					return;
+				}
+				if (!status || streams.newer(key, status)) return;
 				const view = viewNow(root, id);
 				if (!view) return;
+				const reviewChanged =
+					(snapshot.interrupted_request_turns ?? []).join() !==
+					(view.interruptedRequests ?? []).map((r) => r.turn).join();
 				if (status.conflict) {
-					if (!view.historyConflict)
-						useAgentStore.setState((s) => ({
-							views: new Map(s.views).set(key, {
-								...view,
-								historyConflict: true,
-							}),
-						}));
+					if (
+						view.historyConflict &&
+						view.conflictId === status.conflict_id &&
+						!reviewChanged &&
+						view.interrupted?.id === snapshot.interrupted?.id
+					)
+						return;
+					// A failed commit leaves the newer transcript in this window.
+					// Refresh the warning without folding an older checkpoint
+					// over it. Only an explicit discard can replace the transcript.
+					const page =
+						reviewChanged && !snapshot.interrupted_requests
+							? await readSelectedView(root, id)
+							: snapshot;
+					if (!current() || streams.newer(key, status)) return;
+					if (page.stream?.instance !== status.instance) return;
+					const local = viewNow(root, id);
+					if (
+						!local ||
+						(local.instance != null && local.instance !== status.instance)
+					)
+						return;
+					useAgentStore.setState((s) => ({
+						views: new Map(s.views).set(key, {
+							...local,
+							historyConflict: true,
+							conflictId: status.conflict_id,
+							interrupted: page.interrupted,
+							interruptedRequests: reviewChanged
+								? page.interrupted_requests
+								: local.interruptedRequests,
+						}),
+					}));
 					return;
 				}
 				const missing = streams.missing(key, status);
 				if (status.running) {
+					restoreCompaction(root, id, status);
 					if (missing) {
 						const revision = view.interactionRevision ?? 0;
 						const live = await activeChildren(root, id);
@@ -881,13 +1320,17 @@ export function App() {
 				}
 				if (
 					!missing &&
+					!view.historyConflict &&
 					!isRunningNow(root, id) &&
+					(!snapshot.revision || snapshot.revision === view.historyRevision) &&
 					(snapshot.queue_revision ?? 0) === (view.queueRevision ?? 0) &&
 					snapshot.interrupted?.id === view.interrupted?.id &&
+					!reviewChanged &&
+					Boolean(snapshot.editor_active) === Boolean(view.editorActive) &&
 					(!view.instance || view.instance === status.instance)
 				)
 					return;
-				const page = await readSessionView(root, id, 'recover_view');
+				const page = await readSelectedView(root, id);
 				if (
 					!current() ||
 					!page.stream ||
@@ -904,12 +1347,19 @@ export function App() {
 				if (current()) console.warn('Session refresh failed', error);
 			} finally {
 				busy = false;
+				if (pendingGap) {
+					pendingGap = false;
+					void check();
+				}
 			}
 		};
 		const gap = (e: Event) => {
-			if ((e as CustomEvent).detail === key) void check();
+			if ((e as CustomEvent).detail !== key) return;
+			if (busy) pendingGap = true;
+			else void check();
 		};
 		const interval = window.setInterval(check, 15000);
+		if (conflict || !mounted) void check();
 		window.addEventListener('focus', check);
 		window.addEventListener('husk:stream-gap', gap);
 		return () => {
@@ -918,9 +1368,21 @@ export function App() {
 			window.removeEventListener('focus', check);
 			window.removeEventListener('husk:stream-gap', gap);
 		};
-	}, [workspace.root, activeId, viewLoading, mountLoadedView]);
+	}, [
+		workspace.root,
+		activeId,
+		viewLoading,
+		mounted,
+		failedOpen,
+		mountLoadedView,
+		conflict,
+		connection,
+	]);
 
-	const handlePickWorkspace = () => setWorkspaceSetup(true);
+	const retrySidebar = () => {
+		if (!wakeOnDemand()) void refresh({ force: true });
+	};
+	const handlePickWorkspace = useCallback(() => setWorkspaceSetup(true), []);
 	const handleSwitchWorkspace = (path: string, { veil = false } = {}) => {
 		if (!path || (path === workspace.root && !viewLoading)) return;
 		return navigate({ root: path, veil });
@@ -975,6 +1437,7 @@ export function App() {
 			await bootSessionLoad.current;
 			if (controller.signal.aborted)
 				throw new Error('notification navigation cancelled');
+			setSettingsOpen(false);
 			await openSessionRef.current(root, session);
 		}, controller.signal).catch((e) => {
 			if (!controller.signal.aborted) toast.error(String(e));
@@ -983,49 +1446,67 @@ export function App() {
 	}, [wsReady, sessionsLoaded]);
 
 	const handleNewSession = useCallback(() => {
-		if (!workspace.root) return Promise.resolve();
+		const root = workspace.root;
+		if (!root) return Promise.resolve();
 		const nav = navigation.current;
-		nav.seq++;
-		setPendingDelete(null);
-		setPendingFork(null);
-		setPendingArchive(null);
-		setPendingRename(null);
-		setPendingRemoveWs(null);
+		const seq = beginNavigation();
 		bootLoaded.current = true;
-		setDraftSession(true);
-		setViewLoading(false);
-		setSwitchVeil(false);
-		setActiveId(0);
-		return Promise.resolve();
-	}, [workspace.root, setActiveId]);
+		// Retire the previous device grant before hiding its stop control.
+		// Keep allocation lazy until the first send.
+		const run = async () => {
+			if (nav.seq !== seq || navigation.current !== nav) return;
+			try {
+				await enterDraft(root);
+			} catch (error) {
+				if (nav.seq === seq && navigation.current === nav) {
+					setViewLoading(false);
+					setSwitchVeil(false);
+					toast.error(String(error));
+				}
+				return;
+			}
+			if (nav.seq !== seq || navigation.current !== nav) return;
+			setDraftSession(true);
+			setViewLoading(false);
+			setSwitchVeil(false);
+			setActiveId(0);
+			setFailedOpen(false);
+		};
+		nav.tail = nav.tail.then(run, run);
+		return nav.tail;
+	}, [workspace.root, setActiveId, beginNavigation]);
 
-	const handleEnsureSession = useCallback(
-		(
-			draft: import('@/features/chat/components/composer-bar').DraftSessionSettings
-		) => {
+	const handleEnsureSession = useCallback<
+		import('@/features/chat/components/composer-bar').EnsureDraftSession
+	>(
+		(draft, stillSelected) => {
 			const root = workspace.root;
 			if (!root) return Promise.resolve(null);
 			const nav = navigation.current;
 			const seq = ++nav.seq;
-			const current = () => seq === nav.seq;
+			const sameDraft = () => navigation.current === nav && seq === nav.seq;
+			const current = () => sameDraft() && stillSelected();
 			let created: number | null = null;
 			const run = async () => {
 				if (!current()) return;
-				const id = await createNewSession(root);
-				if (!current()) return;
+				const reserved = pendingDraft.current;
+				const id =
+					reserved?.root === root ? reserved.id : await createNewSession(root);
+				// A changed picker invalidates the send, but the same draft
+				// still owns the empty reservation for the next attempt.
+				if (!sameDraft()) return;
+				if (!Number.isSafeInteger(id) || id <= 0)
+					throw new Error('无效的会话编号');
 				const target = { root, id };
-				const apply = (p: Promise<unknown>) =>
-					p.catch((e) => toast.error(`应用会话设置失败：${String(e)}`));
-				if (draft.orch !== 'on' && draft.provider && draft.model)
-					await apply(setModel(target, draft.provider, draft.model));
-				if (draft.thinkingLevel)
-					await apply(setThinkingLevel(target, draft.thinkingLevel));
-				if (draft.permissionMode)
-					await apply(setPermissionMode(target, draft.permissionMode));
-				if (draft.agentMode) await apply(setAgentMode(target, draft.agentMode));
-				if (draft.fastMode) await apply(setFastMode(draft.fastMode, id, root));
-				if (draft.orch === 'on') await apply(setOrch('on', id, root));
+				pendingDraft.current = target;
+				try {
+					if (!(await applyDraftSettings(target, draft, current))) return;
+				} catch (error) {
+					if (current()) toast.error(`应用会话设置失败：${String(error)}`);
+					return;
+				}
 				if (!current()) return;
+				pendingDraft.current = null;
 				loadView(root, id, emptyView(), { historyStart: 0 });
 				useAgentStore.setState({ workspaceRoot: root, activeId: id });
 				setDraftSession(false);
@@ -1045,11 +1526,14 @@ export function App() {
 	// its own workspace instead of treating a paged project as a complete list.
 	const evictDiscarded = (root: string, id: number) => {
 		if (!id || !root) return;
+		const candidate = viewNow(root, id);
 		void sidebarRow(root, id)
 			.then(({ known_project, row }) => {
-				if (!known_project || row) return;
+				if (!known_project || row || viewNow(root, id) !== candidate) return;
+				const state = useAgentStore.getState();
+				if (state.workspaceRoot === root && state.activeId === id) return;
 				dropView(root, id);
-				forgetToldFailures(root, id);
+				forgetSessionNotifications(root, id);
 			})
 			.catch(() => {}); // Failure is not evidence of deletion.
 	};
@@ -1109,7 +1593,7 @@ export function App() {
 	// persisted snapshot so the resumed session isn't blank. `openSession`
 	// is idempotent for a live actor; it only re-reads the store here.
 	useEffect(() => {
-		if (bootLoaded.current) return;
+		if (bootLoaded.current || connection) return;
 		// Only a successful summary can declare no active session. A local pointer
 		// may already belong to a user-initiated new/open; never replace it with a
 		// short-lived older summary, or confuse a failed/unresolved read with empty.
@@ -1145,6 +1629,7 @@ export function App() {
 		sessionsLoaded,
 		sidebarError,
 		activeId,
+		connection,
 		releaseLoading,
 	]);
 
@@ -1185,7 +1670,7 @@ export function App() {
 	const doRemoveWorkspace = (target: { root: string; seq: number }) => {
 		const nav = navigation.current;
 		if (target.seq !== nav.seq) return Promise.resolve();
-		const seq = ++nav.seq;
+		const seq = beginNavigation();
 		const current = () => seq === nav.seq;
 		invalidate();
 		const run = async () => {
@@ -1194,7 +1679,10 @@ export function App() {
 				toast.error(`移除项目失败：${String(e)}`);
 				return null;
 			});
-			if (res) dropWorkspaceViews(target.root);
+			if (res) {
+				dropWorkspaceViews(target.root);
+				forgetSessionNotifications(target.root);
+			}
 			if (!current()) return;
 			void refresh({ force: true });
 			if (res?.removed_active) {
@@ -1229,6 +1717,7 @@ export function App() {
 			const seq = navigation.current.seq;
 			void readSessionTitle(root, row.id)
 				.then(({ title }) => {
+					if (seq !== navigation.current.seq) return;
 					setRenameDraft(title === 'new session' ? '' : title);
 					setPendingRename({ root, row, seq });
 				})
@@ -1307,16 +1796,72 @@ export function App() {
 		!sidebarActive &&
 		!activeId &&
 		!draftSession;
-	// Office mode IS a workspace (the `~/.local/share/husk/office`
-	// pseudo-workspace). Prefer the host's canonical `is_office` flag so
-	// symlinked data dirs never split-brain the sidebar and chat pane.
+	// Office mode uses the active profile's data/office workspace.
+	// Prefer the host's canonical flag to keep the sidebar and chat in sync.
 	const officeMode =
 		workspace.is_office ??
 		(!!workspace.office_root && workspace.root === workspace.office_root);
 
+	// The original queue warning has room for one review. Acknowledge only
+	// the visible claim or request, then read the next one from the journal.
+	const request = uncertain?.[0];
+	const remaining =
+		(uncertain?.length ?? 0) - 1 + (uncertain?.at(-1)?.remaining ?? 0);
+	const [reviewing, setReviewing] = useState(false);
+	const reviewInterrupted = async () => {
+		if (reviewing || (!request && !interrupted)) return;
+		const root = workspace.root;
+		const seq = navigation.current.seq;
+		setReviewing(true);
+		try {
+			if (interrupted) await acknowledgeQueue(root, activeId, interrupted.id);
+			else if (request) await acknowledgeRequest(root, activeId, request);
+			if (seq === navigation.current.seq) {
+				window.dispatchEvent(
+					new CustomEvent('husk:stream-gap', { detail: `${root}:${activeId}` })
+				);
+			}
+		} catch (e) {
+			toast.error(String(e));
+		} finally {
+			setReviewing(false);
+		}
+	};
+	const workspaceCovered =
+		settingsOpen || onboardingOpen || switchVeil || !wsReady;
+	const deviceError = useCallback(
+		(message: string) => toast.error(message),
+		[]
+	);
+	useCoreDevice(
+		wsReady && !editorActive && !switchVeil,
+		activeId,
+		{ kind: 'window', root: workspace.root },
+		deviceError
+	);
 	return (
 		<>
+			{isMac && '__TAURI_INTERNALS__' in window && (
+				<MacMenuBridge
+					ready={
+						wsReady &&
+						!switchVeil &&
+						!onboardingOpen &&
+						!workspaceSetup &&
+						!updateOpen &&
+						!rawOpen
+					}
+					settings={settingsOpen}
+					workspace={!!workspace.root}
+					session={!!activeId && !viewLoading && !failedOpen}
+					office={officeMode}
+					hasOffice={sidebarProjects.some((project) => project.office)}
+					createProject={handlePickWorkspace}
+					showTrace={handleShowRaw}
+				/>
+			)}
 			<MainLayout
+				workspaceCovered={workspaceCovered}
 				terminal={<TerminalDock cwd={workspace.root || undefined} />}
 				sidebar={
 					<SessionSidebar
@@ -1324,7 +1869,7 @@ export function App() {
 						recents={sidebarRecentEntries}
 						paging={paging}
 						error={sidebarError}
-						onRetry={() => void refresh({ force: true })}
+						onRetry={retrySidebar}
 						projectsLoaded={sessionsLoaded}
 						activeId={draftSession ? -1 : activeId}
 						hasWorkspace={wsReady && !!workspace.root}
@@ -1354,10 +1899,12 @@ export function App() {
 						<button
 							type="button"
 							className="underline"
+							disabled={viewLoading || conflictId == null}
 							onClick={() =>
 								void navigate({
 									root: workspace.root,
 									mutation: 'fork',
+									resolveConflict: conflictId,
 									confirmation: {
 										root: workspace.root,
 										id: activeId,
@@ -1372,11 +1919,12 @@ export function App() {
 						<button
 							type="button"
 							className="underline"
+							disabled={viewLoading || conflictId == null}
 							onClick={() =>
 								void navigate({
 									root: workspace.root,
 									id: activeId,
-									discardConflict: true,
+									resolveConflict: conflictId,
 								})
 							}
 						>
@@ -1384,39 +1932,56 @@ export function App() {
 						</button>
 					</div>
 				)}
-				{interrupted && (
+				{(interrupted || request) && (
 					<div role="alert" className="bg-amber-500/10 px-4 py-2 text-sm">
-						队列任务中断，结果未知。请核对执行记录，系统不会自动重试。
+						{interrupted
+							? '队列任务中断，结果未知。'
+							: '任务中断，部分操作可能已执行。'}
+						请核对执行记录，系统不会自动重试。
+						{!interrupted && remaining > 0 && (
+							<p>还有 {remaining} 条记录待核对。</p>
+						)}
 						<pre className="max-h-24 overflow-auto whitespace-pre-wrap">
-							{interrupted.text}
+							{interrupted?.text ??
+								request?.input ??
+								(request?.operation === 'undo'
+									? '撤销上一轮修改'
+									: '重试上一个回合')}
 						</pre>
 						<button
 							type="button"
 							className="underline"
-							onClick={() =>
-								void acknowledgeQueue(workspace.root, activeId, interrupted.id)
-									.then(() =>
-										window.dispatchEvent(
-											new CustomEvent('husk:stream-gap', {
-												detail: `${workspace.root}:${activeId}`,
-											})
-										)
-									)
-									.catch((e) => toast.error(String(e)))
+							disabled={
+								viewLoading ||
+								reviewing ||
+								(!!connection && connection !== 'draining')
 							}
+							onClick={() => void reviewInterrupted()}
 						>
-							已核对，解除队列暂停
+							{!interrupted
+								? '已核对'
+								: conflict || request
+									? '已核对队列任务'
+									: '已核对，解除队列暂停'}
 						</button>
 					</div>
 				)}
 				<ChatPage
 					title={sessionTitle}
-					workspaceCovered={
-						settingsOpen || onboardingOpen || switchVeil || !wsReady
-					}
+					workspaceCovered={workspaceCovered}
 					workspaceRoot={workspace.root}
 					officeMode={officeMode}
-					loading={viewLoading}
+					loading={viewLoading || missingHistory}
+					onSendBlocked={
+						connection ||
+						failedOpen ||
+						!wsReady ||
+						viewLoading ||
+						missingHistory ||
+						editorActive
+							? explainBlockedSend
+							: undefined
+					}
 					sessionKey={`${workspace.root}:${activeId}`}
 					sessionId={activeId}
 					sessionsEmpty={noActiveSession}
@@ -1428,9 +1993,7 @@ export function App() {
 					recents={workspace.recents}
 					onOpenRecent={(path) => void handleSwitchWorkspace(path)}
 					workspaceReady={wsReady && noActiveSession}
-					onRetryWorkspace={
-						sidebarError ? () => void refresh({ force: true }) : undefined
-					}
+					onRetryWorkspace={sidebarError ? retrySidebar : undefined}
 				/>
 			</MainLayout>
 

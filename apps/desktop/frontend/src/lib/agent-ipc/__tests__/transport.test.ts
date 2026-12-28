@@ -13,7 +13,13 @@ import {
 	steerChild,
 } from '../commands';
 import { onAgentEvent, onNotificationClick } from '../events';
-import { getModelInfo } from '../sessions';
+import {
+	changesFeed,
+	getModelInfo,
+	linkRoot,
+	switchWorkspace,
+	toolRowsFeed,
+} from '../sessions';
 import {
 	deferred,
 	emitAgentEvent,
@@ -43,7 +49,16 @@ describe('Tauri command contract', () => {
 		[() => enqueue('下一步', target), { Enqueue: { text: '下一步' } }],
 	])('routes %j to its originating session', async (send, cmd) => {
 		await (send as () => Promise<unknown>)();
-		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', { cmd, target });
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+			cmd,
+			target,
+			...('Prompt' in cmd ||
+			'Enqueue' in cmd ||
+			'Steer' in cmd ||
+			'SteerChild' in cmd
+				? { requestId: expect.stringMatching(/^[a-f0-9-]{36}$/) }
+				: {}),
+		});
 	});
 	test.each([
 		[
@@ -70,6 +85,148 @@ describe('Tauri command contract', () => {
 	])('serializes %j through agent_cmd', async (send, cmd) => {
 		await (send as () => Promise<unknown>)();
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', { cmd, target });
+	});
+
+	test.each(['/home/alex', '/home/alex/.husk/projects/demo'])(
+		'forwards %s unchanged as a workspace or linked folder',
+		async (path) => {
+			const activate = vi.fn();
+			const link = vi.fn();
+			mockCommand('agent_session', activate, 'switch_workspace');
+			mockCommand('agent_session', link, 'link_root');
+			await switchWorkspace(path);
+			expect(activate).toHaveBeenCalledExactlyOnceWith({
+				op: 'switch_workspace',
+				path,
+				payload: { sidebar: true },
+			});
+			await linkRoot(target.root, path, 'read');
+			expect(link).toHaveBeenCalledExactlyOnceWith({
+				op: 'link_root',
+				path: target.root,
+				payload: { path, access: 'read' },
+			});
+		}
+	);
+
+	test.each(['changes_feed', 'tool_rows_feed'])(
+		'%s follows server positions across an empty page without repeating rows',
+		async (op) => {
+			const cursor = { from: 4, snapshot: 'first' };
+			const next = { from: 12, snapshot: 'second' };
+			const first = { tool: 'apply_patch', args: '{}', content: 'before' };
+			const last = { ...first, content: 'after' };
+			const read = vi
+				.fn()
+				.mockReturnValueOnce({ rows: [first], next_cursor: cursor })
+				.mockReturnValueOnce({ rows: [], next_cursor: next })
+				.mockReturnValueOnce({ rows: [last], next_cursor: null });
+			mockCommand('agent_session', read, op);
+			const tools = ['apply_patch'];
+			const result =
+				op === 'changes_feed'
+					? await changesFeed(target, tools)
+					: await toolRowsFeed(target.id, tools, target.root);
+			expect(result.rows).toEqual([first, last]);
+			expect(read).toHaveBeenCalledTimes(3);
+			for (const [i, position] of [undefined, cursor, next].entries()) {
+				expect(read).toHaveBeenNthCalledWith(i + 1, {
+					op,
+					path: target.root,
+					id: target.id,
+					payload: {
+						tools,
+						paged: true,
+						...(position ? { cursor: position } : {}),
+					},
+				});
+			}
+		}
+	);
+
+	test('a non-advancing feed cursor is refused instead of rendering a partial summary', async () => {
+		const read = vi.fn().mockReturnValue({
+			rows: [],
+			next_cursor: { from: 4, snapshot: 'same' },
+		});
+		mockCommand('agent_session', read, 'changes_feed');
+		await expect(changesFeed(target, ['apply_patch'])).rejects.toThrow();
+		expect(read).toHaveBeenCalledTimes(2);
+	});
+
+	test.each([
+		[
+			{
+				code: 'outcome_unknown',
+				message: '操作结果尚未确认，请先核对会话记录。',
+			},
+			'操作结果尚未确认，请先核对会话记录。',
+		],
+		['Core draining on provider side', 'Core draining on provider side'],
+		['请选择有效的工作区文件夹。', '请选择有效的工作区文件夹。'],
+		['模型配置已被修改', '模型配置已被修改'],
+		['sidebar_snapshot_expired', 'sidebar_snapshot_expired'],
+	])(
+		'session calls unwrap typed failures and preserve business errors %s',
+		async (error, message) => {
+			mockCommand(
+				'agent_session',
+				() => {
+					throw error;
+				},
+				'model_info'
+			);
+			await expect(getModelInfo()).rejects.toBe(message);
+		}
+	);
+
+	test('a new intent gets a new identity and a lost reply is queried without resending', async () => {
+		mockCommand('agent_cmd', () => {
+			throw { code: 'outcome_unknown', message: '网络断开' };
+		});
+		mockCommand('agent_session', () => ({ state: 'completed' }), 'receipt');
+		await sendPrompt('same', target);
+		await sendPrompt('same', target);
+		const calls = tauri.invoke.mock.calls.filter(
+			([command]) => command === 'agent_cmd'
+		);
+		expect(calls).toHaveLength(2);
+		const keys = calls.map(
+			([, args]) => (args as { requestId: string }).requestId
+		);
+		expect(keys[0]).not.toBe(keys[1]);
+		for (const request_id of keys)
+			expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+				op: 'receipt',
+				path: target.root,
+				id: target.id,
+				payload: { request_id },
+			});
+	});
+	test.each(['interrupted', 'failed', 'cancelled'])(
+		'a lost reply with a %s receipt is not resubmitted or treated as success',
+		async (state) => {
+			mockCommand('agent_cmd', () => {
+				throw { code: 'outcome_unknown' };
+			});
+			mockCommand('agent_session', () => ({ state }), 'receipt');
+			await expect(sendPrompt('inspect the result', target)).rejects.toThrow(
+				'请核对会话记录'
+			);
+			expect(tauri.invoke.mock.calls.map(([op]) => op)).toEqual([
+				'agent_cmd',
+				'agent_session',
+			]);
+		}
+	);
+	test('provider text cannot trigger receipt recovery', async () => {
+		mockCommand('agent_cmd', () => {
+			throw 'provider: connection lost';
+		});
+		await expect(sendPrompt('hello', target)).rejects.toBe(
+			'provider: connection lost'
+		);
+		expect(tauri.invoke).toHaveBeenCalledTimes(1);
 	});
 
 	test('native errors reach callers rather than becoming a successful no-op', async () => {

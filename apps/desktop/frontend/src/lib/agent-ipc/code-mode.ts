@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from './invoke';
 
 export interface CodeModeIdentity {
 	execution_id: string;
@@ -268,6 +268,7 @@ export interface CodeModeState {
 	handoff?: string;
 	requested_strategy?: ExecutionStrategy;
 	command_backend?: string | null;
+	fallback_detail?: string | null;
 	fallback_reason?:
 		'office' | 'runtime_unavailable' | 'runtime_path_conflict' | null;
 	remaining?: {

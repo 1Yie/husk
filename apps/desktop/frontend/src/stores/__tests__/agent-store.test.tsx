@@ -4,6 +4,8 @@ import {
 	activeViewNow,
 	restoreInteractions,
 	initAgentStore,
+	refreshAgentChips,
+	useAgentChips,
 	useActiveView,
 	useActiveViewSelector,
 	useAgentStore,
@@ -21,12 +23,17 @@ import { hasRunningChildren } from '@/features/chat/hooks/running-children';
 import {
 	deferred,
 	emitAgentEvent,
+	emitTauriEvent,
 	listenerCount,
 	mockCommand,
 	modelInfo,
 	tauri,
 } from '@/test/tauri';
-import { clearAll, notificationsNow } from '@/lib/notifications';
+import {
+	clearAll,
+	notificationsNow,
+	useNotificationVisibility,
+} from '@/lib/notifications';
 import { toast } from '@/lib/toast';
 import { streams } from '../session-stream';
 import { CONFIG_CHANGED_EVENT, type ModelInfo } from '@/lib/agent-ipc/sessions';
@@ -166,13 +173,17 @@ describe('kernel event to active view', () => {
 			])
 		).toEqual([
 			['error', '会话出错', '/parked', 1, '请求失败'],
-			['turn', '会话已完成', '/project', 2, undefined],
+			['turn', '本轮已完成', '/project', 2, undefined],
 		]);
 	});
 
-	test('bringing the window back reads what the foreground session raised', async () => {
+	test('only a sustained visible session reads its notifications', async () => {
 		start();
 		const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+		const { rerender } = renderHook(
+			(covered: boolean) => useNotificationVisibility('/project', 1, covered),
+			{ initialProps: true }
+		);
 		emit({ StateChanged: 'Finished' });
 		emit({ StateChanged: 'Finished' }, 2);
 		expect(notificationsNow().map((n) => [n.session, n.read])).toEqual([
@@ -184,6 +195,12 @@ describe('kernel event to active view', () => {
 		expect(notificationsNow().every((n) => !n.read)).toBe(true);
 		focus.mockReturnValue(true);
 		window.dispatchEvent(new Event('focus'));
+		act(() => vi.advanceTimersByTime(800));
+		expect(notificationsNow().every((n) => !n.read)).toBe(true);
+		rerender(false);
+		act(() => vi.advanceTimersByTime(599));
+		expect(notificationsNow().every((n) => !n.read)).toBe(true);
+		act(() => vi.advanceTimersByTime(1));
 		expect(notificationsNow().map((n) => [n.session, n.read])).toEqual([
 			[2, false],
 			[1, true],
@@ -209,7 +226,122 @@ describe('kernel event to active view', () => {
 		dispose?.();
 		await Promise.resolve();
 		expect(listenerCount()).toBe(0);
-		expect(tauri.listen).toHaveBeenCalledTimes(1);
+		expect(tauri.listen.mock.calls.map(([name]) => name).sort()).toEqual([
+			'agent://event',
+			'core://connection',
+		]);
+		expect(listenerCount('core://connection')).toBe(0);
+	});
+
+	test('disconnect keeps only visible history and never reuses old permissions', async () => {
+		start();
+		await Promise.resolve();
+		const { loadView } = useAgentStore.getState();
+		loadView('/project', 1, {
+			...emptyView(),
+			instance: 7,
+			streaming: true,
+			pendingQuestion: { requestId: 12, question: 'stale', options: [] },
+			items: [
+				{ kind: 'user', text: 'visible conversation' },
+				{
+					kind: 'tool',
+					name: 'computer',
+					args: '{}',
+					approval: { requestId: 42 },
+				},
+				{
+					kind: 'approval',
+					requestId: 43,
+					toolName: 'computer',
+					diff: '',
+					fuzzy: false,
+				},
+			],
+		});
+		loadView('/other', 1, emptyView());
+		emitTauriEvent('core://connection', 'disconnected');
+		expect(activeViewNow().items).toEqual([
+			{ kind: 'user', text: 'visible conversation' },
+			{ kind: 'tool', name: 'computer', args: '{}' },
+		]);
+		expect(activeViewNow().instance).toBeUndefined();
+		expect(activeViewNow().pendingQuestion).toBeUndefined();
+		expect(activeViewNow().streaming).toBe(false);
+		expect(viewNow('/other', 1)).toBeUndefined();
+		emitTauriEvent('core://connection', 'reconnected');
+		expect(activeViewNow().items[0]).toMatchObject({
+			text: 'visible conversation',
+		});
+		loadView('/project', 1, {
+			...emptyView(),
+			items: [{ kind: 'user', text: 'refreshed history' }],
+		});
+		expect(activeViewNow().items).toEqual([
+			{ kind: 'user', text: 'refreshed history' },
+		]);
+	});
+
+	test('disconnect keeps unsaved text but revokes stale interaction handles', async () => {
+		start();
+		await Promise.resolve();
+		useAgentStore.getState().loadView('/project', 1, {
+			...emptyView(),
+			historyConflict: true,
+			conflictId: 'old:7',
+			items: [{ kind: 'user', text: 'unsaved' }],
+		});
+		emitTauriEvent('core://connection', 'disconnected');
+		expect(activeViewNow().items).toMatchObject([{ text: 'unsaved' }]);
+		expect(activeViewNow().conflictId).toBeUndefined();
+	});
+
+	test('a late Git reply from the previous workspace cannot roll back the header', async () => {
+		start();
+		const previous = deferred<{
+			repo: boolean;
+			branch: string;
+			dirty: number;
+		}>();
+		mockCommand('agent_session', () => previous.promise, 'git_info');
+		refreshAgentChips();
+		useAgentStore.setState({ workspaceRoot: '/other' });
+		mockCommand(
+			'agent_session',
+			() => ({ repo: true, branch: 'beta', dirty: 0 }),
+			'git_info'
+		);
+		refreshAgentChips();
+		await flush();
+		previous.resolve({ repo: true, branch: 'alpha', dirty: 1250 });
+		await flush();
+		expect(useAgentStore.getState().gitInfo).toMatchObject({
+			branch: 'beta',
+			dirty: 0,
+		});
+	});
+
+	test('a restart drops pending batches and accepts the new owner starting at sequence 1', async () => {
+		start();
+		await Promise.resolve();
+		const envelope = {
+			root: '/project',
+			session: 1,
+			instance: 7,
+			session_seq: 5,
+			event: { UserPrompt: 'stale' },
+		};
+		emitAgentEvent(envelope);
+		emitTauriEvent('core://connection', 'disconnected');
+		emitTauriEvent('core://connection', 'reconnected');
+		emitAgentEvent({
+			...envelope,
+			instance: 1,
+			session_seq: 1,
+			event: { UserPrompt: 'new' },
+		});
+		await flush();
+		expect(activeViewNow().items).toMatchObject([{ text: 'new' }]);
 	});
 
 	test('a narrow selector stays quiet for reasoning but publishes its own changes', async () => {
@@ -227,6 +359,28 @@ describe('kernel event to active view', () => {
 		await flush();
 		expect(hook.result.current).toBe(1);
 		expect(renders).toBe(2);
+	});
+
+	test('the direct model owns the current window while Orch uses the actual routed window', async () => {
+		const usage = {
+			...emptyView().usage,
+			model: 'model-a',
+			contextWindow: 128_000,
+		};
+		const hook = renderHook(() => useAgentChips(usage));
+		for (const active_orch of ['off', 'on', 'off'] as const) {
+			mockCommand(
+				'agent_session',
+				() => ({ ...modelInfo(), active_model: 'model-b', active_orch }),
+				'model_info'
+			);
+			await act(async () => {
+				refreshAgentChips();
+			});
+			expect(hook.result.current.ctxWindow).toBe(
+				active_orch === 'on' ? 128_000 : 256_000
+			);
+		}
 	});
 
 	test('only the latest model-info response updates context and cost chips', async () => {
@@ -296,6 +450,7 @@ describe('persisted history and live state', () => {
 		useAgentStore.getState().loadView('/project', 1, live, { historyStart: 4 });
 		const seeded = {
 			...emptyView(),
+			sessionCost: { total: 0.125, partial: false },
 			usage: {
 				prompt: 123,
 				completion: 4,
@@ -325,6 +480,7 @@ describe('persisted history and live state', () => {
 		const v = activeViewNow();
 		expect(v.items[0]).toMatchObject({ text: '实时内容' });
 		expect(v.usage.prompt).toBe(123);
+		expect(v.sessionCost?.total).toBe(0.125);
 		expect(v.contextBreakdown?.tools).toBe(5);
 		expect(v.historyStart).toBe(4);
 		expect(v.runTotal).toBe(7);
@@ -336,6 +492,50 @@ describe('persisted history and live state', () => {
 			.getState()
 			.loadView('/project', 1, seeded, { runTotal: 1, taskTotal: 0 });
 		expect(activeViewNow().runTotal).toBe(7);
+	});
+
+	test('a live session total survives a stale page and stays local to its workspace and session', async () => {
+		start();
+		const cost = (total: number): UiEvent => ({
+			Custom: { kind: 'husk:session_cost', payload: { total, partial: false } },
+		});
+		emit(cost(2));
+		emit(cost(9), 2);
+		emit(cost(4), 1, '/other');
+		await flush();
+		const { loadView, setActiveId, prependItems } = useAgentStore.getState();
+		const stale = { ...emptyView(), sessionCost: { total: 3, partial: true } };
+		loadView('/project', 1, stale, { historyStart: 10 });
+		prependItems('/project', 1, [], 3);
+		expect(activeViewNow().sessionCost?.total).toBe(2);
+		setActiveId(2);
+		expect(activeViewNow().sessionCost?.total).toBe(9);
+		expect(viewNow('/other', 1)?.sessionCost?.total).toBe(4);
+		setActiveId(1);
+		loadView('/project', 1, stale);
+		expect(activeViewNow().sessionCost?.total).toBe(2);
+		const fresh = { ...emptyView(), sessionCost: { total: 1, partial: false } };
+		loadView('/project', 1, fresh, undefined, true);
+		expect(activeViewNow().sessionCost).toEqual(fresh.sessionCost);
+	});
+
+	test('newer absolute costs can correct an estimate, older stream events cannot overwrite them', async () => {
+		start();
+		const post = (session_seq: number, total: number, partial: boolean) =>
+			emitAgentEvent({
+				root: '/project',
+				session: 1,
+				instance: 1,
+				session_seq,
+				event: {
+					Custom: { kind: 'husk:session_cost', payload: { total, partial } },
+				},
+			});
+		post(1, 3, true);
+		post(2, 2, false);
+		post(1, 3, true);
+		await flush();
+		expect(activeViewNow().sessionCost).toEqual({ total: 2, partial: false });
 	});
 
 	test('a fresh view takes the persisted counts verbatim, even when smaller', () => {

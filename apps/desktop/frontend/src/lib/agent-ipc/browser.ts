@@ -1,8 +1,9 @@
-import { invoke } from '@tauri-apps/api/core';
+import { invoke } from './invoke';
 import { listen } from '@tauri-apps/api/event';
 
 export interface BrowserConfig {
 	enabled: boolean;
+	revision?: string;
 	blockAgent?: boolean;
 	disableCursor?: boolean;
 	disableSmooth?: boolean;
@@ -33,9 +34,8 @@ export type Pages = {
 export function sameWorkspaceRoot(a?: string, b?: string): boolean {
 	if (!a || !b) return false;
 	const norm = (p: string) =>
-		p
-			.replace(/\/+$/, '')
-			.replace(/^\/private(?=\/(?:var|tmp)(?:\/|$))/, '') || '/';
+		p.replace(/\/+$/, '').replace(/^\/private(?=\/(?:var|tmp)(?:\/|$))/, '') ||
+		'/';
 	return norm(a) === norm(b);
 }
 export type Activity = Target & {

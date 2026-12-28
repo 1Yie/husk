@@ -8,6 +8,30 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AgentEventEnvelope } from '@/types';
 import type { NotificationTarget } from '@/lib/agent-ipc/sessions';
 
+export type CoreConnection =
+	| 'disconnected'
+	| 'shutdown'
+	| 'reconnected'
+	| 'resync'
+	| 'draining'
+	| 'resumed'
+	| 'upgrading'
+	| 'selection_removed';
+export function onCoreConnection(handler: (state: CoreConnection) => void) {
+	return listen<CoreConnection>('core://connection', ({ payload }) =>
+		handler(payload)
+	);
+}
+
+export type CoreChange = {
+	control: 'editor' | 'workspace' | 'settings' | 'plugins';
+	root?: string;
+	session?: number;
+};
+export function onCoreChange(handler: (change: CoreChange) => void) {
+	return listen<CoreChange>('core://change', ({ payload }) => handler(payload));
+}
+
 export function onAgentEvent(
 	handler: (envelope: AgentEventEnvelope) => void
 ): Promise<() => void> {

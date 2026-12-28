@@ -1,0 +1,203 @@
+.core-view {
+	--subtle: color-mix(in srgb, currentColor 6%, transparent);
+	--line: color-mix(in srgb, currentColor 12%, transparent);
+	font-size: 14px;
+	line-height: 1.6;
+	box-sizing: border-box;
+	flex: 1;
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	min-width: 0;
+	padding: 12px;
+}
+aside.core-view {
+	height: 100%;
+	background: var(--subtle);
+	gap: 6px;
+}
+.main-layout aside.core-view {
+	padding-top: 38px;
+	background: var(--husk-panel, transparent);
+}
+.main-layout main.core-view {
+	user-select: text;
+}
+.core-view {
+	nav,
+	.history {
+		overflow: auto;
+		flex: 1;
+	}
+	nav button,
+	& > button {
+		width: 100%;
+		margin-bottom: 2px;
+	}
+	header,
+	button,
+	footer {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+	header {
+		padding: 8px 10px 18px;
+		justify-content: space-between;
+	}
+	&:is(aside) strong {
+		font-size: 18px;
+		letter-spacing: -0.6px;
+	}
+	small {
+		opacity: 0.62;
+		font-weight: 500;
+		white-space: nowrap;
+	}
+	button,
+	textarea {
+		background: none;
+		border: 0;
+		color: inherit;
+		font: inherit;
+	}
+	button {
+		cursor: pointer;
+		padding: 8px 10px;
+		border-radius: 8px;
+		text-align: left;
+	}
+	button:hover,
+	button[aria-pressed='true'] {
+		background: color-mix(in srgb, CanvasText 8%, transparent);
+	}
+	button:disabled {
+		opacity: 0.4;
+		cursor: default;
+	}
+	button span,
+	header strong {
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+	}
+	svg {
+		width: 16px;
+		height: 16px;
+		flex: none;
+	}
+	.history,
+	footer,
+	section {
+		padding: 16px max(5%, calc(50% - 360px));
+	}
+	article {
+		margin-bottom: 25px;
+	}
+	p,
+	pre {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		margin: 6px 0 16px;
+	}
+	pre {
+		max-height: 22vh;
+		overflow: auto;
+	}
+	section button {
+		display: inline-flex;
+		border: 1px solid var(--line);
+		margin-right: 8px;
+	}
+	textarea {
+		resize: none;
+		flex: 1;
+		padding: 12px;
+		border: 1px solid var(--line);
+		border-radius: 12px;
+	}
+	footer button {
+		background: CanvasText;
+		color: Canvas;
+		padding: 10px;
+		border-radius: 50%;
+	}
+	footer button:hover {
+		background: #5066b1;
+		color: white;
+	}
+	button[role='alert'] {
+		color: light-dark(#a12b21, #ff9797);
+	}
+	.session-settings {
+		align-self: flex-start;
+		font-size: 12px;
+		opacity: 0.78;
+	}
+	.controls {
+		display: flex;
+		gap: 12px;
+		align-items: center;
+		flex-wrap: wrap;
+		border-block: 1px solid var(--line);
+		font-size: 12px;
+	}
+	.controls label {
+		display: grid;
+		gap: 4px;
+	}
+	.controls select {
+		background: var(--subtle);
+		color: inherit;
+		border: 1px solid var(--line);
+		padding: 5px;
+		border-radius: 6px;
+		max-width: 220px;
+	}
+	.controls p {
+		margin: 0;
+	}
+	section {
+		max-height: 36vh;
+		overflow: auto;
+	}
+
+	details {
+		padding: 8px 10px;
+		overflow: auto;
+		max-height: 50%;
+		font-size: 12px;
+	}
+	summary {
+		cursor: pointer;
+	}
+
+	.controls form {
+		display: flex;
+		align-items: center;
+	}
+	.controls input {
+		background: var(--subtle);
+		border: 1px solid var(--line);
+		color: inherit;
+		border-radius: 6px;
+		padding: 6px;
+	}
+
+	.note {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		align-items: center;
+		gap: 6px;
+		margin-bottom: 12px;
+	}
+	.note small {
+		grid-column: 1/-1;
+	}
+	.note textarea {
+		background: var(--subtle);
+		padding: 8px;
+		border-radius: 6px;
+		width: auto;
+	}
+}
