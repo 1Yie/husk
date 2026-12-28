@@ -39,11 +39,17 @@
 	const transcript = () =>
 		visible('[data-terminal-scroll]')[0]?.innerText || '';
 	const meter = async (cost) => {
-		await wait('latest request tokens', () =>
-			visible('button[aria-label="Token 用量"]').some((el) =>
-				el.innerText.includes('150 tok')
-			)
-		);
+		// Compact title bars show only the icon. Both layouts expose the
+		// exact request total in the same details popover.
+		const tokens = await button('Token 用量');
+		tokens.click();
+		await wait('latest request tokens', () => {
+			const panel = document.getElementById(tokens.getAttribute('aria-controls'));
+			return panel?.innerText.includes('本次 Token 用量') &&
+				/\b150 tok\b/.test(panel.innerText);
+		});
+		tokens.click();
+		await wait('usage closed', () => tokens.ariaExpanded === 'false');
 		await wait(
 			'session cost ' + cost,
 			() => visible('button[aria-label="会话成本 ' + cost + '"]')[0]
