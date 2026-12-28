@@ -135,6 +135,7 @@ pub fn initialize(on_click: impl Fn(Value) + Send + Sync + 'static) -> Result<()
 
 #[derive(Clone)]
 struct Delivery {
+    key: String,
     title: String,
     body: Option<String>,
     target: Option<Value>,
@@ -146,13 +147,68 @@ struct AuthorizationQueue {
     pending: Vec<Delivery>,
 }
 
+/// A read or dismissed row may race the OS permission dialog or completion.
+static SENDING: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn finish(key: &str) -> bool {
+    SENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key)
+}
+
+pub fn dismiss(key: &str) {
+    if !INITIALIZED.load(Ordering::Acquire) || !key.starts_with("husk.") {
+        return;
+    }
+    finish(key);
+    autoreleasepool(|_| {
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let ids = NSArray::from_retained_slice(&[NSString::from_str(key)]);
+        center.removePendingNotificationRequestsWithIdentifiers(&ids);
+        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+    });
+}
+
+pub async fn permission() -> &'static str {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return "unavailable";
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sender = Mutex::new(Some(tx));
+    autoreleasepool(|_| {
+        UNUserNotificationCenter::currentNotificationCenter()
+            .getNotificationSettingsWithCompletionHandler(&RcBlock::new(
+                move |settings: NonNull<UNNotificationSettings>| {
+                    // SAFETY: the OS retains settings during the callback.
+                    let status = match unsafe { settings.as_ref() }.authorizationStatus() {
+                        UNAuthorizationStatus::Denied => "denied",
+                        UNAuthorizationStatus::NotDetermined => "pending",
+                        _ => "authorized",
+                    };
+                    if let Some(tx) = sender.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = tx.send(status);
+                    }
+                },
+            ));
+    });
+    rx.await.unwrap_or("unavailable")
+}
+
 /// Enqueue delivery without blocking a Tokio worker or the GUI. Querying the
 /// current settings on every send also respects changes in System Settings.
-pub fn show(title: String, body: Option<String>, target: Option<Value>) -> Result<(), String> {
+pub fn show(title: String, body: Option<String>, target: Option<Value>) -> Result<String, String> {
     if !INITIALIZED.load(Ordering::Acquire) {
         return Err(BUNDLE_REQUIRED.to_owned());
     }
+    let key = autoreleasepool(|_| format!("husk.{}", NSUUID::new().UUIDString()));
+    SENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone());
     let delivery = Delivery {
+        key: key.clone(),
         title,
         body,
         target,
@@ -165,16 +221,20 @@ pub fn show(title: String, body: Option<String>, target: Option<Value>) -> Resul
                     // for the lifetime of this completion callback.
                     let status = unsafe { settings.as_ref() }.authorizationStatus();
                     match status {
-                        UNAuthorizationStatus::NotDetermined => request_authorization(delivery.clone()),
+                        UNAuthorizationStatus::NotDetermined => {
+                            request_authorization(delivery.clone())
+                        }
                         UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional => {
                             deliver(&delivery);
                         }
-                        _ => eprintln!("[notify] macOS notifications are disabled; enable Husk in System Settings > Notifications"),
+                        _ => {
+                            finish(&delivery.key);
+                        }
                     }
                 },
             ));
     });
-    Ok(())
+    Ok(key)
 }
 
 fn request_authorization(delivery: Delivery) {
@@ -198,6 +258,9 @@ fn request_authorization(delivery: Delivery) {
                     queue.requesting = false;
                     std::mem::take(&mut queue.pending)
                 };
+                if error.is_some() || !granted.as_bool() {
+                    for delivery in &pending { finish(&delivery.key); }
+                }
                 if let Some(error) = error {
                     eprintln!("[notify] macOS notification authorization failed: {error}");
                 } else if granted.as_bool() {
@@ -212,6 +275,14 @@ fn request_authorization(delivery: Delivery) {
 }
 
 fn deliver(delivery: &Delivery) {
+    let key = delivery.key.clone();
+    if !SENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+    {
+        return;
+    }
     autoreleasepool(|_| {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&delivery.title));
@@ -229,14 +300,17 @@ fn deliver(delivery: &Delivery) {
             unsafe { content.setUserInfo(info.cast_unchecked()) };
         }
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-            &NSUUID::new().UUIDString(),
+            &NSString::from_str(&key),
             &content,
             None,
         );
         UNUserNotificationCenter::currentNotificationCenter()
             .addNotificationRequest_withCompletionHandler(
                 &request,
-                Some(&RcBlock::new(|error: *mut NSError| {
+                Some(&RcBlock::new(move |error: *mut NSError| {
+                    if !finish(&key) {
+                        dismiss(&key);
+                    }
                     if let Some(error) = error_message(error) {
                         eprintln!("[notify] macOS notification delivery failed: {error}");
                     }
@@ -277,6 +351,14 @@ fn decode_target(json: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::decode_target;
+
+    #[test]
+    fn dismissed_delivery_cannot_finish_as_live() {
+        let key = "husk.pending-test";
+        super::SENDING.lock().unwrap().insert(key.to_string());
+        assert!(super::finish(key));
+        assert!(!super::finish(key));
+    }
     use serde_json::json;
 
     #[test]

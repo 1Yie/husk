@@ -175,10 +175,6 @@ mod tests {
 
         // Partial sidebar surface or zero-sized surface must not use full autoresizing.
         assert!(!surface().fills_viewport());
-        assert!(!Surface {
-            width: 0.0,
-            ..full
-        }
-        .fills_viewport());
+        assert!(!Surface { width: 0.0, ..full }.fills_viewport());
     }
 }

@@ -48,7 +48,7 @@ pub fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
                     tauri::async_runtime::block_on(async {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(4),
-                            husk_host::browser::shutdown(),
+                            husk_device::browser::shutdown(),
                         )
                         .await;
                     });

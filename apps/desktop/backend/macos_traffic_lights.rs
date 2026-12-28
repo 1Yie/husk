@@ -215,10 +215,9 @@ pub unsafe fn install(window: *mut AnyObject) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::window_shift;
-
     #[test]
     fn handles_classic_glass_and_appkit_relayout_centers() {
+        use super::window_shift;
         assert_eq!(window_shift(22.0), Some(4.0));
         assert_eq!(window_shift(18.0), Some(0.0));
         assert_eq!(window_shift(14.0), Some(-4.0));

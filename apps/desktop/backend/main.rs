@@ -1,16 +1,15 @@
-//! `husk` — Tauri 2 desktop shell over the shared kernel wiring.
-//!
-//! `KernelState` (agent-kernel's `SessionManager`) owns the session actors and the
-//! tagged `UiEvent` queue; `ipc/` exposes it as `agent_cmd` / `agent_session`
-//! invokes plus an `agent://event` forwarder.
-
+//! Husk native desktop client. The daemon owns all sessions.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(any(unix, windows))]
+mod core_pilot;
 mod dev_config;
 mod ipc;
 mod kernel;
 mod lifecycle;
 mod logging;
+#[cfg(target_os = "macos")]
+mod macos_dock;
 #[cfg(target_os = "macos")]
 mod macos_drag_drop;
 #[cfg(target_os = "macos")]
@@ -182,8 +181,8 @@ fn exempt_self_from_proxy() {
 ///   so presentation uses shared-memory dmabuf
 ///   (`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`) — still hardware accelerated.
 ///
-/// **Override path:** `~/.config/husk/settings.toml` — user-level config
-/// the user can flip even when the GUI is dead (edit the file, relaunch).
+/// Edit `settings.toml` in the desktop's native configuration directory
+/// (`~/.husk/native/`), then relaunch.
 /// Explicit `renderer = "wayland" | "x11"` wins over session detection;
 /// `cpu_raster = true | false` overrides the per-GPU raster default;
 /// `gpu_acceleration = false` forces pure software rendering as a
@@ -311,7 +310,11 @@ fn pin_linux_rendering_env() {
 /// Mirrors the frontend's rule: `dark` / `light` pin the mode, `system`
 /// follows the OS. Dark uses the dark override when one is set.
 fn main_window_ground(win: &tauri::WebviewWindow) -> tauri::webview::Color {
-    let cfg = husk_host::prefs::load_appearance_settings();
+    let cfg: husk_ipc::appearance::AppearanceSettings = win
+        .try_state::<KernelState>()
+        .and_then(|state| state.0.session("get_appearance", None, None, None).ok())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     let dark = match cfg.theme_mode.as_str() {
         "dark" => true,
         "light" => false,
@@ -461,11 +464,7 @@ fn install_macos_traffic_lights(app: &tauri::App) -> Result<(), Box<dyn std::err
 #[cfg(target_os = "macos")]
 fn active_workspace_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let state = app.state::<KernelState>();
-    let mgr = state.0.lock().map_err(|e| e.to_string())?;
-    if !mgr.workspace_active || mgr.workspace_root.as_os_str().is_empty() {
-        return Err("没有打开的工作区".into());
-    }
-    Ok(mgr.workspace_root.clone())
+    state.0.root()
 }
 
 #[cfg(target_os = "macos")]
@@ -605,13 +604,75 @@ fn restrict_web_content(
     }
 }
 
+fn application_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+fn install_browser(app: &tauri::App) {
+    use tauri::Emitter as _;
+    let browser_app = app.handle().clone();
+    husk_device::browser::init(
+        Default::default(),
+        Box::new(move |event| {
+            if let (Some(root), Some(id), Some(tab)) = (
+                event["root"].as_str(),
+                event["id"].as_i64(),
+                event["closedTab"].as_str(),
+            ) {
+                ipc::browser::close_tab(&browser_app, root, id, tab);
+            }
+            if event["status"] == "closed" {
+                if let (Some(root), Some(id)) = (event["root"].as_str(), event["id"].as_i64()) {
+                    ipc::browser::close_pages(&browser_app, root, id);
+                }
+            } else if event["status"] == "deactivated" {
+                if let (Some(root), Some(id)) = (event["root"].as_str(), event["id"].as_i64()) {
+                    ipc::browser::hide_pages(&browser_app, root, id);
+                }
+            }
+            let _ = browser_app.emit_to("main", "browser-activity", event);
+        }),
+    );
+}
+
+fn report_startup_error(detail: &kernel::StartupError) {
+    if logging::log_path().is_some() {
+        tracing::error!(%detail, "Husk startup failed");
+    } else {
+        // Preparing storage must precede the creation of the normal log directory.
+        eprintln!("Husk startup failed: {detail}");
+    }
+    rfd::MessageDialog::new()
+        .set_title("无法启动 Husk")
+        .set_level(rfd::MessageLevel::Error)
+        .set_description(detail.message())
+        .show();
+}
+
 fn main() {
+    #[cfg(any(unix, windows))]
+    if matches!(
+        std::env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(|s| s.to_str()),
+        Some("--core-pilot" | "--core-diagnostics")
+    ) {
+        // No embedded stores or single-instance forwarding.
+        if let Err(error) = core_pilot::run() {
+            eprintln!("Core connection failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(error) = kernel::prepare_profile() {
+        report_startup_error(&error);
+        return;
+    }
     // Before anything that can panic or block: a packaged GUI has no terminal,
     // so the file sink is the only record of a renderer/actor failure.
     logging::init();
     logging::install_panic_hook();
-    // Every provider request names this build, not the LLM crate's version.
-    agent_llm::factory::set_client_user_agent(concat!("husk/", env!("CARGO_PKG_VERSION")));
 
     // Must run before GTK/WebKitGTK/libsoup init reads the env.
     #[cfg(target_os = "linux")]
@@ -621,16 +682,13 @@ fn main() {
         initialize_linux_gtk();
     }
 
-    // Independent dev windows share file-based sessions; startup must not
-    // terminate another window just because it uses the same executable.
+    // Development windows use independent subscriptions to the same Core.
 
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(|handle| {
-        let menu = tauri::menu::Menu::default(handle)?;
-        macos_menu::localize(&menu)?;
-        Ok(menu)
-    });
+    let builder = builder
+        .menu(macos_menu::build)
+        .on_menu_event(macos_menu::on_event);
     // Single instance: a second `husk` process exits immediately and the
     // running instance raises its main window instead — which is how a
     // tray-hidden window comes back when the app is launched again.
@@ -641,7 +699,12 @@ fn main() {
     // `app.identifier` — the dev overlay swaps that, and a pinned id keeps the
     // release build's identity stable whichever config built it.
     #[cfg(not(debug_assertions))]
-    let builder = if std::env::args().any(|arg| arg == "--new-window") {
+    let builder = if std::env::args().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--new-window" | "--core-workspace" | "--connect-stable"
+        )
+    }) {
         builder
     } else {
         builder.plugin(
@@ -672,39 +735,16 @@ fn main() {
 
     builder
         .manage(terminal::TerminalState::default())
+        .manage(ipc::managed::Connections::default())
         // System clipboard access for image paste (see `paste_clipboard`).
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
-            use tauri::Emitter as _;
-            let browser_app = app.handle().clone();
-            husk_host::browser::init(
-                kernel::app_paths().config_file("browser.json"),
-                Box::new(move |event| {
-                    if let (Some(root), Some(id), Some(tab)) = (
-                        event["root"].as_str(),
-                        event["id"].as_i64(),
-                        event["closedTab"].as_str(),
-                    ) {
-                        ipc::browser::close_tab(&browser_app, root, id, tab);
-                    }
-                    if event["status"] == "closed" {
-                        if let (Some(root), Some(id)) =
-                            (event["root"].as_str(), event["id"].as_i64())
-                        {
-                            ipc::browser::close_pages(&browser_app, root, id);
-                        }
-                    } else if event["status"] == "deactivated" {
-                        if let (Some(root), Some(id)) =
-                            (event["root"].as_str(), event["id"].as_i64())
-                        {
-                            ipc::browser::hide_pages(&browser_app, root, id);
-                        }
-                    }
-                    let _ = browser_app.emit_to("main", "browser-activity", event);
-                }),
-            );
+            install_browser(app);
             #[cfg(target_os = "macos")]
             {
+                if let Err(error) = macos_menu::install_dock(app.handle()) {
+                    tracing::warn!(%error, "macOS Dock menu unavailable");
+                }
                 install_macos_traffic_lights(app)?;
                 install_macos_drag_drop(app)?;
             }
@@ -764,14 +804,20 @@ fn main() {
                     .build(app)?;
             }
 
-            // Boot the shared kernel manager, take its event receiver, and
-            // forward it to the webview. `event_rx` is `std::sync::mpsc`
-            // so it's moved, not cloned — the manager lives in `KernelState`.
-            ipc::computer_settings::init();
+            // The event subscription owns this window's server-side selection.
             ipc::overlay::install(app.handle());
-            let (state, rx) = KernelState::spawn()?;
+            let (state, rx) = match KernelState::connect() {
+                Ok(connected) => connected,
+                Err(error) => {
+                    // A failed setup callback panics in Tauri's event loop.
+                    report_startup_error(&error.into());
+                    app.handle().exit(1);
+                    return Ok(());
+                }
+            };
             let mgr = state.0.clone();
             app.manage(state);
+            ipc::computer_settings::sync(app.handle(), None);
             app.manage(ipc::update::UpdateState::default());
             ipc::forwarder::spawn(app.handle().clone(), rx, mgr);
 
@@ -785,9 +831,27 @@ fn main() {
             webview_recovery::install(app);
             Ok(())
         })
-        .on_window_event(lifecycle::on_window_event)
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if matches!(event, tauri::WindowEvent::Focused(true)) {
+                    if let Some(state) = window.try_state::<KernelState>() {
+                        let client = state.0.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _ = client.session("window_focus", None, None, None);
+                        });
+                    }
+                }
+                window
+                    .state::<ipc::managed::Connections>()
+                    .on_main_window_event(event);
+            }
+            lifecycle::on_window_event(window, event)
+        })
         .invoke_handler(restrict_web_content(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            macos_menu::sync_macos_menu,
             ipc::sidebar_glass::sidebar_glass_update,
+            ipc::managed::managed_device,
             ipc::workspace_files::workspace_list_files,
             ipc::workspace_files::workspace_preview_file,
             ipc::terminal::terminal_open,
@@ -816,9 +880,14 @@ fn main() {
             ipc::browser::browser_settings,
             ipc::browser::browser_control,
         ]))
-        .build(tauri::generate_context!())
+        .build(application_context())
         .expect("error while building Husk")
-        .run(lifecycle::on_run_event);
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                app.state::<ipc::managed::Connections>().shutdown();
+            }
+            lifecycle::on_run_event(app, event)
+        });
 }
 
 /// Husk draws its own chrome. Use GTK's built-in theme by default instead

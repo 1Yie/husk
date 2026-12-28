@@ -3,6 +3,8 @@
 #[cfg(target_os = "macos")]
 mod lifecycle;
 #[cfg(target_os = "macos")]
+mod macos_dock;
+#[cfg(target_os = "macos")]
 #[allow(unused_imports)]
 mod macos_traffic_lights;
 
@@ -102,6 +104,9 @@ fn main() {
     tauri::Builder::default()
         .manage(husk_terminal::TerminalState::default())
         .setup(|app| {
+            // The Dock context menu must not displace Tao's existing reopen handler.
+            macos_dock::install(app.handle(), tauri::menu::Menu::new(app)?)
+                .map_err(std::io::Error::other)?;
             let main = tauri::WindowBuilder::new(app, "main")
                 .title("Husk window regression")
                 .inner_size(440., 260.)

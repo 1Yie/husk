@@ -2,20 +2,20 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_llm::config::ConfigError;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {0}: {1}")]
+    Read(PathBuf, std::io::Error),
+    #[error("failed to parse config file {0}: {1}")]
+    Parse(PathBuf, String),
+}
 
 /// User-level developer overrides — `<config dir>/settings.toml`.
 ///
-/// **Why a dedicated file:** these settings can prevent the GUI from
-/// starting (`renderer = "wayland"` on a driver that can't do it,
-/// `gpu_acceleration = false` on a stack that needs hardware GL). Keeping
-/// them out of `config.toml` (which holds providers/keys) means a bad
-/// value lives beside the file a user is already expected to edit by
-/// hand — and the recovery path is a single obvious file, not a buried
-/// section of the provider config.
-///
-/// All fields `Option`: `None` = "not set — follow the compiled default".
+/// Renderer overrides stay in the build's native/settings.toml so a bad
+/// renderer flag can be reverted independently of the shared provider file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DevConfig {
     /// Rendering backend for GTK/WebKitGTK: `"x11"` (default, XWayland-safe) |
@@ -51,9 +51,7 @@ pub struct DevConfig {
 }
 
 impl DevConfig {
-    /// The canonical user-level path: `<config dir>/settings.toml` — same
-    /// directory as `config.toml`, separate file so a bad renderer flag never
-    /// sits next to provider secrets. The directory is the host's to name.
+    /// The host supplies this build’s private native directory.
     pub fn default_path(config_dir: &Path) -> PathBuf {
         config_dir.join("settings.toml")
     }

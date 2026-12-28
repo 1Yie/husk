@@ -99,7 +99,10 @@ fn main() {
         }
     }
 
-    unsafe fn find_glass(parent: &AnyObject, glass_cls: *const AnyClass) -> Option<Retained<AnyObject>> {
+    unsafe fn find_glass(
+        parent: &AnyObject,
+        glass_cls: *const AnyClass,
+    ) -> Option<Retained<AnyObject>> {
         let subviews: Retained<AnyObject> = unsafe { msg_send![parent, subviews] };
         let count: usize = unsafe { msg_send![&*subviews, count] };
         for i in 0..count {
@@ -150,7 +153,8 @@ fn main() {
         let _: () = msg_send![&*window, setReleasedWhenClosed: false];
         let _: () = msg_send![&*window, setTitleVisibility: 1usize];
         let _: () = msg_send![&*window, setTitlebarAppearsTransparent: true];
-        let _: () = msg_send![&*window, setTitle: &*NSString::from_str("Husk sidebar glass regression")];
+        let _: () =
+            msg_send![&*window, setTitle: &*NSString::from_str("Husk sidebar glass regression")];
 
         let initial_bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 600.0));
         let parent_alloc: *mut AnyObject = msg_send![class!(NSView), alloc];

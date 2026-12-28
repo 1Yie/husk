@@ -1,5 +1,5 @@
 //! Click-through cursor and keyboard feedback. The chat stop command remains independent of this window.
-use husk_host::desktop::{settings, CursorPoint, OverlayEvent, ScrollDir, StopHandle};
+use husk_device::desktop::{settings, CursorPoint, OverlayEvent, ScrollDir, StopHandle};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 fn close_cursor(app: &AppHandle) {
@@ -37,7 +37,7 @@ fn spawn_glow(app: &AppHandle) -> Result<(), String> {
     )
     .initialization_script(format!(
         "window.__huskCreateCursor = {};",
-        husk_host::browser::CURSOR_SCRIPT
+        husk_device::browser::CURSOR_SCRIPT
     ))
     .title("Husk — computer control")
     .focused(false)
@@ -552,13 +552,13 @@ pub fn install(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
         let gui = app.clone();
-        husk_host::desktop::install_main_thread(move |job| {
+        husk_device::desktop::install_main_thread(move |job| {
             gui.run_on_main_thread(job).map_err(|e| e.to_string())
         });
     }
     app.manage(OverlayState::default());
     let app = app.clone();
-    husk_host::desktop::install_overlay(move |event| {
+    husk_device::desktop::install_overlay(move |event| {
         let handle = app.clone();
         if let Err(error) = app.run_on_main_thread(move || handle_event(&handle, event)) {
             tracing::error!(%error, "desktop cursor dispatch failed");

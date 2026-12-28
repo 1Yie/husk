@@ -1,236 +1,142 @@
-//! Kernel handle — the `SessionManager` held in Tauri state.
-//!
-//! `SessionManager` isn't `Sync`; Tauri state wants `Send`, so it's wrapped
-//! in a `Mutex` here. Session actors keep their own threads — this state
-//! only touches the command / steer / decision / cancel handles.
+//! The desktop owns a window cursor and native-only configuration.
+//! Session journals, memory, model credentials and agent actors live in husk-core.
+use husk_ipc::window::{Events, Window};
+use std::sync::Arc;
 
-use std::sync::{Arc, Mutex};
-
-use husk_host::session_manager::SessionManager;
-
-/// The host's own directories — the product names itself here, and nowhere
-/// below the frontend does.
-///
-/// Also carries the `agent-rs` → `husk` rename: a one-time `fs::rename` moves
-/// the whole legacy config/data tree over when the new dir is absent, so an
-/// existing install keeps its providers, plugins and sessions.
-pub fn app_paths() -> agent_paths::AppPaths {
-    let paths = agent_paths::AppPaths::from_app_name("husk", ".husk")
-        .unwrap_or_else(|| agent_paths::AppPaths::new("", "", ".husk"));
-    if let Some(base) = dirs::config_dir() {
-        migrate_legacy_dir(&base.join("agent-rs"), &paths.config_dir);
-    }
-    if let Some(base) = dirs::data_dir() {
-        migrate_legacy_dir(&base.join("agent-rs"), &paths.data_dir);
-    }
-    paths
-}
-
-fn migrate_legacy_dir(legacy: &std::path::Path, dir: &std::path::Path) {
-    if !dir.exists() && legacy.is_dir() {
-        let _ = std::fs::rename(legacy, dir);
-    }
-}
-
-/// The shared kernel state — one `SessionManager` for the app lifetime.
-/// `Arc` so the event forwarder can share it: it needs `handle_mut` to
-/// keep sidebar `running`/`preview` truthful as events stream past.
-pub struct KernelState(pub Arc<Mutex<SessionManager>>);
-
-#[cfg(target_os = "macos")]
-mod macos_runtime;
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn stage_worker(
-    data_dir: &std::path::Path,
-    built: &std::path::Path,
-) -> Result<std::path::PathBuf, String> {
-    let dir = data_dir.join("code-mode-worker");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|error| format!("Code Mode worker directory: {error}"))?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("Code Mode worker directory: {error}"))?;
-    let name = built
-        .file_name()
-        .ok_or("Code Mode worker has no file name")?;
-    let dest = dir.join(name);
-    let refresh = match (built.metadata(), dest.metadata()) {
-        (Ok(source), Ok(staged)) => source
-            .modified()
-            .ok()
-            .zip(staged.modified().ok())
-            .is_none_or(|(source, staged)| source > staged),
-        _ => true,
+fn explicit_root() -> std::io::Result<Option<(std::path::PathBuf, bool)>> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(option) = args.next() else {
+        return Ok(None);
     };
-    if refresh {
-        std::fs::copy(built, &dest).map_err(|error| format!("Code Mode worker copy: {error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(&dest)
-                .map_err(|error| error.to_string())?
-                .permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&dest, permissions).map_err(|error| error.to_string())?;
-        }
+    if option != "--connect-stable" && option != "--core-workspace" {
+        return Ok(None);
     }
-    Ok(dest)
+    let root = args
+        .next()
+        .map(std::path::PathBuf::from)
+        .filter(|r| r.is_absolute() && r.is_dir());
+    if args.next().is_some() || root.is_none() {
+        return Err(std::io::Error::other(
+            "Expected one absolute workspace directory",
+        ));
+    }
+    Ok(root.map(|p| (p, option == "--connect-stable")))
 }
 
-fn installed_code_mode_runtime(
-    _paths: &agent_paths::AppPaths,
-) -> Result<husk_host::code_mode::HostCodeModeConfig, String> {
-    #[cfg(target_os = "linux")]
-    return Err(
-        "Linux Code Mode unavailable: this app bundle has no trusted isolated launcher \
-         or delegated cgroup v2 subtree; no unconfined worker will be started."
-            .into(),
-    );
+// Display guidance for the operation that actually failed. Paths, process
+// names and raw transport details are for the diagnostic log only.
+#[derive(Debug, thiserror::Error)]
+pub enum StartupError {
+    #[error("Opening profile: {0}")]
+    Profile(String),
+    #[error("Restoring profile: {0}")]
+    Restore(String),
+    #[error("Starting window: {0}")]
+    Window(#[from] std::io::Error),
+}
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        use agent_sandbox::{
-            snapshot::{SnapshotBudget, SnapshotPreference},
-            spawn::{ExecutionKind, IsolatedSpawn, MemoryEnforcement},
-        };
-        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-        let built = executable
-            .parent()
-            .ok_or("application executable has no parent")?
-            .join(if cfg!(windows) {
-                "husk-code-mode-worker.exe"
-            } else {
-                "husk-code-mode-worker"
-            });
-        if !built.is_file() {
-            return Err(format!(
-                "Code Mode worker is missing beside the app executable: {}",
-                built.display()
-            ));
+impl StartupError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Profile(_) => "无法读取应用资料，请检查主目录的访问权限和磁盘空间。",
+            Self::Restore(_) => "未能恢复资料。请保留原文件和备份，检查磁盘空间和文件权限后重试。",
+            Self::Window(_) => "请稍后重新打开 Husk。如果问题持续，请保留现有资料并检查应用日志。",
         }
-        #[cfg(target_os = "macos")]
-        let (worker, storage_root) = macos_runtime::prepare(&built)
-            .map_err(|error| format!("Code Mode private runtime: {error}"))?;
-        #[cfg(not(target_os = "macos"))]
-        let (worker, storage_root) = {
-            let worker = stage_worker(&_paths.data_dir, &built)?;
-            let storage = _paths.data_dir.join("code-mode");
-            std::fs::create_dir_all(&storage)
-                .map_err(|error| format!("Code Mode private storage: {error}"))?;
-            (worker, storage)
-        };
-        Ok(husk_host::code_mode::HostCodeModeConfig {
-            worker: IsolatedSpawn {
-                executable: worker,
-                linux_launcher: None,
-                linux_cgroup_parent: None,
-                args: Vec::new(),
-                root: None,
-                kind: ExecutionKind::Worker,
-                read_only: if cfg!(target_os = "macos") {
-                    vec!["/usr/lib".into(), "/System/Library".into()]
-                } else {
-                    Vec::new()
-                },
-                deny_read: Vec::new(),
-                deny_write: Vec::new(),
-                env: Vec::new(),
-                max_memory_bytes: 256 * 1024 * 1024,
-                max_processes: 1,
-                memory_enforcement: if cfg!(target_os = "macos") {
-                    MemoryEnforcement::MonitoredRss
-                } else {
-                    MemoryEnforcement::OsHard
-                },
-                tool_policy: None,
-            },
-            storage_root,
-            snapshot_budget: SnapshotBudget {
-                max_bytes: 256 * 1024 * 1024,
-                max_entries: 65536,
-                max_depth: 64,
-            },
-            snapshot_preference: SnapshotPreference::NativePreferred,
-            limits: agent_code_mode::CodeModeLimits {
-                deadline_ms: 30_000,
-                ..Default::default()
-            },
-            audit_limits: Default::default(),
-            drain_timeout: std::time::Duration::from_secs(5),
+    }
+}
+
+/// Run before logging creates native/ or any device preference is loaded.
+pub fn prepare_profile() -> Result<(), StartupError> {
+    use husk_ipc::managed;
+    if explicit_root()?.is_some_and(|(_, stable)| stable) {
+        managed::stable_storage().map_err(|e| StartupError::Profile(format!("{e:#}")))?;
+    } else {
+        let dir = managed::storage().map_err(|e| StartupError::Profile(format!("{e:#}")))?;
+        managed::prepare_migration(&dir).map_err(|e| StartupError::Restore(format!("{e:#}")))?;
+    }
+    native_paths().map(|_| ()).map_err(StartupError::Profile)
+}
+
+static PATHS: std::sync::OnceLock<Result<agent_paths::AppPaths, String>> =
+    std::sync::OnceLock::new();
+
+fn native_paths() -> Result<agent_paths::AppPaths, String> {
+    use husk_ipc::managed;
+    PATHS
+        .get_or_init(|| {
+            let name = husk_device::profile::install_client().map_err(|e| e.to_string())?;
+            let native = managed::storage()
+                .map_err(|e| e.to_string())?
+                .join("native");
+            managed::private_dir(&native).map_err(|e| e.to_string())?;
+            Ok(agent_paths::AppPaths::new(native.clone(), native, name))
         })
-    }
+        .clone()
 }
+
+pub fn app_paths() -> agent_paths::AppPaths {
+    native_paths().expect("native paths checked before startup")
+}
+
+pub struct KernelState(pub Arc<Window>);
 
 impl KernelState {
-    /// Boot the manager (resumes the latest session or creates one) and
-    /// return it together with its `event_rx` — the receiver is moved out
-    /// to the forwarder, the manager itself stays behind the mutex.
-    /// Each event is tagged `(workspace_root, session_id)` — session ids
-    /// are per-workspace, the root keeps a parked workspace's still-running
-    /// actors from colliding with the active one's.
-    pub fn spawn() -> std::io::Result<(
-        Self,
-        husk_host::session_manager::SessionEvents,
-    )> {
-        let paths = app_paths();
-        let (mut mgr, rx) = match installed_code_mode_runtime(&paths) {
-            Ok(runtime) => SessionManager::spawn_with_code_mode_runtime(paths, runtime),
-            Err(error) => {
-                tracing::warn!("{error}");
-                SessionManager::spawn(paths)
-            }
-        }?;
-        husk_host::prefs::set_reply_display(husk_host::prefs::load_appearance_settings().reply_display);
-        if std::env::args().any(|arg| arg == "--new-window") && mgr.workspace_active {
-            mgr.new_session()?;
-        }
-        Ok((Self(Arc::new(Mutex::new(mgr))), rx))
+    pub fn connect() -> std::io::Result<(Self, Events)> {
+        let new = std::env::args_os().any(|a| a == "--new-window");
+        let explicit = explicit_root()?;
+        let root = explicit.as_ref().map(|(p, _)| p.as_path());
+        let stable = explicit.as_ref().is_some_and(|(_, stable)| *stable);
+        let (client, events) =
+            Window::connect_to(new, root, stable).map_err(std::io::Error::other)?;
+        Ok((Self(client), events))
     }
 }
-
 #[cfg(test)]
 mod tests {
-    /// `tauri-bundler` signs macOS `[[bin]]` targets in `Cargo.toml` order.
-    /// Because signing `CFBundleExecutable` (`husk`) signs the whole `.app`
-    /// bundle, every sibling binary in `Contents/MacOS/` must be declared
-    /// (and therefore signed) before `husk` — otherwise `codesign` fails on
-    /// `x86_64-apple-darwin`, where `ld` leaves binaries unsigned by default.
     #[test]
-    fn helper_bins_precede_main_bin_for_macos_inside_out_codesign() {
-        let manifest: toml::Value =
-            toml::from_str(include_str!("../Cargo.toml")).expect("parse app-tauri Cargo.toml");
-        let default_run = manifest
-            .get("package")
-            .and_then(|p| p.get("default-run"))
-            .and_then(toml::Value::as_str)
-            .expect("package.default-run");
-        let bins: Vec<&str> = manifest
-            .get("bin")
-            .and_then(toml::Value::as_array)
-            .expect("[[bin]] array")
-            .iter()
-            .map(|b| b.get("name").and_then(toml::Value::as_str).expect("bin name"))
-            .collect();
-        let main_idx = bins
-            .iter()
-            .position(|&name| name == default_run)
-            .expect("main bin present");
-        let worker_idx = bins
-            .iter()
-            .position(|&name| name == "husk-code-mode-worker")
-            .expect("husk-code-mode-worker bin present");
-        assert_eq!(default_run, "husk");
-        assert!(
-            worker_idx < main_idx && main_idx == bins.len() - 1,
-            "main bin `{default_run}` must be last in [[bin]] so tauri-bundler signs helper binaries before the bundle executable; got {bins:?}"
-        );
+    fn startup_errors_give_recovery_steps_without_showing_internal_details() {
+        use super::StartupError;
+        let detail = "Core /private/data: snapshot, permission denied, already in use";
+        for (error, action) in [
+            (StartupError::Profile(detail.into()), "访问权限"),
+            (StartupError::Restore(detail.into()), "保留原文件"),
+            (
+                StartupError::Window(std::io::Error::other(detail)),
+                "重新打开",
+            ),
+        ] {
+            let message = error.message();
+            assert!(message.contains(action));
+            assert!(!message.to_ascii_lowercase().contains("core"));
+            assert!(!message.contains("/private/data"));
+            assert!(error.to_string().contains(detail));
+        }
+    }
+
+    // Tauri signs the external executables before the main app on macOS.
+    // Platform overlays replace arrays, so check each list independently.
+    #[test]
+    fn all_platforms_bundle_the_same_core_helpers() {
+        let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+        let bins = manifest["bin"].as_array().unwrap();
+        assert_eq!(bins.len(), 1);
+        assert_eq!(bins[0]["name"].as_str(), Some("husk"));
+        assert_eq!(manifest["package"]["default-run"].as_str(), Some("husk"));
+        for config in [
+            include_str!("../tauri.conf.json"),
+            include_str!("../tauri.linux.conf.json"),
+            include_str!("../tauri.macos.conf.json"),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(config).unwrap();
+            let helpers = config["bundle"]["externalBin"].as_array().unwrap();
+            for name in ["husk-core", "husk-acp", "husk-code-mode-worker"] {
+                let path = format!("binaries/{name}");
+                assert_eq!(
+                    helpers.iter().filter(|item| **item == path).count(),
+                    1,
+                    "{path}"
+                );
+            }
+        }
     }
 }

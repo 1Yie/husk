@@ -150,13 +150,15 @@ fn step_down_rendering() -> Result<(Fallback, std::path::PathBuf), String> {
 }
 
 fn crash_page(reason: &str, fallback: Option<Fallback>) -> String {
+    let paths = crate::kernel::app_paths();
+    let settings = crate::dev_config::DevConfig::default_path(&paths.config_dir);
     let log = crate::logging::log_path()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "~/.local/share/husk/logs/husk.log".into());
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| paths.data_dir.join("logs/husk.log"));
     let fallback = match fallback {
         Some(Fallback::CpuRaster) => "<p>已为下次启动写入 <code>cpu_raster = true</code>（CPU 光栅化，保留 GPU 合成）。请<strong>退出并重新打开 Husk</strong>，该设置才会生效。</p>",
         Some(Fallback::Software) => "<p>已为下次启动写入 <code>gpu_acceleration = false</code>（软件渲染）。请<strong>退出并重新打开 Husk</strong>，该设置才会生效。</p>",
-        None => "<p>请<strong>退出并重新打开 Husk</strong>。如果再次出现，可在 <code>~/.config/husk/settings.toml</code> 中设置 <code>cpu_raster = true</code>，仍不行再设 <code>gpu_acceleration = false</code>。</p>",
+        None => "<p>请<strong>退出并重新打开 Husk</strong>。如果再次出现，可在下方的渲染配置文件中设置 <code>cpu_raster = true</code>，仍不行再设 <code>gpu_acceleration = false</code>。</p>",
     };
     format!(
         r#"<!doctype html>
@@ -169,7 +171,7 @@ fn crash_page(reason: &str, fallback: Option<Fallback>) -> String {
   main {{ max-width:560px; padding:32px; }}
   h1 {{ font-size:18px; margin:0 0 12px; }}
   p {{ margin:0 0 12px; color:#52525b; }}
-  code {{ background:#f1f1f3; border-radius:4px; padding:1px 5px; font-size:12px; }}
+  code {{ background:#f1f1f3; border-radius:4px; padding:1px 5px; font-size:12px; overflow-wrap:anywhere; }}
   button {{ margin-top:8px; padding:7px 14px; border:1px solid #d4d4d8; border-radius:6px;
             background:#fff; color:#1a1c1f; font-size:13px; cursor:pointer; }}
   button:hover {{ background:#f4f4f5; }}
@@ -181,12 +183,13 @@ fn crash_page(reason: &str, fallback: Option<Fallback>) -> String {
   {fallback}
   <button onclick="location.reload()">仍然重试本页</button>
   <p class="hint">诊断日志：<code>{log}</code><br>
-  渲染相关配置：<code>~/.config/husk/settings.toml</code>（<code>cpu_raster</code> / <code>gpu_acceleration</code> / <code>renderer</code>）。</p>
+  渲染相关配置：<code>{settings}</code>（<code>cpu_raster</code> / <code>gpu_acceleration</code> / <code>renderer</code>）。</p>
 </main></body></html>"#,
         max = MAX_RELOADS,
         reason = escape_html(reason),
         fallback = fallback,
-        log = escape_html(&log),
+        log = escape_html(&log.to_string_lossy()),
+        settings = escape_html(&settings.to_string_lossy()),
     )
 }
 

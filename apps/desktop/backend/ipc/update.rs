@@ -448,6 +448,22 @@ async fn download_asset(app: &AppHandle, asset: &Asset) -> Result<Download, Stri
 
 /// Verify and install a finished download. Not cancellable: interrupting these
 /// would leave the system half-updated.
+async fn stop_core_for_install(app: &AppHandle) -> Result<husk_ipc::window::Maintenance, String> {
+    use tauri::Manager;
+    let window = app.state::<crate::kernel::KernelState>().0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        window.prepare_update().map_err(|error| {
+            tracing::warn!("Could not prepare Husk for update: {error:#}");
+            husk_ipc::window::update_message(&error).to_owned()
+        })
+    })
+    .await
+    .map_err(|error| {
+        tracing::warn!("Update task failed: {error}");
+        "暂时无法安装更新，请稍后重试。".to_owned()
+    })?
+}
+
 async fn finish_install(
     app: &AppHandle,
     asset: &Asset,
@@ -456,6 +472,10 @@ async fn finish_install(
     // The download directory handle lives through verification *and* install.
     emit(app, "verify", asset.size, asset.size);
     verify(download.path(), asset).await?;
+    // Windows only stages here. Drain immediately before running the verified
+    // installer on that platform, not while the user might still decide later.
+    #[cfg(not(target_os = "windows"))]
+    let _maintenance = stop_core_for_install(app).await?;
     emit(app, "install", asset.size, asset.size);
     install_or_stage(download, asset).await
 }
@@ -513,7 +533,8 @@ pub async fn relaunch_app(app: AppHandle, state: State<'_, UpdateState>) -> Resu
         // The package sat on disk since staging; re-verify it immediately
         // before the installer is allowed to run.
         verify_digest_async(&path, Some(prepared.digest.as_str())).await?;
-        let spawned = start_windows_installer(&path);
+        let maintenance = stop_core_for_install(&app).await?;
+        let spawned = start_windows_installer(&path, &maintenance);
         // On success only the in-memory record is dropped. The package and its
         // metadata stay on disk: if UAC is cancelled or the installer never
         // applies (the app restarts into the old build), the next check finds
@@ -616,18 +637,6 @@ fn new_download_dir() -> Result<DownloadDir, String> {
         temp: Some(temp),
         keep: false,
     })
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn create_private_dir(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建目录 {}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("无法设置目录权限: {e}"))?;
-    }
-    Ok(())
 }
 
 struct Download {
@@ -1075,10 +1084,12 @@ fn windows_installer_command(path: &Path) -> Result<std::process::Command, Strin
 }
 
 #[cfg(target_os = "windows")]
-fn start_windows_installer(path: &Path) -> Result<(), String> {
-    windows_installer_command(path)?
-        .spawn()
-        .map(|_| ())
+fn start_windows_installer(
+    path: &Path,
+    maintenance: &husk_ipc::window::Maintenance,
+) -> Result<(), String> {
+    maintenance
+        .launch_installer(&windows_installer_command(path)?)
         .map_err(|e| format!("无法启动安装程序: {e}"))
 }
 
@@ -1096,12 +1107,15 @@ struct PendingMeta {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn pending_root() -> Result<PathBuf, String> {
-    let base = dirs::cache_dir()
-        .ok_or("找不到缓存目录")?
-        .join("husk")
-        .join("updates");
-    create_private_dir(&base)?;
-    Ok(base)
+    let home = husk_ipc::managed::prepare_home().map_err(|e| e.to_string())?;
+    update_cache(&home)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn update_cache(home: &Path) -> Result<PathBuf, String> {
+    let updates = home.join("updates");
+    husk_ipc::managed::private_dir(&updates).map_err(|e| format!("更新缓存目录不可用: {e}"))?;
+    Ok(updates)
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1111,19 +1125,37 @@ fn pending_meta_path(root: &Path) -> PathBuf {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn write_pending(root: &Path, meta: &PendingMeta) -> Result<(), String> {
-    let path = pending_meta_path(root);
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| format!("无法保存更新状态: {e}"))?;
-    // `rename` replaces an existing file on every platform (Windows uses
-    // MOVEFILE_REPLACE_EXISTING), so the old record survives until the swap.
-    std::fs::rename(&tmp, &path).map_err(|e| format!("无法保存更新状态: {e}"))
+    // Multiple desktop processes can stage concurrently. Never truncate a
+    // shared temporary file or expose a half-written pending record.
+    let mut tmp = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+    serde_json::to_writer(tmp.as_file_mut(), meta).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    husk_ipc::windows::protect_new(tmp.path()).map_err(|e| e.to_string())?;
+    tmp.persist(pending_meta_path(root))
+        .map_err(|e| format!("无法保存更新状态: {e}"))?;
+    Ok(())
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn read_pending(root: &Path) -> Option<PendingMeta> {
-    let text = std::fs::read_to_string(pending_meta_path(root)).ok()?;
-    serde_json::from_str(&text).ok()
+    use std::io::Read;
+    let path = pending_meta_path(root);
+    #[cfg(windows)]
+    let file = husk_ipc::windows::private_file(&path).ok()?;
+    #[cfg(not(windows))]
+    let file = {
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        std::fs::File::open(&path).ok()?
+    };
+    let mut bytes = Vec::new();
+    file.take(128 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 128 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1264,6 +1296,23 @@ async fn install_package(path: &Path) -> Result<(), String> {
             .join(bundle.file_name().ok_or("应用包路径无效")?);
         // `ditto` keeps signatures, symlinks and extended attributes intact.
         run("ditto", &[], Some(&app), Some(&staged)).await?;
+        for name in ["husk", "husk-core", "husk-acp", "husk-code-mode-worker"] {
+            if !staged
+                .join("Contents/MacOS")
+                .join(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            {
+                return Err(format!("更新包缺少可信的 {name}"));
+            }
+        }
+        run(
+            "/usr/bin/codesign",
+            &["--verify", "--deep", "--strict"],
+            Some(&staged),
+            None,
+        )
+        .await?;
         // Never remove the original before the replacement can be renamed in.
         let backup = bundle.with_extension(format!("app.husk-old-{}", std::process::id()));
         replace_dir_with(&bundle, &staged, &backup, |from, to| {
@@ -1946,6 +1995,39 @@ mod tests {
     }
 
     #[test]
+    fn pending_records_are_private_to_the_user_and_survive_concurrent_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join(".husk");
+        husk_ipc::managed::private_dir(&home).unwrap();
+        let root = update_cache(&home).unwrap();
+        let second = update_cache(&home).unwrap();
+        assert_eq!(root, home.join("updates"));
+        assert_eq!(root, second);
+        let entry = |version: &str| PendingMeta {
+            version: version.into(),
+            name: "Husk_x64-setup.exe".into(),
+            digest: sha256_hex(version.as_bytes()),
+            size: 9,
+            package: String::new(),
+        };
+        let saved = entry("0.5.4");
+        write_pending(&root, &saved).unwrap();
+        assert_eq!(read_pending(&second), Some(saved));
+        let sentinel = root.join("pending.json.tmp");
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+        let entries = [entry("0.5.5"), entry("0.5.6")];
+        std::thread::scope(|s| {
+            for (dir, record) in [&root, &second].into_iter().zip(&entries) {
+                s.spawn(move || write_pending(dir, record).unwrap());
+            }
+        });
+        assert!(entries.contains(&read_pending(&root).unwrap()));
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated");
+        clear_pending(&second);
+        assert_eq!(read_pending(&root), None);
+    }
+
+    #[test]
     fn staged_pending_round_trips_and_restores_only_on_matching_identity() {
         let root = tempfile::tempdir().unwrap();
         let pkg_dir = root.path().join("staging-1");
@@ -1987,7 +2069,7 @@ mod tests {
     }
 
     /// Hits the real GitHub release of this repo (network). Run explicitly:
-    /// `cargo test -p husk live_release -- --ignored`
+    /// `cargo test -p husk-desktop live_release -- --ignored`
     #[tokio::test]
     #[ignore = "needs network"]
     async fn live_release_assets_match_every_platform_and_carry_digests() {

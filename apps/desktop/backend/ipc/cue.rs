@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(Cue::parse("bell"), None);
     }
 
-    /// Manual check on a real machine: `cargo test -p husk cue -- --ignored
+    /// Manual check on a real machine: `cargo test -p husk-desktop cue -- --ignored
     /// --nocapture`. Ignored by default — CI has no speakers.
     #[test]
     #[ignore = "plays audio on the host"]

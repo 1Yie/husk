@@ -240,7 +240,12 @@ unsafe fn owner_of<'a>(this: *mut AnyObject) -> Option<&'a Owner> {
     }
 }
 
-unsafe fn call_drag_op(imp: Option<Imp>, this: *mut AnyObject, cmd: Sel, info: *mut AnyObject) -> usize {
+unsafe fn call_drag_op(
+    imp: Option<Imp>,
+    this: *mut AnyObject,
+    cmd: Sel,
+    info: *mut AnyObject,
+) -> usize {
     let Some(imp) = imp else {
         return NS_DRAG_OPERATION_NONE;
     };
@@ -248,7 +253,12 @@ unsafe fn call_drag_op(imp: Option<Imp>, this: *mut AnyObject, cmd: Sel, info: *
     unsafe { f(this, cmd, info) }
 }
 
-unsafe fn call_drag_bool(imp: Option<Imp>, this: *mut AnyObject, cmd: Sel, info: *mut AnyObject) -> Bool {
+unsafe fn call_drag_bool(
+    imp: Option<Imp>,
+    this: *mut AnyObject,
+    cmd: Sel,
+    info: *mut AnyObject,
+) -> Bool {
     let Some(imp) = imp else {
         return Bool::NO;
     };
@@ -272,7 +282,11 @@ unsafe fn nsstring_to_rust(s: *mut AnyObject) -> Option<String> {
     if utf8.is_null() {
         return None;
     }
-    Some(unsafe { CStr::from_ptr(utf8) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { CStr::from_ptr(utf8) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn is_image_filename(name: &str) -> bool {
@@ -369,8 +383,7 @@ unsafe fn inspect_drag_enter(drag_info: *mut AnyObject) -> Option<DragEnterInfo>
         let promise_name_key = NSString::from_str("com.apple.pasteboard.promised-file-name");
         let promise_suggested_key =
             NSString::from_str("com.apple.pasteboard.promised-suggested-file-name");
-        let promise_uti_key =
-            NSString::from_str("com.apple.pasteboard.promised-file-content-type");
+        let promise_uti_key = NSString::from_str("com.apple.pasteboard.promised-file-content-type");
 
         for idx in 0..count {
             let item: *mut AnyObject = unsafe { msg_send![items, objectAtIndex: idx] };
@@ -562,17 +575,18 @@ unsafe fn start_file_promises(
     };
     let classes: Retained<AnyObject> =
         unsafe { msg_send![class!(NSArray), arrayWithObject: fpr_cls] };
-    let receivers: *mut AnyObject = match objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
-        let r: *mut AnyObject = msg_send![
-            pb,
-            readObjectsForClasses: &*classes,
-            options: ptr::null::<AnyObject>()
-        ];
-        r
-    })) {
-        Ok(r) => r,
-        Err(_) => return Err("无法读取拖入的承诺文件".into()),
-    };
+    let receivers: *mut AnyObject =
+        match objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
+            let r: *mut AnyObject = msg_send![
+                pb,
+                readObjectsForClasses: &*classes,
+                options: ptr::null::<AnyObject>()
+            ];
+            r
+        })) {
+            Ok(r) => r,
+            Err(_) => return Err("无法读取拖入的承诺文件".into()),
+        };
     if receivers.is_null() {
         return Ok(false);
     }
@@ -631,7 +645,9 @@ unsafe fn start_file_promises(
 
 /// Extract raw image data from pasteboard (Chrome/Arc/Safari `<img>`, WeChat,
 /// Preview, Snipaste/PixPin). Returns `Ok(None)` if no image data is present.
-unsafe fn read_raw_pasteboard_image(pb: *mut AnyObject) -> Result<Option<DroppedImageBytes>, String> {
+unsafe fn read_raw_pasteboard_image(
+    pb: *mut AnyObject,
+) -> Result<Option<DroppedImageBytes>, String> {
     if pb.is_null() {
         return Ok(None);
     }
@@ -728,7 +744,12 @@ pub fn convert_image_bytes_to_png(raw: &[u8]) -> Result<Vec<u8>, String> {
 pub fn needs_png_conversion(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "tiff" | "tif" | "heic" | "heif"))
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "tiff" | "tif" | "heic" | "heif"
+            )
+        })
 }
 
 unsafe extern "C-unwind" fn hook_wants_periodic_dragging_updates(
@@ -890,10 +911,9 @@ unsafe extern "C-unwind" fn hook_perform_drag_operation(
         let pb: *mut AnyObject = msg_send![drag_info, draggingPasteboard];
 
         // 1. Concrete local file URLs (Finder / Desktop / local file drags).
-        let paths = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
-            collect_drop_paths(pb)
-        }))
-        .unwrap_or_default();
+        let paths =
+            objc2::exception::catch(std::panic::AssertUnwindSafe(|| collect_drop_paths(pb)))
+                .unwrap_or_default();
         if !paths.is_empty() {
             (callbacks.on_drop_paths)(paths);
             return Bool::YES;

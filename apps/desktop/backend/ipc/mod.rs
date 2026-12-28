@@ -13,16 +13,16 @@ pub mod forwarder;
 pub mod layer_shell;
 #[cfg(target_os = "macos")]
 pub mod macos_notifications;
+pub mod managed;
 pub mod overlay;
 pub mod sessions;
-mod sidebar;
 pub mod sidebar_glass;
 pub mod terminal;
 pub mod update;
 pub mod workspace_files;
 mod workspace_source;
 
-fn local_application(window: &tauri::Webview) -> Result<(), String> {
+pub(crate) fn local_application(window: &tauri::Webview) -> Result<(), String> {
     if window.label() != "main" {
         return Err("Only the main view may access workspace resources".into());
     }
