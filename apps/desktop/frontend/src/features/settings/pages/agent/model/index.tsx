@@ -2,7 +2,7 @@
 
 import { SkeletonKvList } from '@/components/ui/skeleton';
 import { toast } from '@/lib/toast';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
 	Bot,
 	Brain,
@@ -28,9 +28,7 @@ import { AdvancedFields } from '@/features/settings/components/advanced-fields';
 import { DeleteButton } from '@/features/settings/components/delete-button';
 import { FormDialog } from '@/features/settings/components/form-dialog';
 import {
-	getAppConfig,
 	getDefaultPrefs,
-	saveAppConfig,
 	setDefaultPrefs,
 	type AgentOverview,
 } from '@/lib/agent-ipc/sessions';
@@ -42,6 +40,7 @@ import {
 } from '@/features/settings/pages/agent/shared/index';
 import { ApiKeyInput } from './api-key-input';
 import { FallbackChain } from './fallback-chain';
+import { useModelConfig } from './use-model-config';
 import {
 	OrchSettings,
 	renameOrch,
@@ -167,14 +166,18 @@ export function ModelPane({
 	ov: AgentOverview | null;
 	reload: () => void;
 }) {
-	const [cfg, setCfg] = useState<Record<string, any> | null>(null);
-	const [cfgPath, setCfgPath] = useState('');
+	const {
+		cfg,
+		cfgPath,
+		loadError,
+		persist,
+		savingEditor,
+		savingOrch,
+		chain,
+		saveChain,
+	} = useModelConfig(reload);
 	const [tab, setTab] = useState<string>(initialTab);
 	const [draft, setDraft] = useState<OrchConfig>();
-	// Set when the file exists but does not parse. Editing is disabled then:
-	// the in-memory copy is empty, and saving it would replace the file.
-	const [loadError, setLoadError] = useState<string | null>(null);
-	const [busy, setBusy] = useState(false);
 
 	// ---- add-provider dialog ----
 	const [provOpen, setProvOpen] = useState(false);
@@ -228,36 +231,6 @@ export function ModelPane({
 	const [mFast, setMFast] = useState(() => fastModeDraft());
 	const [mUltraFast, setMUltraFast] = useState(() => fastModeDraft());
 
-	const loadCfg = () => {
-		void getAppConfig()
-			.then((ac) => {
-				setCfg(ac.config as any);
-				setCfgPath(ac.path ?? '');
-				setLoadError(ac.load_error ?? null);
-			})
-			.catch(() => {});
-	};
-	useEffect(loadCfg, []);
-
-	const persist = async (next: Record<string, any>) => {
-		if (loadError) {
-			toast.error('配置文件无法解析，已禁止保存', { description: loadError });
-			return false;
-		}
-		setBusy(true);
-		try {
-			await saveAppConfig(next);
-			setCfg(next);
-			reload();
-			return true;
-		} catch (e) {
-			toast.error('保存失败', { description: String(e) });
-			return false;
-		} finally {
-			setBusy(false);
-		}
-	};
-
 	/* ---------- provider: add ---------- */
 	const submitAddProvider = async () => {
 		if (!provKey.trim() || !provBase.trim() || !cfg) return;
@@ -309,8 +282,12 @@ export function ModelPane({
 				toast.error('headers JSON 解析失败 — 已忽略');
 			}
 		}
-		const next = { ...cfg, providers: { ...(cfg.providers ?? {}), [k]: p } };
-		if (await persist(next)) {
+		if (
+			await persist((base) => ({
+				...base,
+				providers: { ...base.providers, [k]: p },
+			}))
+		) {
 			toast.success('已添加 API');
 			setProvOpen(false);
 			setProvKey('');
@@ -443,34 +420,38 @@ export function ModelPane({
 		} else {
 			delete p.headers;
 		}
-		// Rename: rebuild the map in place so the provider keeps its position,
-		// then rewrite every key reference (active provider, fallback chain).
-		const providers: Record<string, any> = {};
-		for (const [k, v] of Object.entries(cfg.providers ?? {})) {
-			providers[k === oldKey ? newKey : k] = k === oldKey ? p : v;
-		}
 		// The api_key comes back masked; the backend restores it by id, so a
 		// renamed provider has to name the id its key is stored under.
 		if (newKey !== oldKey) p.renamed_from = oldKey;
-		const renameRef = (k: string) => (k === oldKey ? newKey : k);
-		const next: Record<string, any> = { ...cfg, providers };
-		if (oldKey !== newKey && cfg.orch)
-			next.orch = renameOrch(
-				cfg.orch,
-				{ provider: oldKey },
-				{ provider: newKey }
-			);
-		if (typeof cfg.active_provider === 'string')
-			next.active_provider = renameRef(cfg.active_provider);
-		if (typeof cfg.activeProvider === 'string')
-			next.activeProvider = renameRef(cfg.activeProvider);
-		const chain = cfg.fallback_chain ?? cfg.fallbackChain;
-		if (Array.isArray(chain)) {
-			const renamed = chain.map(renameRef);
-			if (cfg.fallback_chain !== undefined) next.fallback_chain = renamed;
-			if (cfg.fallbackChain !== undefined) next.fallbackChain = renamed;
-		}
-		if (await persist(next)) {
+		const updated = await persist((base) => {
+			// Rename: rebuild the map in place so the provider keeps its position,
+			// then rewrite every key reference (active provider, fallback chain).
+			const providers: Record<string, any> = {};
+			for (const [k, v] of Object.entries(base.providers ?? {})) {
+				providers[k === oldKey ? newKey : k] =
+					k === oldKey ? { ...p, models: base.providers[k].models } : v;
+			}
+			const renameRef = (k: string) => (k === oldKey ? newKey : k);
+			const next: Record<string, any> = { ...base, providers };
+			if (oldKey !== newKey && base.orch)
+				next.orch = renameOrch(
+					base.orch,
+					{ provider: oldKey },
+					{ provider: newKey }
+				);
+			if (typeof base.active_provider === 'string')
+				next.active_provider = renameRef(base.active_provider);
+			if (typeof base.activeProvider === 'string')
+				next.activeProvider = renameRef(base.activeProvider);
+			const chain = base.fallback_chain ?? base.fallbackChain;
+			if (Array.isArray(chain)) {
+				const renamed = chain.map(renameRef);
+				if (base.fallback_chain !== undefined) next.fallback_chain = renamed;
+				if (base.fallbackChain !== undefined) next.fallbackChain = renamed;
+			}
+			return next;
+		});
+		if (updated) {
 			toast.success('已保存');
 			setEditProv(null);
 			if (newKey !== oldKey) {
@@ -481,17 +462,19 @@ export function ModelPane({
 					{ provider: oldKey },
 					{ provider: newKey }
 				);
-				// Re-read so the one-shot `renamed_from` marker never rides a later save.
-				loadCfg();
 			}
 		}
 	};
 
 	const deleteProv = async () => {
 		if (!editProv || !cfg) return;
-		const providers = { ...cfg.providers };
-		delete providers[editProv];
-		if (await persist({ ...cfg, providers })) {
+		if (
+			await persist((base) => {
+				const providers = { ...base.providers };
+				delete providers[editProv];
+				return { ...base, providers };
+			})
+		) {
 			toast.success('已删除提供商');
 			setEditProv(null);
 		}
@@ -536,60 +519,67 @@ export function ModelPane({
 		const fast = validateFastMode(mFast);
 		const ultra = validateFastMode(mUltraFast, 'Ultra Fast');
 		if (fast.error || ultra.error) return;
-		const p = { ...cfg.providers[editModel.provider] };
-		const models = [...(p.models ?? [])];
-		const m = { ...normModel(models[editModel.index]) };
-		const oldId: string | undefined = m.id;
+		const oldId: string | undefined = normModel(
+			cfg.providers[editModel.provider].models?.[editModel.index]
+		).id;
 		const id = mId.trim();
 		if (!id) return;
-		m.id = id;
-		for (const [primary, alias, profile] of [
-			['fastMode', 'fast_mode', fast.config],
-			['ultraFastMode', 'ultra_fast_mode', ultra.config],
-		] as const) {
-			if (profile) setAliased(m, [primary, alias], profile);
-			else {
-				delete m[primary];
-				delete m[alias];
+		const updated = await persist((base) => {
+			const p = base.providers[editModel.provider];
+			const models = [...(p.models ?? [])];
+			const m = { ...normModel(models[editModel.index]) };
+			m.id = id;
+			for (const [primary, alias, profile] of [
+				['fastMode', 'fast_mode', fast.config],
+				['ultraFastMode', 'ultra_fast_mode', ultra.config],
+			] as const) {
+				if (profile) setAliased(m, [primary, alias], profile);
+				else {
+					delete m[primary];
+					delete m[alias];
+				}
 			}
-		}
-		if (mName.trim()) m.name = mName.trim();
-		else delete m.name;
+			if (mName.trim()) m.name = mName.trim();
+			else delete m.name;
 
-		const cw = numOr(mCtx);
-		if (cw !== undefined) m.context_window = cw;
-		else delete m.context_window;
-		const r = triOr(mReasoning);
-		if (r !== undefined) m.reasoning = r;
-		else delete m.reasoning;
-		const inputs = mInput
-			.split(',')
-			.map((x) => x.trim())
-			.filter(Boolean);
-		if (inputs.length) m.input = inputs;
-		else delete m.input;
-		const tlm: Record<string, string> = {};
-		for (const l of THINKING_LEVELS) {
-			const v = (mThink[l.value] ?? '').trim();
-			if (v) tlm[l.value] = v;
-		}
-		if (Object.keys(tlm).length) m.thinking_level_map = tlm;
-		else delete m.thinking_level_map;
-		models[editModel.index] = m;
-		const next = {
-			...cfg,
-			...(oldId && cfg.orch
-				? {
-						orch: renameOrch(
-							cfg.orch,
-							{ provider: editModel.provider, model: oldId },
-							{ model: id }
-						),
-					}
-				: {}),
-			providers: { ...cfg.providers, [editModel.provider]: { ...p, models } },
-		};
-		if (await persist(next)) {
+			const cw = numOr(mCtx);
+			if (cw !== undefined) m.context_window = cw;
+			else delete m.context_window;
+			const r = triOr(mReasoning);
+			if (r !== undefined) m.reasoning = r;
+			else delete m.reasoning;
+			const inputs = mInput
+				.split(',')
+				.map((x) => x.trim())
+				.filter(Boolean);
+			if (inputs.length) m.input = inputs;
+			else delete m.input;
+			const tlm: Record<string, string> = {};
+			for (const l of THINKING_LEVELS) {
+				const v = (mThink[l.value] ?? '').trim();
+				if (v) tlm[l.value] = v;
+			}
+			if (Object.keys(tlm).length) m.thinking_level_map = tlm;
+			else delete m.thinking_level_map;
+			models[editModel.index] = m;
+			return {
+				...base,
+				...(oldId && base.orch
+					? {
+							orch: renameOrch(
+								base.orch,
+								{ provider: editModel.provider, model: oldId },
+								{ model: id }
+							),
+						}
+					: {}),
+				providers: {
+					...base.providers,
+					[editModel.provider]: { ...p, models },
+				},
+			};
+		});
+		if (updated) {
 			if (oldId && oldId !== id) {
 				setDraft((value) =>
 					renameOrch(
@@ -615,36 +605,23 @@ export function ModelPane({
 
 	const deleteModel = async () => {
 		if (!editModel || !cfg) return;
-		const p = { ...cfg.providers[editModel.provider] };
-		const models = [...(p.models ?? [])];
-		models.splice(editModel.index, 1);
-		const next = {
-			...cfg,
-			providers: { ...cfg.providers, [editModel.provider]: { ...p, models } },
-		};
-		if (await persist(next)) {
+		if (
+			await persist((base) => {
+				const p = base.providers[editModel.provider];
+				const models = [...(p.models ?? [])];
+				models.splice(editModel.index, 1);
+				return {
+					...base,
+					providers: {
+						...base.providers,
+						[editModel.provider]: { ...p, models },
+					},
+				};
+			})
+		) {
 			toast.success('已删除模型');
 			setEditModel(null);
 		}
-	};
-
-	/* ---------- fallback chain ---------- */
-	// Global, ordered degrade chain (config `fallback_chain`). Stored as plain
-	// names. The picker offers configured providers not yet in the chain. The
-	// backend additionally drops whichever entry equals the session's own
-	// primary, so a listed primary is harmless: it is skipped at runtime.
-	const chain: string[] = Array.isArray(cfg?.fallback_chain)
-		? cfg!.fallback_chain
-		: Array.isArray(cfg?.fallbackChain)
-			? cfg!.fallbackChain
-			: [];
-	const chainKey =
-		cfg?.fallback_chain !== undefined || cfg?.fallbackChain === undefined
-			? 'fallback_chain'
-			: 'fallbackChain';
-	const saveChain = (next: string[]) => {
-		if (!cfg || busy || loadError) return;
-		void persist({ ...cfg, [chainKey]: next });
 	};
 
 	/* ---------- render ---------- */
@@ -693,7 +670,7 @@ export function ModelPane({
 						size="sm"
 						variant="outline"
 						className="h-7 shrink-0 gap-1.5 text-xs"
-						disabled={!!loadError || busy}
+						disabled={!!loadError}
 						onClick={() => setProvOpen(true)}
 					>
 						<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加 API
@@ -970,7 +947,6 @@ export function ModelPane({
 						chain={chain}
 						providers={cfg?.providers ?? {}}
 						loading={!cfg}
-						busy={busy}
 						disabled={!!loadError}
 						onChange={saveChain}
 						onAddProvider={() => setProvOpen(true)}
@@ -992,9 +968,18 @@ export function ModelPane({
 							config={cfg.orch}
 							draft={draft}
 							setDraft={setDraft}
-							busy={busy}
+							busy={savingOrch}
 							onShowModels={() => setTab('model')}
-							save={(orch, providers) => persist({ ...cfg, providers, orch })}
+							save={(orch, prepare) =>
+								persist(
+									(current) => ({
+										...current,
+										providers: prepare(current.providers ?? {}),
+										orch,
+									}),
+									'orch'
+								)
+							}
 						/>
 					)
 				)}
@@ -1005,7 +990,7 @@ export function ModelPane({
 				onOpenChange={setProvOpen}
 				title="添加 API"
 				submitLabel="添加"
-				busy={busy}
+				busy={savingEditor}
 				disabled={!provKey.trim() || !provBase.trim()}
 				onSubmit={() => void submitAddProvider()}
 			>
@@ -1163,14 +1148,14 @@ export function ModelPane({
 				onOpenChange={(o: boolean) => !o && setEditProv(null)}
 				title="编辑提供商"
 				submitLabel="保存"
-				busy={busy}
+				busy={savingEditor}
 				onSubmit={() => void submitEditProv()}
 				secondary={
 					<DeleteButton
 						variant="text"
 						label="删除提供商"
 						confirmDescription={`确定要删除提供商「${editProv ?? ''}」吗？其下所有模型配置会一并移除，此操作无法撤销。`}
-						busy={busy}
+						busy={savingEditor}
 						onConfirm={() => void deleteProv()}
 					/>
 				}
@@ -1316,7 +1301,7 @@ export function ModelPane({
 				onOpenChange={(o: boolean) => !o && setEditModel(null)}
 				title={isNewModel ? '新建模型' : '编辑模型'}
 				submitLabel={isNewModel ? '添加' : '保存'}
-				busy={busy}
+				busy={savingEditor}
 				disabled={
 					!mId.trim() ||
 					!!validateFastMode(mFast).error ||
@@ -1329,7 +1314,7 @@ export function ModelPane({
 							variant="text"
 							label="删除模型"
 							confirmDescription={`确定要删除模型「${mId.trim()}」吗？此操作无法撤销。`}
-							busy={busy}
+							busy={savingEditor}
 							onConfirm={() => void deleteModel()}
 						/>
 					)
@@ -1372,6 +1357,7 @@ export function ModelPane({
 							</Field>
 							<Field label="推理/思考支持">
 								<SettingSelect
+									ariaLabel="推理/思考支持"
 									value={mReasoning}
 									onChange={setMReasoning}
 									options={TRI_OPTS}

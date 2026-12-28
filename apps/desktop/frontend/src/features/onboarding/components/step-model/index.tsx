@@ -53,6 +53,7 @@ export function OnboardingStepModel({
 }) {
 	const [cfg, setCfg] = useState<Record<string, any> | null>(null);
 	const [cfgPath, setCfgPath] = useState('');
+	const [configRevision, setConfigRevision] = useState('');
 	const [loadError, setLoadError] = useState<string | null>(null);
 	const [modelInfo, setModelInfo] = useState<ModelInfo | null>(null);
 	const [showAddForm, setShowAddForm] = useState(false);
@@ -94,6 +95,7 @@ export function OnboardingStepModel({
 				providers: {},
 			};
 			setCfg(nextCfg);
+			setConfigRevision(ac?.revision ?? '');
 			setCfgPath(ac?.path ?? '');
 			setLoadError(ac?.load_error ?? null);
 			setModelInfo(info);
@@ -198,7 +200,8 @@ export function OnboardingStepModel({
 					[key]: provider,
 				},
 			};
-			await saveAppConfig(next);
+			const saved = await saveAppConfig(next, configRevision);
+			setConfigRevision(saved.revision);
 			setCfg(next);
 			// Align default prefs if an older default model was previously pinned.
 			const prefs = await getDefaultPrefs().catch(() => null);

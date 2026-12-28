@@ -2,6 +2,7 @@
 // cards. Owns the prefs it edits; the shell only routes to it.
 
 import { useEffect, useMemo, useState } from 'react';
+import { create } from 'zustand';
 import {
 	Activity,
 	Archive,
@@ -17,6 +18,7 @@ import {
 	Volume,
 } from '@keyline-icons/react';
 import { availableModes } from '@/lib/permission-modes';
+import { isMac } from '@/lib/platform';
 import { toast } from '@/lib/toast';
 import { Switch } from '@/components/ui/switch';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
@@ -33,6 +35,7 @@ import { THINKING_LEVELS } from '@/lib/thinking';
 import { sandboxStatusMeta } from '@/features/settings/lib/sandbox-status';
 import {
 	getDefaultPrefs,
+	notificationPermission,
 	getSandboxInfo,
 	type SandboxInfo,
 	setDefaultPrefs,
@@ -146,82 +149,124 @@ function prefsToState(prefs: DefaultPrefs) {
 	};
 }
 
-/** Last loaded prefs + providers, kept across pane mounts so reopening the
- * pane renders real values at once instead of defaults that then jump. */
-let cached: { prefs: DefaultPrefs; providers: Record<string, any> } | null =
-	null;
+interface GeneralCache {
+	ready: boolean;
+	prefs: DefaultPrefs;
+	providers: Record<string, unknown>;
+	sandboxInfo: SandboxInfo | null;
+	refresh: () => () => void;
+	save: (patch: DefaultPrefs) => void;
+}
+
+// Keep both the snapshot and in-flight edits across pane mounts. The host
+// accepts field patches, so queue those rather than persisting a stale form.
+const useGeneralCache = create<GeneralCache>((set, get) => {
+	let saved: DefaultPrefs = {};
+	const pending: DefaultPrefs[] = [];
+	let savedWhileReading: DefaultPrefs | undefined;
+	const visible = () =>
+		pending.reduce((prefs, patch) => ({ ...prefs, ...patch }), saved);
+
+	async function flush() {
+		while (pending.length) {
+			const patch = pending[0];
+			try {
+				await setDefaultPrefs(patch);
+				saved = { ...saved, ...patch };
+				if (savedWhileReading) Object.assign(savedWhileReading, patch);
+			} catch (e) {
+				const sandbox = Object.keys(patch).some((key) =>
+					key.startsWith('sandbox_')
+				);
+				toast.error(sandbox ? '沙盒设置保存失败' : '保存失败', {
+					description: String(e),
+				});
+			}
+			// Dropping just this patch rolls back a failure without undoing later clicks.
+			pending.shift();
+			set({ prefs: visible() });
+		}
+	}
+
+	return {
+		ready: false,
+		prefs: saved,
+		providers: {},
+		sandboxInfo: null,
+		save(patch) {
+			pending.push(patch);
+			set({ prefs: visible() });
+			if (pending.length === 1) void flush();
+		},
+		refresh() {
+			// Preferences can arrive before the other reads. Keep only local saves
+			// made during this request and rebase pending edits on the new snapshot.
+			const changes: DefaultPrefs = {};
+			savedWhileReading = changes;
+			const stop = () => {
+				if (savedWhileReading === changes) savedWhileReading = undefined;
+			};
+			void Promise.all([
+				getDefaultPrefs(),
+				getSandboxInfo().catch(() => null),
+				getAppConfig()
+					.then((r) => (r.config?.providers ?? {}) as Record<string, unknown>)
+					.catch(() => get().providers),
+			])
+				.then(([prefs, sandboxInfo, providers]) => {
+					if (savedWhileReading !== changes) return;
+					saved = { ...prefs, ...changes };
+					set({ ready: true, prefs: visible(), sandboxInfo, providers });
+				})
+				.catch((e) => {
+					if (savedWhileReading !== changes) return;
+					console.error('load settings error:', e);
+					set({ ready: true, sandboxInfo: null });
+				})
+				.finally(stop);
+			return stop;
+		},
+	};
+});
 
 export function GeneralPane() {
-	const [init] = useState(() => prefsToState(cached?.prefs ?? {}));
-	const [ready, setReady] = useState(cached !== null);
-	const [permission, setPermission] = useState(init.permission);
-	const [activeModelKey, setActiveModelKey] = useState(init.activeModelKey);
-	const [subagentModelKey, setSubagentModelKey] = useState(
-		init.subagentModelKey
-	);
-	const [subagentThinking, setSubagentThinking] = useState(
-		init.subagentThinking
-	);
-	const [thinking, setThinking] = useState(init.thinking);
-	const [agentMode, setAgentMode] = useState(init.agentMode);
-	const [workspaceMode, setWorkspaceMode] = useState(init.workspaceMode);
-	const [compactAt, setCompactAt] = useState(init.compactAt);
-	const [approvalTimeout, setApprovalTimeout] = useState(init.approvalTimeout);
-	const [questionTimeout, setQuestionTimeout] = useState(init.questionTimeout);
-	const [providers, setProviders] = useState<Record<string, any>>(
-		cached?.providers ?? {}
-	);
-	const [sandboxInfo, setSandboxInfo] = useState<SandboxInfo | null>(null);
-	const [sandboxSaving, setSandboxSaving] = useState(false);
-	const [sandboxEnabled, setSandboxEnabled] = useState(init.sandboxEnabled);
-	const [desktopNotify, setDesktopNotify] = useState(init.desktopNotify);
-	const [notificationSound, setNotificationSound] = useState(
-		init.notificationSound
-	);
-	const [sandboxNetwork, setSandboxNetwork] = useState(init.sandboxNetwork);
-	const [sandboxMem, setSandboxMem] = useState(init.sandboxMem);
-	const [sandboxProcs, setSandboxProcs] = useState(init.sandboxProcs);
-
+	const { ready, prefs, providers, sandboxInfo, refresh, save } =
+		useGeneralCache();
+	useEffect(refresh, [refresh]);
+	const {
+		permission,
+		activeModelKey,
+		subagentModelKey,
+		subagentThinking,
+		thinking,
+		agentMode,
+		workspaceMode,
+		compactAt,
+		approvalTimeout,
+		questionTimeout,
+		sandboxEnabled,
+		desktopNotify,
+		notificationSound,
+		sandboxNetwork,
+		sandboxMem,
+		sandboxProcs,
+	} = prefsToState(prefs);
+	const [notifyPermission, setNotifyPermission] =
+		useState<Awaited<ReturnType<typeof notificationPermission>>>();
 	useEffect(() => {
-		let alive = true;
-		// Wait for the full settings snapshot: prefs alone would
-		// show the stored model as the config default until providers arrive.
-		void Promise.all([
-			getDefaultPrefs(),
-			getSandboxInfo().catch(() => null),
-			getAppConfig()
-				.then(
-					(r) => ((r.config as any)?.providers ?? {}) as Record<string, any>
-				)
-				.catch(() => cached?.providers ?? {}),
-		])
-			.then(([prefs, info, provs]) => {
-				cached = { prefs, providers: provs };
-				if (!alive) return;
-				const s = prefsToState(prefs);
-				setPermission(s.permission);
-				setActiveModelKey(s.activeModelKey);
-				setSubagentModelKey(s.subagentModelKey);
-				setSubagentThinking(s.subagentThinking);
-				setThinking(s.thinking);
-				setAgentMode(s.agentMode);
-				setWorkspaceMode(s.workspaceMode);
-				setCompactAt(s.compactAt);
-				setApprovalTimeout(s.approvalTimeout);
-				setQuestionTimeout(s.questionTimeout);
-				setSandboxInfo(info);
-				setSandboxEnabled(s.sandboxEnabled);
-				setDesktopNotify(s.desktopNotify);
-				setNotificationSound(s.notificationSound);
-				setSandboxNetwork(s.sandboxNetwork);
-				setSandboxMem(s.sandboxMem);
-				setSandboxProcs(s.sandboxProcs);
-				setProviders(provs);
-			})
-			.catch((e) => console.error('load settings error:', e))
-			.finally(() => alive && setReady(true));
+		if (!isMac) return;
+		let current = true;
+		const check = () =>
+			void notificationPermission()
+				.then((value) => {
+					if (current) setNotifyPermission(value);
+				})
+				.catch(() => {});
+		check();
+		window.addEventListener('focus', check);
 		return () => {
-			alive = false;
+			current = false;
+			window.removeEventListener('focus', check);
 		};
 	}, []);
 
@@ -235,49 +280,12 @@ export function GeneralPane() {
 		const editable = sandboxEnabled && limitsSupported;
 		// Keep the saved value visible and allow resetting it on a new backend.
 		return {
-			disabled:
-				sandboxSaving || !sandboxInfo || (!editable && value === 'default'),
+			disabled: !sandboxInfo || (!editable && value === 'default'),
 			options: editable
 				? options
 				: options.filter((o) => o.value === 'default' || o.value === value),
 		};
 	};
-
-	const saveSandbox = async (patch: DefaultPrefs, apply: () => void) => {
-		setSandboxSaving(true);
-		try {
-			await setDefaultPrefs(patch);
-			if (cached) cached = { ...cached, prefs: { ...cached.prefs, ...patch } };
-			apply();
-		} catch (error) {
-			toast.error('沙盒设置保存失败', { description: String(error) });
-		} finally {
-			setSandboxSaving(false);
-		}
-	};
-
-	const save = (patch: Parameters<typeof setDefaultPrefs>[0]) => {
-		if (cached) cached = { ...cached, prefs: { ...cached.prefs, ...patch } };
-		return setDefaultPrefs(patch).catch((e) =>
-			console.error('save prefs failed:', e)
-		);
-	};
-
-	/** Persist a waiting bound. A failed write is reported AND rolled back: a
-	 *  select still showing a limit the host never took is worse than the error. */
-	const saveWithRollback = (
-		patch: Parameters<typeof setDefaultPrefs>[0],
-		rollback: () => void
-	) =>
-		setDefaultPrefs(patch)
-			.then(() => {
-				if (cached)
-					cached = { ...cached, prefs: { ...cached.prefs, ...patch } };
-			})
-			.catch((e) => {
-				rollback();
-				toast.error('保存失败', { description: String(e) });
-			});
 
 	// Flatten every provider's model list into one select — the value key
 	// doubles as a lookup into `modelPairs` (model ids can contain `/`,
@@ -327,13 +335,8 @@ export function GeneralPane() {
 				<SettingsCards
 					loading={!ready}
 					value={permission}
-					onChange={(v) => {
-						setPermission(v);
-						void saveWithRollback({ permission_mode: v }, () =>
-							setPermission(permission)
-						);
-					}}
-					options={permissionOptions(cached?.prefs.permission_modes)}
+					onChange={(v) => save({ permission_mode: v })}
+					options={permissionOptions(prefs.permission_modes)}
 				/>
 			</SettingsSection>
 
@@ -348,10 +351,7 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={workspaceMode}
-									onChange={(v) => {
-										setWorkspaceMode(v);
-										void save({ default_workspace_mode: v });
-									}}
+									onChange={(v) => save({ default_workspace_mode: v })}
 									options={WORKSPACE_MODE_OPTIONS}
 									ariaLabel="启动模式"
 								/>
@@ -368,10 +368,7 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={agentMode}
-									onChange={(v) => {
-										setAgentMode(v);
-										void save({ agent_mode: v });
-									}}
+									onChange={(v) => save({ agent_mode: v })}
 									options={AGENT_MODE_OPTIONS}
 									ariaLabel="代理模式"
 								/>
@@ -388,9 +385,8 @@ export function GeneralPane() {
 								<SettingSelect
 									value={shownModelKey}
 									onChange={(v) => {
-										setActiveModelKey(v);
 										const pair = modelPairs.get(v);
-										void save({
+										save({
 											active_provider: pair?.provider ?? '',
 											active_model: pair?.model ?? '',
 										});
@@ -412,9 +408,8 @@ export function GeneralPane() {
 								<SettingSelect
 									value={shownSubagentKey}
 									onChange={(v) => {
-										setSubagentModelKey(v);
 										const pair = modelPairs.get(v);
-										void save({
+										save({
 											subagent_provider: pair?.provider ?? '',
 											subagent_model: pair?.model ?? '',
 										});
@@ -435,10 +430,7 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={subagentThinking}
-									onChange={(v) => {
-										setSubagentThinking(v);
-										void save({ subagent_thinking_level: v });
-									}}
+									onChange={(v) => save({ subagent_thinking_level: v })}
 									options={[
 										{ value: '', label: '跟随主代理' },
 										...THINKING_OPTIONS,
@@ -457,10 +449,7 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={thinking}
-									onChange={(v) => {
-										setThinking(v);
-										void save({ thinking_level: v });
-									}}
+									onChange={(v) => save({ thinking_level: v })}
 									options={THINKING_OPTIONS}
 									ariaLabel="思考深度"
 								/>
@@ -484,14 +473,7 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={approvalTimeout}
-									onChange={(v) => {
-										const prev = approvalTimeout;
-										setApprovalTimeout(v);
-										void saveWithRollback(
-											{ approval_timeout_secs: Number(v) },
-											() => setApprovalTimeout(prev)
-										);
-									}}
+									onChange={(v) => save({ approval_timeout_secs: Number(v) })}
 									options={TIMEOUT_OPTIONS}
 									ariaLabel="审批超时"
 								/>
@@ -508,14 +490,7 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={questionTimeout}
-									onChange={(v) => {
-										const prev = questionTimeout;
-										setQuestionTimeout(v);
-										void saveWithRollback(
-											{ question_timeout_secs: Number(v) },
-											() => setQuestionTimeout(prev)
-										);
-									}}
+									onChange={(v) => save({ question_timeout_secs: Number(v) })}
 									options={TIMEOUT_OPTIONS}
 									ariaLabel="提问超时"
 								/>
@@ -539,10 +514,7 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={compactAt}
-									onChange={(v) => {
-										setCompactAt(v);
-										void save({ compact_at: Number(v) / 100 });
-									}}
+									onChange={(v) => save({ compact_at: Number(v) / 100 })}
 									options={COMPACT_AT_OPTIONS}
 									ariaLabel="自动压缩阈值"
 								/>
@@ -557,15 +529,22 @@ export function GeneralPane() {
 			<SettingsSection title="通知">
 				<KvList>
 					<KvListContent>
-						<SettingRow title="系统通知" icon={<Bell className="h-4 w-4" />}>
+						<SettingRow
+							title="系统通知"
+							description={
+								desktopNotify && notifyPermission === 'denied'
+									? 'macOS 已阻止通知。请在系统设置 → 通知 → Husk 中允许通知。'
+									: desktopNotify && notifyPermission === 'unavailable'
+										? '当前运行环境无法发送 macOS 系统通知。'
+										: '仅显示事件类型和会话编号，详细内容保留在应用内。'
+							}
+							icon={<Bell className="h-4 w-4" />}
+						>
 							{ready ? (
 								<Switch
 									checked={desktopNotify}
 									aria-label="系统通知"
-									onCheckedChange={(v) => {
-										setDesktopNotify(v);
-										void save({ desktop_notifications: v });
-									}}
+									onCheckedChange={(v) => save({ desktop_notifications: v })}
 								/>
 							) : (
 								<SkeletonControl kind="switch" />
@@ -580,10 +559,7 @@ export function GeneralPane() {
 								<Switch
 									checked={notificationSound}
 									aria-label="提示音"
-									onCheckedChange={(v) => {
-										setNotificationSound(v);
-										void save({ notification_sound: v });
-									}}
+									onCheckedChange={(v) => save({ notification_sound: v })}
 								/>
 							) : (
 								<SkeletonControl kind="switch" />
@@ -598,23 +574,15 @@ export function GeneralPane() {
 					<KvListContent>
 						<SettingRow
 							title="启用沙盒"
-							description={sandboxStatus}
+							description={ready ? sandboxStatus : undefined}
 							icon={<ShieldCheck className="h-4 w-4" />}
 						>
 							{ready ? (
 								<Switch
 									checked={sandboxEnabled}
-									disabled={
-										sandboxSaving ||
-										!sandboxInfo ||
-										(!isolated && !sandboxEnabled)
-									}
+									disabled={!sandboxInfo || (!isolated && !sandboxEnabled)}
 									aria-label="启用沙盒"
-									onCheckedChange={(v) => {
-										void saveSandbox({ sandbox_enabled: v }, () =>
-											setSandboxEnabled(v)
-										);
-									}}
+									onCheckedChange={(v) => save({ sandbox_enabled: v })}
 								/>
 							) : (
 								<SkeletonControl kind="switch" />
@@ -628,13 +596,10 @@ export function GeneralPane() {
 							{ready ? (
 								<SettingSelect
 									value={sandboxNetwork}
-									disabled={sandboxSaving || !sandboxEnabled || !isolated}
-									onChange={(v) => {
-										void saveSandbox(
-											{ sandbox_network: v as 'auto' | 'allow' | 'deny' },
-											() => setSandboxNetwork(v)
-										);
-									}}
+									disabled={!sandboxEnabled || !isolated}
+									onChange={(v) =>
+										save({ sandbox_network: v as 'auto' | 'allow' | 'deny' })
+									}
 									options={SANDBOX_NETWORK_OPTIONS}
 									ariaLabel="沙盒网络访问"
 								/>
@@ -656,15 +621,11 @@ export function GeneralPane() {
 								<SettingSelect
 									value={sandboxMem}
 									{...limitProps(sandboxMem, SANDBOX_MEMORY_OPTIONS)}
-									onChange={(v) => {
-										void saveSandbox(
-											{
-												sandbox_max_memory_mb:
-													v === 'default' ? null : Number(v),
-											},
-											() => setSandboxMem(v)
-										);
-									}}
+									onChange={(v) =>
+										save({
+											sandbox_max_memory_mb: v === 'default' ? null : Number(v),
+										})
+									}
 									ariaLabel="沙盒内存上限"
 								/>
 							) : (
@@ -685,15 +646,11 @@ export function GeneralPane() {
 								<SettingSelect
 									value={sandboxProcs}
 									{...limitProps(sandboxProcs, SANDBOX_PROCS_OPTIONS)}
-									onChange={(v) => {
-										void saveSandbox(
-											{
-												sandbox_max_processes:
-													v === 'default' ? null : Number(v),
-											},
-											() => setSandboxProcs(v)
-										);
-									}}
+									onChange={(v) =>
+										save({
+											sandbox_max_processes: v === 'default' ? null : Number(v),
+										})
+									}
 									ariaLabel="沙盒进程数上限"
 								/>
 							) : (

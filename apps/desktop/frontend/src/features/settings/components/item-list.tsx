@@ -3,9 +3,11 @@ import * as React from 'react';
 import type { ReactNode } from 'react';
 import { ChevronRight } from '@keyline-icons/react';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
+import { CollapsibleTrigger } from '@/components/ui/collapsible';
 import { EmptyState } from '@/components/ui/empty-state';
 import { Label } from '@/components/ui/label';
 import { TruncatedText } from '@/components/ui/truncated-text';
+import { useSwitchRow } from '@/components/ui/use-switch-row';
 import { FOCUS_RING } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
@@ -244,12 +246,12 @@ export interface ItemRowProps extends Omit<
 	meta?: string;
 	/** Right-hand controls (buttons, switches). Clicks don't reach the row. */
 	actions?: ReactNode;
-	/** Set on expandable rows — draws the disclosure chevron. */
+	/** Within a Collapsible, make the text column its disclosure button. */
 	expanded?: boolean;
 }
 
 /** One entry of a list card: icon · title + tags · description · meta, with
- *  actions on the right. Forwards its ref so it can be a `CollapsibleTrigger`. */
+ *  actions on the right. */
 export const ItemRow = React.forwardRef<HTMLDivElement, ItemRowProps>(
 	(
 		{
@@ -269,21 +271,38 @@ export const ItemRow = React.forwardRef<HTMLDivElement, ItemRowProps>(
 		ref
 	) => {
 		const expandable = expanded !== undefined;
+		const Body = expandable ? CollapsibleTrigger : 'div';
+		const toggle = useSwitchRow(
+			title,
+			description,
+			expandable || tags || meta || props.onClick ? null : actions
+		);
 		return (
 			<div
 				ref={ref}
 				className={cn(
 					`group flex items-start gap-3 px-5 py-3.5 transition-colors
 					hover:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]`,
-					expandable && 'cursor-pointer',
+					(expandable || toggle) && 'relative',
 					className
 				)}
 				{...props}
 			>
 				{icon}
 
-				<div className="flex min-w-0 flex-1 flex-col gap-1">
-					<div
+				{/* Stretch the button over the row, keeping its text above the hit
+				    area for tooltips and its sibling controls independently clickable. */}
+				<Body
+					className={cn(
+						'flex min-w-0 flex-1 flex-col gap-1',
+						expandable &&
+							`focus-visible:before:ring-focus cursor-pointer text-left
+							*:relative before:absolute before:inset-0
+							focus-visible:outline-none focus-visible:before:ring-2
+							focus-visible:before:ring-inset`
+					)}
+				>
+					<span
 						className={cn(
 							'flex min-w-0 gap-1.5',
 							wrapTitle ? 'items-start' : 'items-center'
@@ -296,12 +315,13 @@ export const ItemRow = React.forwardRef<HTMLDivElement, ItemRowProps>(
 								monoTitle ? 'font-mono text-[13px]' : 'text-sm'
 							)}
 						>
-							{title}
+							{toggle?.label ?? title}
 						</span>
 						{tags}
-					</div>
+					</span>
 					{description ? (
 						<span
+							id={toggle?.descriptionId}
 							className="line-clamp-2 text-xs leading-relaxed text-neutral-500"
 						>
 							{description}
@@ -320,21 +340,25 @@ export const ItemRow = React.forwardRef<HTMLDivElement, ItemRowProps>(
 							{meta}
 						</span>
 					)}
-				</div>
+				</Body>
 
 				{actions && (
 					<div
-						className="flex shrink-0 items-center gap-0.5 self-center"
+						className={cn(
+							'flex shrink-0 items-center gap-0.5 self-center',
+							(expandable || toggle) && 'relative'
+						)}
 						onClick={(e) => e.stopPropagation()}
 					>
-						{actions}
+						{toggle?.control ?? actions}
 					</div>
 				)}
 				{expandable && (
 					<ChevronRight
+						aria-hidden="true"
 						className={cn(
-							`h-3.5 w-3.5 shrink-0 self-center text-neutral-400
-							transition-transform`,
+							`pointer-events-none h-3.5 w-3.5 shrink-0 self-center
+							text-neutral-400 transition-transform`,
 							expanded && 'rotate-90'
 						)}
 					/>
@@ -361,20 +385,27 @@ export function SettingRow({
 	wideControl?: boolean;
 }) {
 	const titleId = React.useId();
+	const toggle = useSwitchRow(title, description, children);
 	return (
 		<div
 			role="group"
 			aria-labelledby={titleId}
-			className="flex flex-wrap items-center gap-x-4 gap-y-3 px-5 py-4"
+			className={cn(
+				'flex flex-wrap items-center gap-x-4 gap-y-3 px-5 py-4',
+				toggle && 'relative'
+			)}
 		>
 			<div className="flex min-w-0 flex-[1_1_220px] items-center gap-3">
 				<ItemIcon className="mt-0">{icon}</ItemIcon>
 				<div className="flex min-w-0 flex-1 flex-col gap-1">
 					<span id={titleId} className="text-sm text-neutral-800">
-						{title}
+						{toggle?.label ?? title}
 					</span>
 					{description && (
-						<span className="text-xs leading-relaxed text-neutral-500">
+						<span
+							id={toggle?.descriptionId}
+							className="text-xs leading-relaxed text-neutral-500"
+						>
 							{description}
 						</span>
 					)}
@@ -383,13 +414,14 @@ export function SettingRow({
 			<div
 				className={cn(
 					'ml-auto flex max-w-full min-w-0 items-center justify-end',
+					toggle && 'relative',
 					wideControl
 						? `flex-[0_1_200px] [&>button]:w-full [&>button]:max-w-full
 							[&>button]:min-w-0`
 						: 'shrink-0'
 				)}
 			>
-				{children}
+				{toggle?.control ?? children}
 			</div>
 		</div>
 	);

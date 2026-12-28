@@ -3,35 +3,54 @@ import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { SkeletonControl } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
 import { SettingRow, SettingsSection } from '@/features/settings/components';
+import { CursorPreview } from './cursor-preview';
 
-type CursorOptions = {
+export type CursorOptions = {
 	showCursor: boolean;
 	smooth: boolean;
 	clickFeedback: boolean;
 };
 
 export function CursorSettings({
-	options,
-	description,
+	browser,
+	computer,
+	unavailable,
 	disabled,
 	onChange,
 }: {
-	options?: CursorOptions;
-	description: string;
+	browser?: CursorOptions;
+	computer?: CursorOptions;
+	unavailable: boolean;
 	disabled: boolean;
 	onChange: (key: keyof CursorOptions, value: boolean) => void;
 }) {
+	const options =
+		browser && computer
+			? {
+					showCursor: browser.showCursor || computer.showCursor,
+					smooth: browser.smooth || computer.smooth,
+					clickFeedback: browser.clickFeedback || computer.clickFeedback,
+				}
+			: unavailable
+				? (browser ?? computer)
+				: undefined;
+	if (unavailable && !options) return null;
 	function row(
 		key: keyof CursorOptions,
 		title: string,
 		detail: string,
 		Icon: typeof Eye
 	) {
+		const mixed = browser && computer && browser[key] !== computer[key];
 		return (
 			<SettingRow
 				icon={<Icon className="size-4" />}
 				title={title}
-				description={detail}
+				description={
+					mixed
+						? `当前仅${browser[key] ? '浏览器' : '电脑控制'}开启，修改后两端同步`
+						: detail
+				}
 			>
 				{options ? (
 					<Switch
@@ -50,7 +69,17 @@ export function CursorSettings({
 		<SettingsSection title="虚拟光标">
 			<KvList>
 				<KvListContent>
-					{row('showCursor', '显示虚拟光标', description, Eye)}
+					<CursorPreview
+						{...options}
+						loading={!options}
+						disabled={disabled}
+					/>
+					{row(
+						'showCursor',
+						'显示虚拟光标',
+						'在网页和桌面上标出智能体的操作位置',
+						Eye
+					)}
 					{row(
 						'smooth',
 						'平滑移动',

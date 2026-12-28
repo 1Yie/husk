@@ -1,4 +1,4 @@
-import { useContext, useState, type ReactNode } from 'react';
+import { useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { Bin } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
 import { INK_OVERLAY_SECONDARY, OVERLAY_HEADING } from '@/lib/theme';
@@ -28,6 +28,7 @@ export function DeleteButton({
 	confirmTitle,
 	confirmDescription = '此操作无法撤销。',
 	confirmLabel = '删除',
+	confirmationKey,
 	busy = false,
 	className,
 	stopPropagation = false,
@@ -41,6 +42,8 @@ export function DeleteButton({
 	confirmTitle?: ReactNode;
 	confirmDescription?: ReactNode;
 	confirmLabel?: string;
+	/** Invalidate stale consent while preserving the trigger and its focus. */
+	confirmationKey?: string | number;
 	busy?: boolean;
 	className?: string;
 	/** Set on rows that are themselves clickable (a row click would otherwise
@@ -48,6 +51,7 @@ export function DeleteButton({
 	stopPropagation?: boolean;
 }) {
 	const [open, setOpen] = useState(false);
+	useLayoutEffect(() => setOpen(false), [confirmationKey]);
 	const insideDialog = useContext(InsideDialogContext);
 	const heading =
 		confirmTitle ?? (variant === 'text' ? (label ?? '删除') : title);

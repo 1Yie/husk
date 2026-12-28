@@ -1,9 +1,15 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import {
+	act,
+	fireEvent,
+	screen,
+	waitFor,
+	within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { MemoryPane } from '../index';
 import { renderWithProviders } from '@/test/render';
-import { mockCommand, tauri } from '@/test/tauri';
+import { deferred, mockCommand, tauri } from '@/test/tauri';
 import type { MemoryOverview } from '@/lib/agent-ipc/sessions';
 
 /** Let real time pass inside act — for the 300ms busy-hint delay. */
@@ -31,6 +37,39 @@ function overview(personaCount = 12, factCount = 13): MemoryOverview {
 		episodes: 0,
 	};
 }
+
+test('the memory pane keeps runtime diagnostics out of settings', async () => {
+	const data = overview(1, 0);
+	data.runtime = {
+		profile: 'husk-core',
+		path: '/home/test/.husk/data/memory.db',
+		version: '0.5.3',
+		pid: 42,
+	};
+	mockCommand('agent_session', () => data, 'memory_overview');
+	renderWithProviders(<MemoryPane />);
+
+	await screen.findByText('preference-1');
+	expect(
+		screen.queryByText(/记忆库位置|husk-core|memory\.db|PID 42/)
+	).not.toBeInTheDocument();
+});
+
+test.each([
+	['记忆库被占用', '记忆库被占用'],
+	['暂时无法读取记忆库', '暂时无法读取记忆库'],
+	['非占用类错误', '非占用类错误'],
+	['记忆库损坏，请保留原文件并检查备份', '记忆库损坏，请保留原文件并检查备份'],
+])('memory errors keep actionable advice for %s', async (error, message) => {
+	mockCommand(
+		'agent_session',
+		() => ({ ...overview(0, 0), error }),
+		'memory_overview'
+	);
+	renderWithProviders(<MemoryPane />);
+	expect(await screen.findByText(message)).toBeInTheDocument();
+	expect(screen.queryByText(/husk-core|其他进程/)).toBeNull();
+});
 
 test('memory lists expand independently in batches and can return to the compact view', async () => {
 	const user = userEvent.setup();
@@ -676,7 +715,6 @@ test('switching off and back on after a finished load shows no busy state', asyn
 });
 
 test('a cached model that is not loaded yet shows 正在加载模型… and never 下载中', async () => {
-	const user = userEvent.setup();
 	mockCommand(
 		'agent_session',
 		() => ({
@@ -699,13 +737,18 @@ test('a cached model that is not loaded yet shows 正在加载模型… and neve
 	renderWithProviders(<MemoryPane />);
 
 	const row = (await screen.findByText('语义召回')).closest('.group')!;
-	await user.click(row.querySelector('[role="switch"]')!);
-	expect(screen.queryByText(/下载中/)).not.toBeInTheDocument();
-	expect(screen.queryByText('正在加载模型…')).not.toBeInTheDocument();
+	vi.useFakeTimers();
+	try {
+		fireEvent.click(row.querySelector('[role="switch"]')!);
+		await act(async () => vi.advanceTimersByTimeAsync(0));
+		expect(screen.queryByText(/下载中/)).not.toBeInTheDocument();
+		expect(screen.queryByText('正在加载模型…')).not.toBeInTheDocument();
 
-	// Only once the wait is real does the row say so, and the switch locks.
-	await settle(400);
-	expect(await screen.findByText('正在加载模型…')).toBeInTheDocument();
+		await act(async () => vi.advanceTimersByTimeAsync(400));
+		expect(screen.getByText('正在加载模型…')).toBeInTheDocument();
+	} finally {
+		vi.useRealTimers();
+	}
 	expect(screen.queryByText(/下载中/)).not.toBeInTheDocument();
 	expect(row.querySelector('[role="switch"]')).toBeDisabled();
 });
@@ -906,6 +949,141 @@ test('legacy detail shows a single notice and expands localized evidence and his
 	expect(await dialog.findByText('从旧版记忆库导入')).toBeInTheDocument();
 	await user.keyboard('{Escape}');
 	await waitFor(() => expect(open).toHaveFocus());
+});
+
+test('the memory switches show no guessed values before the first overview', async () => {
+	const read = deferred<MemoryOverview>();
+	mockCommand('agent_session', () => read.promise, 'memory_overview');
+	renderWithProviders(<MemoryPane />);
+	expect(screen.getByText('启用记忆')).toBeVisible();
+	expect(screen.getByText('模型蒸馏')).toBeVisible();
+	expect(screen.queryByRole('switch')).toBeNull();
+	await act(async () =>
+		read.resolve({ ...overview(0, 0), enabled: false, distill: false })
+	);
+	expect(screen.getByRole('switch', { name: '启用记忆' })).not.toBeChecked();
+	expect(screen.getByRole('switch', { name: '模型蒸馏' })).not.toBeChecked();
+});
+
+test('reopening memory waits for a pending edit before loading the saved settings', async () => {
+	const write = deferred<{ success: boolean }>();
+	const read = vi
+		.fn()
+		.mockReturnValueOnce(overview(0, 0))
+		.mockReturnValueOnce({
+			...overview(0, 0),
+			enabled: false,
+			page_workspace: 'ws',
+		});
+	mockCommand('agent_session', read, 'memory_overview');
+	mockCommand('agent_session', () => write.promise, 'set_default_prefs');
+	const pane = renderWithProviders(<MemoryPane />);
+	fireEvent.click(await screen.findByRole('switch', { name: '启用记忆' }));
+	pane.unmount();
+	renderWithProviders(<MemoryPane />);
+	expect(read).toHaveBeenCalledTimes(1);
+	await act(async () => write.resolve({ success: true }));
+	expect(read).toHaveBeenCalledTimes(2);
+	expect(screen.getByRole('switch', { name: '启用记忆' })).not.toBeChecked();
+	expect(screen.getByRole('switch', { name: '自动维护知识库' })).toBeDisabled();
+});
+
+test('a pending workspace edit leaves all switches usable and rolls back only that field on failure', async () => {
+	const write = deferred<void>();
+	mockCommand(
+		'agent_session',
+		() => ({
+			...overview(0, 0),
+			page_workspace: 'ws',
+			auto_pages: true,
+			semantic: true,
+			semantic_ready: true,
+		}),
+		'memory_overview'
+	);
+	mockCommand('agent_session', () => write.promise, 'memory_page_auto');
+	renderWithProviders(<MemoryPane />);
+	const auto = await screen.findByRole('switch', { name: '自动维护知识库' });
+	const switches = screen.getAllByRole('switch');
+	fireEvent.click(auto);
+	expect(auto).not.toBeChecked();
+	for (const entry of switches) {
+		expect(entry).toBeEnabled();
+		if (entry !== auto) expect(entry).toBeChecked();
+	}
+	const distill = screen.getByRole('switch', { name: '模型蒸馏' });
+	fireEvent.click(distill);
+	await act(async () => write.reject(new Error('write failed')));
+	expect(auto).toBeChecked();
+	expect(distill).not.toBeChecked();
+});
+
+test('queued clicks retain the latest intent and roll back to the last confirmed value', async () => {
+	const first = deferred<void>();
+	const second = deferred<void>();
+	const third = deferred<void>();
+	const write = vi
+		.fn()
+		.mockReturnValueOnce(first.promise)
+		.mockReturnValueOnce(second.promise)
+		.mockReturnValueOnce(third.promise);
+	mockCommand(
+		'agent_session',
+		() => ({ ...overview(0, 0), page_workspace: 'ws', auto_pages: true }),
+		'memory_overview'
+	);
+	mockCommand('agent_session', write, 'memory_page_auto');
+	renderWithProviders(<MemoryPane />);
+	const auto = await screen.findByRole('switch', { name: '自动维护知识库' });
+	fireEvent.click(auto);
+	fireEvent.click(auto);
+	fireEvent.click(auto);
+	expect(auto).not.toBeChecked();
+	expect(write).toHaveBeenCalledTimes(1);
+	await act(async () => first.resolve());
+	expect(write).toHaveBeenCalledTimes(2);
+	await act(async () => second.reject(new Error('write failed')));
+	expect(auto).not.toBeChecked();
+	expect(write).toHaveBeenCalledTimes(3);
+	await act(async () => third.reject(new Error('write failed')));
+	expect(auto).not.toBeChecked();
+	expect(write.mock.calls.map(([a]) => a.payload.enabled)).toEqual([
+		false,
+		true,
+		false,
+	]);
+});
+
+test('a list refresh keeps edits made while its old overview was in flight', async () => {
+	const user = userEvent.setup();
+	const read = deferred<MemoryOverview>();
+	const load = vi
+		.fn()
+		.mockReturnValueOnce(overview(1, 0))
+		.mockReturnValueOnce(read.promise);
+	mockCommand('agent_session', load, 'memory_overview');
+	mockCommand(
+		'agent_session',
+		() => ({ success: true, removed: true }),
+		'memory_forget'
+	);
+	renderWithProviders(<MemoryPane />);
+	const row = (await screen.findByText('preference-1')).closest('.group')!;
+	await user.click(
+		within(row as HTMLElement).getByRole('button', { name: '删除' })
+	);
+	await user.click(
+		within(await screen.findByRole('dialog')).getByRole('button', {
+			name: '删除',
+		})
+	);
+	await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+	const distill = screen.getByRole('switch', { name: '模型蒸馏' });
+	await user.click(distill);
+	expect(distill).not.toBeChecked();
+	await act(async () => read.resolve(overview(0, 0)));
+	expect(screen.queryByText('preference-1')).toBeNull();
+	expect(distill).not.toBeChecked();
 });
 
 test('knowledge maintenance is switched only for the active workspace', async () => {

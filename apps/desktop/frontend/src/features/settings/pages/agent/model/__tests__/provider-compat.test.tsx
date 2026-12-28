@@ -24,9 +24,10 @@ const providers = {
 };
 
 function lastSaved(): any {
-	return tauri.invoke.mock.calls
+	const payload = tauri.invoke.mock.calls
 		.filter(([, args]) => args?.op === 'save_app_config')
-		.at(-1)?.[1]?.payload;
+		.at(-1)?.[1]?.payload as { config: unknown; revision: string } | undefined;
+	return payload?.config;
 }
 
 /** Render the pane and open the (single) provider's editor, expanded. */

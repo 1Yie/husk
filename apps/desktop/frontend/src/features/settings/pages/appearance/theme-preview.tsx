@@ -10,7 +10,7 @@ export const THEMES = [
 ] as const;
 
 /** Literal zinc colours depict each theme independently of the current one. */
-function PreviewWindow({ dark }: { dark: boolean }) {
+export function PreviewWindow({ dark }: { dark: boolean }) {
 	return (
 		<div
 			className={cn(

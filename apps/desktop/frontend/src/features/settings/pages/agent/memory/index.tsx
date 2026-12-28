@@ -3,10 +3,10 @@
 import { MemoryListFooter, PREVIEW_COUNT, revealClass } from './memory-list';
 import { Knowledge } from './knowledge';
 import { ReviewMemory, MemoryStatus, layerLabel } from './review';
-import { SkeletonKvRows } from '@/components/ui/skeleton';
+import { SkeletonControl, SkeletonKvRows } from '@/components/ui/skeleton';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { toast } from '@/lib/toast';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
 	Bin,
 	Brain,
@@ -93,8 +93,18 @@ const confidenceTone = (c: number) =>
 /** Bytes → whole megabytes, the unit the semantic row reports in. */
 const toMb = (bytes: number) => Math.round(bytes / (1024 * 1024));
 
+const preferenceKeys = {
+	enabled: 'memory_enabled',
+	distill: 'memory_distill',
+	semantic: 'semantic_recall',
+} as const;
+type MemorySwitch = keyof typeof preferenceKeys | 'auto_pages';
+
+// Keep in-flight edits across tab changes. No saved values are cached here.
+const pending = new Map<string, Promise<boolean>>();
+
 export function MemoryPane() {
-	const [autoBusy, setAutoBusy] = useState(false);
+	const changedSinceRead = useRef(new Set<MemorySwitch>());
 	const [ov, setOv] = useState<MemoryOverview | null>(null);
 	const [open, setOpen] = useState(false);
 	/** The preference being edited — saving overwrites it, so the key stays locked. */
@@ -122,26 +132,87 @@ export function MemoryPane() {
 	const personaListId = useId();
 	const factListId = useId();
 
-	const reload = () => {
-		void getMemoryOverview()
-			.then((o) => {
-				setOv(o);
-				if (o.semantic_ready) setModelLoaded(true);
-			})
-			.catch((e) => toast.error('读取记忆失败', { description: String(e) }));
+	const reload = async () => {
+		const changed = new Set<MemorySwitch>();
+		changedSinceRead.current = changed;
+		try {
+			if (pending.size) {
+				await Promise.all(pending.values());
+				if (changedSinceRead.current !== changed) return;
+			}
+			const next = await getMemoryOverview();
+			if (changedSinceRead.current !== changed) return;
+			// List refreshes may finish after a switch was edited.
+			setOv((prev) => {
+				if (!prev || !changed.size) return next;
+				return {
+					...next,
+					enabled: changed.has('enabled') ? prev.enabled : next.enabled,
+					distill: changed.has('distill') ? prev.distill : next.distill,
+					auto_pages:
+						changed.has('auto_pages') &&
+						prev.page_workspace === next.page_workspace
+							? prev.auto_pages
+							: next.auto_pages,
+					...(changed.has('semantic') && {
+						semantic: prev.semantic,
+						semantic_ready: prev.semantic_ready,
+						semantic_cached: prev.semantic_cached,
+					}),
+				};
+			});
+			if (next.semantic_ready && !changed.has('semantic')) setModelLoaded(true);
+		} catch (e) {
+			if (changedSinceRead.current === changed)
+				toast.error('读取记忆失败', { description: String(e) });
+		}
 	};
-	useEffect(reload, []);
+	useEffect(() => {
+		void reload();
+		return () => {
+			changedSinceRead.current = new Set();
+		};
+	}, []);
 
-	/** Persist a switch. A failed write is reported AND rolled back: a toggle
-	 *  still showing a state the host never took is worse than the error. */
-	const savePref = (
-		patch: Parameters<typeof setDefaultPrefs>[0],
-		rollback?: () => void
-	) =>
-		setDefaultPrefs(patch).catch((e) => {
-			rollback?.();
-			toast.error('保存失败', { description: String(e) });
+	// Serialize edits per switch. Only the latest edit can roll back, and it
+	// rolls back to the last successful write, not another optimistic value.
+	function saveSwitch(field: MemorySwitch, value: boolean, rollback = true) {
+		if (!ov) return;
+		const workspace = ov.page_workspace;
+		const key = field === 'auto_pages' ? `auto_pages:${workspace}` : field;
+		const apply = (checked: boolean) =>
+			setOv((prev) =>
+				!prev || (field === 'auto_pages' && prev.page_workspace !== workspace)
+					? prev
+					: { ...prev, [field]: checked }
+			);
+		changedSinceRead.current.add(field);
+		apply(value);
+		const write = async (confirmed: boolean) => {
+			try {
+				if (field === 'auto_pages') {
+					if (!workspace) return confirmed;
+					await setAutoPages(workspace, value);
+				} else {
+					await setDefaultPrefs({ [preferenceKeys[field]]: value });
+				}
+				return value;
+			} catch (e) {
+				toast.error('保存失败', { description: String(e) });
+				return rollback ? confirmed : value;
+			}
+		};
+		const previous = pending.get(key);
+		const job = previous
+			? previous.then(write)
+			: write(ov[field] ?? field === 'auto_pages');
+		pending.set(key, job);
+		void job.then((saved) => {
+			if (pending.get(key) !== job) return;
+			pending.delete(key);
+			if (saved !== value) apply(saved);
 		});
+	}
 
 	/** A failed fetch is not permanent: every file that verified is reused, so a
 	 *  retry that only has to rebuild the session costs a second. */
@@ -159,13 +230,10 @@ export function MemoryPane() {
 	 *  still in memory is ready at once, so nothing is polled for it. */
 	const enableSemantic = () => {
 		if (!ov) return;
-		const before = { semantic: ov.semantic, semantic_ready: ov.semantic_ready };
 		setSemanticFailed(false);
 		setProgress(null);
-		setOv({ ...ov, semantic: true, semantic_ready: modelLoaded });
-		void savePref({ semantic_recall: true }, () =>
-			setOv((o) => (o ? { ...o, ...before } : o))
-		);
+		setOv((o) => (o ? { ...o, semantic_ready: modelLoaded } : o));
+		saveSwitch('semantic', true);
 	};
 
 	/** 取消 during the fetch. The partial file stays backend-side and resumes on the
@@ -176,10 +244,7 @@ export function MemoryPane() {
 			toast.error('取消失败', { description: String(e) })
 		);
 		setSemanticFailed(false);
-		setOv({ ...ov, semantic: false });
-		void savePref({ semantic_recall: false }, () =>
-			setOv((o) => (o ? { ...o, semantic: true } : o))
-		);
+		saveSwitch('semantic', false);
 	};
 
 	/** 卸载 — drop the weights and switch the feature off with them. */
@@ -188,14 +253,18 @@ export function MemoryPane() {
 		setProgress(null);
 		setSemanticFailed(false);
 		setModelLoaded(false);
-		setOv({
-			...ov,
-			semantic: false,
-			semantic_ready: false,
-			semantic_cached: false,
-		});
+		setOv((o) =>
+			o
+				? {
+						...o,
+						semantic_ready: false,
+						semantic_cached: false,
+					}
+				: o
+		);
 		void removeSemanticModel().catch(() => {});
-		void savePref({ semantic_recall: false });
+		// A removed model must not appear active if persisting the off switch fails.
+		saveSwitch('semantic', false, false);
 	};
 
 	/** Whether anything is still waiting on the model. One ticker serves both
@@ -225,6 +294,7 @@ export function MemoryPane() {
 						// is what keeps a later switch-off/on from offering a download that
 						// no longer exists, and what keeps 卸载 on screen while the feature is off.
 						setModelLoaded(true);
+						changedSinceRead.current.add('semantic');
 						setOv((o) =>
 							o ? { ...o, semantic_ready: true, semantic_cached: true } : o
 						);
@@ -371,16 +441,15 @@ export function MemoryPane() {
 							title="启用记忆"
 							description="跨会话保留偏好与工作区事实，并在对话中自动召回"
 							actions={
-								<Switch
-									checked={ov?.enabled ?? true}
-									onCheckedChange={(v) => {
-										if (!ov) return;
-										setOv({ ...ov, enabled: v });
-										void savePref({ memory_enabled: v }, () =>
-											setOv((o) => (o ? { ...o, enabled: !v } : o))
-										);
-									}}
-								/>
+								ov ? (
+									<Switch
+										aria-label="启用记忆"
+										checked={ov.enabled}
+										onCheckedChange={(v) => saveSwitch('enabled', v)}
+									/>
+								) : (
+									<SkeletonControl kind="switch" />
+								)
 							}
 						/>
 						<ItemRow
@@ -393,16 +462,15 @@ export function MemoryPane() {
 							title="模型蒸馏"
 							description="自动提取项目事实和偏好，关闭后仍保留经过筛选的回合记录"
 							actions={
-								<Switch
-									checked={ov?.distill ?? true}
-									onCheckedChange={(v) => {
-										if (!ov) return;
-										setOv({ ...ov, distill: v });
-										void savePref({ memory_distill: v }, () =>
-											setOv((o) => (o ? { ...o, distill: !v } : o))
-										);
-									}}
-								/>
+								ov ? (
+									<Switch
+										aria-label="模型蒸馏"
+										checked={ov.distill}
+										onCheckedChange={(v) => saveSwitch('distill', v)}
+									/>
+								) : (
+									<SkeletonControl kind="switch" />
+								)
 							}
 						/>
 						{ov?.page_workspace && (
@@ -418,24 +486,10 @@ export function MemoryPane() {
 									<Switch
 										aria-label="自动维护知识库"
 										checked={ov.auto_pages ?? true}
-										disabled={inactive || autoBusy}
-										onCheckedChange={async (enabled) => {
-											const ws = ov.page_workspace;
-											if (!ws) return;
-											setAutoBusy(true);
-											try {
-												await setAutoPages(ws, enabled);
-												setOv((o) =>
-													o?.page_workspace === ws
-														? { ...o, auto_pages: enabled }
-														: o
-												);
-											} catch (e) {
-												toast.error('保存失败', { description: String(e) });
-											} finally {
-												setAutoBusy(false);
-											}
-										}}
+										disabled={inactive}
+										onCheckedChange={(enabled) =>
+											saveSwitch('auto_pages', enabled)
+										}
 									/>
 								}
 							/>
@@ -554,10 +608,7 @@ export function MemoryPane() {
 														// Switching off keeps `modelLoaded`: the encoder stays
 														// in memory, so switching back on is instant.
 														setSemanticFailed(false);
-														setOv({ ...ov, semantic: false });
-														void savePref({ semantic_recall: false }, () =>
-															setOv((o) => (o ? { ...o, semantic: true } : o))
-														);
+														saveSwitch('semantic', false);
 													}}
 												/>
 											)}
@@ -612,7 +663,7 @@ export function MemoryPane() {
 						dark:bg-red-500/10 dark:text-red-300"
 				>
 					<CircleAlert className="h-3.5 w-3.5 shrink-0" />
-					<span className="font-medium">记忆库被占用</span>
+					<span className="font-medium">{ov.error}</span>
 				</div>
 			)}
 
@@ -756,7 +807,8 @@ export function MemoryPane() {
 											className="h-7 gap-1.5 text-xs"
 											onClick={startAdd}
 										>
-											<Plus className="h-3.5 w-3.5" aria-hidden="true" /> 添加偏好
+											<Plus className="h-3.5 w-3.5" aria-hidden="true" />{' '}
+											添加偏好
 										</Button>
 									}
 								/>

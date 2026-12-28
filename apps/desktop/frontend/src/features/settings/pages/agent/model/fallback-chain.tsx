@@ -18,7 +18,6 @@ export function FallbackChain({
 	chain,
 	providers,
 	loading,
-	busy,
 	disabled,
 	onChange,
 	onAddProvider,
@@ -26,7 +25,6 @@ export function FallbackChain({
 	chain: string[];
 	providers: Record<string, FallbackProvider>;
 	loading: boolean;
-	busy: boolean;
 	disabled: boolean;
 	onChange: (next: string[]) => void;
 	onAddProvider: () => void;
@@ -35,7 +33,10 @@ export function FallbackChain({
 	const candidates = Object.keys(providers).filter(
 		(name) => !chain.includes(name)
 	);
-	const locked = loading || busy || disabled;
+	const locked = loading || disabled;
+	// Hand-written files can repeat a provider. Keep each occurrence stable
+	// when other providers move or are removed.
+	const occurrences = new Map<string, number>();
 
 	const move = (index: number, to: number) => {
 		if (locked || to < 0 || to >= chain.length) return;
@@ -69,35 +70,29 @@ export function FallbackChain({
 							主提供商重试失败后，按此顺序切换
 						</p>
 					</div>
-					{busy && (
-						<span
-							role="status"
-							className="shrink-0 text-[11px] text-neutral-500"
-						>
-							保存中…
-						</span>
-					)}
 				</div>
 
 				{loading ? (
 					<SkeletonKvRows rows={2} />
 				) : chain.length ? (
 					<ol
-						className="max-h-64 divide-y divide-neutral-100 overflow-y-auto
-							border-t border-hairline dark:divide-[var(--husk-border)]"
+						className="border-hairline max-h-64 divide-y divide-neutral-100
+							overflow-y-auto border-t dark:divide-[var(--husk-border)]"
 					>
 						{chain.map((name, index) => {
+							const occurrence = occurrences.get(name) ?? 0;
+							occurrences.set(name, occurrence + 1);
 							const provider = providers[name];
 							const model = provider?.default_model ?? provider?.defaultModel;
 							return (
 								<li
-									key={`${name}:${index}`}
+									key={`${occurrence}:${name}`}
 									className="flex items-center gap-3 px-5 py-3"
 								>
 									<span
 										className="flex h-7 w-7 shrink-0 items-center justify-center
-											rounded-lg bg-neutral-100 text-xs font-medium tabular-nums
-											text-neutral-600"
+											rounded-lg bg-neutral-100 text-xs font-medium
+											text-neutral-600 tabular-nums"
 									>
 										{index + 1}
 									</span>
@@ -187,7 +182,7 @@ export function FallbackChain({
 					</div>
 				)}
 
-				<div className="border-t border-hairline px-5 py-3">
+				<div className="border-hairline border-t px-5 py-3">
 					{candidates.length ? (
 						<SettingSelect
 							value=""

@@ -1,9 +1,15 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import {
+	act,
+	fireEvent,
+	screen,
+	waitFor,
+	within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, test } from 'vitest';
 import type { FastModeConfig } from '@/lib/agent-ipc';
 import { renderWithProviders } from '@/test/render';
-import { mockCommand, tauri } from '@/test/tauri';
+import { deferred, mockCommand, tauri } from '@/test/tauri';
 import { fastModeDraft, validateFastMode } from '../fast-mode';
 import { ModelPane } from '../index';
 import type { Config as OrchConfig } from '../orch-settings';
@@ -56,9 +62,10 @@ function config(
 }
 
 function lastSaved() {
-	return tauri.invoke.mock.calls
+	const payload = tauri.invoke.mock.calls
 		.filter(([, args]) => args?.op === 'save_app_config')
-		.at(-1)?.[1]?.payload as
+		.at(-1)?.[1]?.payload as { config: unknown; revision: string } | undefined;
+	return payload?.config as
 		(ReturnType<typeof config> & { orch: OrchConfig }) | undefined;
 }
 
@@ -642,4 +649,26 @@ test('only the dispatch role can opt into independent delegation with session to
 	await choose('工具权限', '跟随会话');
 	await user.click(toggle);
 	expect(await save(user)).toHaveProperty('orch.delegation', true);
+});
+
+test('saving an orchestrator draft leaves other controls active and preserves edits made during the save', async () => {
+	const { user, fields, choose } = await openOrch();
+	await choose('模型提供商', 'Vendor');
+	await choose('角色模型', 'Model A');
+	await user.click(
+		fields.getByRole('button', { name: '为未配置角色使用此模型' })
+	);
+	await user.click(fields.getByRole('button', { name: '调度' }));
+	await choose('工具权限', '跟随会话');
+	const toggle = fields.getByRole('switch', { name: '允许独立委派' });
+	const pending = deferred<{ revision: string }>();
+	mockCommand('agent_session', () => pending.promise, 'save_app_config');
+	const submit = fields.getByRole('button', { name: '保存' });
+	await user.click(submit);
+	expect(toggle).toBeEnabled();
+	await user.click(toggle);
+	expect(toggle).toBeChecked();
+	await act(async () => pending.resolve({ revision: 'v2' }));
+	expect(toggle).toBeChecked();
+	expect(submit).toBeEnabled();
 });

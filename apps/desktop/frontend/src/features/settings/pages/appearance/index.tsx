@@ -53,6 +53,7 @@ const STATUS_PREVIEW_VIEW: SessionView = {
 	runTotal: 4,
 	taskTotal: 7,
 	toksPerSec: 42.6,
+	sessionCost: { total: 0.124, partial: false },
 	usage: {
 		prompt: 18_240,
 		completion: 1_260,

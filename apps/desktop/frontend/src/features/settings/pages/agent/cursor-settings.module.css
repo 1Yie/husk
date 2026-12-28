@@ -1,0 +1,482 @@
+/* Zero-text input, toggle, drag-and-drop, and context-menu preview matching cursor.js. */
+.stage {
+	background-color: var(--husk-panel);
+}
+
+.window {
+	background-color: var(--husk-card);
+	border: 1px solid color-mix(in srgb, var(--husk-fg) 10%, transparent);
+	box-shadow:
+		0 1px 2px color-mix(in srgb, #000 4%, transparent),
+		0 12px 28px -12px color-mix(in srgb, #000 12%, transparent);
+}
+
+:global(.dark) .window {
+	box-shadow:
+		0 1px 2px color-mix(in srgb, #000 30%, transparent),
+		0 16px 34px -14px color-mix(in srgb, #000 52%, transparent);
+}
+
+.chrome {
+	background-color: color-mix(in srgb, var(--husk-fg) 2.5%, var(--husk-card));
+	border-bottom: 1px solid color-mix(in srgb, var(--husk-fg) 7%, transparent);
+}
+
+.input {
+	background-color: var(--husk-card);
+	border: 1px solid color-mix(in srgb, var(--husk-fg) 10%, transparent);
+	transition:
+		background-color 180ms ease-out,
+		border-color 180ms ease-out,
+		box-shadow 180ms ease-out;
+}
+
+.inputHover {
+	border-color: color-mix(in srgb, #8b7cf7 45%, transparent);
+}
+
+.inputFocus {
+	border-color: color-mix(in srgb, #8b7cf7 80%, transparent);
+	box-shadow: 0 0 0 2.5px color-mix(in srgb, #8b7cf7 16%, transparent);
+}
+
+.inputBar {
+	background-color: #8b7cf7;
+	transform-origin: left center;
+	transition:
+		transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+		opacity 160ms ease-out;
+}
+
+.caret {
+	background-color: #8b7cf7;
+	animation: caret-blink 900ms step-end infinite;
+}
+
+.toggleTrack {
+	background-color: color-mix(in srgb, var(--husk-fg) 16%, transparent);
+	transition:
+		background-color 200ms ease-out,
+		box-shadow 180ms ease-out;
+}
+
+.toggleTrackHover {
+	box-shadow: 0 0 0 2.5px color-mix(in srgb, #8b7cf7 20%, transparent);
+}
+
+.toggleTrackOn {
+	background-color: #8b7cf7;
+}
+
+.toggleKnob {
+	background-color: #ffffff;
+	box-shadow: 0 1px 2px color-mix(in srgb, #000 22%, transparent);
+	transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toggleKnobOn {
+	transform: translateX(12px);
+}
+
+.column {
+	background-color: color-mix(in srgb, var(--husk-fg) 2.5%, var(--husk-card));
+	border: 1px solid color-mix(in srgb, var(--husk-fg) 7%, transparent);
+}
+
+.dropSlot {
+	border: 1.5px dashed color-mix(in srgb, var(--husk-fg) 14%, transparent);
+	background-color: transparent;
+	transition:
+		border-color 180ms ease-out,
+		background-color 180ms ease-out;
+}
+
+.dropSlotActive {
+	border-color: color-mix(in srgb, #8b7cf7 75%, transparent);
+	background-color: color-mix(in srgb, #8b7cf7 8%, transparent);
+}
+
+.card {
+	background-color: var(--husk-card);
+	border: 1px solid color-mix(in srgb, var(--husk-fg) 10%, transparent);
+	box-shadow: 0 1px 2px color-mix(in srgb, #000 4%, transparent);
+	transition:
+		border-color 180ms ease-out,
+		box-shadow 180ms ease-out;
+}
+
+.cardMuted {
+	background-color: color-mix(in srgb, var(--husk-card) 86%, var(--husk-panel));
+	border: 1px solid color-mix(in srgb, var(--husk-fg) 7%, transparent);
+	transition:
+		background-color 180ms ease-out,
+		border-color 180ms ease-out,
+		box-shadow 180ms ease-out;
+}
+
+.cardHover {
+	border-color: color-mix(in srgb, #8b7cf7 48%, transparent);
+}
+
+.cardDragging {
+	border-color: color-mix(in srgb, #8b7cf7 76%, transparent);
+	box-shadow:
+		0 0 0 2px color-mix(in srgb, #8b7cf7 14%, transparent),
+		0 12px 24px -8px color-mix(in srgb, #000 22%, transparent);
+}
+
+:global(.dark) .cardDragging {
+	box-shadow:
+		0 0 0 2px color-mix(in srgb, #8b7cf7 20%, transparent),
+		0 14px 28px -8px color-mix(in srgb, #000 62%, transparent);
+}
+
+.cardSettled {
+	border-color: color-mix(in srgb, #8b7cf7 48%, transparent);
+}
+
+.menu {
+	background-color: var(--husk-card);
+	border: 1px solid color-mix(in srgb, var(--husk-fg) 11%, transparent);
+	box-shadow:
+		0 8px 24px -6px color-mix(in srgb, #000 18%, transparent),
+		0 2px 6px -2px color-mix(in srgb, #000 8%, transparent);
+	opacity: 0;
+	transform: scale(0.94);
+	transform-origin: top left;
+	transition:
+		opacity 150ms ease-out,
+		transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:global(.dark) .menu {
+	box-shadow:
+		0 12px 28px -6px color-mix(in srgb, #000 58%, transparent),
+		0 2px 6px -2px color-mix(in srgb, #000 32%, transparent);
+}
+
+.menuOpen {
+	opacity: 1;
+	transform: scale(1);
+}
+
+.menuItem {
+	transition: background-color 140ms ease-out;
+}
+
+.menuItemActive {
+	background-color: color-mix(in srgb, #8b7cf7 12%, transparent);
+}
+
+.menuBarActive {
+	background-color: color-mix(in srgb, #8b7cf7 75%, transparent);
+}
+
+.barMid {
+	background-color: color-mix(in srgb, var(--husk-fg) 22%, transparent);
+}
+
+.barSoft {
+	background-color: color-mix(in srgb, var(--husk-fg) 11%, transparent);
+}
+
+/* Matches crates/browser/src/scripts/cursor.js (single #wave + single svg). */
+.cursor {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 0;
+	height: 0;
+	pointer-events: none;
+	z-index: 30;
+	will-change: transform;
+}
+
+.cursor::before {
+	content: '';
+	position: absolute;
+	inset: -26px;
+	border-radius: 50%;
+	background: radial-gradient(
+		circle,
+		#8b7cf752 0%,
+		#5884ff24 46%,
+		transparent 72%
+	);
+	opacity: 0.72;
+	transition:
+		transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+		opacity 200ms ease-out;
+}
+
+.hovering::before {
+	animation: none;
+	transform: scale(1.16);
+	opacity: 0.96;
+}
+
+.pressed:not(.dragging)::before,
+.released::before {
+	animation: halo-pulse 380ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dragging::before {
+	animation: none;
+	transform: scale(0.82);
+	opacity: 0.94;
+}
+
+.wave {
+	position: absolute;
+	inset: -22px;
+	border-radius: 50%;
+	border: 2.5px solid #8b7cf7;
+	box-shadow: 0 0 8px #8b7cf745;
+	opacity: 0;
+	transform: scale(0.24);
+}
+
+.wave::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	border-radius: 50%;
+	background: radial-gradient(
+		circle,
+		#ffffffb0 0%,
+		#8b7cf766 36%,
+		#5884ff22 62%,
+		transparent 76%
+	);
+	opacity: 0;
+	transform: scale(0.22);
+}
+
+.hovering:not(.pressed):not(.released) .wave {
+	opacity: 0.62;
+	transform: scale(0.72);
+	transition:
+		opacity 160ms ease-out,
+		transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hovering:not(.pressed):not(.released) .svg {
+	transform: scale(1.05);
+}
+
+.pressed:not(.dragging) .svg {
+	animation: press 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.released .svg {
+	animation: release 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pressed:not(.dragging) .wave,
+.released .wave {
+	animation: ripple 460ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.pressed:not(.dragging) .wave::after,
+.released .wave::after {
+	animation: flash 300ms ease-out;
+}
+
+.dragging .wave {
+	border-width: 5px;
+	box-shadow: 0 0 6px #8b7cf755;
+	animation: hold-ring 900ms ease-in-out infinite;
+}
+
+.dragging .wave::after {
+	opacity: 0.72;
+	transform: scale(0.65);
+}
+
+.dragging .svg {
+	animation: grab 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.staticWave {
+	opacity: 0.58;
+	transform: scale(0.76);
+}
+
+.arrow,
+.svg {
+	position: absolute;
+	width: 28px;
+	height: 28px;
+	transform-origin: 4px 4px;
+}
+
+.svg {
+	transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.arrow {
+	top: -4px;
+	left: -4px;
+}
+
+@keyframes caret-blink {
+	0%,
+	49% {
+		opacity: 1;
+	}
+	50%,
+	100% {
+		opacity: 0;
+	}
+}
+
+@keyframes breathe {
+	0%,
+	100% {
+		opacity: 0.68;
+		transform: scale(0.92);
+	}
+	50% {
+		opacity: 1;
+		transform: scale(1.06);
+	}
+}
+
+@keyframes halo-pulse {
+	0% {
+		opacity: 0.92;
+		transform: scale(1);
+	}
+	35% {
+		opacity: 1;
+		transform: scale(1.28);
+	}
+	100% {
+		opacity: 0.72;
+		transform: scale(1);
+	}
+}
+
+@keyframes press {
+	0%,
+	100% {
+		transform: scale(1);
+	}
+	32% {
+		transform: scale(0.82);
+	}
+	72% {
+		transform: scale(1.05);
+	}
+}
+
+@keyframes grab {
+	0% {
+		transform: scale(1);
+	}
+	45% {
+		transform: scale(0.82);
+	}
+	100% {
+		transform: scale(0.9);
+	}
+}
+
+@keyframes release {
+	0% {
+		transform: scale(0.9);
+	}
+	48% {
+		transform: scale(1.045);
+	}
+	100% {
+		transform: scale(1);
+	}
+}
+
+@keyframes hold-ring {
+	0%,
+	100% {
+		opacity: 0.7;
+		transform: scale(0.32);
+	}
+	50% {
+		opacity: 0.94;
+		transform: scale(0.37);
+	}
+}
+
+@keyframes ripple {
+	0% {
+		opacity: 0.96;
+		transform: scale(0.24);
+	}
+	24% {
+		opacity: 0.88;
+		transform: scale(0.58);
+	}
+	100% {
+		opacity: 0;
+		transform: scale(1);
+	}
+}
+
+@keyframes flash {
+	0% {
+		opacity: 0.92;
+		transform: scale(0.22);
+	}
+	40% {
+		opacity: 0.55;
+		transform: scale(0.56);
+	}
+	100% {
+		opacity: 0;
+		transform: scale(0.74);
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.cursor::before {
+		animation: breathe 2.4s ease-in-out infinite;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.caret,
+	.cursor::before,
+	.pressed:not(.dragging)::before,
+	.released::before,
+	.pressed:not(.dragging) .svg,
+	.released .svg,
+	.pressed:not(.dragging) .wave,
+	.released .wave,
+	.pressed:not(.dragging) .wave::after,
+	.released .wave::after,
+	.dragging .wave,
+	.dragging .svg {
+		animation: none;
+	}
+	.input,
+	.inputBar,
+	.toggleTrack,
+	.toggleKnob,
+	.dropSlot,
+	.card,
+	.cardMuted,
+	.menu,
+	.menuItem,
+	.cursor::before,
+	.svg,
+	.hovering:not(.pressed):not(.released) .wave {
+		transition: none;
+	}
+	.dragging .wave {
+		border-width: 5px;
+		opacity: 0.78;
+		transform: scale(0.34);
+	}
+	.dragging .svg {
+		transform: scale(0.9);
+	}
+}

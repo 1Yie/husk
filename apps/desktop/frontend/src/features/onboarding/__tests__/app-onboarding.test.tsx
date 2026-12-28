@@ -83,7 +83,7 @@ function mockEmptyBoot() {
 	mockCommand(
 		'agent_session',
 		() => ({
-			path: '/home/user/.config/husk/config.toml',
+			path: '/home/user/.husk/config.toml',
 			config: { providers: {} },
 			load_error: null,
 		}),

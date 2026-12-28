@@ -6,26 +6,25 @@
 
 import { SkeletonKvRows } from '@/components/ui/skeleton';
 import { toast } from '@/lib/toast';
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { Plug, RefreshCw, Slash, Wrench, Zap } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
-import {
-	Collapsible,
-	CollapsibleContent,
-	CollapsibleTrigger,
-} from '@/components/ui/collapsible';
+import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { DeleteButton } from '@/features/settings/components/delete-button';
 import {
 	reloadMcp,
 	removeMcp,
-	setPluginEnabled,
-	trustMcp,
 	type AgentOverview,
 	type PluginItem,
 } from '@/lib/agent-ipc/sessions';
-import { Switch } from '@/components/ui/switch';
+import {
+	PluginGrant,
+	pluginError,
+	pluginStatus,
+	usePluginRows,
+} from '../shared/plugin-grant';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import {
 	Chip,
@@ -54,62 +53,18 @@ export function PluginsPane({
 }) {
 	const [scope, setScope] = useState<Scope>('all');
 	const [query, setQuery] = useState('');
+	const { rows, refresh } = usePluginRows(ov?.plugins, onReload);
 	/** Which card is expanded — reveals the hooks the plugin would run. */
 	const [expanded, setExpanded] = useState<string | null>(null);
-	/** Repo-local plugin awaiting consent — its hooks are local commands, so it
-	 *  stays inert until the user grants trust. */
-	const [trusting, setTrusting] = useState<string | null>(null);
-
-	/** Optimistic enable flags — the flag write is a file touch; the reload
-	 *  runs in the background and the overview lands when it finishes. */
-	const [optimisticEnabled, setOptimisticEnabled] = useState<
-		Record<string, boolean>
-	>({});
-	const pluginEnabled = (p: AgentOverview['plugins'][number]) =>
-		optimisticEnabled[p.dir] ?? p.enabled ?? true;
-
-	/** Enable/disable — persisted (plugin-state.json), reloads so hooks
-	 *  actually stop/start firing on the next turn. */
-	const toggle = async (plugin: PluginItem, enabled: boolean) => {
-		setOptimisticEnabled((m) => ({ ...m, [plugin.dir]: enabled }));
-		toast.success(enabled ? `已启用 ${plugin.id}` : `已禁用 ${plugin.id}`);
-		try {
-			await setPluginEnabled(plugin, enabled);
-			onReload();
-		} catch (e) {
-			setOptimisticEnabled((m) => {
-				const n = { ...m };
-				delete n[plugin.dir];
-				return n;
-			});
-			toast.error('切换失败', { description: String(e) });
-		}
-	};
-	/** Full reload in flight — re-reads every manifest and swaps the live router
-	 *  so plugins added on disk since boot show up without a restart. */
 	const [reloading, setReloading] = useState(false);
-
-	const trust = async (plugin: PluginItem) => {
-		setTrusting(plugin.dir);
-		try {
-			await trustMcp(plugin);
-			toast.success(`已信任 ${plugin.id}`);
-			onReload();
-		} catch (e) {
-			toast.error('信任失败', { description: String(e) });
-		} finally {
-			setTrusting(null);
-		}
-	};
-
-	const reload = async () => {
+	const reload = async (notify = true) => {
 		setReloading(true);
 		try {
 			await reloadMcp();
-			toast.success('已重新加载');
+			if (notify) toast.success('已重新加载');
 			onReload();
 		} catch (e) {
-			toast.error('重新加载失败', { description: String(e) });
+			toast.error('重新加载失败', { description: pluginError(e) });
 		} finally {
 			setReloading(false);
 		}
@@ -119,9 +74,9 @@ export function PluginsPane({
 		try {
 			await removeMcp(plugin);
 			toast.success('已删除插件');
-			void reload();
+			void reload(false);
 		} catch (e) {
-			toast.error('删除失败', { description: String(e) });
+			toast.error('删除失败', { description: pluginError(e) });
 		}
 	};
 
@@ -130,11 +85,13 @@ export function PluginsPane({
 	const isPlugin = (p: AgentOverview['plugins'][number]) => {
 		const e = p.entry;
 		const hasServer =
-			typeof e === 'object' && e !== null && (!!e.command || !!e.url);
+			typeof e === 'object' &&
+			e !== null &&
+			(p.kind === 'mcp' || !!e.command || !!e.url);
 		return (p.hooks?.length ?? 0) > 0 || !hasServer;
 	};
 
-	const plugins = ov?.plugins.filter(isPlugin) ?? [];
+	const plugins = rows?.filter(isPlugin) ?? [];
 	const counts: Record<Scope, number> = {
 		all: plugins.length,
 		global: plugins.filter((p) => !p.repoLocal).length,
@@ -191,8 +148,7 @@ export function PluginsPane({
 						<SkeletonKvRows rows={3} />
 					) : filtered.length ? (
 						filtered.map((p) => {
-							const enabled = pluginEnabled(p);
-							const pending = p.repoLocal && !p.trusted;
+							const { enabled, pending } = pluginStatus(p);
 							const hooks = p.hooks ?? [];
 							const commands = p.commandList ?? [];
 							return (
@@ -201,78 +157,58 @@ export function PluginsPane({
 									open={expanded === p.dir}
 									onOpenChange={(v) => setExpanded(v ? p.dir : null)}
 								>
-									<CollapsibleTrigger asChild>
-										<ItemRow
-											expanded={expanded === p.dir}
-											icon={
-												<ItemIcon
-													status={
-														!enabled
+									<ItemRow
+										expanded={expanded === p.dir}
+										icon={
+											<ItemIcon
+												status={
+													pending
+														? 'warn'
+														: !enabled
 															? 'idle'
-															: pending
-																? 'warn'
-																: p.error
-																	? 'danger'
-																	: 'success'
-													}
-												>
-													<Plug className="h-4 w-4" />
-												</ItemIcon>
-											}
-											title={p.name}
-											tags={
-												<>
-													<Tag>{p.repoLocal ? '仓库内' : '全局'}</Tag>
-													{p.kind && <Tag mono>{p.kind}</Tag>}
-													{p.sandboxed && <Tag>沙箱</Tag>}
-													{!enabled ? (
-														<Tag>已禁用</Tag>
-													) : pending ? (
-														<Tag tone="warn">待信任</Tag>
-													) : p.error ? (
-														<TooltipSimple content={p.error}>
-															<span className="inline-flex">
-																<Tag tone="danger">加载失败</Tag>
-															</span>
-														</TooltipSimple>
-													) : null}
-												</>
-											}
-											meta={p.dir}
-											actions={
-												<>
-													{pending && (
-														<TooltipSimple content="仓库内插件在信任前不会加载（其钩子会执行本地命令）">
-															<Button
-																variant="ghost"
-																size="sm"
-																className="h-6 px-2 text-[11px] text-amber-600"
-																disabled={trusting === p.dir}
-																onClick={() => void trust(p)}
-															>
-																信任
-															</Button>
-														</TooltipSimple>
-													)}
-													{/* span is the anchor — `asChild` merging onto Switch
-                              clobbers its `data-[state=checked]` styling. */}
-													<TooltipSimple content="禁用后该插件的钩子不再生效（持久化）">
-														<span className="mx-1 inline-flex shrink-0">
-															<Switch
-																checked={enabled}
-																onCheckedChange={(v) => void toggle(p, v)}
-															/>
+															: p.error
+																? 'danger'
+																: 'success'
+												}
+											>
+												<Plug className="h-4 w-4" />
+											</ItemIcon>
+										}
+										title={p.name}
+										tags={
+											<>
+												<Tag>{p.repoLocal ? '仓库内' : '全局'}</Tag>
+												{p.kind && <Tag mono>{p.kind}</Tag>}
+												{p.sandboxed && <Tag>沙箱</Tag>}
+												{pending ? (
+													<Tag tone="warn">待信任</Tag>
+												) : !enabled && p.supported !== false ? (
+													<Tag>已禁用</Tag>
+												) : p.error || p.supported === false ? (
+													<TooltipSimple content={pluginError(p.error)}>
+														<span className="inline-flex">
+															<Tag tone="danger">加载失败</Tag>
 														</span>
 													</TooltipSimple>
-													<DeleteButton
-														confirmTitle="删除插件"
-														confirmDescription={`确定要删除插件「${p.id}」吗？其钩子与配置将被移除，此操作无法撤销。`}
-														onConfirm={() => void doDelete(p)}
-													/>
-												</>
-											}
-										/>
-									</CollapsibleTrigger>
+												) : null}
+											</>
+										}
+										meta={p.dir}
+										actions={
+											<Fragment
+												key={JSON.stringify([p.grantTarget, p.revision, p.id])}
+											>
+												<PluginGrant plugin={p} onReload={refresh} />
+												<DeleteButton
+													confirmationKey={p.epoch}
+													busy={p.inUseElsewhere || p.oneShotInFlight}
+													confirmTitle="删除插件"
+													confirmDescription={`确定要删除插件「${p.id}」吗？其钩子与配置将被移除，此操作无法撤销。`}
+													onConfirm={() => void doDelete(p)}
+												/>
+											</Fragment>
+										}
+									/>
 									<CollapsibleContent>
 										<ItemDetail>
 											{hooks.length > 0 && (
@@ -280,7 +216,16 @@ export function PluginsPane({
 													{hooks.map((h, i) => (
 														<TooltipSimple
 															key={`${h.event}-${i}`}
-															content={h.command || '生命周期钩子（本地命令）'}
+															content={
+																h.command
+																	? [
+																			h.command,
+																			...(h.args ?? []).map((arg) =>
+																				JSON.stringify(arg)
+																			),
+																		].join(' ')
+																	: '钩子入口未通过校验'
+															}
 														>
 															<span className="inline-flex">
 																<Chip icon={<Zap className="h-3 w-3" />}>

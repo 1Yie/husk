@@ -107,12 +107,12 @@ export function OrchSettings({
 	providers: Record<string, any>;
 	config?: Config;
 	draft?: Config;
-	setDraft: (v: Config | undefined) => void;
+	setDraft: React.Dispatch<React.SetStateAction<Config | undefined>>;
 	onShowModels: () => void;
 	busy: boolean;
 	save: (
 		orch: Config | undefined,
-		providers: Record<string, any>
+		prepare: (providers: Record<string, any>) => Record<string, any>
 	) => Promise<boolean>;
 }) {
 	const [expanded, setExpanded] = useState<Role | null>(null);
@@ -172,26 +172,28 @@ export function OrchSettings({
 			'的模型和推理等级。'
 		: '';
 	const submit = async (value: Config | undefined) => {
-		const next = Object.fromEntries(
-			Object.entries(providers).map(([name, p]) => [
-				name,
-				p.models
-					? {
-							...p,
-							models: p.models.map((entry: unknown) => {
-								if (!entry || typeof entry !== 'object') return entry;
-								const model: Record<string, unknown> = { ...entry };
-								delete model.orch_strategy;
-								delete model.orch_candidate;
-								delete model.orch_phases;
-								return model;
-							}),
-						}
-					: p,
-			])
-		);
-		if (await save(value && roleConfig(value), next)) {
-			setDraft(undefined);
+		const prepare = (providers: Record<string, any>) =>
+			Object.fromEntries(
+				Object.entries(providers).map(([name, p]) => [
+					name,
+					p.models
+						? {
+								...p,
+								models: p.models.map((entry: unknown) => {
+									if (!entry || typeof entry !== 'object') return entry;
+									const model: Record<string, unknown> = { ...entry };
+									delete model.orch_strategy;
+									delete model.orch_candidate;
+									delete model.orch_phases;
+									return model;
+								}),
+							}
+						: p,
+				])
+			);
+		if (await save(value && roleConfig(value), prepare)) {
+			// An edit made while the previous draft was saving is still unsaved.
+			setDraft((latest) => (latest === draft ? undefined : latest));
 			if (!value) setExpanded(null);
 			toast.success(value ? '编排器配置已保存' : '已清除编排器配置');
 		}
@@ -203,7 +205,7 @@ export function OrchSettings({
 			(filled === ids.length ||
 				invalid.some((id) => current.roles[id].target.model)));
 	return (
-		<fieldset disabled={busy} className="flex min-w-0 flex-col gap-6">
+		<div className="flex min-w-0 flex-col gap-6">
 			<SettingsSection
 				title="角色分配"
 				actions={
@@ -539,6 +541,6 @@ export function OrchSettings({
 					/>
 				</div>
 			)}
-		</fieldset>
+		</div>
 	);
 }

@@ -1,5 +1,6 @@
 // 智能体 panes — one page per nav item under the 「智能体」 group.
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
+import { onCoreChange } from '@/lib/agent-ipc/events';
 import { type AgentOverview, getAgentOverview } from '@/lib/agent-ipc/sessions';
 import { InstructionsPane } from '@/features/settings/pages/agent/instructions/index';
 import { RulesPane } from '@/features/settings/pages/agent/rules/index';
@@ -7,8 +8,7 @@ import { ModelPane } from '@/features/settings/pages/agent/model/index';
 import { MemoryPane } from '@/features/settings/pages/agent/memory/index';
 import { SkillsPane } from '@/features/settings/pages/agent/skills/index';
 import { PluginsPane } from '@/features/settings/pages/agent/plugins/index';
-import { ComputerPane } from './computer';
-import { BrowserPane } from './browser';
+import { ControlPane } from './control';
 import { McpPane } from '@/features/settings/pages/agent/mcp/index';
 import { SubagentPane } from '@/features/settings/pages/agent/subagent/index';
 
@@ -19,8 +19,7 @@ export type AgentTab =
 	| 'memory'
 	| 'skills'
 	| 'plugins'
-	| 'browser'
-	| 'computer'
+	| 'control'
 	| 'mcp'
 	| 'subagent';
 
@@ -35,12 +34,25 @@ export function AgentSettings({
 }) {
 	const [ov, setOv] = useState<AgentOverview | null>(null);
 
-	const reload = () => {
+	const pending = useRef(0);
+	const reload = useCallback(() => {
+		const turn = ++pending.current;
 		void getAgentOverview()
-			.then(setOv)
+			.then((overview) => {
+				if (turn === pending.current) setOv(overview);
+			})
 			.catch(() => {});
-	};
-	useEffect(reload, []);
+	}, []);
+	useEffect(() => {
+		reload();
+		const off = onCoreChange(({ control }) => {
+			if (control === 'plugins' || control === 'workspace') reload();
+		});
+		return () => {
+			pending.current++;
+			void off.then((stop) => stop());
+		};
+	}, [reload]);
 
 	// Each pane decides for itself which part waits on `ov` — the frame, the
 	// headers and the controls stay usable while the overview is in flight.
@@ -54,8 +66,7 @@ export function AgentSettings({
 			{tab === 'memory' && <MemoryPane />}
 			{tab === 'skills' && <SkillsPane ov={ov} reload={reload} />}
 			{tab === 'plugins' && <PluginsPane ov={ov} onReload={reload} />}
-			{tab === 'browser' && <BrowserPane />}
-			{tab === 'computer' && <ComputerPane />}
+			{tab === 'control' && <ControlPane />}
 			{tab === 'mcp' && <McpPane ov={ov} onReload={reload} />}
 			{tab === 'subagent' && <SubagentPane ov={ov} reload={reload} />}
 		</div>

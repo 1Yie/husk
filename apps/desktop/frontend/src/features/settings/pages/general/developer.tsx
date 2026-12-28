@@ -1,4 +1,4 @@
-// 「开发者」pane — user-level dev flags (`~/.config/husk/settings.toml`). These
+// 「开发者」pane — desktop flags in the native directory's settings.toml. These
 // knobs can break the GUI (`renderer`, `gpu_acceleration`) — the recovery
 // path is a single obvious file the user edits by hand, then relaunch.
 

@@ -42,7 +42,7 @@ describe('rules pane', () => {
 						globs: ['src/**/*.css', 'web/*.css', 'docs/*.css'],
 						always: false,
 						global: true,
-						path: '/home/.config/husk/rules/styles.md',
+						path: '/home/user/.husk/config/rules/styles.md',
 					}),
 				])}
 				reload={() => {}}

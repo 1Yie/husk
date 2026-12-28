@@ -129,7 +129,13 @@ export function ActivityHeatmap({ daily, metric = 'sessions' }: Props) {
 						{months.map((m, i) => (
 							<span key={i} className="relative">
 								{m && (
-									<span className="absolute left-0 top-0 whitespace-nowrap">
+									<span
+										className={cn(
+											'absolute top-0 whitespace-nowrap',
+											// A two-digit month can span more than two narrow weeks.
+											i >= WEEKS - 2 ? 'right-0' : 'left-0'
+										)}
+									>
 										{m}
 									</span>
 								)}

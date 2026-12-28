@@ -3,10 +3,9 @@
 // its own left nav + scrollable content, same window, same session running
 // underneath. Esc or "返回工作区" goes back.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
 	ArrowLeft,
-	Globe,
 	CursorSparkles,
 	Bot,
 	Brain,
@@ -41,6 +40,7 @@ import {
 	type AgentTab,
 } from '@/features/settings/pages/agent/index';
 import { getDevConfig } from '@/lib/agent-ipc/sessions';
+import { onOpenSettings, type SettingsTarget } from '@/lib/settings-bus';
 
 type SettingsTab =
 	| 'general'
@@ -115,13 +115,8 @@ const NAV_GROUPS: {
 				icon: <Plug className="h-4 w-4 shrink-0" />,
 			},
 			{
-				key: 'browser',
-				label: '浏览器',
-				icon: <Globe className="h-4 w-4 shrink-0" />,
-			},
-			{
-				key: 'computer',
-				label: '电脑控制',
+				key: 'control',
+				label: '操控',
 				icon: <CursorSparkles className="h-4 w-4 shrink-0" />,
 			},
 			{
@@ -166,13 +161,20 @@ export function SettingsPage({
 	/** Where the overlay opens — a command can ask for 技能 / 记忆 directly. The
 	 *  shell mounts this fresh on every open, so this is a starting point, not a
 	 *  controlled value. */
-	initialTab?: SettingsTab | 'orch';
+	initialTab?: SettingsTab | SettingsTarget;
 }) {
-	const [activeTab, setActiveTab] = useState<SettingsTab>(
-		initialTab === 'orch' ? 'model' : initialTab
-	);
+	const [target, setTarget] = useState(initialTab);
+	const activeTab: SettingsTab =
+		target === 'browser' || target === 'computer'
+			? 'control'
+			: target === 'orch'
+				? 'model'
+				: target;
 	const [devUnlocked, setDevUnlocked] = useState(false);
 	const contentRef = useRef<HTMLDivElement>(null);
+	// Subscribe before the pane is visible. A second menu command may arrive
+	// immediately after the first paint, before passive effects have run.
+	useLayoutEffect(() => onOpenSettings(setTarget), []);
 	// Esc goes back to the workspace — same reflex as every full-screen pane.
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
@@ -184,7 +186,7 @@ export function SettingsPage({
 
 	// Read the persisted unlock flag once on mount. The dev pane is hidden
 	// by default — opting in is a manual edit of
-	// `~/.config/husk/settings.toml` (`developer_ui = true`), so a reload is
+	// the desktop's `settings.toml` (`developer_ui = true`), so a reload is
 	// always required anyway; no event subscription needed.
 	useEffect(() => {
 		void getDevConfig()
@@ -192,10 +194,17 @@ export function SettingsPage({
 			.catch(() => {});
 	}, []);
 
-	// Each tab opens at the top — the container keeps its scrollTop otherwise.
-	useEffect(() => {
-		contentRef.current?.scrollTo({ top: 0 });
-	}, [activeTab]);
+	// Old device links share a page. Keep its heading in view when the
+	// requested section already fits, including on a full-height window.
+	useLayoutEffect(() => {
+		const content = contentRef.current;
+		content?.scrollTo({ top: 0 });
+		if (target === 'browser' || target === 'computer') {
+			content
+				?.querySelector(`#control-${target}`)
+				?.scrollIntoView({ block: 'nearest' });
+		}
+	}, [target]);
 
 	const tabMeta = NAV_GROUPS.flatMap((g) => g.items).find(
 		(i) => i.key === activeTab
@@ -292,7 +301,7 @@ export function SettingsPage({
 												aria-current={
 													activeTab === item.key ? 'page' : undefined
 												}
-												onClick={() => setActiveTab(item.key)}
+												onClick={() => setTarget(item.key)}
 												className={cn(
 													`flex h-9 w-full cursor-pointer items-center gap-2.5
 													rounded-lg px-3 text-[13px] transition-colors`,

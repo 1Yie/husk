@@ -180,10 +180,11 @@ export function FastModeFields({
 		</div>
 	);
 
+	// Keep AdvancedFields' focus-ring gutter inside the section, aligned with the other fields.
 	return (
 		<section
 			aria-label={`${label} 模式配置`}
-			className="flex min-w-0 flex-col gap-2.5"
+			className="-mx-1 flex min-w-0 flex-col gap-2.5 px-1"
 		>
 			<div className="grid grid-cols-2 items-center gap-3">
 				<span className="text-xs font-medium text-neutral-700">

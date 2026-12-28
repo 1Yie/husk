@@ -5,7 +5,7 @@
 
 import { SkeletonKvRows } from '@/components/ui/skeleton';
 import { toast } from '@/lib/toast';
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import {
 	Plus,
 	RefreshCw,
@@ -14,11 +14,7 @@ import {
 	Wrench,
 } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
-import {
-	Collapsible,
-	CollapsibleContent,
-	CollapsibleTrigger,
-} from '@/components/ui/collapsible';
+import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -31,8 +27,6 @@ import {
 	probeMcp,
 	reloadMcp,
 	removeMcp,
-	setPluginEnabled,
-	trustMcp,
 	type AgentOverview,
 	type PluginItem,
 } from '@/lib/agent-ipc/sessions';
@@ -41,7 +35,12 @@ import {
  *  (the .wasm filename), only server bridges are objects. */
 const entryObj = (p: PluginItem) =>
 	p.entry && typeof p.entry === 'object' ? p.entry : null;
-import { Switch } from '@/components/ui/switch';
+import {
+	PluginGrant,
+	pluginError,
+	pluginStatus,
+	usePluginRows,
+} from '../shared/plugin-grant';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import {
 	Chip,
@@ -60,6 +59,49 @@ import {
 
 type Transport = 'all' | 'stdio' | 'http';
 
+function ReconnectButton({
+	plugin,
+	onReload,
+}: {
+	plugin: PluginItem;
+	onReload: () => void;
+}) {
+	const [reconnecting, setReconnecting] = useState(false);
+	const reconnect = async () => {
+		setReconnecting(true);
+		try {
+			const r = await probeMcp(plugin);
+			onReload();
+			if (r.ok) toast.success(`已重连 ${plugin.id}`);
+			else
+				toast.error('连接失败', {
+					description: pluginError(r.error, 'connect'),
+				});
+		} catch (e) {
+			toast.error('连接失败', { description: pluginError(e, 'connect') });
+		} finally {
+			setReconnecting(false);
+		}
+	};
+
+	return (
+		<TooltipSimple content="重连">
+			<Button
+				variant="ghost"
+				size="icon"
+				className="h-6 w-6"
+				aria-label="重连"
+				disabled={reconnecting}
+				onClick={() => void reconnect()}
+			>
+				<RefreshCw
+					className={cn('h-3.5 w-3.5', reconnecting && 'animate-spin')}
+				/>
+			</Button>
+		</TooltipSimple>
+	);
+}
+
 /* ============================ MCP ============================ */
 
 export function McpPane({
@@ -71,8 +113,12 @@ export function McpPane({
 }) {
 	const [filter, setFilter] = useState<Transport>('all');
 	const [query, setQuery] = useState('');
+	const { rows, refresh } = usePluginRows(ov?.plugins, onReload);
 	const [open, setOpen] = useState(false);
-	const [editSource, setEditSource] = useState<string | null>(null);
+	// Freeze the version the form actually displays, even if another
+	// window edits the same manifest while this dialog stays open.
+	const [editSource, setEditSource] = useState<PluginItem | null>(null);
+	const [target, setTarget] = useState<string>();
 	/** Which card is expanded — clicking a row reveals the tools it serves. */
 	const [expanded, setExpanded] = useState<string | null>(null);
 	const [id, setId] = useState('');
@@ -84,81 +130,19 @@ export function McpPane({
 	const [headers, setHeaders] = useState('');
 	const [busy, setBusy] = useState(false);
 
-	const [reconnecting, setReconnecting] = useState<string | null>(null);
-	/** Full reload in flight — re-reads every manifest and swaps the live router
-	 *  so the agent sees servers added/changed since boot. */
 	const [reloading, setReloading] = useState(false);
 
-	/** Repo-local plugin awaiting consent — the trust gate is load-level, so an
-	 *  untrusted repo-local MCP service can't even connect until this passes. */
-	const [trusting, setTrusting] = useState<string | null>(null);
-
-	/** Optimistic enable flags — the flag write is a file touch and shouldn't
-	 *  wait on the MCP reload, so the switch flips instantly and the overview
-	 *  lands when the background reload finishes. */
-	const [optimisticEnabled, setOptimisticEnabled] = useState<
-		Record<string, boolean>
-	>({});
-	const pluginEnabled = (p: PluginItem) =>
-		optimisticEnabled[p.dir] ?? p.enabled ?? true;
-
-	/** Enable/disable — persisted (plugin-state.json), reloads so the bridge's
-	 *  tools actually stop/start advertising on the next turn. */
-	const toggle = async (plugin: PluginItem, enabled: boolean) => {
-		setOptimisticEnabled((m) => ({ ...m, [plugin.dir]: enabled }));
-		toast.success(enabled ? `已启用 ${plugin.id}` : `已禁用 ${plugin.id}`);
-		try {
-			await setPluginEnabled(plugin, enabled);
-			onReload();
-		} catch (e) {
-			setOptimisticEnabled((m) => {
-				const n = { ...m };
-				delete n[plugin.dir];
-				return n;
-			});
-			toast.error('切换失败', { description: String(e) });
-		}
-	};
-
-	const trust = async (plugin: PluginItem) => {
-		setTrusting(plugin.dir);
-		try {
-			await trustMcp(plugin);
-			toast.success(`已信任 ${plugin.id}`);
-
-			onReload();
-		} catch (e) {
-			toast.error('信任失败', { description: String(e) });
-		} finally {
-			setTrusting(null);
-		}
-	};
-
-	const reload = async () => {
+	const reload = async (notify = true) => {
 		setReloading(true);
 		try {
 			await reloadMcp();
-			toast.success('已重新加载');
+			if (notify) toast.success('已重新加载');
 
 			onReload();
 		} catch (e) {
-			toast.error('重新加载失败', { description: String(e) });
+			toast.error('重新加载失败', { description: pluginError(e) });
 		} finally {
 			setReloading(false);
-		}
-	};
-
-	const reconnect = async (plugin: PluginItem) => {
-		setReconnecting(plugin.dir);
-		try {
-			const r = await probeMcp(plugin);
-			onReload();
-			if (r.ok) toast.success(`已重连 ${plugin.id}`);
-			else toast.error('连接失败', { description: r.error });
-		} catch (e) {
-			toast.error('连接失败', { description: String(e) });
-		} finally {
-			setReconnecting(null);
 		}
 	};
 
@@ -166,13 +150,14 @@ export function McpPane({
 	 *  being edited (its id is the directory name, so it cannot change). */
 	const startEdit = (p: PluginItem) => {
 		const http = !!entryObj(p)?.url;
-		setEditSource(p.dir);
+		setEditSource(p);
+		setTarget(p.grantTarget);
 		setId(p.id);
 		setName(p.name);
 		setTransport(http ? 'http' : 'stdio');
 		setUrl(entryObj(p)?.url ?? '');
-		setCommand(entryObj(p)?.command ?? '');
-		setArgs(JSON.stringify(entryObj(p)?.args ?? []));
+		setCommand(p.editEntry?.command ?? entryObj(p)?.command ?? '');
+		setArgs(JSON.stringify(p.editEntry?.args ?? entryObj(p)?.args ?? []));
 		setHeaders(
 			Object.entries(entryObj(p)?.headers ?? {})
 				.map(([k, v]) => `${k}: ${v}`)
@@ -185,9 +170,9 @@ export function McpPane({
 		try {
 			await removeMcp(plugin);
 			toast.success('已删除连接器');
-			reload();
+			void reload(false);
 		} catch (e) {
-			toast.error('删除失败', { description: String(e) });
+			toast.error('删除失败', { description: pluginError(e) });
 		}
 	};
 
@@ -225,7 +210,14 @@ export function McpPane({
 			}
 			await addMcp({
 				id: id.trim(),
-				...(editSource ? { source: editSource } : {}),
+				grantTarget: target,
+				...(editSource
+					? {
+							source: editSource.dir,
+							revision: editSource.revision,
+							epoch: editSource.epoch,
+						}
+					: {}),
 				name: name.trim() || id.trim(),
 				transport,
 				command: isHttp ? undefined : command.trim(),
@@ -242,10 +234,10 @@ export function McpPane({
 			setArgs('');
 			setUrl('');
 			setHeaders('');
-			reload();
+			void reload(false);
 		} catch (e) {
 			toast.error(editSource ? '保存失败' : '添加失败', {
-				description: String(e),
+				description: pluginError(e),
 			});
 		} finally {
 			setBusy(false);
@@ -253,7 +245,9 @@ export function McpPane({
 	};
 
 	const servers =
-		ov?.plugins.filter((p) => entryObj(p)?.command || entryObj(p)?.url) ?? [];
+		rows?.filter(
+			(p) => p.kind === 'mcp' || entryObj(p)?.command || entryObj(p)?.url
+		) ?? [];
 	const isHttp = (p: PluginItem) => !!entryObj(p)?.url;
 	const counts: Record<Transport, number> = {
 		all: servers.length,
@@ -270,6 +264,7 @@ export function McpPane({
 	);
 
 	const startCreate = () => {
+		setTarget(ov?.grantTarget);
 		setEditSource(null);
 		setId('');
 		setName('');
@@ -306,7 +301,7 @@ export function McpPane({
 					onChange={setQuery}
 					placeholder="搜索名称、命令或 URL"
 				/>
-				<TooltipSimple content="重新读取全部配置并重连">
+				<TooltipSimple content="重新读取连接器配置">
 					<Button
 						size="sm"
 						variant="outline"
@@ -342,124 +337,101 @@ export function McpPane({
 								tools: p.tools ?? [],
 								error: p.error ?? '',
 							};
-							const enabled = pluginEnabled(p);
-							const pending = p.repoLocal && !p.trusted;
+							const { enabled, pending } = pluginStatus(p);
+							const canReconnect =
+								(p.trusted || p.scope === 'workspace') &&
+								p.supported !== false &&
+								!p.inUseElsewhere &&
+								!p.oneShotInFlight &&
+								!(live.ok && live.tools.length);
+							const error =
+								live.error &&
+								(enabled || p.supported === false) &&
+								!live.ok &&
+								!p.inUseElsewhere &&
+								!p.oneShotInFlight
+									? pluginError(live.error, 'connect')
+									: null;
 							return (
 								<Collapsible
 									key={p.dir}
 									open={expanded === p.dir}
 									onOpenChange={(v) => setExpanded(v ? p.dir : null)}
 								>
-									<CollapsibleTrigger asChild>
-										<ItemRow
-											expanded={expanded === p.dir}
-											icon={
-												<ItemIcon
-													status={
-														!enabled
+									<ItemRow
+										expanded={expanded === p.dir}
+										icon={
+											<ItemIcon
+												status={
+													pending
+														? 'warn'
+														: !enabled
 															? 'idle'
-															: pending
-																? 'warn'
-																: live.ok
-																	? 'success'
-																	: 'danger'
-													}
-												>
-													<Server className="h-4 w-4" />
-												</ItemIcon>
-											}
-											title={p.name}
-											tags={
-												<>
-													<Tag mono>{isHttp(p) ? 'http' : 'stdio'}</Tag>
-													{live.version && <Tag mono>v{live.version}</Tag>}
-													{p.repoLocal && <Tag>仓库内</Tag>}
-													{!enabled ? (
-														<Tag>已禁用</Tag>
-													) : pending ? (
-														<Tag tone="warn">待信任</Tag>
-													) : live.ok ? (
-														<Tag tone="success" className="tabular-nums">
-															{live.tools.length} 工具
-														</Tag>
-													) : (
-														<Tag tone="danger">未连接</Tag>
-													)}
-												</>
-											}
-											description={
-												enabled && !pending && !live.ok && live.error ? (
-													<span className="text-red-500" title={live.error}>
-														{live.error}
-													</span>
-												) : undefined
-											}
-											meta={endpoint(p)}
-											actions={
-												<>
-													{pending && (
-														<TooltipSimple content="仓库内插件在信任前不会加载">
-															<Button
-																variant="ghost"
-																size="sm"
-																className="h-6 px-2 text-[11px] text-amber-600"
-																disabled={trusting === p.dir}
-																onClick={() => void trust(p)}
-															>
-																信任
-															</Button>
-														</TooltipSimple>
-													)}
-													{!(live.ok && live.tools.length) && (
-														<TooltipSimple content="重连">
-															<Button
-																variant="ghost"
-																size="icon"
-																className="h-6 w-6"
-																aria-label="重连"
-																disabled={reconnecting === p.dir}
-																onClick={() => void reconnect(p)}
-															>
-																<RefreshCw
-																	className={cn(
-																		'h-3.5 w-3.5',
-																		reconnecting === p.dir && 'animate-spin'
-																	)}
-																/>
-															</Button>
-														</TooltipSimple>
-													)}
-													{/* The span is the tooltip anchor — `asChild` would merge
-                              the tooltip's own data-state onto Switch and clobber its
-                              `data-[state=checked]` styling (the white-blob bug). */}
-													<TooltipSimple content="禁用后该服务的工具不再提供给模型（持久化）">
-														<span className="mx-1 inline-flex shrink-0">
-															<Switch
-																checked={enabled}
-																onCheckedChange={(v) => void toggle(p, v)}
-															/>
-														</span>
-													</TooltipSimple>
-													<TooltipSimple content="编辑">
-														<Button
-															variant="ghost"
-															size="icon"
-															className="h-6 w-6"
-															aria-label="编辑"
-															onClick={() => startEdit(p)}
-														>
-															<SquarePen className="h-3.5 w-3.5" />
-														</Button>
-													</TooltipSimple>
-													<DeleteButton
-														confirmTitle="删除连接器"
-														confirmDescription={`确定要删除「${p.id}」吗？其配置将被移除，此操作无法撤销。`}
-														onConfirm={() => void doDelete(p)}
-													/>
-												</>
-											}
-										/>
-									</CollapsibleTrigger>
+															: live.ok
+																? 'success'
+																: 'danger'
+												}
+											>
+												<Server className="h-4 w-4" />
+											</ItemIcon>
+										}
+										title={p.name}
+										tags={
+											<>
+												<Tag mono>{isHttp(p) ? 'http' : 'stdio'}</Tag>
+												{live.version && <Tag mono>v{live.version}</Tag>}
+												{p.repoLocal && <Tag>仓库内</Tag>}
+												{pending ? (
+													<Tag tone="warn">待信任</Tag>
+												) : !enabled ? (
+													<Tag>已禁用</Tag>
+												) : p.oneShotInFlight ? null : live.ok ? (
+													<Tag tone="success" className="tabular-nums">
+														{live.tools.length} 工具
+													</Tag>
+												) : (
+													<Tag tone="danger">未连接</Tag>
+												)}
+											</>
+										}
+										description={
+											error ? (
+												<span className="text-red-500" title={error}>
+													{error}
+												</span>
+											) : undefined
+										}
+										meta={endpoint(p)}
+										actions={
+											<Fragment
+												key={JSON.stringify([p.grantTarget, p.revision, p.id])}
+											>
+												{canReconnect && (
+													<ReconnectButton plugin={p} onReload={onReload} />
+												)}
+												<PluginGrant plugin={p} onReload={refresh} />
+												<TooltipSimple content="编辑">
+													<Button
+														variant="ghost"
+														size="icon"
+														className="h-6 w-6"
+														aria-label="编辑"
+														disabled={p.inUseElsewhere || p.oneShotInFlight}
+														onClick={() => startEdit(p)}
+													>
+														<SquarePen className="h-3.5 w-3.5" />
+													</Button>
+												</TooltipSimple>
+												<DeleteButton
+													confirmationKey={p.epoch}
+													busy={p.inUseElsewhere || p.oneShotInFlight}
+													confirmTitle="删除连接器"
+													confirmDescription={`确定要删除「${p.id}」吗？其配置将被移除，此操作无法撤销。`}
+													onConfirm={() => void doDelete(p)}
+												/>
+											</Fragment>
+										}
+									/>
 									<CollapsibleContent>
 										<ItemDetail>
 											{live.tools.length ? (
@@ -477,7 +449,9 @@ export function McpPane({
 												<span className="text-[11px] text-neutral-500">
 													{live.ok
 														? '该服务没有提供工具'
-														: '尚未连接，点右侧重连'}
+														: canReconnect
+															? '尚未连接，点右侧重连'
+															: '尚未连接'}
 												</span>
 											)}
 										</ItemDetail>

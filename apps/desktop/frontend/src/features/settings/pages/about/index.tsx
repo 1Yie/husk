@@ -15,14 +15,12 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { Button } from '@/components/ui/button';
 import { ItemIcon, SettingsSection, Tag } from '@/features/settings/components';
-import { openUrl } from '@/lib/agent-ipc/sessions';
 import { openOnboarding } from '@/lib/settings-bus';
 import { useUpdateStore } from '@/features/update/stores/update-store';
 import { cn } from '@/lib/utils';
-import { toast } from '@/lib/toast';
+import { checkForUpdates, HELP_LINKS, REPO_URL, visit } from './actions';
 import iconUrl from '@/assets/husk-icon.png';
 
-const REPO_URL = 'https://github.com/1Yie/husk';
 const LINKS = [
 	{
 		title: '官网',
@@ -33,7 +31,7 @@ const LINKS = [
 	{
 		title: '使用文档',
 		detail: 'husk.ingstar.im/docs',
-		url: 'https://husk.ingstar.im/docs',
+		url: HELP_LINKS.docs,
 		Icon: BookOpen,
 	},
 	{
@@ -45,7 +43,7 @@ const LINKS = [
 	{
 		title: '参与贡献',
 		detail: '反馈问题或提交改进',
-		url: `${REPO_URL}/issues`,
+		url: HELP_LINKS.feedback,
 		Icon: Heart,
 	},
 	{
@@ -72,33 +70,6 @@ export function AboutSettings() {
 			alive = false;
 		};
 	}, []);
-
-	const visit = (url: string) => {
-		void openUrl(url).catch((e) =>
-			toast.error('打开链接失败', { description: String(e) })
-		);
-	};
-
-	const handleCheck = async () => {
-		if (checking) return;
-		try {
-			const r = await useUpdateStore.getState().check();
-			if (!r) return;
-			if (r.is_newer && r.latest) {
-				// The shared dialog opens with the notes and the install button.
-				setUpdateStatus(`新版本 v${r.latest} 可用`);
-			} else if (r.latest) {
-				setUpdateStatus('已是最新版本');
-				toast.info(`已是最新版本 v${r.current}`);
-			} else {
-				setUpdateStatus('尚无正式发布版');
-				toast.info('尚无正式发布版');
-			}
-		} catch (e) {
-			setUpdateStatus('检查更新失败');
-			toast.error('检查更新失败', { description: String(e) });
-		}
-	};
 
 	return (
 		<div className="flex min-w-0 flex-col gap-8">
@@ -145,7 +116,7 @@ export function AboutSettings() {
 						variant="outline"
 						size="sm"
 						disabled={checking}
-						onClick={() => void handleCheck()}
+						onClick={() => void checkForUpdates(setUpdateStatus)}
 						className="ml-auto h-7 gap-1.5 text-xs"
 					>
 						<RefreshCw

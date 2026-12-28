@@ -153,7 +153,7 @@ test('viewing a stored key then saving a renamed provider preserves the stored-k
 	mockCommand(
 		'agent_session',
 		() => ({
-			path: '/test/config.toml',
+			path: '/home/user/.husk/config.toml',
 			config: {
 				active_provider: 'test',
 				providers: {
@@ -182,7 +182,7 @@ test('viewing a stored key then saving a renamed provider preserves the stored-k
 		const saved = tauri.invoke.mock.calls.find(
 			([, args]) => args?.op === 'save_app_config'
 		);
-		expect(saved?.[1]?.payload).toMatchObject({
+		expect((saved?.[1]?.payload as { config: unknown })?.config).toMatchObject({
 			active_provider: 'renamed',
 			providers: { renamed: { api_key: MASK, renamed_from: 'test' } },
 		});

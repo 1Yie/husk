@@ -1,9 +1,9 @@
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { GeneralPane } from '../index';
 import { renderWithProviders } from '@/test/render';
-import { mockCommand, tauri } from '@/test/tauri';
+import { deferred, mockCommand, tauri } from '@/test/tauri';
 
 test('changing 审批超时 stores the bound in seconds', async () => {
 	const user = userEvent.setup();
@@ -40,6 +40,33 @@ test('changing 审批超时 stores the bound in seconds', async () => {
 		})
 	);
 	expect(select).toHaveTextContent('2 分钟');
+});
+
+test('the compaction threshold rolls back to the last saved value on failure', async () => {
+	const user = userEvent.setup();
+	mockCommand(
+		'agent_session',
+		() => ({ compact_at: 0.7 }),
+		'get_default_prefs'
+	);
+	mockCommand('agent_session', () => ({ config: {} }), 'get_app_config');
+	mockCommand(
+		'agent_session',
+		async () => {
+			throw new Error('write failed');
+		},
+		'set_default_prefs'
+	);
+	renderWithProviders(<GeneralPane />);
+	const select = await screen.findByRole('button', { name: '自动压缩阈值' });
+	await waitFor(() => expect(select).toHaveTextContent('70%'));
+	await user.click(select);
+	await user.click(await screen.findByRole('menuitemradio', { name: '90%' }));
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'set_default_prefs',
+		payload: { compact_at: 0.9 },
+	});
+	await waitFor(() => expect(select).toHaveTextContent('70%'));
 });
 
 test('permission descriptions explain actions without guessing a kernel version', async () => {
@@ -150,4 +177,133 @@ test('sandbox preserves the last saved state and lets users clear stale limits',
 	);
 	await waitFor(() => expect(memory).toBeDisabled());
 	expect(memory).toHaveTextContent('默认（不限制）');
+});
+
+const isolation = {
+	backend: 'test-sandbox',
+	filesystem: true,
+	network: true,
+	command_limits: true,
+};
+
+async function openGeneral() {
+	mockCommand(
+		'agent_session',
+		() => ({ sandbox_enabled: true, compact_at: 0.8 }),
+		'get_default_prefs'
+	);
+	mockCommand('agent_session', () => ({ config: {} }), 'get_app_config');
+	mockCommand('agent_session', () => isolation, 'get_sandbox_info');
+	const pane = renderWithProviders(<GeneralPane />);
+	await screen.findByText(/test-sandbox · 文件与网络隔离已启用/);
+	return pane;
+}
+
+test('sandbox edits leave siblings usable and a failed edit preserves the next change', async () => {
+	const user = userEvent.setup();
+	const first = deferred<void>();
+	const save = vi
+		.fn()
+		.mockReturnValueOnce(first.promise)
+		.mockResolvedValue({ success: true });
+	mockCommand('agent_session', save, 'set_default_prefs');
+	await openGeneral();
+	const enabled = screen.getByRole('switch', { name: '启用沙盒' });
+	const network = screen.getByRole('button', { name: '沙盒网络访问' });
+	const memory = screen.getByRole('button', { name: '沙盒内存上限' });
+	const processes = screen.getByRole('button', { name: '沙盒进程数上限' });
+	await user.click(network);
+	await user.click(
+		await screen.findByRole('menuitemradio', { name: '始终禁止' })
+	);
+	for (const control of [enabled, network, memory, processes])
+		expect(control).toBeEnabled();
+	expect(network).toHaveTextContent('始终禁止');
+	await user.click(memory);
+	await user.click(
+		await screen.findByRole('menuitemradio', { name: '512 MB' })
+	);
+	expect(memory).toHaveTextContent('512 MB');
+	expect(save).toHaveBeenCalledTimes(1);
+	await act(async () => first.reject(new Error('write failed')));
+	expect(network).toHaveTextContent('自动');
+	expect(memory).toHaveTextContent('512 MB');
+	expect(save).toHaveBeenLastCalledWith({
+		op: 'set_default_prefs',
+		payload: { sandbox_max_memory_mb: 512 },
+	});
+});
+
+test('a delayed reload retains sandbox capability and cannot overwrite a saved notification edit', async () => {
+	const user = userEvent.setup();
+	const pane = await openGeneral();
+	pane.unmount();
+	const info = deferred<typeof isolation>();
+	mockCommand('agent_session', () => info.promise, 'get_sandbox_info');
+	mockCommand(
+		'agent_session',
+		() => ({
+			sandbox_enabled: true,
+			notification_sound: true,
+			compact_at: 0.7,
+		}),
+		'get_default_prefs'
+	);
+	renderWithProviders(<GeneralPane />);
+	expect(screen.getByRole('switch', { name: '启用沙盒' })).toBeEnabled();
+	expect(screen.getByRole('button', { name: '沙盒网络访问' })).toBeEnabled();
+	const sound = screen.getByRole('switch', { name: '提示音' });
+	expect(sound).toBeChecked();
+	await user.click(sound);
+	expect(sound).not.toBeChecked();
+	await act(async () => info.resolve(isolation));
+	expect(sound).not.toBeChecked();
+	expect(
+		screen.getByRole('button', { name: '自动压缩阈值' })
+	).toHaveTextContent('70%');
+});
+
+test('rechecking sandbox support supersedes the cached capability when the backend changes', async () => {
+	const pane = await openGeneral();
+	pane.unmount();
+	const info = deferred<typeof isolation>();
+	mockCommand('agent_session', () => info.promise, 'get_sandbox_info');
+	renderWithProviders(<GeneralPane />);
+	const network = screen.getByRole('button', { name: '沙盒网络访问' });
+	expect(network).toBeEnabled();
+	await act(async () => info.resolve({ ...isolation, network: false }));
+	expect(network).toBeDisabled();
+	expect(screen.getByRole('button', { name: '沙盒内存上限' })).toBeDisabled();
+	// An existing opt-in may still be switched off.
+	expect(screen.getByRole('switch', { name: '启用沙盒' })).toBeEnabled();
+});
+
+test('rapid threshold changes remain editable and roll back to the last confirmed value across pane mounts', async () => {
+	const user = userEvent.setup();
+	const first = deferred<void>();
+	const second = deferred<void>();
+	const save = vi
+		.fn()
+		.mockReturnValueOnce(first.promise)
+		.mockReturnValueOnce(second.promise);
+	mockCommand('agent_session', save, 'set_default_prefs');
+	const pane = await openGeneral();
+	const threshold = screen.getByRole('button', { name: '自动压缩阈值' });
+	await user.click(threshold);
+	await user.click(await screen.findByRole('menuitemradio', { name: '70%' }));
+	expect(threshold).toBeEnabled();
+	expect(threshold).toHaveTextContent('70%');
+	await user.click(threshold);
+	await user.click(await screen.findByRole('menuitemradio', { name: '90%' }));
+	expect(threshold).toHaveTextContent('90%');
+	expect(save).toHaveBeenCalledTimes(1);
+	pane.unmount();
+	renderWithProviders(<GeneralPane />);
+	const reopened = screen.getByRole('button', { name: '自动压缩阈值' });
+	expect(reopened).toHaveTextContent('90%');
+	await act(async () => first.resolve());
+	expect(reopened).toHaveTextContent('90%');
+	expect(save).toHaveBeenCalledTimes(2);
+	await act(async () => second.reject(new Error('write failed')));
+	expect(reopened).toHaveTextContent('70%');
 });

@@ -109,6 +109,7 @@ export function ShortcutsSettings() {
 									actions={
 										<>
 											<kbd
+												data-shortcut-capture={capturingThis || undefined}
 												aria-label={`${item.label}的当前快捷键`}
 												className={cn(
 													`border-hairline mr-1.5 min-w-[76px] rounded-md border

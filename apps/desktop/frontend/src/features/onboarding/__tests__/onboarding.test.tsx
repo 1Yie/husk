@@ -65,7 +65,8 @@ test('opens on the GradientASCII welcome screen first, then walks through appear
 	mockCommand(
 		'agent_session',
 		() => ({
-			path: '/home/user/.config/husk/config.toml',
+			path: '/home/user/.husk/config.toml',
+			revision: 'v1',
 			config: { providers: {} },
 			load_error: null,
 		}),
@@ -90,8 +91,9 @@ test('opens on the GradientASCII welcome screen first, then walks through appear
 	mockCommand(
 		'agent_session',
 		(args) => {
-			savedConfigs.push(args?.payload);
-			return { success: true };
+			expect(args?.payload).toMatchObject({ revision: 'v1' });
+			savedConfigs.push((args?.payload as { config: unknown }).config);
+			return { success: true, revision: 'v2' };
 		},
 		'save_app_config'
 	);
@@ -224,7 +226,8 @@ test('ignores stale probe results after inputs change', async () => {
 	mockCommand(
 		'agent_session',
 		() => ({
-			path: '/home/user/.config/husk/config.toml',
+			path: '/home/user/.husk/config.toml',
+			revision: 'v1',
 			config: { providers: {} },
 			load_error: null,
 		}),
@@ -262,7 +265,8 @@ test('refuses to save over a malformed config.toml and preserves existing provid
 	mockCommand(
 		'agent_session',
 		() => ({
-			path: '/home/user/.config/husk/config.toml',
+			path: '/home/user/.husk/config.toml',
+			revision: 'v1',
 			config: { providers: {} },
 			load_error: 'TOML parse error at line 3',
 		}),
@@ -271,8 +275,9 @@ test('refuses to save over a malformed config.toml and preserves existing provid
 	mockCommand(
 		'agent_session',
 		(args) => {
-			savedConfigs.push(args?.payload);
-			return { success: true };
+			expect(args?.payload).toMatchObject({ revision: 'v1' });
+			savedConfigs.push((args?.payload as { config: unknown }).config);
+			return { success: true, revision: 'v2' };
 		},
 		'save_app_config'
 	);
@@ -295,7 +300,8 @@ test('refuses to save over a malformed config.toml and preserves existing provid
 	mockCommand(
 		'agent_session',
 		() => ({
-			path: '/home/user/.config/husk/config.toml',
+			path: '/home/user/.husk/config.toml',
+			revision: 'v1',
 			config: {
 				active_provider: 'OpenAI',
 				active_model: 'gpt-5.4',
@@ -406,7 +412,8 @@ test('scopes protocol options to the selected preset and updates default Base UR
 	mockCommand(
 		'agent_session',
 		() => ({
-			path: '/home/user/.config/husk/config.toml',
+			path: '/home/user/.husk/config.toml',
+			revision: 'v1',
 			config: { providers: {} },
 			load_error: null,
 		}),
