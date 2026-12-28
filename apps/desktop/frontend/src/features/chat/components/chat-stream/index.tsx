@@ -38,9 +38,11 @@ import {
 import { ChatSkeleton } from '@/features/chat/components/chat-skeleton/index';
 import { useScrollNavigation } from './use-scroll-navigation';
 import { createScrollWindow } from './scroll-window';
+import { TurnToolParents } from './tool-parents';
 import { createScrollCompensation } from './scroll-compensation';
 import { HistoryAnchor } from './history-anchor';
 import { createHistoryState, StepHistory } from './history-state';
+import { ActivityList, type ActivityPhase } from './activity-list';
 import { estimateAnswerHeight } from './markdown-layout';
 import {
 	ToolChips,
@@ -220,6 +222,7 @@ interface Props extends WorkspaceLinkProps {
 	/** True while a session/workspace switch is fetching + rebuilding the
 	 * view — renders the skeleton instead of the (stale or empty) stream. */
 	loading?: boolean;
+	onSendBlocked?: () => void;
 	/** Identity of the session on screen (`root:id`) — resets the
 	 * incremental render window so a long session mounts its tail first. */
 	sessionKey?: string;
@@ -257,32 +260,13 @@ interface Props extends WorkspaceLinkProps {
 	onLoadOlder?: () => Promise<boolean>;
 }
 
-type ActivityPhase =
-	| {
-			type: 'thinking';
-			text: string;
-			done: boolean;
-			startedAt?: number;
-			/** Persisted block span (ms) — the settled row's `· 20s` on replay. */
-			elapsedMs?: number;
-	  }
-	| {
-			type: 'tools';
-			rows: ToolChipRow[];
-			startedAt?: number;
-			/** Latest tool-result stamp (epoch ms) — the fallback phase end when
-			 *  nothing followed the step (turn ended right on the tools). */
-			endedAt?: number;
-			/** First NON-tool item's arrival after this step — the true phase end.
-			 *  The tools phase includes the model-wait between/after calls, so
-			 *  `phaseEnd ?? endedAt` is the settled span; endedAt alone measures
-			 *  only up to the last dispatch's finish. */
-			phaseEnd?: number;
-	  };
+type ActivityStep = Extract<ActivityPhase, { type: 'tools' }> & {
+	phases?: ActivityPhase[];
+};
 
 type AssistantStep =
 	| Extract<ActivityPhase, { type: 'thinking' }>
-	| (Extract<ActivityPhase, { type: 'tools' }> & { phases?: ActivityPhase[] })
+	| ActivityStep
 	| { type: 'text'; text: string; streaming: boolean; hi?: number }
 	| {
 			type: 'compaction';
@@ -636,16 +620,15 @@ function foldTurnSpans(
 	let currentTurn: Turn | null = null;
 	let turnStart = start;
 
-	// The current turn's child cards by id — a nested item finds its card by id
-	// whichever step it landed in, so a mid-turn tools step can't strand it.
-	let childRows = new Map<number, ToolChipRow>();
+	// Children may arrive several steps after their parent in the same turn.
+	let parents: TurnToolParents | undefined;
 
 	const flush = (end: number) => {
 		if (currentTurn) {
 			currentTurn.steps = groupActivity(currentTurn.steps);
 			out.push({ turn: currentTurn, span: items.slice(turnStart, end) });
 			currentTurn = null;
-			childRows = new Map();
+			parents = undefined;
 		}
 	};
 
@@ -790,112 +773,69 @@ function foldTurnSpans(
 		if (item.kind === 'tool' || item.kind === 'approval') {
 			// Batch children and a subagent's own calls — attach to their parent row
 			// instead of counting as a top-level call.
-			if (item.kind === 'tool' && item.parent) {
-				{
-					// A delegated child's id names its card exactly; the label is only
-					// the fallback (two children can share one).
-					const byId =
-						item.parent !== 'delegate' && item.childId != null
-							? childRows.get(item.childId)
-							: undefined;
-					const findParent = (rows: ToolChipRow[]): ToolChipRow | null => {
-						for (let j = rows.length - 1; j >= 0; j--) {
-							if (
-								rows[j].callId === item.parent ||
-								(rows[j].label === 'code_mode'
-									? rows[j].codeMode?.operations?.some(
-											(op) => op.tool_call_id === item.callId
-										)
-									: rows[j].label === item.parent)
-							) {
-								return rows[j];
-							}
-							const nested = rows[j].children
-								? findParent(rows[j].children!)
-								: null;
-							if (nested) return nested;
-						}
-						return null;
-					};
-					// Parent may be a top-level row (batch) or a nested agent card (a
-					// subagent's own tool calls) — search the WHOLE turn, newest first,
-					// not just its last step: a child's card can sit steps earlier.
-					const scanTurn = (): ToolChipRow | null => {
-						for (let s = t.steps.length - 1; s >= 0; s--) {
-							const step = t.steps[s];
-							if (step.type !== 'tools') continue;
-							const hit = findParent(step.rows);
-							if (hit) return hit;
-						}
-						return null;
-					};
-					// Within a child, an explicit invocation id takes priority over
-					// the agent card. Never search another child's calls by name.
-					const parentRow = byId
-						? (findParent(byId.children ?? []) ?? byId)
-						: scanTurn();
-					if (parentRow) {
-						const child: ToolChipRow = {
-							id: toolRowId(item, idx),
-							callId: item.callId,
-							imagePaths: item.imagePaths,
-							// A subagent is a second agent, not a tool call: give it its
-							// own card so it does not read as one more line in the list.
-							kind: item.parent === 'delegate' ? 'agent' : undefined,
-							// A delegated child's own card: carry its id and its ordered body so
-							// a running card can show text and tool runs interleaved.
-							childId: item.parent === 'delegate' ? item.childId : undefined,
-							segments: item.parent === 'delegate' ? item.segments : undefined,
-							label: item.name,
-							codeMode: item.codeMode,
-							startedAt: item.startedAt,
-							chip:
-								item.parent === 'delegate'
-									? (item.args ?? '')
-									: item.args && item.args !== item.name
-										? item.args
-										: '',
-							status:
-								item.codeMode && !codeModeTerminal(item.codeMode.stage)
+			const tree = (parents ??= new TurnToolParents());
+			const parent =
+				item.kind === 'tool' && item.parent
+					? tree.find(item.parent, item.callId, item.childId)
+					: undefined;
+			if (parent && item.kind === 'tool') {
+				const child: ToolChipRow = {
+					id: toolRowId(item, idx),
+					callId: item.callId,
+					imagePaths: item.imagePaths,
+					// A subagent is a second agent, not a tool call: give it its
+					// own card so it does not read as one more line in the list.
+					kind: item.parent === 'delegate' ? 'agent' : undefined,
+					// A delegated child's own card: carry its id and its ordered body so
+					// a running card can show text and tool runs interleaved.
+					childId: item.parent === 'delegate' ? item.childId : undefined,
+					segments: item.parent === 'delegate' ? item.segments : undefined,
+					label: item.name,
+					codeMode: item.codeMode,
+					startedAt: item.startedAt,
+					chip:
+						item.parent === 'delegate'
+							? (item.args ?? '')
+							: item.args && item.args !== item.name
+								? item.args
+								: '',
+					status:
+						item.codeMode && !codeModeTerminal(item.codeMode.stage)
+							? item.queued
+								? 'queued'
+								: 'running'
+							: item.uiType === 'rejected'
+								? 'rejected'
+								: item.content === undefined
 									? item.queued
 										? 'queued'
 										: 'running'
-									: item.uiType === 'rejected'
-										? 'rejected'
-										: item.content === undefined
-											? item.queued
-												? 'queued'
-												: 'running'
-											: item.ok === false
-												? 'aborted'
-												: 'done',
-							// Finished → the report; still running → whatever answer text
-							// it streamed (its reasoning rides its own segments).
-							detail: item.content
-								? [item.content]
-								: item.live
-									? [item.live]
-									: undefined,
-							waiting: item.waiting,
-							uiType: item.uiType,
-							approval: item.approval
-								? {
-										requestId: item.approval.requestId,
-										diff: item.approval.diff ?? '',
-										resolved: item.approval.resolved,
-										approved: item.approval.approved,
-										timedOut: item.approval.timedOut,
-									}
-								: undefined,
-						};
-						if (child.childId != null) childRows.set(child.childId, child);
-						parentRow.children = [...(parentRow.children ?? []), child];
-						continue;
-					}
-					// No parent found — fall through and draw it as a top-level row
-					// rather than dropping the event.
-				}
+									: item.ok === false
+										? 'aborted'
+										: 'done',
+					// Finished → the report; still running → whatever answer text
+					// it streamed (its reasoning rides its own segments).
+					detail: item.content
+						? [item.content]
+						: item.live
+							? [item.live]
+							: undefined,
+					waiting: item.waiting,
+					uiType: item.uiType,
+					approval: item.approval
+						? {
+								requestId: item.approval.requestId,
+								diff: item.approval.diff ?? '',
+								resolved: item.approval.resolved,
+								approved: item.approval.approved,
+								timedOut: item.approval.timedOut,
+							}
+						: undefined,
+				};
+				tree.add(child, idx, parent);
+				continue;
 			}
+			// Keep a row visible even if its parent is outside the loaded slice.
 			const row: ToolChipRow =
 				item.kind === 'tool'
 					? {
@@ -965,9 +905,7 @@ function foldTurnSpans(
 							},
 						};
 
-			// A child card is findable by id from anywhere later in this turn.
-			if (row.kind === 'agent' && row.childId != null)
-				childRows.set(row.childId, row);
+			tree.add(row, idx);
 			if (lastStep?.type === 'tools') {
 				lastStep.rows.push(row);
 				// The step's clock anchors on its FIRST tool — later calls in the
@@ -1025,6 +963,27 @@ function sameShape(a: unknown, b: unknown): boolean {
 	return true;
 }
 
+// A group is one scroll anchor but its rows update independently. Share
+// unchanged rows in both the summary and the ordered phases. Only the
+// freshly folded arrays are written to, never the previous turn's arrays.
+function reuseActivity(prev: ActivityStep, next: ActivityStep) {
+	for (let i = 0; i < next.rows.length; i++) {
+		const row = prev.rows[i];
+		if (row && sameShape(row, next.rows[i])) next.rows[i] = row;
+	}
+	if (!next.phases) return;
+	let rowIndex = 0;
+	for (let i = 0; i < next.phases.length; i++) {
+		const phase = next.phases[i];
+		if (phase.type === 'tools') {
+			for (let j = 0; j < phase.rows.length; j++)
+				phase.rows[j] = next.rows[rowIndex++];
+		}
+		const old = prev.phases?.[i];
+		if (old && sameShape(old, phase)) next.phases[i] = old;
+	}
+}
+
 /** A refolded tail turn is built from fresh objects on every flush. Hand back
  * the previous fold's step objects (and the previous turn itself) wherever the
  * content is unchanged, so a long running turn re-renders only the step that
@@ -1034,7 +993,10 @@ function reuseTurn(prev: Turn | undefined, next: Turn): Turn {
 	let allSame = prev.steps.length === next.steps.length;
 	for (let i = 0; i < next.steps.length; i++) {
 		const old = prev.steps[i];
-		if (old && sameShape(old, next.steps[i])) next.steps[i] = old;
+		const step = next.steps[i];
+		if (old?.type === 'tools' && step.type === 'tools')
+			reuseActivity(old, step);
+		if (old && sameShape(old, step)) next.steps[i] = old;
 		else allSame = false;
 	}
 	if (
@@ -1279,27 +1241,12 @@ const TurnStep = memo(
 					open={open}
 					onOpenChange={onOpenChange}
 				>
-					{(step.phases ?? [step]).map((phase, index) =>
-						phase.type === 'thinking' ? (
-							<ThinkingBlock key={index} {...phase} nested />
-						) : (
-							<ToolChips
-								key={index}
-								sessionKey={scope}
-								workspaceRoot={workspaceRoot}
-								rows={phase.rows}
-								renderProse={(text) => (
-									<MemoStreamdown
-										surface="tool"
-										text={text}
-										animating={
-											summary.mode === 'tools' && (!tail || phase === tail)
-										}
-									/>
-								)}
-							/>
-						)
-					)}
+					<ActivityList
+						phases={step.phases ?? [step]}
+						scope={scope}
+						workspaceRoot={workspaceRoot}
+						animating={summary.mode === 'tools'}
+					/>
 				</AssistantStatus>
 			);
 		}
@@ -1365,7 +1312,7 @@ const TurnStep = memo(
 								{remaining !== undefined && removed !== undefined && ' · '}
 								{removed !== undefined && (
 									<span className="inline-block">
-										移除 {tokens(removed)} 条消息
+										摘要覆盖 {tokens(removed)} 条消息
 									</span>
 								)}
 							</div>
@@ -1734,6 +1681,7 @@ const ChatTurn = memo(function ChatTurn({
 	windowed,
 	turn,
 	retryable,
+	onSendBlocked,
 	streaming,
 	scope,
 	openSteps,
@@ -1746,6 +1694,7 @@ const ChatTurn = memo(function ChatTurn({
 	/** Carries the retry control — the last ANSWER turn, which is not always
 	 *  the structurally last one (a manual-compaction block sits after it). */
 	retryable: boolean;
+	onSendBlocked?: () => void;
 	streaming: boolean;
 	/** Session key — the height cache's scope, handed down as a prop rather
 	 *  than read from context: the stream's first render has no context value
@@ -1874,6 +1823,7 @@ const ChatTurn = memo(function ChatTurn({
 				(turn.assistantTs ?? turn.ts) != null && (
 					<div className="-mt-1">
 						<TurnFooter
+							key={onSendBlocked ? 'blocked' : 'ready'}
 							align="start"
 							ts={(turn.assistantTs ?? turn.ts) as number}
 							copyText={copyText}
@@ -1884,10 +1834,25 @@ const ChatTurn = memo(function ChatTurn({
 									? turn.assistantTs - turn.ts
 									: undefined
 							}
-							onRetry={retryable ? () => void retryTurn(target) : undefined}
+							onRetry={
+								retryable
+									? (onSendBlocked ??
+										(() =>
+											void retryTurn(target, turn.userText ?? undefined).catch(
+												(e) =>
+													toast.error(
+														e instanceof Error ? e.message : String(e)
+													)
+											)))
+									: undefined
+							}
 							onUndo={
 								retryable && hasFileChanges
-									? () => void undoLastTurn(target)
+									? (onSendBlocked ??
+										(() =>
+											void undoLastTurn(target).catch((e) =>
+												toast.error(e instanceof Error ? e.message : String(e))
+											)))
 									: undefined
 							}
 						/>
@@ -1902,6 +1867,7 @@ export function ChatStream({
 	bottomPad = 128,
 	composerH,
 	loading,
+	onSendBlocked,
 	sessionKey,
 	hasMore,
 	onLoadOlder,
@@ -3440,6 +3406,11 @@ export function ChatStream({
 														}
 														turn={turn}
 														retryable={turnIdx === lastAnswerIdx}
+														onSendBlocked={
+															turnIdx === lastAnswerIdx
+																? onSendBlocked
+																: undefined
+														}
 														streaming={view.streaming && isLast}
 														scope={sessionKey ?? ''}
 														openSteps={openSteps.get(turn.id)}

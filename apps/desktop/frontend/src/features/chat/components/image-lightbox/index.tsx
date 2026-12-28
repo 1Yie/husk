@@ -36,7 +36,7 @@ type Props =
 			images: { name: string; src: string | null | undefined }[];
 			startIndex: number;
 	  }
-	| { paths: string[]; root: string; linked?: string[] };
+	| { paths: string[]; root: string; linked?: string[]; sessionKey?: string };
 const floating = cn(
 	SURFACE_FLOATING_PILL,
 	'gap-1.5 text-[13px] font-medium text-neutral-900 transition-colors disabled:opacity-50'
@@ -125,6 +125,18 @@ function Viewer(props: Props) {
 	const folder =
 		selected?.linkedRoot ?? ('root' in props ? props.root : undefined);
 	const path = selected?.path;
+	// Only a filename is sent. The Core resolves it against its live session
+	// handles. A missing handle must never fall through to a file read.
+	const observation =
+		'paths' in props && !path
+			? /(?:^|[\\/])device-observations[\\/](husk-observation-[\w-]+\.png)$/.exec(
+					props.paths[index]
+				)?.[1]
+			: undefined;
+	const session =
+		'paths' in props && props.sessionKey?.startsWith(props.root + ':')
+			? Number(props.sessionKey.slice(props.root.length + 1))
+			: undefined;
 	const multiple = names.length > 1;
 	const select = (next: number) => {
 		if (next < 0 || next >= names.length || next === index) return;
@@ -138,15 +150,27 @@ function Viewer(props: Props) {
 
 	useEffect(() => {
 		if (!folder) return;
-		if (!path) {
+		if (!path && !observation) {
 			setError('图片不在已授权的工作区内');
 			return;
 		}
+		if (
+			observation &&
+			(!session || !Number.isSafeInteger(session) || session < 1)
+		) {
+			setError('截图已过期或不属于当前会话');
+			return;
+		}
 		let current = true;
-		void invoke<FilePreview>('workspace_preview_file', {
-			root: folder,
-			path,
-		}).then(
+		const request = observation
+			? invoke<FilePreview>('agent_session', {
+					op: 'device_image',
+					path: folder,
+					id: session,
+					payload: { name: observation },
+				})
+			: invoke<FilePreview>('workspace_preview_file', { root: folder, path });
+		void request.then(
 			(result) => {
 				if (!current) return;
 				if (
@@ -167,13 +191,18 @@ function Viewer(props: Props) {
 				}
 			},
 			() => {
-				if (current) setError('无法读取图片，文件可能已移动或删除');
+				if (current)
+					setError(
+						observation
+							? '截图已过期或不属于当前会话'
+							: '无法读取图片，文件可能已移动或删除'
+					);
 			}
 		);
 		return () => {
 			current = false;
 		};
-	}, [folder, path, index]);
+	}, [folder, path, index, observation, session]);
 
 	useEffect(() => {
 		const el = stage.current;

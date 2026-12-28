@@ -325,7 +325,8 @@ test('in draft mode, toggling 编排器 off restores manual model selection and 
 			provider: 'test',
 			model: 'model-b',
 			orch: 'off',
-		})
+		}),
+		expect.any(Function)
 	);
 });
 

@@ -33,7 +33,7 @@ import {
 } from '@/features/chat/components/dock/state';
 import {
 	ComposerBar,
-	type DraftSessionSettings,
+	type EnsureDraftSession,
 } from '@/features/chat/components/composer-bar';
 import {
 	WorkspaceWelcome,
@@ -80,6 +80,8 @@ interface ChatPageProps {
 	officeMode?: boolean;
 	/** Session/workspace switch in flight — the stream shows a skeleton. */
 	loading?: boolean;
+	/** Keep drafts and local commands usable while a session is being restored. */
+	onSendBlocked?: () => void;
 	/** Active session key (`root:id`) — resets the stream's incremental
 	 * mount window on session AND workspace switches. */
 	sessionKey?: string;
@@ -106,7 +108,7 @@ interface ChatPageProps {
 	/** The empty state's CTA — creates the workspace's next session. */
 	onNewSession?: () => void;
 	/** Lazily creates the real session on first send while in draft mode. */
-	onEnsureSession?: (draft: DraftSessionSettings) => Promise<number | null>;
+	onEnsureSession?: EnsureDraftSession;
 }
 
 export function ChatPage({
@@ -115,6 +117,7 @@ export function ChatPage({
 	workspaceRoot,
 	officeMode,
 	loading,
+	onSendBlocked,
 	sessionKey,
 	sessionId = 0,
 	onLoadOlder,
@@ -460,8 +463,8 @@ export function ChatPage({
 
 	const handleCompact = useCallback(() => {
 		if (!sessionId) return;
-		sendPrompt('/compact', { root: workspaceRoot, id: sessionId }).catch(() =>
-			toast.error('压缩失败——会话已不可用')
+		sendPrompt('/compact', { root: workspaceRoot, id: sessionId }).catch((e) =>
+			toast.error(e instanceof Error ? e.message : '压缩失败：' + String(e))
 		);
 	}, [workspaceRoot, sessionId]);
 
@@ -510,12 +513,10 @@ export function ChatPage({
 				view={view}
 				activityHost={sidebarActivity ? activityHost : null}
 				gitInfo={gitInfo}
-				contextWindowHint={
-					view.usage.model ? view.usage.contextWindow : contextWindowHint
-				}
+				contextWindowHint={contextWindowHint}
 				modelCost={modelCost}
 				onShowRaw={onShowRaw}
-				onCompact={handleCompact}
+				onCompact={onSendBlocked ?? handleCompact}
 				noWorkspace={!workspaceRoot}
 				// Zero sessions — session-scoped chips (ctx/tokens/cost/rate) would
 				// only show config defaults; git is workspace-level and stays.
@@ -576,6 +577,7 @@ export function ChatPage({
 								bottomPad={composerH + 24}
 								composerH={composerH}
 								loading={loading}
+								onSendBlocked={onSendBlocked}
 								sessionKey={sessionKey}
 								hasMore={hasMore}
 								onLoadOlder={onLoadOlder}
@@ -624,6 +626,7 @@ export function ChatPage({
 								/>
 								<ComposerBar
 									viewLoading={loading}
+									onSendBlocked={onSendBlocked}
 									view={view}
 									hasChanges={changes.length > 0}
 									showTodos={!sidebarActivity}

@@ -65,6 +65,21 @@ describe('agentRowsByChild', () => {
 		expect(rows.get(2)?.children?.map((c) => c.label)).toEqual(['smart_grep']);
 	});
 
+	test('a long transcript keeps arrival order and leaves earlier snapshots intact', () => {
+		const items = [
+			card(1),
+			...Array.from({ length: 2000 }, (_, i) =>
+				call(1, 'smart_read', { args: `file-${i}`, childIndex: i })
+			),
+		];
+		const previous = agentRowsByChild(items);
+		const next = agentRowsByChild([...items, call(1, 'bash')]);
+		expect(previous.get(1)?.children).toHaveLength(2000);
+		expect(previous.get(1)?.children?.at(-1)?.chip).toBe('file-1999');
+		expect(next.get(1)?.children).toHaveLength(2001);
+		expect(next.get(1)?.children?.at(-1)?.label).toBe('bash');
+	});
+
 	test('a call whose child has no card is dropped, not drawn loose', () => {
 		const rows = agentRowsByChild([call(9, 'read_file')]);
 		expect(rows.size).toBe(0);

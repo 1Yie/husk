@@ -26,10 +26,9 @@ import {
 	ChevronsUpDown,
 } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
-import { OVERLAY_HEADING } from '@/lib/theme';
+import { OVERLAY_HEADING, SURFACE_OVERLAY_SELECTED } from '@/lib/theme';
 import type { ToolbarDensity } from '@/features/chat/components/composer-bar/toolbar-density';
-import { ModeSignal } from './mode-art';
-import styles from './mode-art.module.css';
+import styles from './mode-picker.module.css';
 import { useRef, useState } from 'react';
 
 import { PERMISSION_MODES, availableModes } from '@/lib/permission-modes';
@@ -168,10 +167,11 @@ function ModeChoice({
 					data-current={active}
 					onSelect={() => void onSelect(choice.value)}
 					ref={item}
-
+					density="compact"
 					className={cn(
 						styles.tile,
-						'p-0 text-xs font-medium focus:bg-transparent'
+						'text-xs font-medium',
+						active && SURFACE_OVERLAY_SELECTED
 					)}
 				>
 					<span className={cn(styles.face, choice.tone)}>
@@ -209,19 +209,7 @@ function ModeSection({
 }) {
 	return (
 		<DropdownMenuGroup aria-label={title}>
-			<DropdownMenuLabel
-				className={cn(
-					'flex items-center justify-between gap-3 px-2 py-1',
-					OVERLAY_HEADING
-				)}
-			>
-				{title}
-				<ModeSignal
-					key={current.value}
-					mode={current.value}
-					tone={current.tone}
-				/>
-			</DropdownMenuLabel>
+			<DropdownMenuLabel className={OVERLAY_HEADING}>{title}</DropdownMenuLabel>
 			<div className="flex flex-wrap gap-0.5">
 				{choices.map((choice) => (
 					<ModeChoice
@@ -237,7 +225,7 @@ function ModeSection({
 }
 
 const PANEL =
-	'w-60 max-w-[calc(100vw-1rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto p-1.5';
+	'w-60 max-w-[calc(100vw-1rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto';
 
 function moveAcross(event: React.KeyboardEvent<HTMLDivElement>) {
 	if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;

@@ -118,7 +118,6 @@ const actions: Record<string, Action> = {
 	delegate: [Users, '正在委派子代理', '已委派子代理'],
 	wait_child: [Hourglass, '正在等待子代理', '收到子代理结果'],
 	// Coding tools.
-	skill: [Sparkles, '正在加载技能', '已加载技能'],
 	submit_plan: [ClipboardList, '正在提交计划', '已提交计划'],
 	remember: [BookmarkPlus, '正在记住', '已记住'],
 	memory_search: [Search, '正在检索记忆', '已检索记忆'],
@@ -240,7 +239,56 @@ function computerStepIcon(action: string): ToolActivityIcon {
 	return Wrench;
 }
 
+function skillObject(text: string): Record<string, unknown> | undefined {
+	if (!text.startsWith('{')) return;
+	try {
+		return JSON.parse(text);
+	} catch {
+		// Tool results can be truncated.
+	}
+}
+
+// Live and replayed previews can be just a query, a name, or an argument.
+// Only the result frame confirms which skill was loaded.
+function skillAction(row: ToolChipRow) {
+	const chip = row.chip.trim();
+	const args = skillObject(chip);
+	const result = row.detail?.join('\n').trim() ?? '';
+	const catalog = skillObject(result);
+	const listed =
+		Array.isArray(catalog?.skills) &&
+		Number.isSafeInteger(catalog?.total) &&
+		Number.isSafeInteger(catalog?.offset);
+	const loaded =
+		/^Skill `([^`\r\n]+)` — follow its instructions exactly\.\r?\n\(source: [^\r\n]+\)\r?\n\r?\n---\r?\n/.exec(
+			result
+		);
+	const running = row.status === 'running';
+	const done = row.status === 'done';
+	let action: string | undefined;
+	let detail = args ? '' : chip;
+	if (loaded && done) {
+		action = displayToolLabel('skill');
+		detail = loaded[1];
+	} else if (listed || args?.list === true) {
+		action = '查询技能';
+		if (typeof args?.query === 'string') detail = args.query.trim();
+	} else if (typeof args?.name === 'string' && args.name.trim()) {
+		if (!done) action = displayToolLabel('skill');
+		detail = args.name.trim();
+	}
+	const prefix = done ? '已' : running ? '正在' : '';
+	return {
+		Icon: Sparkles,
+		name: action ?? '技能',
+		label: action ? prefix + action : '技能',
+		detail,
+		localized: running || done,
+	};
+}
+
 export function toolAction(row: ToolChipRow) {
+	if (row.label === 'skill') return skillAction(row);
 	if (row.batchStep) {
 		return {
 			Icon: computerStepIcon(row.batchStep.action),
@@ -497,6 +545,7 @@ function desktopDetail(label: string, chip: string): string {
 
 export function formatChipArgs(row: ToolChipRow): string {
 	const { label, chip, children } = row;
+	if (label === 'skill') return skillAction(row).detail;
 	// Never infer calls from source. Replayed scripts may have no child events.
 	if (label === 'codemode') {
 		return children?.length ? `调用工具 ${children.length} 次` : '';

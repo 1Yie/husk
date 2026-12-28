@@ -20,25 +20,6 @@ import type { ChangeFeedRow } from '@/lib/agent-ipc/sessions';
 import type { ChatMessage } from '@/types';
 import { codeModeTraceFromResult } from '@/features/chat/components/tool-chips/code-mode-trace';
 
-/** Strip persisted `[call: …]` text-protocol echoes from an assistant
- * message — mirrors the kernel's `strip_call_echo` so a poisoned snapshot
- * doesn't render raw call syntax as chat text. */
-function stripCallEcho(text: string): string {
-	let out = '';
-	let rest = text;
-	for (;;) {
-		const start = rest.indexOf('[call:');
-		if (start === -1) break;
-		const before = rest.slice(0, start);
-		out += before.endsWith('\n') ? before.slice(0, -1) : before;
-		const after = rest.slice(start);
-		const end = after.indexOf(']');
-		rest = end === -1 ? '' : after.slice(end + 1);
-		if (rest.startsWith('\n')) rest = rest.slice(1);
-	}
-	return out + rest;
-}
-
 /** Turn-end markers the engine appends to salvaged assistant text
  * (`engine.rs` writes `*[cancelled by user]*`, `*[interrupted — transport
  * error]*`, `*[error: …]*`; the live stream showed them as separate
@@ -600,7 +581,7 @@ export function childTranscriptCard(
 		// the same order the live stream appended its runs in.
 		const reasoning = (m.reasoning ?? '').trim();
 		if (reasoning) segments.push({ kind: 'thinking', text: reasoning });
-		const text = stripCallEcho(m.content ?? '').trim();
+		const text = (m.content ?? '').trim();
 		if (text) pushText(text);
 	}
 	return { segments, rows };
@@ -626,22 +607,11 @@ export interface HistoryFoldOptions {
 	liveChildIds?: ReadonlySet<number>;
 }
 
-/** Rebuild a `SessionView`'s item list from persisted `ChatMessage`
- * history — used when switching to a session whose in-memory view was
- * never built (first open after launch) or dropped. Tool result messages
- * map to finished tool capsules; a persisted reasoning trace replays as the
- * same 思考过程 block the live stream drew (its assistant row carries it).
- * `usage` is the persisted last-turn meter —
- * seeds the header stats so a reopened session doesn't read zeros until
- * its next `Usage` event. */
-export function viewFromHistory(
-	history: ChatMessage[],
-	usage?: agent.SessionUsage | null,
-	baseIndex = 0,
-	opts?: HistoryFoldOptions
-): SessionView {
+function seedUsage(usage?: agent.SessionUsage | null): SessionView {
 	const v = emptyView();
 	if (usage) {
+		v.sessionCost = usage.session_cost;
+		v.compactedPrompt = usage.compacted_prompt;
 		v.usage = {
 			prompt: usage.prompt,
 			completion: usage.completion,
@@ -653,6 +623,22 @@ export function viewFromHistory(
 		};
 		if (usage.breakdown) v.contextBreakdown = usage.breakdown;
 	}
+	return v;
+}
+
+/** Rebuild a `SessionView`'s item list from persisted `ChatMessage`
+ * history — used when switching to a session whose in-memory view was
+ * never built (first open after launch) or dropped. Tool result messages
+ * map to finished tool capsules; a persisted reasoning trace replays as the
+ * same 思考过程 block the live stream drew (its assistant row carries it).
+ * Seed the total cost and latest usage before folding the visible slice. */
+export function viewFromHistory(
+	history: ChatMessage[],
+	usage?: agent.SessionUsage | null,
+	baseIndex = 0,
+	opts?: HistoryFoldOptions
+): SessionView {
+	const v = seedUsage(usage);
 	// call_id → tool name and args: resolve from the preceding assistant `tool_calls`.
 	const idToTool = new Map<
 		string,
@@ -684,19 +670,7 @@ export async function viewFromHistoryChunked(
 	baseIndex = 0,
 	opts?: HistoryFoldOptions
 ): Promise<SessionView> {
-	const v = emptyView();
-	if (usage) {
-		v.usage = {
-			prompt: usage.prompt,
-			completion: usage.completion,
-			contextWindow: usage.context_window,
-			cachedTokens: usage.cached ?? 0,
-			provider: usage.provider,
-			model: usage.model,
-			cacheWriteTokens: usage.cache_write ?? 0,
-		};
-		if (usage.breakdown) v.contextBreakdown = usage.breakdown;
-	}
+	const v = seedUsage(usage);
 	const idToTool = new Map<
 		string,
 		{ name: string; args: string; raw: string }
@@ -1039,8 +1013,7 @@ function foldMessage(
 		}
 		return;
 	}
-	let text =
-		m.role === 'assistant' ? stripCallEcho(m.content ?? '') : (m.content ?? '');
+	let text = m.content ?? '';
 	let markerLine: string | null = null;
 	let isSteer = false;
 	if (m.role === 'assistant') {

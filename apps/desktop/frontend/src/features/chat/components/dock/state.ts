@@ -1,6 +1,7 @@
 // Share visibility between the dock and its controls for this session.
 // Only the selected views and width survive a restart.
 
+import { preferences } from '@/lib/desktop-preferences';
 import { create } from 'zustand';
 
 /** The dock's views. New surfaces go here — everything the session produces
@@ -98,9 +99,8 @@ function load(): Persisted {
 		browserOpen: false,
 		width: DOCK_DEFAULT_WIDTH,
 	};
-	if (typeof localStorage === 'undefined') return fallback;
 	try {
-		const raw = localStorage.getItem(STORAGE_KEY);
+		const raw = preferences.getItem(STORAGE_KEY);
 		if (!raw) return fallback;
 		const p = JSON.parse(raw) as Partial<Persisted>;
 		const filesTab: FilesTab =
@@ -129,18 +129,18 @@ function load(): Persisted {
 	}
 }
 
-function save(s: Persisted) {
-	if (typeof localStorage === 'undefined') return;
+function save(s: Persisted, fields: (keyof Persisted)[]) {
 	try {
 		// Only the persisted slice — the setters must never leak into storage.
-		localStorage.setItem(
+		preferences.setFields(
 			STORAGE_KEY,
-			JSON.stringify({
-				tab: s.tab,
+			{
+				tab: s.tab === 'browser' ? s.filesTab : s.tab,
 				filesTab: s.filesTab,
 				browserOpen: s.browserOpen,
 				width: s.width,
-			})
+			},
+			fields
 		);
 	} catch {
 		// A blocked/full quota must not break the toggle.
@@ -165,18 +165,28 @@ export const useDockStore = create<DockState>((set, get) => ({
 			webRequest: tab === 'browser' ? get().webRequest : undefined,
 			browserOpen: tab === 'files' || get().browserOpen,
 		});
-		save(get());
+		const fields: (keyof Persisted)[] = ['tab'];
+		if (tab === 'changes' || tab === 'artifacts') fields.push('filesTab');
+		if (tab === 'files') fields.push('browserOpen');
+		save(get(), fields);
 	},
 	closeBrowser: () => {
+		const wasFiles = get().tab === 'files';
 		set({
 			browserOpen: false,
 			tab: get().tab === 'files' ? 'tools' : get().tab,
 		});
-		save(get());
+		save(get(), wasFiles ? ['browserOpen', 'tab'] : ['browserOpen']);
 	},
 	setWidth: (width) => {
 		const w = clampDockWidth(width);
 		set({ width: w });
-		save({ ...get(), width: w });
+		save(get(), ['width']);
 	},
 }));
+
+preferences.onRefresh(STORAGE_KEY, () => {
+	const saved = load();
+	const { open, webRequest } = useDockStore.getState();
+	useDockStore.setState(open || webRequest ? { width: saved.width } : saved);
+});

@@ -43,6 +43,79 @@ test('桌面操作显示中文动作和目标，不显示输入内容', () => {
 	expect(detail('{"action":"type","text":"secret"}')).toBe('输入文字');
 });
 
+test.each(['verified', 'unverified', 'unchanged'])(
+	'内部回执 %s 不改变桌面操作的显示和摘要',
+	(effect) => {
+		const row: ToolChipRow = {
+			id: 'click',
+			label: 'computer',
+			chip: '{"action":"left_click","app":"Editor"}',
+			status: 'done',
+			detail: [
+				`Computer action: effect=${effect}\nRequested left_click. (delivery=pointer) Internal instruction.\n\nsnapshot_id: 9`,
+			],
+		};
+		const summary = (item: ToolChipRow) =>
+			summarizeActivity([item], false, undefined, false);
+		expect(summary(row)).toEqual(
+			summary({ ...row, detail: ['Requested left_click.'] })
+		);
+		const { container } = renderWithProviders(<ToolChips rows={[row]} />);
+		fireEvent.click(
+			screen.getByRole('button', { name: /已操作桌面.*左键单击/ })
+		);
+		expect(container.textContent).toContain('Requested left_click.');
+		expect(container.textContent).toContain('snapshot_id: 9');
+		expect(container.textContent).not.toMatch(
+			/已派发|待核对|已验证|未观察到变化|effect=|delivery=|Internal instruction/
+		);
+	}
+);
+
+test('桌面批次中断只显示原有失败提示，保留错误详情', () => {
+	const row: ToolChipRow = {
+		id: 'batch',
+		label: 'computer',
+		chip: '{}',
+		status: 'done',
+		detail: [
+			JSON.stringify({
+				status: 'interrupted',
+				completedSteps: 1,
+				actionDispatched: true,
+				effect: 'unverified',
+				steps: [
+					{
+						status: 'ok',
+						action: 'left_click',
+						summary: 'left_click element=4',
+						delivery: 'pointer',
+						effect: 'unchanged',
+					},
+					{
+						status: 'failed',
+						action: 'key',
+						summary: 'key Return',
+						error: 'window changed',
+					},
+				],
+			}),
+		],
+	};
+	expect(summarizeActivity([row], false, undefined, false)).toMatchObject({
+		detail: '1 个失败',
+		failed: true,
+	});
+	const { container } = renderWithProviders(<ToolChips rows={[row]} />);
+	fireEvent.click(
+		screen.getByRole('button', { name: /已操作桌面.*2 项.*1 个失败/ })
+	);
+	expect(container.textContent).toContain('window changed');
+	expect(container.textContent).not.toMatch(
+		/已派发|待核对|已验证|未观察到变化|actionDispatched|"effect"|"delivery"/
+	);
+});
+
 test('多步桌面操作以批量列表展示每一步且不暴露原始提示词噪声', () => {
 	const row: ToolChipRow = {
 		id: 'computer-batch-1',

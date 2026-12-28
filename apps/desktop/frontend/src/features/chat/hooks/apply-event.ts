@@ -711,7 +711,9 @@ function applyEventInto(
 		let tail = items.length - 1;
 		while (tail >= 0 && items[tail].kind === 'compaction') tail--;
 		const row = tail >= 0 ? items[tail] : undefined;
-		if (row?.kind === 'assistant' && row.attempt === v.attempt)
+		// A cold open can join mid-answer without seeing the attempt start.
+		// Never turn the last completed reply into this turn's live draft.
+		if (row?.kind === 'assistant' && row.streaming && row.attempt === v.attempt)
 			items[tail] = {
 				...row,
 				text: row.text + ev.TextDelta.text,
@@ -1243,7 +1245,8 @@ function applyEventInto(
 			u.prompt_tokens === 0 &&
 			u.completion_tokens === 0 &&
 			u.cached_tokens === 0 &&
-			(v.usage.prompt > 0 ||
+			(v.compactedPrompt != null ||
+				v.usage.prompt > 0 ||
 				v.usage.completion > 0 ||
 				v.usage.cachedTokens > 0 ||
 				v.usage.cacheWriteTokens > 0)
@@ -1261,6 +1264,8 @@ function applyEventInto(
 			...v,
 			toksPerSec,
 			runTotal,
+			compactedPrompt: undefined,
+			contextBreakdown: undefined,
 			usage: {
 				model: v.orchModel,
 				provider: v.usageProvider,
@@ -1288,20 +1293,7 @@ function applyEventInto(
 			...v,
 			items,
 			compactionStartedAt: undefined,
-			// The split described the pre-compaction request, like the cache figures.
-			contextBreakdown: undefined,
-			usage: {
-				...v.usage,
-				model: undefined,
-				provider: undefined,
-				prompt: c.after_tokens,
-				// The pre-compaction cache reading describes a request body that no
-				// longer exists — leaving it would make the uncached chip under-read
-				// until the next `Usage` lands.
-				cachedTokens: 0,
-				cacheWriteTokens: 0,
-				...(c.context_window > 0 ? { contextWindow: c.context_window } : {}),
-			},
+			compactedPrompt: c.after_tokens,
 		};
 	}
 	if ('Error' in ev) {
@@ -1353,6 +1345,7 @@ function applyEventInto(
 	if ('Custom' in ev && ev.Custom.kind === 'husk:history_cleared') {
 		return {
 			...emptyView(),
+			sessionCost: v.sessionCost,
 			historyStart: 0,
 			historyTotal: 0,
 			runTotal: 0,
@@ -1363,6 +1356,8 @@ function applyEventInto(
 			queueRevision: v.queueRevision,
 			instance: v.instance,
 			interrupted: v.interrupted,
+			interruptedRequests: v.interruptedRequests,
+			editorActive: v.editorActive,
 			pendingSteers: v.pendingSteers,
 			bgJobs: v.bgJobs,
 			bgJobsAt: v.bgJobsAt,
@@ -1394,7 +1389,24 @@ function applyEventInto(
 		if (!Array.isArray(jobs)) return v;
 		return { ...v, bgJobs: jobs as BgJob[], bgJobsAt: Date.now() };
 	}
+	if ('Custom' in ev && ev.Custom.kind === 'husk:session_cost') {
+		// A replayed absolute balance must never be added a second time.
+		const p = ev.Custom.payload as {
+			total?: unknown;
+			partial?: unknown;
+		} | null;
+		if (
+			typeof p?.partial !== 'boolean' ||
+			(p.total !== null &&
+				(typeof p.total !== 'number' ||
+					!Number.isFinite(p.total) ||
+					p.total < 0))
+		)
+			return v;
+		return { ...v, sessionCost: { total: p.total, partial: p.partial } };
+	}
 	if ('Custom' in ev && ev.Custom.kind === 'husk:usage_cache_write') {
+		if (v.compactedPrompt != null) return v;
 		// Product extension accompanying the preceding `Usage`: the shared Usage
 		// shape has no cache-write slot. Payload is the round's token count.
 		const payload = ev.Custom.payload;
@@ -1405,6 +1417,7 @@ function applyEventInto(
 		return { ...v, usage: { ...v.usage, cacheWriteTokens: tokens } };
 	}
 	if ('Custom' in ev && ev.Custom.kind === 'husk:context_breakdown') {
+		if (v.compactedPrompt != null) return v;
 		// Product extension accompanying the preceding `Usage`: the request's
 		// estimated prompt composition.
 		const p = ev.Custom.payload;

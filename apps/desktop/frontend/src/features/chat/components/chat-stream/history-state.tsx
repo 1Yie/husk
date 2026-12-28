@@ -5,6 +5,7 @@ import { createContext, useContext, useState } from 'react';
 export function createHistoryState() {
 	return {
 		toggles: new Map<string, boolean>(),
+		activityStarts: new Map<string, number>(),
 		images: new Map<string, { width: number; height: number }>(),
 	};
 }

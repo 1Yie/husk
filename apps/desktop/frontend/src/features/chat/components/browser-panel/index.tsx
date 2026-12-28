@@ -187,7 +187,8 @@ export default function BrowserPanel({
 	id,
 	open = true,
 	workspaceCovered = false,
-}: Target & { open?: boolean; workspaceCovered?: boolean }) {
+	managed = false,
+}: Target & { open?: boolean; workspaceCovered?: boolean; managed?: boolean }) {
 	const target = useMemo(() => ({ root, id }), [root, id]);
 	const key = JSON.stringify([root, id]);
 
@@ -231,7 +232,7 @@ export default function BrowserPanel({
 	useEffect(() => cancelPendingSelect, [cancelPendingSelect]);
 	const addressIme = useImeGuard();
 	const findIme = useImeGuard();
-	const valid = !!root && id > 0;
+	const valid = !!root && (managed ? id < 0 : id > 0);
 
 	const tabs = pages.tabs;
 	const active = tabs.find((t) => t.key === pages.active) ?? blank;
@@ -290,6 +291,12 @@ export default function BrowserPanel({
 			}
 			if (!sameWorkspaceRoot(e.root, root) || e.id !== id) return;
 			switch (e.status) {
+				case 'pageIntent':
+					if (managed && id < 0 && !workspaceCovered && open)
+						void control(target, 'pageAccept', { request: e.request }).catch(
+							(e) => report(String(e))
+						);
+					break;
 				case 'pages':
 					if (e.pages) {
 						project(e.pages);
@@ -318,7 +325,7 @@ export default function BrowserPanel({
 			current = false;
 			dispose();
 		};
-	}, [root, id, project]);
+	}, [root, id, project, managed, workspaceCovered, open, target]);
 	useEffect(() => {
 		if (!enabled || !valid) return;
 		let current = true;
@@ -453,7 +460,16 @@ export default function BrowserPanel({
 		};
 		window.addEventListener('keydown', onKey);
 		return () => window.removeEventListener('keydown', onKey);
-	}, [open, enabled, valid, workspaceCovered, ready, active.key, active.loading, command]);
+	}, [
+		open,
+		enabled,
+		valid,
+		workspaceCovered,
+		ready,
+		active.key,
+		active.loading,
+		command,
+	]);
 	function close(tab: Tab) {
 		void tabAction('close', { tab: tab.key });
 		if (pages.tabs.length <= 1) {
@@ -520,89 +536,95 @@ export default function BrowserPanel({
 				className="border-hairline @container flex h-10 shrink-0 items-center
 					gap-1 border-b px-2"
 			>
-				<div className="relative flex h-full min-w-0 items-center overflow-hidden">
+				<div
+					className="relative flex h-full min-w-0 items-center overflow-hidden"
+				>
 					<div
 						ref={tabList}
-						className="no-scrollbar flex h-full min-w-0 items-center gap-1
-							overflow-x-auto overscroll-x-contain scroll-px-4"
+						className="no-scrollbar flex h-full min-w-0 scroll-px-4 items-center
+							gap-1 overflow-x-auto overscroll-x-contain"
 						role="tablist"
 						aria-label="网页标签"
 					>
 						{tabs.map((tab, index) => {
-						const on = tab.key === active.key;
-						const title =
-							tab.title || (tab.url ? (safeUrl(tab.url)?.hostname ?? tab.url) : '新标签页');
-						return (
-							<div
-								key={tab.key}
-								className={`group/tab flex
-								max-w-[clamp(0px,calc(100cqi_-_1.75rem),12rem)] shrink-0
-								items-center rounded-lg pr-0.5
-								${on ? 'bg-hover text-text-primary' : 'text-text-secondary'}`}
-							>
-								<Button
-									role="tab"
-									ref={on ? selected : undefined}
-									aria-selected={on}
-									tabIndex={on ? 0 : -1}
-									variant="ghost"
-									size="sm"
-									className="h-7 min-w-0 gap-1.5 pr-1 pl-2"
-									aria-busy={!!tab.loading}
-									title={title}
-									onClick={() => {
-										if (!on) void tabAction('select', { tab: tab.key });
-									}}
-									onKeyDown={(e) => {
-										if (tabs.length < 2) return;
-										let next = -1;
-										if (e.key === 'ArrowRight')
-											next = (index + 1) % tabs.length;
-										else if (e.key === 'ArrowLeft')
-											next = (index - 1 + tabs.length) % tabs.length;
-										else if (e.key === 'Home') next = 0;
-										else if (e.key === 'End') next = tabs.length - 1;
-										if (next >= 0) {
-											e.preventDefault();
-											void tabAction('select', { tab: tabs[next].key });
-											const tablist =
-												e.currentTarget.closest('[role="tablist"]');
-											const buttons =
-												tablist?.querySelectorAll<HTMLButtonElement>(
-													'button[role="tab"]'
-												);
-											buttons?.[next]?.focus();
-										}
-									}}
+							const on = tab.key === active.key;
+							const title =
+								tab.title ||
+								(tab.url
+									? (safeUrl(tab.url)?.hostname ?? tab.url)
+									: '新标签页');
+							return (
+								<div
+									key={tab.key}
+									className={`group/tab flex
+									max-w-[clamp(0px,calc(100cqi_-_1.75rem),12rem)] shrink-0
+									items-center rounded-lg pr-0.5
+									${on ? 'bg-hover text-text-primary' : 'text-text-secondary'}`}
 								>
-									{tab.loading ? (
-										<LoaderCircle
-											aria-hidden
-											className="text-accent size-3.5 motion-safe:animate-spin"
-										/>
-									) : (
-										<Globe aria-hidden className="size-3.5" />
-									)}
-									<span className="truncate">{title}</span>
-								</Button>
-								<Button
-									variant="ghost"
-									size="icon-sm"
-									className={cn(
-										'text-text-secondary size-6 shrink-0',
-										!on &&
-											`opacity-0 group-focus-within/tab:opacity-100
-											group-hover/tab:opacity-100
-											[@media(hover:none)]:opacity-100`
-									)}
-									aria-label={`关闭 ${title}`}
-									onClick={() => close(tab)}
-								>
-									<X className="size-3" />
-								</Button>
-							</div>
-						);
-					})}
+									<Button
+										role="tab"
+										ref={on ? selected : undefined}
+										aria-selected={on}
+										tabIndex={on ? 0 : -1}
+										variant="ghost"
+										size="sm"
+										className="h-7 min-w-0 gap-1.5 pr-1 pl-2"
+										aria-busy={!!tab.loading}
+										title={title}
+										onClick={() => {
+											if (!on) void tabAction('select', { tab: tab.key });
+										}}
+										onKeyDown={(e) => {
+											if (tabs.length < 2) return;
+											let next = -1;
+											if (e.key === 'ArrowRight')
+												next = (index + 1) % tabs.length;
+											else if (e.key === 'ArrowLeft')
+												next = (index - 1 + tabs.length) % tabs.length;
+											else if (e.key === 'Home') next = 0;
+											else if (e.key === 'End') next = tabs.length - 1;
+											if (next >= 0) {
+												e.preventDefault();
+												void tabAction('select', { tab: tabs[next].key });
+												const tablist =
+													e.currentTarget.closest('[role="tablist"]');
+												const buttons =
+													tablist?.querySelectorAll<HTMLButtonElement>(
+														'button[role="tab"]'
+													);
+												buttons?.[next]?.focus();
+											}
+										}}
+									>
+										{tab.loading ? (
+											<LoaderCircle
+												aria-hidden
+												className="text-accent size-3.5
+													motion-safe:animate-spin"
+											/>
+										) : (
+											<Globe aria-hidden className="size-3.5" />
+										)}
+										<span className="truncate">{title}</span>
+									</Button>
+									<Button
+										variant="ghost"
+										size="icon-sm"
+										className={cn(
+											'text-text-secondary size-6 shrink-0',
+											!on &&
+												`opacity-0 group-focus-within/tab:opacity-100
+												group-hover/tab:opacity-100
+												[@media(hover:none)]:opacity-100`
+										)}
+										aria-label={`关闭 ${title}`}
+										onClick={() => close(tab)}
+									>
+										<X className="size-3" />
+									</Button>
+								</div>
+							);
+						})}
 					</div>
 					<ScrollShadowsX scrollRef={tabList} />
 				</div>
@@ -626,7 +648,12 @@ export default function BrowserPanel({
 				<ButtonGroup aria-label="网页导航">
 					{(
 						[
-							['后退', 'pageBack', ArrowLeft, !ready || active.canGoBack === false],
+							[
+								'后退',
+								'pageBack',
+								ArrowLeft,
+								!ready || active.canGoBack === false,
+							],
 							[
 								'前进',
 								'pageForward',
@@ -1025,7 +1052,9 @@ export default function BrowserPanel({
 					report={fail}
 				/>
 			) : enabled && !active.url ? (
-				<div className="m-auto flex flex-col items-center gap-2 px-6 text-center">
+				<div
+					className="m-auto flex flex-col items-center gap-2 px-6 text-center"
+				>
 					<span
 						className="text-text-muted flex size-9 items-center justify-center
 							rounded-xl bg-[var(--husk-n100)]"

@@ -120,7 +120,11 @@ describe('persisted history replay', () => {
 		expect(view.items).toMatchObject([
 			{ kind: 'user', text: '先停止修改', steer: true },
 			{ kind: 'thinking', text: '推导', done: true },
-			{ kind: 'assistant', text: '已读', streaming: false },
+			{
+				kind: 'assistant',
+				text: '[call: smart_read {}]\n已读',
+				streaming: false,
+			},
 		]);
 	});
 
@@ -223,6 +227,22 @@ describe('persisted history replay', () => {
 		});
 	});
 
+	test('the session total is independent of the mounted history slice', async () => {
+		const session_cost = { total: 4.3, partial: true };
+		const usage = {
+			prompt: 200,
+			completion: 30,
+			context_window: 1000,
+			session_cost,
+		};
+		const sync = viewFromHistory(history, usage, 50);
+		const chunked = await viewFromHistoryChunked([], usage, 100);
+		for (const view of [sync, chunked]) {
+			expect(view.sessionCost).toEqual(session_cost);
+			expect(view.usage.prompt).toBe(200);
+		}
+	});
+
 	test('persisted usage restores the context breakdown', async () => {
 		const breakdown = {
 			system: 10,
@@ -239,13 +259,18 @@ describe('persisted history replay', () => {
 			prompt: 120,
 			completion: 30,
 			context_window: 8000,
+			compacted_prompt: 60,
 			breakdown,
 		};
-		expect(viewFromHistory([], usage).contextBreakdown).toEqual(breakdown);
+		const sync = viewFromHistory([], usage);
 		vi.useFakeTimers();
 		const task = viewFromHistoryChunked([], usage);
 		await vi.runAllTimersAsync();
-		expect((await task).contextBreakdown).toEqual(breakdown);
+		for (const view of [sync, await task]) {
+			expect(view.contextBreakdown).toEqual(breakdown);
+			expect(view.usage.prompt).toBe(120);
+			expect(view.compactedPrompt).toBe(60);
+		}
 		vi.useRealTimers();
 	});
 
@@ -929,7 +954,7 @@ describe("a subagent's own history replays onto its card", () => {
 			{ ok: false, name: 'tool', parent: 'subagent' },
 		]);
 		expect(card.segments).toEqual([
-			{ kind: 'text', text: '先看目录' },
+			{ kind: 'text', text: '[call: bash {}]\n先看目录' },
 			{ kind: 'tool', index: 0 },
 		]);
 	});

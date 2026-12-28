@@ -1,0 +1,14 @@
+.tile {
+	flex: 1 0 30%;
+	min-width: 0;
+	justify-content: center;
+}
+.face {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	width: 100%;
+	height: 56px;
+	justify-content: center;
+	gap: 5px;
+}

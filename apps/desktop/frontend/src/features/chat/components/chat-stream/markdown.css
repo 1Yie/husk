@@ -24,6 +24,11 @@
 	--md-inline-bg: #303139;
 	--md-link: #91bef4;
 }
+/* Streamdown's forwards fill keeps blur(0) on every completed word. WebKit
+   pays for those filters again when the next chunk changes line wrapping. */
+.husk-answer [data-sd-animate] {
+	animation-fill-mode: backwards;
+}
 .husk-answer > * {
 	margin-block: 0;
 }

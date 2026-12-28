@@ -227,11 +227,14 @@ const ATTACHMENT =
 	/^\s*?(?:<attached-image path="([^"]+)"(?:\s+name="([^"]*)")?\s*\/>|\[attached (image|text|any|binary): ([^\]]+?)(?: — [^\]]+)?\])[ \t]*$/gm;
 const SKILL_PROMPT_RE =
 	/^The user invoked the `([/$][^\s`]+)` skill\. Follow its instructions exactly\.\n\n---\n[\s\S]*$/;
+const MANAGED_DESKTOP_PREFIX =
+	/^Use ui_snapshot, screenshot and computer for this desktop task\. Each action needs native confirmation\.\n(?=\/computer\s)/;
 const COMPUTER_PROMPT_RE =
 	/^请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；(?:先观察当前界面状态再操作，操作后验证结果。|先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（(?:`"screenshot"` 或 `"snapshot"`|阅读网页正文、图片或视觉布局用 `"screenshot"`，需要结构化控件索引时用 `"snapshot"`)）在同一回合里验收结果并拿到新的 `snapshot_id`；确定性的短连击（如点击输入框→输入→回车）可使用 `actions` 序列。)\n\n([\s\S]+)$/;
 
 export function cleanCopyText(md: string, workspaceRoot?: string): string {
 	const root = workspaceRoot?.replaceAll('\\', '/').replace(/\/$/, '');
+	md = md.replace(MANAGED_DESKTOP_PREFIX, '');
 	const computer = COMPUTER_PROMPT_RE.exec(md);
 	if (computer) {
 		md = computer[1].trim();
@@ -281,6 +284,7 @@ export function parseSentMessage(md: string, workspaceRoot?: string) {
 		const args = /Skill arguments: ([\s\S]+)$/.exec(md)?.[1]?.trim();
 		md = `\`${skill[1]}\`${args ? ` ${args}` : ''}`;
 	}
+	md = md.replace(MANAGED_DESKTOP_PREFIX, '');
 	const computer = COMPUTER_PROMPT_RE.exec(md);
 	if (computer) {
 		md = `\`/computer\` ${computer[1].trim()}`;

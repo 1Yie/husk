@@ -1,4 +1,10 @@
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import {
+	act,
+	fireEvent,
+	screen,
+	waitFor,
+	within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { ComposerBar } from '../index';
@@ -25,6 +31,8 @@ vi.mock('@/lib/toast', () => ({
 	toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
 }));
 beforeEach(() => useAgentStore.setState(useAgentStore.getInitialState(), true));
+const requestIdPattern =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const modelButton = () => screen.getByRole('button', { name: /^当前模型:/ });
 async function loaded() {
 	await screen.findByRole('button', { name: /当前模型: Model A/ });
@@ -84,6 +92,63 @@ describe('composer model and thinking controls', () => {
 		rerender(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await waitFor(() => expect(modelButton()).toHaveTextContent('Model B'));
 		expect((calls.at(-1) as { payload?: unknown })?.payload).toBeUndefined();
+	});
+
+	test('a refreshed draft submits the same supported tiers shown in the picker', async () => {
+		const user = userEvent.setup();
+		let info: ModelInfo = {
+			...modelInfo(),
+			orch_configured: true,
+			models: modelInfo().models.map((item) => ({
+				...item,
+				supports_fast_mode: true,
+			})),
+		};
+		mockCommand('agent_session', () => info, 'model_info');
+		const ensure = vi.fn(async () => null);
+		renderWithProviders(
+			<ComposerBar
+				view={emptyView()}
+				sessionKey="/ws:0"
+				onEnsureSession={ensure}
+			/>
+		);
+		await loaded();
+		await user.click(modelButton());
+		await user.click(screen.getByRole('menuitem', { name: /^模型\s*\S/ }));
+		await user.click(screen.getByRole('menuitem', { name: /Model B/ }));
+		await user.click(screen.getByRole('menuitem', { name: /^思考/ }));
+		fireEvent.keyDown(screen.getByRole('slider', { name: '思考等级' }), {
+			key: 'End',
+		});
+		await user.click(screen.getByRole('switch', { name: 'Fast 模式' }));
+		await user.click(screen.getByRole('button', { name: '返回' }));
+		await user.click(screen.getByRole('switch', { name: '编排器' }));
+		expect(modelButton()).toHaveTextContent('编排器');
+		await user.keyboard('{Escape}');
+
+		info = {
+			...modelInfo(),
+			models: modelInfo().models.map((item) => ({
+				...item,
+				available_levels: ['off', 'medium'],
+			})),
+		};
+		window.dispatchEvent(new Event(CONFIG_CHANGED_EVENT));
+		await waitFor(() => expect(modelButton()).toHaveTextContent('Model B'));
+		expect(modelButton()).toHaveTextContent('Med');
+		expect(screen.queryByRole('img', { name: 'Fast 已开启' })).toBeNull();
+		await user.type(screen.getByRole('textbox'), '发送{Enter}');
+		expect(ensure).toHaveBeenCalledWith(
+			{
+				provider: 'test',
+				model: 'model-b',
+				thinkingLevel: 'medium',
+				fastMode: 'off',
+				orch: 'off',
+			},
+			expect.any(Function)
+		);
 	});
 
 	test('selecting a model matches its tiers and dispatches one atomic model command', async () => {
@@ -277,6 +342,7 @@ describe('composer message lifecycle', () => {
 		await user.type(input, '检查代码');
 		await user.click(screen.getByRole('button', { name: '发送' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+			requestId: expect.stringMatching(requestIdPattern),
 			cmd: { Prompt: { text: '检查代码' } },
 			target: { root: '/ws', id: 1 },
 		});
@@ -287,6 +353,7 @@ describe('composer message lifecycle', () => {
 		await user.type(input, '完成后继续');
 		await user.click(screen.getByRole('button', { name: '排队发送' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+			requestId: expect.stringMatching(requestIdPattern),
 			cmd: { Enqueue: { text: '完成后继续' } },
 			target: { root: '/ws', id: 1 },
 		});
@@ -297,11 +364,64 @@ describe('composer message lifecycle', () => {
 		});
 	});
 
+	test('a paused conversation keeps its draft until the user sends after reconnecting', async () => {
+		const user = userEvent.setup();
+		const view = emptyView();
+		const blocked = vi.fn();
+		const { rerender } = renderWithProviders(
+			<ComposerBar view={view} sessionKey="/ws:1" onSendBlocked={blocked} />
+		);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '继续检查{Enter}');
+		expect(input).toHaveValue('继续检查');
+		expect(blocked).toHaveBeenCalledOnce();
+		await user.click(screen.getByRole('button', { name: '发送' }));
+		expect(blocked).toHaveBeenCalledTimes(2);
+		expect(input).toHaveValue('继续检查');
+		rerender(<ComposerBar view={view} sessionKey="/ws:1" />);
+		expect(tauri.invoke.mock.calls.some(([name]) => name === 'agent_cmd')).toBe(
+			false
+		);
+		await user.click(screen.getByRole('button', { name: '发送' }));
+		expect(input).toHaveValue('');
+	});
+
+	test('editor and reconnect guards preserve attachments and still run local commands', async () => {
+		const user = userEvent.setup();
+		const view = emptyView();
+		const blocked = vi.fn();
+		const { rerender } = renderWithProviders(
+			<ComposerBar view={view} sessionKey="/ws:1" onSendBlocked={blocked} />
+		);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		const heard: string[] = [];
+		const off = onOpenSettings((page) => heard.push(page));
+		await user.type(input, '/skills{Escape}{Enter}');
+		off();
+		expect(heard).toEqual(['skills']);
+		expect(blocked).not.toHaveBeenCalled();
+		const file = { path: '/ws/draft.png', name: 'draft.png', kind: 'image' };
+		mockCommand('agent_session', () => file, 'read_attachment');
+		await user.type(input, '保留草稿');
+		await user.paste(file.path);
+		expect(await screen.findByText(file.name)).toBeInTheDocument();
+		await user.keyboard('{Enter}');
+		expect(blocked).toHaveBeenCalledOnce();
+		rerender(<ComposerBar view={view} sessionKey="/ws:1" />);
+		expect(input).toHaveValue('保留草稿');
+		expect(screen.getByText(file.name)).toBeInTheDocument();
+		expect(tauri.invoke.mock.calls.some(([name]) => name === 'agent_cmd')).toBe(
+			false
+		);
+	});
+
 	test('a rejected send restores the draft and reports failure', async () => {
 		const user = userEvent.setup();
 		vi.spyOn(console, 'error').mockImplementation(() => {});
 		mockCommand('agent_cmd', () => {
-			throw new Error('session closed');
+			throw '会话已关闭';
 		});
 		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
 		await loaded();
@@ -310,8 +430,138 @@ describe('composer message lifecycle', () => {
 		await waitFor(() =>
 			expect(screen.getByRole('textbox')).toHaveValue('保留这个问题')
 		);
-		expect(toast.error).toHaveBeenCalledWith(
-			expect.stringContaining('发送失败')
+		expect(toast.error).toHaveBeenCalledWith('发送失败：会话已关闭');
+	});
+
+	test('a late send rejection restores text and attachments to its original session', async () => {
+		const user = userEvent.setup();
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		const pending = deferred<never>();
+		mockCommand('agent_cmd', () => pending.promise);
+		const file = { path: '/ws/memo.png', name: 'memo.png', kind: 'image' };
+		mockCommand('agent_session', () => file, 'read_attachment');
+		const bar = (key: string) => (
+			<ComposerBar view={emptyView()} sessionKey={key} />
+		);
+		const { rerender } = renderWithProviders(bar('/ws:1'));
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '草稿');
+		await user.paste(file.path);
+		await screen.findByText(file.name);
+		await user.keyboard('{Enter}');
+		rerender(bar('/other:1'));
+		await act(async () => pending.reject(new Error('offline')));
+		expect(input).toHaveValue('');
+		expect(screen.queryByText(file.name)).toBeNull();
+		rerender(bar('/ws:1'));
+		expect(input).toHaveValue('草稿');
+		expect(screen.getByText(file.name)).toBeVisible();
+		expect(
+			tauri.invoke.mock.calls.filter(([name]) => name === 'agent_cmd')
+		).toHaveLength(1);
+	});
+
+	test.each(['/other:0', '/ws:0'])(
+		'a blocked first send during navigation to %s keeps read-only and attachments on the original draft',
+		async (nextKey) => {
+			const user = userEvent.setup();
+			const pending = deferred<null>();
+			const ensure = vi.fn(() => pending.promise);
+			const file = { path: '/ws/memo.png', name: 'memo.png', kind: 'image' };
+			mockCommand('agent_session', () => file, 'read_attachment');
+			mockCommand(
+				'agent_session',
+				() => ({ ...modelInfo(), permission_modes: ['default', 'readOnly'] }),
+				'model_info'
+			);
+			const bar = (key: string, draft = true) => (
+				<ComposerBar
+					view={emptyView()}
+					sessionKey={key}
+					onEnsureSession={draft ? ensure : undefined}
+				/>
+			);
+			const { rerender } = renderWithProviders(bar('/ws:0'));
+			await loaded();
+			const input = screen.getByRole('textbox');
+			const permission = () => screen.getByRole('button', { name: /权限模式/ });
+			await user.click(permission());
+			await user.click(screen.getByRole('menuitem', { name: /^只读/ }));
+			await user.type(input, '只查看');
+			await user.paste(file.path);
+			await screen.findByText(file.name);
+			await user.keyboard('{Enter}');
+			expect(ensure).toHaveBeenCalledWith(
+				{ permissionMode: 'readOnly' },
+				expect.any(Function)
+			);
+
+			// Navigation can leave draft mode before the next session key lands.
+			rerender(bar(nextKey, nextKey !== '/ws:0'));
+			await act(async () => pending.resolve(null));
+			expect(input).toHaveValue('');
+			expect(screen.queryByText(file.name)).toBeNull();
+			rerender(bar('/other:0'));
+			await waitFor(() => expect(permission()).toHaveTextContent('默认'));
+			expect(input).toHaveValue('');
+			expect(screen.queryByText(file.name)).toBeNull();
+
+			rerender(bar('/ws:0'));
+			expect(input).toHaveValue('只查看');
+			expect(screen.getByText(file.name)).toBeVisible();
+			await waitFor(() => expect(permission()).toHaveTextContent('只读'));
+			await user.click(screen.getByRole('button', { name: '发送' }));
+			expect(ensure).toHaveBeenNthCalledWith(
+				2,
+				{ permissionMode: 'readOnly' },
+				expect.any(Function)
+			);
+		}
+	);
+
+	test('a late first-send failure cannot overwrite a newer read-only choice', async () => {
+		const user = userEvent.setup();
+		const pending = deferred<null>();
+		const ensure = vi.fn(() => pending.promise);
+		mockCommand(
+			'agent_session',
+			() => ({
+				...modelInfo(),
+				permission_modes: ['default', 'readOnly', 'auto'],
+			}),
+			'model_info'
+		);
+		const bar = (key: string) => (
+			<ComposerBar
+				view={emptyView()}
+				sessionKey={key}
+				onEnsureSession={ensure}
+			/>
+		);
+		const { rerender } = renderWithProviders(bar('/ws:0'));
+		await loaded();
+		const permission = () => screen.getByRole('button', { name: /权限模式/ });
+		await user.click(permission());
+		await user.click(screen.getByRole('menuitem', { name: /^自动/ }));
+		await user.type(screen.getByRole('textbox'), '查看文件{Enter}');
+		expect(ensure).toHaveBeenCalledWith(
+			{ permissionMode: 'auto' },
+			expect.any(Function)
+		);
+		rerender(bar('/other:0'));
+		await waitFor(() => expect(permission()).toHaveTextContent('默认'));
+		rerender(bar('/ws:0'));
+		await user.click(permission());
+		await user.click(screen.getByRole('menuitem', { name: /^只读/ }));
+		await act(async () => pending.resolve(null));
+		expect(screen.getByRole('textbox')).toHaveValue('查看文件');
+		expect(permission()).toHaveTextContent('只读');
+		await user.click(screen.getByRole('button', { name: '发送' }));
+		expect(ensure).toHaveBeenNthCalledWith(
+			2,
+			{ permissionMode: 'readOnly' },
+			expect.any(Function)
 		);
 	});
 
@@ -335,7 +585,8 @@ describe('composer message lifecycle', () => {
 		await user.click(screen.getByRole('button', { name: '立即发送' }));
 		expect(await screen.findByText('等待插入')).toBeInTheDocument();
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
-			cmd: { Steer: { text: '先别改 config' } },
+			requestId: expect.stringMatching(requestIdPattern),
+			cmd: { PromoteQueued: { expected: ['先别改 config'], index: 0 } },
 			target: { root: '/ws', id: 1 },
 		});
 		// The host echoes the emptied queue: the panel must stay up for the
@@ -507,6 +758,45 @@ describe('composer message lifecycle', () => {
 		).not.toBeInTheDocument();
 	});
 
+	test.each([
+		['拒绝', { ToolDecision: { request_id: 22, approved: false } }],
+		['仅本次允许', { ToolDecision: { request_id: 22, approved: true } }],
+		[
+			'本轮允许',
+			{ ApproveSessionTool: { request_id: 22, tool_name: 'computer' } },
+		],
+	] as const)(
+		'computer control keeps the original %s action',
+		async (label, cmd) => {
+			const view = applyEvents(emptyView(), [
+				{ UserPrompt: '/computer test' },
+				{ ToolCallStarted: { name: 'computer', args_preview: 'wait' } },
+				{
+					ApprovalRequested: {
+						request_id: 22,
+						tool_name: 'computer',
+						diff: 'wait',
+						fuzzy: false,
+					},
+				},
+			]);
+			renderWithProviders(<ComposerBar view={view} sessionKey="/ws:1" />);
+			const dialog = await screen.findByRole('dialog', {
+				name: '允许使用计算机控制?',
+			});
+			await userEvent.click(
+				within(dialog).getByRole('button', { name: label })
+			);
+			expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+				cmd,
+				target: { root: '/ws', id: 1 },
+			});
+			expect(
+				tauri.invoke.mock.calls.some(([name]) => name === 'managed_device')
+			).toBe(false);
+		}
+	);
+
 	const awaitingBash = () =>
 		applyEvents(emptyView(), [
 			{ UserPrompt: '跑脚本' },
@@ -536,7 +826,8 @@ describe('composer message lifecycle', () => {
 		await loaded();
 
 		await user.click(screen.getByRole('button', { name: /权限模式/ }));
-		expect(screen.getByRole('menuitem', { name: '默认' })).toBeInTheDocument();
+		const activeMode = screen.getByRole('menuitem', { name: '默认' });
+		expect(activeMode).toHaveAttribute('aria-current', 'true');
 		expect(
 			screen.getByRole('menuitem', { name: '接受编辑' })
 		).toBeInTheDocument();
@@ -550,6 +841,17 @@ describe('composer message lifecycle', () => {
 		expect(screen.queryByText(/自动应用常规编辑/)).toBeNull();
 		expect(screen.queryByText(/自动执行常规操作/)).toBeNull();
 		expect(screen.queryByText(/自动批准授权范围内的工具调用/)).toBeNull();
+		await user.hover(activeMode);
+		expect(activeMode).toHaveFocus();
+		await user.keyboard('{ArrowRight}');
+		expect(screen.getByRole('menuitem', { name: '接受编辑' })).toHaveFocus();
+		expect(await screen.findByRole('tooltip')).toHaveTextContent(
+			'自动应用常规编辑'
+		);
+		expect(
+			within(screen.getByRole('menu')).queryByText(/自动应用常规编辑/)
+		).toBeNull();
+		await user.keyboard('{Escape}');
 
 		await user.keyboard('{Escape}');
 		await user.click(screen.getByRole('button', { name: /代理模式/ }));
@@ -702,6 +1004,7 @@ describe('composer IME keyboard handling', () => {
 			});
 			const payload = { text: '确认中文草稿' };
 			expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+				requestId: expect.stringMatching(requestIdPattern),
 				cmd: event.streaming ? { Enqueue: payload } : { Prompt: payload },
 				target: { root: '/ws', id: 1 },
 			});
@@ -1084,7 +1387,7 @@ describe('slash command panel', () => {
 		await user.click(screen.getByRole('button', { name: '移除 /demo:review' }));
 		await user.type(input, '/');
 		await user.click(document.body);
-		expect(screen.queryByRole('listbox')).toBeNull();
+		await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
 	});
 
 	test('keeps Shift Enter for newlines and submits unknown input unchanged', async () => {
@@ -1407,23 +1710,38 @@ describe('queued prompt editing', () => {
 		}
 	);
 
-	test('steer rollback compares against the committed removal', async () => {
+	test('rejected promotion never removes a row or overwrites an existing draft', async () => {
 		const user = userEvent.setup();
-		liveComposer(queued);
+		const view = {
+			...emptyView(),
+			streaming: true,
+			queuedPrompts: queued,
+			queueRevision: 7,
+		};
+		renderWithProviders(<ComposerBar view={view} sessionKey="/ws:1" />);
 		await loaded();
-		mockCommand('agent_cmd', (args) => {
-			if ('Steer' in (args?.cmd as object)) throw new Error('turn ended');
+		await user.type(screen.getByRole('textbox'), 'existing');
+		mockCommand('agent_cmd', () => {
+			throw new Error('turn ended');
 		});
 		await user.click(screen.getAllByRole('button', { name: '立即发送' })[0]);
-		expect(setQueuedCalls()).toEqual([
-			{ expected: queued, items: queued.slice(1) },
-			{ expected: queued.slice(1), items: queued },
-		]);
+		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+			requestId: expect.stringMatching(requestIdPattern),
+			cmd: { PromoteQueued: { expected: queued, index: 0, revision: 7 } },
+			target: { root: '/ws', id: 1 },
+		});
+		expect(setQueuedCalls()).toEqual([]);
+		expect(screen.getByRole('textbox')).toHaveValue('existing');
 	});
 
 	test('late edit acceptance cannot replace another session draft', async () => {
 		const ack = deferred<void>();
-		const view = { ...emptyView(), streaming: true, queuedPrompts: queued };
+		const view = {
+			...emptyView(),
+			streaming: true,
+			queuedPrompts: queued,
+			queueRevision: 5,
+		};
 		const { rerender } = renderWithProviders(
 			<ComposerBar view={view} sessionKey="/ws:1" />
 		);
@@ -1433,7 +1751,9 @@ describe('queued prompt editing', () => {
 		rerender(<ComposerBar view={view} sessionKey="/other:1" />);
 		await act(async () => ack.resolve());
 		expect(tauri.invoke).toHaveBeenLastCalledWith('agent_cmd', {
-			cmd: { SetQueued: { expected: queued.slice(1), items: queued } },
+			cmd: {
+				SetQueuedAt: { expected: queued.slice(1), items: queued, revision: 6 },
+			},
 			target: { root: '/ws', id: 1 },
 		});
 		expect(screen.getByRole('textbox')).toHaveValue('');

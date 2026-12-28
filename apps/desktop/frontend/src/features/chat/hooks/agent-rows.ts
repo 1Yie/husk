@@ -59,7 +59,8 @@ export function agentRowsByChild(
 			waiting: item.waiting,
 			uiType: item.uiType,
 		};
-		card.children = [...(card.children ?? []), call];
+		// Cards are created by this pass, so only the new snapshot is extended.
+		(card.children ??= []).push(call);
 	});
 	return rows;
 }

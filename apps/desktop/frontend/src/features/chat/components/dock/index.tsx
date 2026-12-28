@@ -13,12 +13,13 @@ import {
 	Suspense,
 	useCallback,
 	useEffect,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
 	type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { beginLayoutResize } from '@/lib/layout-resize';
+import { beginLayoutResize, captureResizePointer } from '@/lib/layout-resize';
 import { useBrowserDock } from './use-browser-dock';
 import { DockTabs } from './dock-tabs';
 import { WorkspaceTools } from './workspace-tools';
@@ -125,65 +126,13 @@ export const SessionDock = memo(function SessionDock({
 	// is switched off for the duration of the drag. The live width stays local
 	// and lands in the store (and localStorage) once, on release — writing it
 	// per pointermove was a synchronous storage write every frame.
-	const [resizing, setResizing] = useState(false);
 	const [dragWidth, setDragWidth] = useState<number | null>(null);
-	const dragRef = useRef<{
-		x: number;
-		width: number;
-		next: number;
-		frame: number;
-		release: (() => void) | null;
-	} | null>(null);
+	const resizing = dragWidth !== null;
 	const shownWidth = dragWidth ?? width;
+	const cancelDrag = useRef<(() => void) | null>(null);
 
-	useEffect(() => {
-		if (!resizing || !open) {
-			if (resizing) {
-				setDragWidth(null);
-				setResizing(false);
-			}
-			return;
-		}
-		const move = (e: PointerEvent) => {
-			const d = dragRef.current;
-			if (!d) return;
-			// The dock hugs the right edge: dragging its handle left widens it.
-			d.next = clampDockWidth(d.width + (d.x - e.clientX));
-			// One relayout per frame, however fast the pointer reports.
-			if (d.frame) return;
-			d.frame = requestAnimationFrame(() => {
-				d.frame = 0;
-				setDragWidth(d.next);
-			});
-		};
-		const up = () => {
-			const d = dragRef.current;
-			dragRef.current = null;
-			if (d) {
-				cancelAnimationFrame(d.frame);
-				d.release?.();
-				setWidth(d.next);
-			}
-			setDragWidth(null);
-			setResizing(false);
-		};
-		window.addEventListener('pointermove', move);
-		window.addEventListener('pointerup', up);
-		window.addEventListener('pointercancel', up);
-		window.addEventListener('lostpointercapture', up, true);
-		return () => {
-			window.removeEventListener('pointermove', move);
-			window.removeEventListener('pointerup', up);
-			window.removeEventListener('pointercancel', up);
-			window.removeEventListener('lostpointercapture', up, true);
-			const d = dragRef.current;
-			dragRef.current = null;
-			if (d) {
-				cancelAnimationFrame(d.frame);
-				d.release?.();
-			}
-		};
-	}, [open, resizing, setWidth]);
+	// A covered or collapsed dock can remain mounted, including its separator.
+	useLayoutEffect(() => () => cancelDrag.current?.(), [open, workspaceCovered]);
 
 	// Freeze ChatStream virtual-step / rail measurements during the open/close
 	// width slide, settling once after the animation finishes.
@@ -201,20 +150,42 @@ export const SessionDock = memo(function SessionDock({
 	}, [open, snap, resizing]);
 
 	const startDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
-		e.preventDefault();
-		try {
-			e.currentTarget.setPointerCapture?.(e.pointerId);
-		} catch {
-			// Synthetic test PointerEvents without an active pointerId throw here.
-		}
-		dragRef.current = {
-			x: e.clientX,
-			width,
-			next: width,
-			frame: 0,
-			release: beginLayoutResize(),
+		if (
+			!open ||
+			workspaceCovered ||
+			cancelDrag.current ||
+			e.button !== 0 ||
+			!e.isPrimary
+		)
+			return;
+		const { currentTarget: handle, pointerId, clientX } = e;
+		let frame = 0;
+		let next = width;
+		// The dock hugs the right edge: dragging its handle left widens it.
+		const widthAt = (x: number) => clampDockWidth(width + clientX - x);
+		const finish = (commit?: number) => {
+			cancelDrag.current = null;
+			cancelAnimationFrame(frame);
+			release?.();
+			setDragWidth(null);
+			if (commit !== undefined) setWidth(commit);
 		};
-		setResizing(true);
+		const cancel = () => finish();
+		const release = captureResizePointer(handle, pointerId, cancel, {
+			move(event) {
+				next = widthAt(event.clientX);
+				if (!frame)
+					frame = requestAnimationFrame(() => {
+						frame = 0;
+						setDragWidth(next);
+					});
+			},
+			up: (event) => finish(widthAt(event.clientX)),
+		});
+		if (!release) return;
+		e.preventDefault();
+		cancelDrag.current = cancel;
+		setDragWidth(width);
 	};
 
 	const handleJobs = useCallback((next: BgJob[]) => onJobs?.(next), [onJobs]);
@@ -271,6 +242,7 @@ export const SessionDock = memo(function SessionDock({
 				data-resizing={resizing && open ? '' : undefined}
 				onPointerDown={startDrag}
 				onKeyDown={(e) => {
+					if (cancelDrag.current) return;
 					if (e.key === 'ArrowLeft') setWidth(width + 24);
 					else if (e.key === 'ArrowRight') setWidth(width - 24);
 				}}

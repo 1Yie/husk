@@ -11,6 +11,7 @@ import {
 	useState,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { shallow } from 'zustand/vanilla/shallow';
 import { listen } from '@tauri-apps/api/event';
 import { setCachedAttachmentImage } from '@/lib/attachment-cache';
 import {
@@ -75,10 +76,7 @@ import { useDockStore } from '@/features/chat/components/dock/state';
 import { openSettings } from '@/lib/settings-bus';
 import { AttachmentChips } from '@/features/chat/components/composer-bar/attachment-chips';
 import { isMentionQuery, TokenMirror } from './token-mirror';
-import {
-	splitLeadingToken,
-	type KnownLeadingTokens,
-} from './leading-token';
+import { splitLeadingToken, type KnownLeadingTokens } from './leading-token';
 import {
 	ModePicker,
 	PERMISSION_MODES,
@@ -162,6 +160,19 @@ function toolIcon(name: string) {
 	return <Wrench className={cls} />;
 }
 
+// A rejection or failed queue rollback can arrive after navigation. Keep
+// the draft, including attachment chips, with its original recipient.
+type Draft = {
+	text: string;
+	attachments: Attachment[];
+	settings?: DraftSessionSettings;
+};
+const detachedDrafts = new Map<string, Draft[]>();
+function preserveDraft(key: string, draft: Draft) {
+	detachedDrafts.set(key, [...(detachedDrafts.get(key) ?? []), draft]);
+	window.dispatchEvent(new CustomEvent('husk:detached-draft', { detail: key }));
+}
+
 function composerPlaceholder(streaming: boolean, officeMode?: boolean): string {
 	if (streaming) return '补充指示以调整生成…';
 	if (officeMode) return '说说你想做什么…';
@@ -178,12 +189,19 @@ export interface DraftSessionSettings {
 	orch?: agent.OrchMode;
 }
 
+export type EnsureDraftSession = (
+	settings: DraftSessionSettings,
+	stillSelected: () => boolean
+) => Promise<number | null>;
+
 export const ComposerBar = memo(
 	ComposerBarContent,
 	(previous, next) =>
 		previous.workspaceRoot === next.workspaceRoot &&
 		previous.sessionKey === next.sessionKey &&
 		previous.viewLoading === next.viewLoading &&
+		previous.onSendBlocked === next.onSendBlocked &&
+		previous.view.queueRevision === next.view.queueRevision &&
 		previous.hasChanges === next.hasChanges &&
 		previous.officeMode === next.officeMode &&
 		previous.showTodos === next.showTodos &&
@@ -194,6 +212,7 @@ export const ComposerBar = memo(
 function ComposerBarContent({
 	view,
 	viewLoading = false,
+	onSendBlocked,
 	hasChanges = view.changes.length > 0,
 	showTodos = true,
 	workspaceRoot,
@@ -204,6 +223,7 @@ function ComposerBarContent({
 }: {
 	view: SessionView;
 	viewLoading?: boolean;
+	onSendBlocked?: () => void;
 	hasChanges?: boolean;
 	showTodos?: boolean;
 	workspaceRoot?: string;
@@ -218,7 +238,7 @@ function ComposerBarContent({
 	onMentionOpenChange?: (open: boolean) => void;
 	/** Present when composing an unsent draft (`sessionId === 0`): creates the
 	 *  real session on first send, applying any local setting overrides. */
-	onEnsureSession?: (draft: DraftSessionSettings) => Promise<number | null>;
+	onEnsureSession?: EnsureDraftSession;
 }) {
 	const [text, setText] = useState('');
 	const [mode, setMode] = useState<string>('default');
@@ -258,21 +278,25 @@ function ComposerBarContent({
 		[workspaceRoot, sessionKey, sessionId]
 	);
 	const pushQueued = useCallback(
-		(expected: string[], items: string[]) =>
-			agent
-				.setQueued(expected, items, steerSession, view.queueRevision)
+		(expected: string[], items: string[], revision = view.queueRevision) => {
+			if (onSendBlocked) {
+				onSendBlocked();
+				return Promise.resolve(false);
+			}
+			return agent
+				.setQueued(expected, items, steerSession, revision)
 				.then(() => true)
 				.catch((e) => {
 					toast.error(`更新队列失败：${e}`);
 					return false;
-				}),
-		[steerSession, view.queueRevision]
+				});
+		},
+		[steerSession, view.queueRevision, onSendBlocked]
 	);
 	// Editing a queued row pulls it OUT of the kernel queue and into the composer
 	// (see `beginEditQueued`). `index` is where it sat, so a cancel or a steered
 	// resubmit puts it back in place; `stash` is the draft the composer held
 	// before the edit began, restored once the edit is over.
-	type Draft = { text: string; attachments: Attachment[] };
 	const [editing, setEditing] = useState<{
 		index: number;
 		payload: string;
@@ -310,6 +334,42 @@ function ComposerBarContent({
 		setDragOverlay(null);
 		dragDepthRef.current = 0;
 	}, [workspaceRoot, sessionKey]);
+
+	useEffect(() => {
+		draftSettingsRef.current = {};
+		if (!sessionKey) return;
+		const restore = (event?: Event) => {
+			if (sessionKeyRef.current !== sessionKey) return;
+			const pending = detachedDrafts.get(sessionKey);
+			if (!pending?.length) return;
+			const settings = pending.at(-1)?.settings;
+			// Navigation can leave draft mode before replacing the old root:0 key.
+			if (settings && !draftModeRef.current) return;
+			detachedDrafts.delete(sessionKey);
+			if (settings) {
+				// Keep any more recent choices made while the first send was pending.
+				const restored = { ...settings, ...draftSettingsRef.current };
+				draftSettingsRef.current = restored;
+				if (restored.permissionMode) setMode(restored.permissionMode);
+				if (restored.agentMode) setAgentMode(restored.agentMode);
+				// Initial restoration precedes the session's model read below.
+				if (event) void fetchModels(sessionKey);
+			}
+			setText((current) =>
+				[...pending.map((draft) => draft.text), current]
+					.filter(Boolean)
+					.join('\n')
+			);
+			setAttachments((current) => [
+				...pending.flatMap((draft) => draft.attachments),
+				...current,
+			]);
+			toast.info('未发送的消息已保留在草稿里');
+		};
+		restore();
+		window.addEventListener('husk:detached-draft', restore);
+		return () => window.removeEventListener('husk:detached-draft', restore);
+	}, [workspaceRoot, sessionKey, draftMode]);
 
 	const [activeModel, setActiveModel] = useState<string>('');
 	// Unknown until the first `model_info` lands — assumed configured so a slow
@@ -366,6 +426,14 @@ function ComposerBarContent({
 	// mode is what made plan mode look workspace-wide).
 	const sessionKeyRef = useRef(sessionKey);
 	sessionKeyRef.current = sessionKey;
+	const blockedRef = useRef(onSendBlocked);
+	blockedRef.current = onSendBlocked;
+	useLayoutEffect(() => {
+		sessionKeyRef.current = sessionKey;
+		return () => {
+			sessionKeyRef.current = undefined;
+		};
+	}, [sessionKey]);
 
 	// Model reads come from three unsynchronized triggers — mount/session
 	// change, `CONFIG_CHANGED_EVENT` (a settings save), and window focus —
@@ -395,11 +463,10 @@ function ComposerBarContent({
 			if (info) {
 				const draft = isDraft ? draftSettingsRef.current : {};
 				if (!opts?.preserveOrchAnim) setAnimateOrch(false);
-				setOrchMode(
-					info.orch_configured
-						? (draft.orch ?? info.active_orch ?? 'off')
-						: 'off'
-				);
+				const nextOrch = info.orch_configured
+					? (draft.orch ?? info.active_orch ?? 'off')
+					: 'off';
+				setOrchMode(nextOrch);
 				setOrchConfigured(!!info.orch_configured);
 				if (info.configured === false) setModelConfigured(false);
 				else setModelConfigured(true);
@@ -411,16 +478,26 @@ function ComposerBarContent({
 					(model) =>
 						model.model === nextModel && model.provider === nextProvider
 				);
-				setActiveThinkingLevel(
-					normalizeThinkingLevel(
-						draft.thinkingLevel ?? info.active_thinking_level,
-						active?.available_levels
-					)
+				const nextLevel = normalizeThinkingLevel(
+					draft.thinkingLevel ?? info.active_thinking_level,
+					active?.available_levels
 				);
+				const nextFast = effectiveFastTier(
+					active,
+					draft.fastMode ?? info.active_fast_mode
+				);
+				setActiveThinkingLevel(nextLevel);
 				setAnimateFastMode(false);
-				setActiveFastMode(
-					effectiveFastTier(active, draft.fastMode ?? info.active_fast_mode)
-				);
+				setActiveFastMode(nextFast);
+				// Explicit overrides must track the picker after a config refresh.
+				// Leave inherited defaults implicit and keep the selected deployment.
+				if (isDraft) {
+					const next = { ...draft };
+					if (draft.orch !== undefined) next.orch = nextOrch;
+					if (draft.thinkingLevel !== undefined) next.thinkingLevel = nextLevel;
+					if (draft.fastMode !== undefined) next.fastMode = nextFast;
+					draftSettingsRef.current = next;
+				}
 				setPermissionModes(info.permission_modes);
 				if (draft.permissionMode ?? info.active_permission_mode)
 					setMode((draft.permissionMode ?? info.active_permission_mode)!);
@@ -455,7 +532,6 @@ function ComposerBarContent({
 	useEffect(() => {
 		++fastModeSeq.current;
 		++orchSeq.current;
-		draftSettingsRef.current = {};
 		// Keep the displayed model/orchestrator state steady until the new session
 		// resolves, avoiding a flash of the outgoing model before `编排器`.
 		setOrchPending(false);
@@ -463,7 +539,7 @@ function ComposerBarContent({
 		setAnimateFastMode(false);
 		setFastModePending(false);
 		void fetchModels(sessionKey);
-	}, [workspaceRoot, sessionKey]);
+	}, [workspaceRoot, sessionKey, draftMode]);
 
 	// Settings saves broadcast CONFIG_CHANGED_EVENT — re-fetch so a
 	// newly added/edited model appears in the picker without remount.
@@ -1221,7 +1297,7 @@ function ComposerBarContent({
 	);
 	useEffect(() => {
 		setConfirmation(null);
-	}, [sessionKey, streaming, officeMode]);
+	}, [sessionKey, streaming, officeMode, onSendBlocked]);
 
 	const submit = async (confirmed?: string) => {
 		const trimmed = text.trim();
@@ -1260,10 +1336,23 @@ function ComposerBarContent({
 			runLocalCommand(localCommand.name);
 			return;
 		}
+		if (onSendBlocked) return onSendBlocked();
 		if (creatingRef.current) return;
 		// Attachments ride inside the prompt text — see `buildPayload` for the markers.
 		const payload = buildPayload(text, attachments);
 		const edit = editing;
+		const restoreDraft = (key = sessionKey) => {
+			if (edit) return;
+			if (
+				sessionKeyRef.current !== sessionKey &&
+				sessionKeyRef.current !== key
+			) {
+				if (key) preserveDraft(key, { text, attachments });
+				return;
+			}
+			setText((current) => (current ? `${text}\n${current}` : text));
+			setAttachments((current) => [...attachments, ...current]);
+		};
 		if (!edit) {
 			setText('');
 			setAttachments([]);
@@ -1271,10 +1360,17 @@ function ComposerBarContent({
 		let targetSession = steerSession;
 		const startedInDraft = draftMode;
 		if (startedInDraft && onEnsureSession) {
+			const settings = draftSettingsRef.current;
+			// A model refresh can replace the object without changing any
+			// choice. Only a changed selection invalidates its confirmation.
+			const stillSelected = () =>
+				sessionKeyRef.current === sessionKey &&
+				draftModeRef.current &&
+				shallow(draftSettingsRef.current, settings);
 			creatingRef.current = true;
 			let createdId: number | null = null;
 			try {
-				createdId = await onEnsureSession(draftSettingsRef.current);
+				createdId = await onEnsureSession(settings, stillSelected);
 			} catch (e) {
 				console.error('ensureSession failed:', e);
 				toast.error(`创建会话失败：${String(e)}`);
@@ -1282,14 +1378,22 @@ function ComposerBarContent({
 				creatingRef.current = false;
 			}
 			if (!createdId) {
-				if (!edit && sessionKeyRef.current === sessionKey) {
-					setText((current) => (current ? `${text}\n${current}` : text));
-					setAttachments((current) => [...attachments, ...current]);
+				if (sessionKey && !stillSelected()) {
+					return preserveDraft(sessionKey, { text, attachments, settings });
 				}
+				return restoreDraft();
+			}
+			if (draftSettingsRef.current === settings) draftSettingsRef.current = {};
+			targetSession = { root: steerSession.root, id: createdId };
+			const createdKey = `${targetSession.root}:${targetSession.id}`;
+			if (
+				blockedRef.current ||
+				(sessionKeyRef.current !== sessionKey &&
+					sessionKeyRef.current !== createdKey)
+			) {
+				restoreDraft(createdKey);
 				return;
 			}
-			draftSettingsRef.current = {};
-			targetSession = { root: steerSession.root, id: createdId };
 		}
 		try {
 			if (streaming && edit) {
@@ -1303,19 +1407,16 @@ function ComposerBarContent({
 		} catch (e) {
 			console.error('agent_cmd failed:', e);
 			toast.error(
-				streaming
-					? '入队失败——会话已不可用'
-					: '发送失败——会话已不可用，请重启会话'
+				e instanceof agent.UnconfirmedRequest
+					? e.message
+					: (streaming ? '入队失败：' : '发送失败：') +
+							(e instanceof Error ? e.message : String(e))
 			);
-			const activeKey = `${targetSession.root}:${targetSession.id}`;
-			if (
-				!edit &&
-				(sessionKeyRef.current === sessionKey ||
-					(startedInDraft && sessionKeyRef.current === activeKey))
-			) {
-				setText((current) => (current ? `${text}\n${current}` : text));
-				setAttachments((current) => [...attachments, ...current]);
-			}
+			restoreDraft(
+				startedInDraft
+					? `${targetSession.root}:${targetSession.id}`
+					: sessionKey
+			);
 			return;
 		}
 		if (edit && sessionKeyRef.current === sessionKey) {
@@ -1330,21 +1431,18 @@ function ComposerBarContent({
 	const steerNow = async (i: number) => {
 		const item = shown[i];
 		if (!canSteer(item)) return;
+		if (onSendBlocked) return onSendBlocked();
 		const store = useAgentStore.getState();
-		const remaining = shown.filter((_, j) => j !== i);
-		if (!(await pushQueued(shown, remaining))) return;
 		store.addPendingSteer(steerSession.root, steerSession.id, item);
 		try {
-			await agent.steer(item, steerSession);
+			await agent.promoteQueued(shown, i, steerSession, view.queueRevision);
 		} catch (e) {
 			store.dropPendingSteer(steerSession.root, steerSession.id, item);
-			toast.error(`插话失败：${e}`);
-			if (
-				!(await pushQueued(remaining, shown)) &&
-				sessionKeyRef.current === sessionKey
-			) {
-				setText((current) => current || item);
-			}
+			toast.error(
+				e instanceof agent.UnconfirmedRequest
+					? e.message
+					: '插话失败：' + String(e)
+			);
 		}
 	};
 
@@ -1429,7 +1527,13 @@ function ComposerBarContent({
 			generation !== editSeq.current ||
 			sessionKeyRef.current !== sessionKey
 		) {
-			await pushQueued(remaining, shown);
+			// This removal consumed exactly one revision. Never undo a later
+			// edit from another window, even when the list now looks identical.
+			const next =
+				view.queueRevision == null ? undefined : view.queueRevision + 1;
+			if (!(await pushQueued(remaining, shown, next)) && sessionKey) {
+				preserveDraft(sessionKey, { text: payload, attachments: [] });
+			}
 			return;
 		}
 		const draft = draftRef.current;
@@ -1659,7 +1763,9 @@ function ComposerBarContent({
 		agentMode === 'plan' && !streaming && lastPlan !== undefined;
 	const approvePlan = async () => {
 		if (!lastPlan) return;
+		if (onSendBlocked) return onSendBlocked();
 		await switchAgentMode('build');
+		if (sessionKeyRef.current !== sessionKey || blockedRef.current) return;
 		try {
 			// The serialized plan rides the approval prompt — the build turn gets
 			// the exact steps, not a pointer at scrollback.
@@ -1668,7 +1774,7 @@ function ComposerBarContent({
 				steerSession
 			);
 		} catch (e) {
-			console.error('approve-plan send failed:', e);
+			toast.error(e instanceof Error ? e.message : String(e));
 		}
 	};
 	const discardPlan = async () => {

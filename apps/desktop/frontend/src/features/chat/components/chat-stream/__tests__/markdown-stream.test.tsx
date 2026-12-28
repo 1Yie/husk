@@ -20,3 +20,22 @@ test('a burst of Chinese text fades in without a per-character queue', () => {
 		)
 	).toBe(true);
 });
+
+test('a growing answer sheds animation spans and keeps rendering full Markdown', () => {
+	const answer = (text: string) => (
+		<MemoStreamdown surface="answer" text={text} animating streamFx="animate" />
+	);
+	const prefix = '## 结论\n\n';
+	const { container, rerender } = render(answer(prefix + '先检查'));
+	expect(container.querySelector('[data-sd-animate]')).not.toBeNull();
+
+	const body = '这是持续输出的正文。'.repeat(500);
+	rerender(answer(prefix + body));
+	expect(container.querySelector('[data-sd-animate]')).toBeNull();
+	expect(container.querySelector('h2')).toHaveTextContent('结论');
+	expect(container.textContent).toContain(body);
+
+	rerender(answer(prefix + body + '\n\n## 新增内容'));
+	expect(container.querySelector('[data-sd-animate]')).toBeNull();
+	expect(container.querySelectorAll('h2')[1]).toHaveTextContent('新增内容');
+});

@@ -5,6 +5,7 @@ import { SessionDock } from '../index';
 import { readFileSync } from 'node:fs';
 import { URL as NodeURL } from 'node:url';
 import { useLayoutStore } from '@/app/layout/layout-store';
+import { isLayoutResizing } from '@/lib/layout-resize';
 import { deferred, mockCommand } from '@/test/tauri';
 import { useWorkspaceChanges } from '@/features/chat/hooks/use-workspace-changes';
 import {
@@ -49,6 +50,15 @@ const artifact = (path: string): Artifact => ({
 	tool: 'office_create',
 	updatedAt: 0,
 });
+
+const dragPointer = {
+	pointerId: 7,
+	pointerType: 'mouse',
+	isPrimary: true,
+	button: 0,
+	buttons: 1,
+	clientX: 500,
+};
 
 beforeEach(() => {
 	clearWorkspaceChanges();
@@ -261,45 +271,106 @@ describe('unified session dock', () => {
 		}
 	});
 
-	test.each(['pointerup', 'pointercancel', 'lostpointercapture', 'hide'])(
-		'width feedback and pending frames clear on %s',
-		async (ending) => {
-			const { rerender } = render(
-				<SessionDock changes={[]} artifacts={[]} open />
+	test.each([
+		'pointerup',
+		'pointercancel',
+		'lostpointercapture',
+		'blur',
+		'escape',
+		'buttons released',
+		'hide',
+		'covered',
+	])('width feedback and pending frames clear on %s', async (ending) => {
+		const { rerender } = render(
+			<SessionDock changes={[]} artifacts={[]} open />
+		);
+		const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
+		expect(handle).toHaveClass('workspace-dock__separator');
+		expect(handle).not.toHaveAttribute('data-resizing');
+		vi.spyOn(handle, 'hasPointerCapture').mockReturnValue(true);
+		const release = vi.spyOn(handle, 'releasePointerCapture');
+		fireEvent.pointerDown(handle, dragPointer);
+		expect(isLayoutResizing()).toBe(true);
+		expect(handle).toHaveAttribute('data-resizing');
+		fireEvent.pointerLeave(handle);
+		expect(handle).toHaveAttribute('data-resizing');
+		fireEvent.pointerMove(window, { ...dragPointer, clientX: 460 });
+		expect(localStorage.getItem('husk.dock.v1')).toBeNull();
+		const cancel = vi.spyOn(window, 'cancelAnimationFrame');
+		if (ending === 'hide') {
+			rerender(<SessionDock changes={[]} artifacts={[]} open={false} />);
+		} else if (ending === 'covered') {
+			rerender(<SessionDock changes={[]} artifacts={[]} workspaceCovered />);
+		} else if (ending === 'blur') {
+			fireEvent.blur(window);
+		} else if (ending === 'escape') {
+			fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+			fireEvent.keyDown(window, { key: 'Escape' });
+		} else if (ending === 'buttons released') {
+			fireEvent.pointerMove(window, {
+				...dragPointer,
+				buttons: 0,
+				clientX: 250,
+			});
+		} else {
+			fireEvent(
+				ending === 'lostpointercapture' ? handle : window,
+				new PointerEvent(ending, { ...dragPointer, buttons: 0, clientX: 460 })
 			);
-			const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
-			expect(handle).toHaveClass('workspace-dock__separator');
-			expect(handle).not.toHaveAttribute('data-resizing');
-			fireEvent.pointerDown(handle, { clientX: 500 });
-			expect(handle).toHaveAttribute('data-resizing');
-			fireEvent.pointerLeave(handle);
-			expect(handle).toHaveAttribute('data-resizing');
-			fireEvent.pointerMove(window, { clientX: 460 });
-			expect(localStorage.getItem('husk.dock.v1')).toBeNull();
-			const cancel = vi.spyOn(window, 'cancelAnimationFrame');
-			if (ending === 'hide') {
-				rerender(<SessionDock changes={[]} artifacts={[]} open={false} />);
-			} else {
-				fireEvent(
-					ending === 'lostpointercapture' ? handle : window,
-					new PointerEvent(ending)
-				);
-			}
-			expect(handle).not.toHaveAttribute('data-resizing');
-			expect(cancel).toHaveBeenCalled();
-			cancel.mockRestore();
-			const endedWidth = useDockStore.getState().width;
-			fireEvent.pointerMove(window, { clientX: 400 });
-			fireEvent.pointerUp(window);
-			await act(
-				() => new Promise((r) => requestAnimationFrame(() => r(undefined)))
-			);
-			expect(useDockStore.getState().width).toBe(endedWidth);
-			expect(handle).toHaveAttribute('aria-valuenow', String(endedWidth));
-			rerender(<SessionDock changes={[]} artifacts={[]} open />);
-			expect(handle).not.toHaveAttribute('data-resizing');
 		}
-	);
+		expect(release).toHaveBeenCalledWith(dragPointer.pointerId);
+		expect(isLayoutResizing()).toBe(false);
+		if (ending !== 'pointerup') {
+			expect(localStorage.getItem('husk.dock.v1')).toBeNull();
+			expect(useDockStore.getState().width).toBe(DOCK_DEFAULT_WIDTH);
+		}
+		expect(handle).not.toHaveAttribute('data-resizing');
+		expect(cancel).toHaveBeenCalled();
+		cancel.mockRestore();
+		const endedWidth = useDockStore.getState().width;
+		fireEvent.pointerMove(window, { ...dragPointer, clientX: 400 });
+		fireEvent.pointerUp(window, { ...dragPointer, buttons: 0, clientX: 400 });
+		await act(
+			() => new Promise((r) => requestAnimationFrame(() => r(undefined)))
+		);
+		expect(useDockStore.getState().width).toBe(endedWidth);
+		expect(handle).toHaveAttribute('aria-valuenow', String(endedWidth));
+		rerender(<SessionDock changes={[]} artifacts={[]} open />);
+		expect(handle).not.toHaveAttribute('data-resizing');
+	});
+
+	test('only the primary button and owning pointer can resize the dock', () => {
+		render(<SessionDock changes={[]} artifacts={[]} />);
+		const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
+		fireEvent.pointerDown(handle, { ...dragPointer, button: 2, buttons: 2 });
+		fireEvent.pointerDown(handle, { ...dragPointer, isPrimary: false });
+		expect(handle).not.toHaveAttribute('data-resizing');
+		fireEvent.pointerDown(handle, dragPointer);
+		const other = { ...dragPointer, pointerId: 8, clientX: 300 };
+		fireEvent.pointerDown(handle, other);
+		fireEvent.pointerMove(window, other);
+		fireEvent.pointerCancel(window, other);
+		fireEvent.lostPointerCapture(handle, other);
+		fireEvent.pointerUp(window, other);
+		expect(handle).toHaveAttribute('data-resizing');
+		fireEvent.pointerUp(window, { ...dragPointer, buttons: 0, clientX: 465 });
+		expect(useDockStore.getState().width).toBe(DOCK_DEFAULT_WIDTH + 35);
+		expect(isLayoutResizing()).toBe(false);
+	});
+
+	test('unmount releases capture and cancels an outstanding dock resize', () => {
+		const { unmount } = render(<SessionDock changes={[]} artifacts={[]} />);
+		const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
+		vi.spyOn(handle, 'hasPointerCapture').mockReturnValue(true);
+		const release = vi.spyOn(handle, 'releasePointerCapture');
+		fireEvent.pointerDown(handle, dragPointer);
+		fireEvent.pointerMove(window, { ...dragPointer, clientX: 410 });
+		unmount();
+		expect(isLayoutResizing()).toBe(false);
+		expect(release).toHaveBeenCalledWith(dragPointer.pointerId);
+		fireEvent.pointerUp(window, { ...dragPointer, buttons: 0, clientX: 410 });
+		expect(localStorage.getItem('husk.dock.v1')).toBeNull();
+	});
 
 	test('the workspace tools home uses a house icon without changing tool cards', () => {
 		render(
@@ -508,8 +579,8 @@ describe('unified session dock', () => {
 	test('a pointer drag commits its width once, on release', async () => {
 		render(<SessionDock changes={[change('a.ts')]} artifacts={[]} />);
 		const handle = screen.getByRole('separator', { name: '调整侧栏宽度' });
-		fireEvent.pointerDown(handle, { clientX: 500 });
-		fireEvent.pointerMove(window, { clientX: 460 });
+		fireEvent.pointerDown(handle, dragPointer);
+		fireEvent.pointerMove(window, { ...dragPointer, clientX: 460 });
 		// The panel follows the pointer on the next frame…
 		await act(
 			() => new Promise((r) => requestAnimationFrame(() => r(undefined)))
@@ -520,8 +591,8 @@ describe('unified session dock', () => {
 		// …but nothing is written while the drag is live.
 		expect(useDockStore.getState().width).toBe(DOCK_DEFAULT_WIDTH);
 		expect(localStorage.getItem('husk.dock.v1')).toBeNull();
-		fireEvent.pointerMove(window, { clientX: 450 });
-		fireEvent.pointerUp(window);
+		fireEvent.pointerMove(window, { ...dragPointer, clientX: 450 });
+		fireEvent.pointerUp(window, { ...dragPointer, buttons: 0, clientX: 450 });
 		expect(useDockStore.getState().width).toBe(DOCK_DEFAULT_WIDTH + 50);
 		expect(JSON.parse(localStorage.getItem('husk.dock.v1')!).width).toBe(
 			DOCK_DEFAULT_WIDTH + 50
@@ -541,10 +612,10 @@ describe('unified session dock', () => {
 		expect(frame.style.width).toBe(`${DOCK_DEFAULT_WIDTH}px`);
 		fireEvent.pointerDown(
 			screen.getByRole('separator', { name: '调整侧栏宽度' }),
-			{ clientX: 500 }
+			dragPointer
 		);
 		expect(frame.className).not.toMatch(/transition/);
-		fireEvent.pointerUp(window);
+		fireEvent.pointerUp(window, { ...dragPointer, buttons: 0 });
 	});
 
 	test('a snapped switch applies open and shut without the slide', () => {

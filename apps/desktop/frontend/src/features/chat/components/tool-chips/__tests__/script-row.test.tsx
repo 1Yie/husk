@@ -35,6 +35,14 @@ test('tool images load on demand, stay on the latest call and leave details alon
 				images: [
 					{ path: '/project/.husk/shot.png', media_type: 'image/png' },
 					{ path: '/other/restricted.png', media_type: 'image/png' },
+					{
+						path: '/private/core/device-observations/husk-observation-aBc123.png',
+						media_type: 'image/png',
+					},
+					{
+						path: '/private/core/device-observations/husk-observation-deleted.png',
+						media_type: 'image/png',
+					},
 				],
 			},
 		},
@@ -62,6 +70,12 @@ test('tool images load on demand, stay on the latest call and leave details alon
 		data: 'YWJj',
 		mime: 'image/png',
 	}));
+	const device = vi.fn((args?: Record<string, unknown>) => {
+		const { name } = args?.payload as { name: string };
+		if (name.endsWith('deleted.png')) throw Error('expired');
+		return { kind: 'image', name, data: 'YWJj', mime: 'image/png' };
+	});
+	mockCommand('agent_session', device, 'device_image');
 	mockCommand('workspace_preview_file', preview);
 	renderWithProviders(
 		<ChatStream view={view} workspaceRoot="/project" sessionKey="/project:7" />
@@ -77,6 +91,20 @@ test('tool images load on demand, stay on the latest call and leave details alon
 	fireEvent.click(screen.getByRole('button', { name: '下一张' }));
 	expect(await screen.findByRole('alert')).toHaveTextContent(
 		'图片不在已授权的工作区内'
+	);
+	expect(device).not.toHaveBeenCalled();
+	fireEvent.click(screen.getByRole('button', { name: '下一张' }));
+	expect(
+		await screen.findByRole('img', { name: 'husk-observation-aBc123.png' })
+	).toBeVisible();
+	expect(device.mock.calls[0][0]).toMatchObject({
+		path: '/project',
+		id: 7,
+		payload: { name: 'husk-observation-aBc123.png' },
+	});
+	fireEvent.click(screen.getByRole('button', { name: '下一张' }));
+	expect(await screen.findByRole('alert')).toHaveTextContent(
+		'截图已过期或不属于当前会话'
 	);
 	expect(preview).toHaveBeenCalledTimes(1);
 	fireEvent.click(screen.getByRole('button', { name: '关闭图片' }));

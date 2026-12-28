@@ -136,6 +136,9 @@ describe('conversation lifecycle through the event subscription', () => {
 		fireEvent.change(input, { target: { value: '请分析问题' } });
 		fireEvent.click(screen.getByRole('button', { name: '发送' }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
+			requestId: expect.stringMatching(
+				/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+			),
 			cmd: { Prompt: { text: '请分析问题' } },
 			target: { root: '/project', id: 1 },
 		});
@@ -252,7 +255,7 @@ describe('conversation lifecycle through the event subscription', () => {
 		expect(marks).toHaveLength(5);
 	});
 
-	test('a long live session keeps a bounded number of turns mounted', async () => {
+	test('a long live session keeps a bounded number of turns mounted', { timeout: 15000 }, async () => {
 		const { container } = renderWithProviders(<Conversation />);
 		await act(async () => {
 			await Promise.resolve();

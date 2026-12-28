@@ -98,50 +98,13 @@ import {
 } from '@/components/linked-roots';
 import { SidebarScroll } from '@/components/sidebar-scroll';
 import { cn } from '@/lib/utils';
-import {
-	BORDER_OVERLAY_DIVIDER,
-	INK_OVERLAY_DESTRUCTIVE,
-	INK_OVERLAY_SECONDARY,
-	OVERLAY_HEADING,
-	SURFACE_OVERLAY_HOVER,
-} from '@/lib/theme';
-import {
-	useNotifications,
-	useUnreadCount,
-	markRead,
-	markAllRead,
-	markSessionRead,
-	clearAll,
-	notificationHeadline,
-	useSessionTitles,
-	type AppNotification,
-	type NotificationKind,
-} from '@/lib/notifications';
+import { INK_OVERLAY_DESTRUCTIVE } from '@/lib/theme';
+import { useUnreadCount } from '@/lib/notifications';
+import { NotificationPanel } from './notification-panel';
 
 /** Cross-project recent list cap — everything beyond it stays reachable by
  *  opening the owning project in 项目. */
 const RECENT_LIMIT = 6;
-
-/** Unread marker colour per kind — the row's only severity cue. */
-const NOTIFY_DOT: Record<NotificationKind, string> = {
-	turn: 'bg-blue-500',
-	attention: 'bg-amber-500',
-	error: 'bg-red-500',
-};
-
-/** Popover timestamp — clock time for today, day + time for anything older.
- *  A bare time on yesterday's row reads as "just now". */
-function notifyStamp(ts: number): string {
-	const d = new Date(ts);
-	const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-	const day = (x: Date) => `${x.getFullYear()}-${x.getMonth()}-${x.getDate()}`;
-	const today = new Date();
-	if (day(d) === day(today)) return time;
-	const yesterday = new Date(today);
-	yesterday.setDate(today.getDate() - 1);
-	if (day(d) === day(yesterday)) return `昨天 ${time}`;
-	return `${d.getMonth() + 1}月${d.getDate()}日 ${time}`;
-}
 
 /** Binary office documents that cannot render inside the read-only text/image
  *  dock preview — default clicks open them directly in the system app. */
@@ -165,7 +128,9 @@ const ART_GROUPS: { key: string; label: string; rep: string }[] = [
  *  `Makefile`) and dotfiles (`.env`) return `''`. */
 function fileExt(name: string): string {
 	const dot = name.lastIndexOf('.');
-	return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : '';
+	return dot > 0 && dot < name.length - 1
+		? name.slice(dot + 1).toLowerCase()
+		: '';
 }
 
 function artCategory(f: RecentArtifact): string {
@@ -309,7 +274,6 @@ export function SessionSidebar({
 	const [notifyOpen, setNotifyOpen] = useState(false);
 
 	const initialBusyShown = useDelayedFlag(!projectsLoaded);
-	const notifications = useNotifications();
 	const unreadCount = useUnreadCount();
 	// The office pseudo-workspace arrives in the same project list flagged
 	// `office`. It's never a project row — it drives the header tab (工作 ↔
@@ -325,21 +289,6 @@ export function SessionSidebar({
 	useRegisterCommand('mode-office', () => {
 		if (officeProject) onSwitchMode?.(officeProject.root);
 	});
-	// Rows are named the way the desktop toast was — one headline rule, fed by
-	// the title index the app shell keeps current.
-	const sessionTitles = useSessionTitles();
-	const titleFor = (n: AppNotification): string =>
-		notificationHeadline(n, sessionTitles);
-	const openNotification = (n: AppNotification) => {
-		setNotifyOpen(false);
-		if (n.root === undefined || n.session === undefined) {
-			markRead(n.id);
-			return;
-		}
-		// The whole conversation counts as seen once it is in front of the user.
-		markSessionRead(n.root, n.session);
-		onOpenSession(n.root, n.session);
-	};
 	// Global recents: every *project's* conversations merged. Globally pinned
 	// sessions are always listed, ahead of the RECENT_LIMIT newest others, so
 	// the top of the sidebar answers "what was I just doing" while global pins
@@ -615,7 +564,8 @@ export function SessionSidebar({
 											`relative inline-flex h-[22px] w-12 cursor-pointer
 											items-center justify-center gap-1 rounded px-0 py-0
 											text-[11px] font-normal transition-none
-											focus-visible:outline-2 focus-visible:outline-offset-[-2px]`,
+											focus-visible:outline-2
+											focus-visible:outline-offset-[-2px]`,
 											!officeMode
 												? 'text-neutral-800'
 												: 'text-text-secondary hover:text-neutral-700'
@@ -651,8 +601,9 @@ export function SessionSidebar({
 											`relative inline-flex h-[22px] w-12 cursor-pointer
 											items-center justify-center gap-1 rounded px-0 py-0
 											text-[11px] font-normal transition-none
-											disabled:cursor-default disabled:opacity-100
-											focus-visible:outline-2 focus-visible:outline-offset-[-2px]`,
+											focus-visible:outline-2
+											focus-visible:outline-offset-[-2px]
+											disabled:cursor-default disabled:opacity-100`,
 											officeMode
 												? 'text-neutral-800'
 												: 'text-text-secondary hover:text-neutral-700'
@@ -747,7 +698,10 @@ export function SessionSidebar({
 											<Plus className="h-3.5 w-3.5" />
 										</button>
 									</TooltipTrigger>
-									<TooltipContent side="right" className="text-xs">
+									<TooltipContent
+										side="top"
+										className="pointer-events-none text-xs"
+									>
 										<ShortcutHint action="new-session">新建会话</ShortcutHint>
 									</TooltipContent>
 								</Tooltip>
@@ -860,7 +814,10 @@ export function SessionSidebar({
 									)}
 								</div>
 							</SidebarScroll>
-							<div className="flex flex-none items-center justify-between gap-2 px-4 pt-2 pb-1">
+							<div
+								className="flex flex-none items-center justify-between gap-2
+									px-4 pt-2 pb-1"
+							>
 								<span className="text-[13px] font-medium text-neutral-600">
 									产物
 								</span>
@@ -964,7 +921,7 @@ export function SessionSidebar({
 											aria-label={'移除 SSH 项目 ' + project.name}
 											title="移除项目"
 											className="p-1 text-neutral-500 opacity-0
-												group-hover:opacity-100 group-focus-within:opacity-100
+												group-focus-within:opacity-100 group-hover:opacity-100
 												focus-visible:opacity-100
 												[@media(hover:none)]:opacity-100"
 											onClick={() =>
@@ -1071,107 +1028,23 @@ export function SessionSidebar({
 							<PopoverContent
 								side="top"
 								align="start"
-								className="w-72 overflow-hidden p-0 text-xs"
+								collisionPadding={8}
+								aria-label="通知中心"
+								onOpenAutoFocus={(event) => {
+									event.preventDefault();
+									(event.currentTarget as HTMLElement).focus();
+								}}
+								tabIndex={-1}
+								className="w-[min(340px,calc(100vw-16px))] overflow-hidden p-0
+									text-xs"
 							>
-								<div
-									className="flex items-center justify-between px-3 pt-2.5 pb-2"
-								>
-									<div className={OVERLAY_HEADING}>通知</div>
-									<div className="flex items-center gap-2.5">
-										{unreadCount > 0 && (
-											<button
-												type="button"
-												onClick={() => markAllRead()}
-												className={cn(
-													`cursor-pointer text-[11px] transition-colors
-													hover:text-neutral-800`,
-													INK_OVERLAY_SECONDARY
-												)}
-											>
-												全部已读
-											</button>
-										)}
-										{notifications.length > 0 && (
-											<button
-												type="button"
-												onClick={() => clearAll()}
-												className={cn(
-													`cursor-pointer text-[11px] transition-colors
-													hover:text-neutral-800`,
-													INK_OVERLAY_SECONDARY
-												)}
-											>
-												清空
-											</button>
-										)}
-									</div>
-								</div>
-								{notifications.length === 0 ? (
-									<div className={cn('px-3 pb-3', INK_OVERLAY_SECONDARY)}>
-										暂无通知。
-									</div>
-								) : (
-									<div
-										data-tauri-drag-region="false"
-										className={cn(
-											'max-h-64 overflow-y-auto border-t',
-											BORDER_OVERLAY_DIVIDER
-										)}
-									>
-										{notifications.map((n) => (
-											<button
-												key={n.id}
-												type="button"
-												onClick={() => openNotification(n)}
-												className={cn(
-													`flex w-full cursor-pointer items-start gap-2 px-3
-														py-2 text-left transition-colors`,
-													SURFACE_OVERLAY_HOVER
-												)}
-											>
-												{/* The dot keeps its slot once read, so the row's text
-                            edge does not shift under the pointer. */}
-												<span
-													className={cn(
-														'mt-1.5 h-1.5 w-1.5 flex-none rounded-full',
-														n.read ? 'bg-transparent' : NOTIFY_DOT[n.kind]
-													)}
-												/>
-												<span className="min-w-0 flex-1">
-													<span
-														className={cn(
-															'block truncate',
-															n.read
-																? INK_OVERLAY_SECONDARY
-																: 'font-medium text-neutral-800'
-														)}
-													>
-														{titleFor(n)}
-													</span>
-													{n.body && (
-														<span
-															className={cn(
-																'mt-0.5 line-clamp-2 block break-words',
-																INK_OVERLAY_SECONDARY
-															)}
-															title={n.body}
-														>
-															{n.body}
-														</span>
-													)}
-													<span
-														className={cn(
-															'mt-0.5 block text-[10.5px]',
-															INK_OVERLAY_SECONDARY
-														)}
-													>
-														{notifyStamp(n.ts)}
-													</span>
-												</span>
-											</button>
-										))}
-									</div>
-								)}
+								<NotificationPanel
+									projects={projects}
+									onOpen={(root, session) => {
+										setNotifyOpen(false);
+										onOpenSession(root, session);
+									}}
+								/>
 							</PopoverContent>
 						</Popover>
 					</div>
@@ -1512,10 +1385,10 @@ function SessionItem({
 							text-neutral-500 opacity-0 backdrop-blur-sm transition-opacity
 							group-focus-within:pointer-events-auto
 							group-focus-within:opacity-100 group-hover:pointer-events-auto
-							group-hover:opacity-100 focus-visible:pointer-events-auto
-							focus-visible:opacity-100
+							group-hover:opacity-100
 							hover:bg-[color-mix(in_srgb,var(--husk-n300)_60%,transparent)]
-							hover:text-neutral-700 data-[state=open]:pointer-events-auto
+							hover:text-neutral-700 focus-visible:pointer-events-auto
+							focus-visible:opacity-100 data-[state=open]:pointer-events-auto
 							data-[state=open]:opacity-100
 							[@media(hover:none)]:pointer-events-auto
 							[@media(hover:none)]:opacity-100"

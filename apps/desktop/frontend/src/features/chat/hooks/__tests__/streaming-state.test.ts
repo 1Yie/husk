@@ -158,6 +158,117 @@ describe('composer streaming boundary', () => {
 	});
 });
 
+test('session costs are absolute across requests, model changes, compaction and history clearing', () => {
+	const cost = (total: number): UiEvent => ({
+		Custom: { kind: 'husk:session_cost', payload: { total, partial: false } },
+	});
+	const updated = applyEvents(emptyView(), [
+		cost(0.125),
+		{ UserPrompt: 'next' },
+		{ Custom: { kind: 'usage.deployment', payload: { model: 'new' } } },
+		{
+			Usage: {
+				prompt_tokens: 300,
+				completion_tokens: 5,
+				context_window: 2048,
+				cached_tokens: 10,
+			},
+		},
+		cost(0.25),
+		cost(0.25),
+		{ Custom: { kind: 'husk:usage_cache_write', payload: 40 } },
+	]);
+	expect(updated.sessionCost).toEqual({ total: 0.25, partial: false });
+	expect(updated.usage).toMatchObject({
+		model: 'new',
+		prompt: 300,
+		cacheWriteTokens: 40,
+	});
+	const compacted = applyEvent(updated, {
+		Compacted: {
+			before_tokens: 300,
+			after_tokens: 20,
+			removed_messages: 2,
+			note: '',
+			manual: true,
+			context_window: 2048,
+		},
+	});
+	expect(compacted.sessionCost).toEqual(updated.sessionCost);
+	const cleared = applyEvent(compacted, {
+		Custom: { kind: 'husk:history_cleared', payload: {} },
+	});
+	expect(cleared.sessionCost).toEqual(updated.sessionCost);
+	expect(cleared.usage.prompt).toBe(0);
+	const invalid = applyEvent(cleared, {
+		Custom: {
+			kind: 'husk:session_cost',
+			payload: { total: 'bad', partial: true },
+		},
+	});
+	expect(invalid.sessionCost).toEqual(updated.sessionCost);
+});
+
+test('compaction affects only estimated occupancy until a measured request replaces it', () => {
+	const previous = applyEvents(emptyView(), [
+		{
+			Custom: {
+				kind: 'usage.deployment',
+				payload: { model: 'A', provider: 'P' },
+			},
+		},
+		{
+			Usage: {
+				prompt_tokens: 900,
+				completion_tokens: 12,
+				cached_tokens: 700,
+				context_window: 1000,
+			},
+		},
+		{ Custom: { kind: 'husk:usage_cache_write', payload: 50 } },
+		{ Custom: { kind: 'husk:context_breakdown', payload: { tools: 200 } } },
+	]);
+	const compacted = applyEvent(previous, {
+		Compacted: {
+			before_tokens: 900,
+			after_tokens: 100,
+			removed_messages: 3,
+			note: '',
+			manual: true,
+			context_window: 2000,
+		},
+	});
+	expect(compacted.compactedPrompt).toBe(100);
+	expect(compacted.usage).toEqual(previous.usage);
+	expect(compacted.contextBreakdown).toEqual(previous.contextBreakdown);
+	const empty = applyEvent(compacted, {
+		Usage: {
+			prompt_tokens: 0,
+			completion_tokens: 0,
+			context_window: 2000,
+			cached_tokens: 0,
+		},
+	});
+	expect(empty.compactedPrompt).toBe(100);
+	const stale = applyEvents(empty, [
+		{ Custom: { kind: 'husk:usage_cache_write', payload: 99 } },
+		{ Custom: { kind: 'husk:context_breakdown', payload: { tools: 1 } } },
+	]);
+	expect(stale.usage).toEqual(previous.usage);
+	expect(stale.contextBreakdown).toEqual(previous.contextBreakdown);
+	const next = applyEvent(empty, {
+		Usage: {
+			prompt_tokens: 140,
+			completion_tokens: 10,
+			context_window: 2000,
+			cached_tokens: 0,
+		},
+	});
+	expect(next.compactedPrompt).toBeUndefined();
+	expect(next.contextBreakdown).toBeUndefined();
+	expect(next.usage.prompt).toBe(140);
+});
+
 test('cache writes ride the product event after their Usage', () => {
 	const usage: UiEvent = {
 		Usage: {
@@ -607,7 +718,8 @@ test('a mid-turn compaction does not split the answer into two bubbles', () => {
 		text: '前半段，后半段。',
 		streaming: true,
 	});
-	expect(view.usage.prompt).toBe(100);
+	expect(view.usage.prompt).toBe(0);
+	expect(view.compactedPrompt).toBe(100);
 	expect(view.items.at(-1)).toMatchObject({
 		kind: 'compaction',
 		stats: { before: 900, after: 100, removed: 3, remaining: 900 },

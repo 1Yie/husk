@@ -1,6 +1,6 @@
 // Husk's read-only subset of OpenUI Lang. Only literal positional arguments
 // reach the SDK, never actions, bindings, function calls or tool expressions.
-import catalog from '../../../../../../../husk-host/assets/openui.json';
+import catalog from '../../../../../../../../crates/ipc/assets/openui.json';
 export type Kind = keyof typeof catalog;
 export { catalog };
 export type Cell = string | number;

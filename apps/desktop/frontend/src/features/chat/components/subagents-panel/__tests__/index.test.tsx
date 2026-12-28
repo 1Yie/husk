@@ -127,6 +127,7 @@ describe('子代理 view', () => {
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SteerChild: { child_id: 3, text: '先看中间件' } },
 			target: { root: '/project', id: 1 },
+			requestId: expect.stringMatching(/^[a-f0-9-]{36}$/),
 		});
 		// The kernel echoes the steer back as a `subagent:steer` custom event, so
 		// the box empties and nothing is drawn locally.

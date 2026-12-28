@@ -151,8 +151,9 @@ function loadMermaidPlugin(): Promise<DiagramPlugin> {
 	return mermaidPluginPromise;
 }
 
-// Streamdown splits CJK into individual characters. Its backlog limit is
-// soft, so disable staggering to let the entire incoming chunk fade in at once.
+// Streamdown wraps each CJK character in a span. Bound the number of animated
+// nodes while leaving the complete Markdown and streaming plugins intact.
+const MAX_ANIMATED_CHARS = 2048;
 const streamdownAnimate = {
 	animation: 'blurIn',
 	duration: 150,
@@ -336,7 +337,11 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 			icons={streamdownIcons}
 			translations={streamdownTranslations}
 			controls={streamdownControls}
-			animated={streamFx === 'animate' ? streamdownAnimate : undefined}
+			animated={
+				streamFx === 'animate' && text.length <= MAX_ANIMATED_CHARS
+					? streamdownAnimate
+					: undefined
+			}
 		>
 			{text}
 		</Streamdown>

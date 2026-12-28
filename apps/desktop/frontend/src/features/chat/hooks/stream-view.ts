@@ -5,6 +5,7 @@
 import type { AgentState, ApprovalActions, PlanPayload } from '@/types';
 import type { SessionChild } from '@/features/chat/hooks/running-children';
 import type { CodeModeState } from '@/lib/agent-ipc/code-mode';
+import type { SessionCost } from '@/lib/agent-ipc/sessions';
 
 /** One run inside a delegated child's body. A text run is the child's streamed
  *  answer, a thinking run its reasoning — both drawn where they happened; a tool
@@ -358,8 +359,12 @@ export interface SessionView {
 	 *  turn settles. */
 	turnStartedAt?: number;
 	compactionStartedAt?: number;
+	/** Occupancy of the summarized context, independent of the last request. */
+	compactedPrompt?: number;
 	orchModel?: string;
 	usageProvider?: string;
+	/** Independent of the latest usage and the currently selected model. */
+	sessionCost?: SessionCost;
 	usage: {
 		provider?: string;
 		model?: string;
@@ -399,8 +404,11 @@ export interface SessionView {
 	queuedPrompts: string[];
 	queueRevision?: number;
 	historyConflict?: boolean;
+	conflictId?: string;
 	instance?: number;
 	historyRevision?: string;
+	interruptedRequests?: import('@/lib/agent-ipc/sessions').InterruptedRequest[];
+	editorActive?: boolean;
 	interrupted?: { id: number; text: string } | null;
 	/** Steers the composer has sent that the host has not echoed back yet —
 	 *  the「等待插入」rows above the input. The host says nothing when it takes

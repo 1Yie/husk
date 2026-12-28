@@ -1,4 +1,4 @@
-import { controlStatus } from './control-receipt';
+import { computerDetail, controlStatus } from './control-receipt';
 import { useWorkspaceNavigation, webAddress } from '@/lib/workspace-navigation';
 import { resolveWorkspaceLink } from '@/features/workspace-files/lib/file-reference';
 import { memo, useContext, useMemo, useRef, useState } from 'react';
@@ -216,7 +216,8 @@ function normalizeDetailText(detailText: string): string {
 function scriptToolBreakdown(children: ToolChipRow[]) {
 	const counts = new Map<string, number>();
 	for (const child of children) {
-		counts.set(child.label, (counts.get(child.label) ?? 0) + 1);
+		const key = child.label === 'skill' ? toolAction(child).name : child.label;
+		counts.set(key, (counts.get(key) ?? 0) + 1);
 	}
 	return Array.from(counts, ([name, count]) =>
 		count === 1
@@ -287,23 +288,25 @@ export type ToolChipRow = {
  *  While the round's calls are queued the header counts them, so the collapsed
  *  row says that work is still to come instead of reading as finished. */
 export function toolActivityPreview(rows: ToolChipRow[]): string {
+	const preview = (item: ToolChipRow) => {
+		const { name, detail } =
+			item.label === 'skill'
+				? toolAction(item)
+				: { name: displayToolLabel(item.label), detail: formatChipArgs(item) };
+		return detail ? `${name} ${detail}` : name;
+	};
 	const row = rows.find((item) => item.status === 'running');
 	if (row) {
 		if (row.children?.some((item) => item.status === 'running')) {
 			const active = toolActivityPreview(row.children);
 			return row.label === 'codemode' ? `Code Mode 调用 ${active}` : active;
 		}
-		const args = formatChipArgs(row);
-		const label = displayToolLabel(row.label);
-		return args ? `${label} ${args}` : label;
+		return preview(row);
 	}
 	const queued = rows.filter((item) => item.status === 'queued').length;
 	if (queued > 0) return `${queued} 个调用排队中`;
 	const last = rows[rows.length - 1];
-	if (!last) return '';
-	const args = formatChipArgs(last);
-	const label = displayToolLabel(last.label);
-	return args ? `${label} ${args}` : label;
+	return last ? preview(last) : '';
 }
 
 function DetailLines({
@@ -329,7 +332,9 @@ function DetailLines({
 		() =>
 			source || label === 'codemode'
 				? detailText
-				: normalizeDetailText(detailText),
+				: normalizeDetailText(
+						label === 'computer' ? computerDetail(detailText) : detailText
+					),
 		[detailText, source, label]
 	);
 	const lines = useMemo(() => clean.split('\n'), [clean]);
@@ -465,7 +470,12 @@ export function ToolChips({
 		const root = workspaceRoot || navigation?.root;
 		const images =
 			root && row.imagePaths?.length
-				? { root, paths: row.imagePaths, linked: navigation?.linked }
+				? {
+						root,
+						paths: row.imagePaths,
+						linked: navigation?.linked,
+						sessionKey,
+					}
 				: null;
 		if (row.kind === 'agent') {
 			return (
@@ -721,7 +731,9 @@ export function ToolChips({
 								className="shrink-0 opacity-80"
 							/>
 							<span className="shrink-0">{delegates ? '委派结果' : label}</span>
-							{localized && <span className="sr-only">{name}</span>}
+							{localized && (row.label !== 'skill' || label !== name) && (
+								<span className="sr-only">{name}</span>
+							)}
 							{inlineImage ? (
 								imageLink
 							) : displayChipText ? (

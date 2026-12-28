@@ -67,6 +67,32 @@ export function parseControlReceipt(detailText: string) {
 	};
 }
 
+// Keep the model's verification instructions out of expanded desktop rows.
+// Never edit the original tool result or the attached observation.
+export function computerDetail(text: string) {
+	const header =
+		/^Computer action: effect=(?:verified|unverified|unchanged)\r?\n/.exec(
+			text
+		);
+	if (header) {
+		const body = text.slice(header[0].length);
+		return body.replace(/^([^\r\n]*) \(delivery=\w+\) [^\r\n]*/, '$1');
+	}
+	const receipt = parseControlReceipt(text);
+	if (!receipt || !('effect' in receipt.parsed)) return text;
+	const { parsed } = receipt;
+	delete parsed.effect;
+	delete parsed.actionDispatched;
+	delete parsed.next;
+	if (Array.isArray(parsed.steps)) {
+		for (const step of parsed.steps) {
+			delete step.delivery;
+			delete step.effect;
+		}
+	}
+	return JSON.stringify(parsed);
+}
+
 export function controlStatus(label: string, text: string) {
 	if (label !== 'computer' && label !== 'browser_act') return;
 	const receipt = parseControlReceipt(text);
@@ -84,7 +110,7 @@ export function controlStatus(label: string, text: string) {
 		receipt.report;
 	const parts = [];
 	if (interrupted) {
-		if (dispatched) parts.push('已派发，需核对');
+		if (label === 'browser_act' && dispatched) parts.push('已派发，需核对');
 		else if (reason === 'scroll_no_movement') parts.push('未滚动');
 		else if (!failed) parts.push('已中断');
 	}
