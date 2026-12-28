@@ -78,37 +78,11 @@ pub(super) fn topic(n: &Revision) -> &'static str {
     if n.layer == Layer::Procedure {
         return "操作流程";
     }
-    let text = n.text().to_lowercase();
-    for (label, tokens) in [
-        (
-            "发布部署",
-            &["发布", "部署", "回滚", "deploy", "release", "rollout"][..],
-        ),
-        (
-            "构建与测试",
-            &[
-                "构建", "测试", "编译", "build", "test", "cargo", "pnpm", "npm", "bun",
-            ],
-        ),
-        ("记忆系统", &["记忆", "知识库", "memory", "wiki"]),
-        ("数据存储", &["数据库", "存储", "sql", "database", "redb"]),
-        (
-            "界面交互",
-            &[
-                "界面", "交互", "组件", "布局", "样式", "前端", "frontend", "react",
-            ],
-        ),
-        (
-            "架构决策",
-            &["架构", "依赖", "模块", "architecture", "module"],
-        ),
-        ("项目配置", &["配置", "config", ".json", ".toml"]),
-    ] {
-        if tokens.iter().any(|v| text.contains(v)) {
-            return label;
-        }
+    // Group observations by their provenance, never by words in their contents.
+    match n.basis {
+        Basis::Observed => "工作区事实",
+        _ => "项目约定",
     }
-    "项目约定"
 }
 
 fn key_for(n: &Revision) -> Res<String> {
@@ -215,10 +189,20 @@ impl MemoryStore {
             snapshot = self.snapshot()?;
         }
         let mut existing = BTreeMap::new();
+        let mut topics = BTreeMap::new();
         let mut titles = BTreeSet::new();
         for p in self.stored_pages()? {
             titles.insert(p.page.draft.title.clone());
             if let Some(m) = &p.page.managed {
+                if let Some((topic, _)) = m
+                    .key
+                    .strip_prefix("page/wiki/")
+                    .and_then(|key| key.rsplit_once('/'))
+                {
+                    for item in &m.references {
+                        topics.insert(item.id, topic.to_owned());
+                    }
+                }
                 existing.insert(m.key.clone(), p);
             }
         }
@@ -240,7 +224,10 @@ impl MemoryStore {
         let mut plans = vec![];
         let mut groups: BTreeMap<&str, Vec<Reference>> = BTreeMap::new();
         for (key, n) in unique {
-            let topic = topic(n);
+            let topic = topics
+                .get(&n.id)
+                .map(String::as_str)
+                .unwrap_or_else(|| topic(n));
             let title = existing
                 .get(&key)
                 .map(|p| p.page.draft.title.clone())
@@ -415,7 +402,7 @@ mod tests {
                 .unwrap()
         };
         let mut p = wiki();
-        assert!(p.generated.contains("[[发布部署"));
+        assert!(p.generated.contains("[[项目约定"));
         p.draft.markdown = "人工批注".into();
         let d = s.save_page(p.draft).unwrap().draft;
         s.lock_page(d.id, d.version, true).unwrap();

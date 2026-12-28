@@ -37,36 +37,50 @@ pub(super) fn safe(n: &Revision) -> bool {
         .any(|s| text.contains(s))
 }
 
-// Require the complete value. In particular "don't remember X" and questions
-// containing X do not express a preference.
-pub(super) fn explicit(task: &str, value: &str) -> bool {
-    let task = task.trim().trim_end_matches(['。', '.', '！', '!']);
+// Only the documented, delimited note syntax supplies direct evidence.
+// Ordinary prose (including preferences quoted in a question) stays a candidate.
+fn direct_note(task: &str) -> Option<&str> {
+    let task = task.trim();
     if task.contains(['\n', '\r', '?', '？']) || looks_secret(task) {
-        return false;
+        return None;
     }
-    let value = value.trim().trim_end_matches(['。', '.', '！', '!']);
-    let lower = task.to_lowercase();
-    [
-        "请记住",
-        "记住",
-        "以后",
-        "今后",
-        "我希望以后",
-        "我喜欢",
-        "我偏好",
-        "remember ",
-        "please remember ",
-        "i prefer ",
-        "always ",
-        "from now on ",
-    ]
-    .iter()
-    .any(|prefix| {
-        lower.strip_prefix(prefix).is_some_and(|rest| {
-            let rest = rest.trim_start_matches([' ', ':', '：', ',', '，']);
-            !rest.is_empty() && (rest == value.to_lowercase() || task == value)
-        })
+    let (command, value) = task.split_once([':', '：'])?;
+    if !matches!(command.trim(), "记住" | "请记住")
+        && !command.trim().eq_ignore_ascii_case("remember")
+    {
+        return None;
+    }
+    let value = value.trim();
+    (!value.is_empty() && value.len() <= 600).then_some(value)
+}
+
+pub(super) fn explicit(task: &str, value: &str) -> bool {
+    direct_note(task).is_some_and(|note| {
+        let clean = |s: &str| {
+            s.trim()
+                .trim_end_matches(['。', '.', '！', '!'])
+                .to_lowercase()
+        };
+        let value = clean(value);
+        !value.is_empty() && clean(note) == value
     })
+}
+
+#[test]
+fn ordinary_language_is_not_a_memory_command() {
+    for text in [
+        "以后用中文",
+        "我喜欢中文",
+        "always 中文",
+        "I prefer 中文",
+        "请记住：中文？",
+        "解释记住：中文",
+    ] {
+        assert!(!explicit(text, "中文"), "{text}");
+    }
+    assert!(explicit("记住：中文。", "中文"));
+    assert!(explicit("Remember: 中文", "中文"));
+    assert!(!explicit("记住：中文", "文"));
 }
 
 impl MemoryStore {
@@ -85,19 +99,7 @@ impl MemoryStore {
         let rows = scoped_heads(w, ws)?;
         // A direct, delimited note works even with model distillation disabled.
         // Avoid storing a second copy of a preference saved during the turn.
-        if let Some(value) = [
-            "记住：",
-            "请记住：",
-            "记住:",
-            "请记住:",
-            "remember:",
-            "Remember:",
-        ]
-        .iter()
-        .find_map(|prefix| task.trim().strip_prefix(prefix))
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && v.len() <= 600 && explicit(task, v))
-        {
+        if let Some(value) = direct_note(task) {
             if !rows.iter().any(|r| {
                 matches!(r.layer, Layer::Preference | Layer::Fact)
                     && r.value == value

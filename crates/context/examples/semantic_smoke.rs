@@ -1,10 +1,10 @@
 //! End-to-end check of the semantic encoder: fetch the real model, load it,
 //! and score a cross-language pair. Run with
-//! `cargo run -p agent-context --features semantic --example semantic_smoke`.
+//! `cargo run -p husk-context --features semantic --example semantic_smoke`.
 
 use std::time::Duration;
 
-use agent_context::memory::semantic::{self, Phase};
+use husk_context::memory::semantic::{self, Phase};
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
@@ -52,6 +52,9 @@ fn main() {
     eprintln!("dim = {}", zh.len());
     eprintln!("zh/en   = {:.3}", cosine(&zh, &en));
     eprintln!("zh/other= {:.3}", cosine(&zh, &other));
-    assert!(cosine(&zh, &en) > 0.5, "cross-language pair should be close");
+    assert!(
+        cosine(&zh, &en) > 0.5,
+        "cross-language pair should be close"
+    );
     eprintln!("OK");
 }

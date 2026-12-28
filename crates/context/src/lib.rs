@@ -1,4 +1,4 @@
-//! agent-context — perception/cognition layer: workspace file-tree scan,
+//! husk-context — perception/cognition layer: workspace file-tree scan,
 //! git snapshot, write tracking (`hunks`), and hierarchical `memory`.
 
 pub mod git;

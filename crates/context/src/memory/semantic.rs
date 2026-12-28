@@ -93,6 +93,19 @@ mod imp {
     /// A loader thread is alive. A second start while one runs is folded into
     /// [`RESPAWN`] instead of racing it for the same files.
     static RUNNING: AtomicBool = AtomicBool::new(false);
+    // Cover the whole lifetime including a loader that hands off to its
+    // replacement. RUNNING alone briefly clears during that handoff.
+    static LOADERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Loader;
+    impl Drop for Loader {
+        fn drop(&mut self) {
+            LOADERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn loading() -> bool {
+        LOADERS.load(Ordering::SeqCst) > 0
+    }
     static RESPAWN: AtomicBool = AtomicBool::new(false);
 
     /// The weights were deleted by 卸载. A `OnceLock` cannot be emptied, so the
@@ -129,9 +142,14 @@ mod imp {
         }
         CANCEL.store(false, Ordering::SeqCst);
         set_phase(Phase::Downloading);
+        LOADERS.fetch_add(1, Ordering::SeqCst);
+        let loader = Loader;
         let spawned = std::thread::Builder::new()
             .name("semantic-embed".into())
-            .spawn(move || run(dir));
+            .spawn(move || {
+                let _lifetime = loader;
+                run(dir)
+            });
         if spawned.is_err() {
             RUNNING.store(false, Ordering::SeqCst);
             fail("无法启动模型加载线程".into());
@@ -375,6 +393,7 @@ mod imp {
     /// Stop a fetch in progress. Files that already verified stay; the partial
     /// one keeps its `.part` so the next attempt resumes.
     pub fn cancel() {
+        RESPAWN.store(false, Ordering::SeqCst);
         CANCEL.store(true, Ordering::SeqCst);
         if !RUNNING.load(Ordering::SeqCst)
             && phase_of(PHASE.load(Ordering::Relaxed)) == Phase::Downloading
@@ -424,7 +443,10 @@ mod imp {
         let mut removed = false;
         for path in [
             dir.join(semantic_fetch::REPO),
-            dir.join(format!("models--{}", semantic_fetch::REPO.replace('/', "--"))),
+            dir.join(format!(
+                "models--{}",
+                semantic_fetch::REPO.replace('/', "--")
+            )),
         ] {
             if std::fs::remove_dir_all(&path).is_ok() {
                 removed = true;
@@ -467,6 +489,10 @@ mod imp {
 
     pub fn cancel() {}
 
+    pub fn loading() -> bool {
+        false
+    }
+
     pub fn progress() -> super::Progress {
         super::Progress {
             phase: super::Phase::Off,
@@ -495,8 +521,8 @@ mod imp {
 }
 
 pub use imp::{
-    available, cancel, embed, embed_batch, init, is_ready, model_cached, model_id, model_name,
-    progress, remove_model, retry, set_enabled,
+    available, cancel, embed, embed_batch, init, is_ready, loading, model_cached, model_id,
+    model_name, progress, remove_model, retry, set_enabled,
 };
 
 #[cfg(test)]

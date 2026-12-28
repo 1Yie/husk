@@ -1,6 +1,6 @@
 [package]
-name = "agent-context"
-version = "0.1.0"
+name = "husk-context"
+version = "0.2.0"
 edition = "2021"
 description = "Workspace perception layer: file-tree scan, git snapshot, hunk tracking, memory"
 license = "MIT"

@@ -267,11 +267,57 @@ pub struct MemoryStore {
     embed_dim: usize,
 }
 
+fn memory_unavailable(error: impl std::fmt::Display) -> String {
+    tracing::warn!(%error, "Unable to open memory store");
+    "暂时无法读取记忆库".into()
+}
+
+fn memory_io_error(error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "没有权限访问记忆库".into(),
+        _ => memory_unavailable(error),
+    }
+}
+
+fn memory_open_error(error: redb::DatabaseError) -> String {
+    use redb::{DatabaseError, StorageError};
+    match error {
+        DatabaseError::DatabaseAlreadyOpen => "记忆库被占用".into(),
+        DatabaseError::LockProtocolMismatch => "记忆库锁协议不兼容，请更新 Husk 后重试".into(),
+        DatabaseError::UpgradeRequired(_) => "记忆库格式需要升级".into(),
+        // redb 5 reports a newer format as Corrupted. Only classify the
+        // exact version diagnostic, never infer a version from arbitrary bytes.
+        DatabaseError::Storage(StorageError::Corrupted(ref reason))
+            if reason
+                .strip_prefix("Expected file format version <= ")
+                .and_then(|s| s.split_once(", found "))
+                .and_then(|(max, found)| Some((max.parse::<u8>().ok()?, found.parse::<u8>().ok()?)))
+                .is_some_and(|(max, found)| found > max) =>
+        {
+            "记忆库格式过新，请使用更新版本的 Husk".into()
+        }
+        DatabaseError::Storage(StorageError::Io(ref e))
+            if e.to_string() == "Not a redb database: magic number mismatch" =>
+        {
+            "记忆库文件格式无效或已损坏，请保留原文件并检查备份".into()
+        }
+        DatabaseError::Storage(StorageError::Corrupted(_)) => {
+            "记忆库损坏，请保留原文件并检查备份".into()
+        }
+        DatabaseError::Storage(StorageError::Io(e))
+            if e.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            "没有权限访问记忆库".into()
+        }
+        other => memory_unavailable(other),
+    }
+}
+
 impl MemoryStore {
     /// Open (or create) `memory.db` for `workspace_root`.
     pub fn open(path: &Path, workspace_root: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(parent).map_err(memory_io_error)?;
         }
         // redb permits exactly one `Database` per file per process — every
         // session actor, the settings IPC and tests all open the same
@@ -287,28 +333,42 @@ impl MemoryStore {
                     .unwrap_or(Path::new("."));
                 parent
                     .canonicalize()
-                    .map_err(|e| e.to_string())?
-                    .join(path.file_name().ok_or("missing memory database name")?)
+                    .map_err(memory_io_error)?
+                    .join(path.file_name().ok_or("未指定记忆库文件名")?)
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(memory_io_error(error)),
         };
         let db = {
-            let mut cache = db_cache().lock().map_err(|e| e.to_string())?;
+            let mut cache = db_cache().lock().map_err(memory_unavailable)?;
             match cache.get(&key) {
                 Some(db) => db.clone(),
                 None => {
-                    let db = Arc::new(Database::create(&key).map_err(|e| e.to_string())?);
+                    let db = Arc::new(Database::create(&key).map_err(memory_open_error)?);
                     cache.insert(key, db.clone());
                     db
                 }
             }
         };
-        Self::open_with(db, workspace_root)
+        Self::open_with(db, workspace_root).map_err(memory_unavailable)
+    }
+
+    /// Release the process cache during an orderly shutdown. Static destructors
+    /// do not run at process exit and redb needs Drop to mark a clean close.
+    /// Existing users keep ownership until their actors have stopped.
+    pub fn close_if_idle(path: &Path) -> Result<bool, String> {
+        let key = path.canonicalize().map_err(|e| e.to_string())?;
+        let mut cache = db_cache().lock().map_err(|e| e.to_string())?;
+        if cache.get(&key).is_some_and(|db| Arc::strong_count(db) > 1) {
+            return Ok(false);
+        }
+        cache.remove(&key);
+        Ok(true)
     }
 
     /// Open on a shared database — `open` funnels through here so every
     /// caller gets a `MemoryStore` on the same `Database` handle.
     pub fn open_with(db: Arc<Database>, workspace_root: &Path) -> Result<Self, String> {
+        let mut partition = workspace_id(workspace_root);
         // Create tables + stamp schema_version up-front so reads never race
         // creation and migrations have a version to compare against.
         {
@@ -319,6 +379,32 @@ impl MemoryStore {
             w.open_table(PERSONA).map_err(|e| e.to_string())?;
             {
                 let mut meta = w.open_table(META).map_err(|e| e.to_string())?;
+                if let Some(original) = relocated_partition(&meta, partition, workspace_root)? {
+                    partition = original;
+                } else if let Some(recorded) = meta
+                    .get(format!("memory.v3.{partition}").as_str())
+                    .map_err(|e| e.to_string())?
+                {
+                    // A moved workspace keeps its original partition. Reopening
+                    // its former directory as a project needs a distinct id.
+                    // Require the matching relocation, not just a different path.
+                    if recorded.value() != workspace_root.as_os_str().as_encoded_bytes() {
+                        let destination = std::str::from_utf8(recorded.value())
+                            .map_err(|_| "memory workspace identity mismatch")?;
+                        let moved = workspace_id(Path::new(destination));
+                        let binding = meta
+                            .get(format!("memory.relocated.{moved}").as_str())
+                            .map_err(|e| e.to_string())?;
+                        if !binding.is_some_and(|b| b.value() == partition.to_be_bytes()) {
+                            return Err("memory workspace identity mismatch".into());
+                        }
+                        // init_ledger verifies the new partition's root as usual.
+                        partition = xxhash_rust::xxh3::xxh3_64_with_seed(
+                            workspace_root.as_os_str().as_encoded_bytes(),
+                            1,
+                        );
+                    }
+                }
                 let existing = meta
                     .get("schema_version")
                     .map_err(|e| e.to_string())?
@@ -342,7 +428,7 @@ impl MemoryStore {
         let store = Self {
             db,
             enabled: std::sync::atomic::AtomicBool::new(true),
-            workspace_id: workspace_id(workspace_root),
+            workspace_id: partition,
             workspace_root: workspace_root.to_path_buf(),
             embed_dim: 256,
             page_matches: Mutex::default(),
@@ -353,6 +439,60 @@ impl MemoryStore {
         store.purge_once();
 
         Ok(store)
+    }
+
+    /// Rebind a product-owned workspace after an offline move. Keep its
+    /// original partition, evidence, revision graph and erasure markers.
+    /// Never overwrite an existing destination or trust a path from a journal.
+    pub fn rebind_moved_workspace(
+        &self,
+        previous: &[PathBuf],
+        current: &Path,
+    ) -> Result<(), String> {
+        let new_id = workspace_id(current);
+        let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut meta = w.open_table(META).map_err(|e| e.to_string())?;
+            let binding = format!("memory.relocated.{new_id}");
+            for key in [&binding, &format!("memory.v3.{new_id}")] {
+                if meta.get(key.as_str()).map_err(|e| e.to_string())?.is_some() {
+                    return Ok(());
+                }
+            }
+            let mut found = None;
+            for path in previous {
+                let id = workspace_id(path);
+                // A second move must preserve the original partition, but
+                // release the intermediate path for use as a regular project.
+                if let Some(original) = relocated_partition(&meta, id, path)? {
+                    found = Some((original, Some(id)));
+                    break;
+                }
+                let marker = format!("memory.v3.{id}");
+                let Some(stored) = meta.get(marker.as_str()).map_err(|e| e.to_string())? else {
+                    continue;
+                };
+                if stored.value() == path.as_os_str().as_encoded_bytes() {
+                    found = Some((id, None));
+                    break;
+                }
+            }
+            let Some((id, old_binding)) = found else {
+                return Ok(());
+            };
+            if let Some(old_id) = old_binding {
+                meta.remove(format!("memory.relocated.{old_id}").as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+            meta.insert(
+                format!("memory.v3.{id}").as_str(),
+                current.as_os_str().as_encoded_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+            meta.insert(binding.as_str(), id.to_be_bytes().as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        w.commit().map_err(|e| e.to_string())
     }
 
     /// Run [`purge_polluted`](Self::purge_polluted) the first time this
@@ -437,7 +577,7 @@ impl MemoryStore {
         w.commit().map_err(|e| e.to_string())
     }
 
-    /// `hash(canonical_root)` — stable per-repo partition key.
+    /// Stable per-workspace partition key, including after a profile move.
     pub fn workspace_id(&self) -> u64 {
         self.workspace_id
     }
@@ -947,6 +1087,27 @@ impl MemoryStore {
         key: &str,
         value: &str,
     ) -> Result<String, String> {
+        self.write_persona(scope, key, value, None)
+    }
+
+    /// Only overwrite the exact scoped value shown by the client.
+    pub fn replace_persona(
+        &self,
+        scope: PersonaScope,
+        key: &str,
+        expected: &str,
+        value: &str,
+    ) -> Result<String, String> {
+        self.write_persona(scope, key, value, Some(expected))
+    }
+
+    fn write_persona(
+        &self,
+        scope: PersonaScope,
+        key: &str,
+        value: &str,
+        expected: Option<&str>,
+    ) -> Result<String, String> {
         if crate::memory::distill::looks_secret(value)
             || crate::memory::distill::has_credential_shape(key)
         {
@@ -960,6 +1121,13 @@ impl MemoryStore {
         // Only an exact label in the same scope authorizes replacement.
         let row = persona_row_key(scope, self.workspace_id, &key);
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
+        if let Some(expected) = expected {
+            let table = w.open_table(PERSONA).map_err(|e| e.to_string())?;
+            let current = table.get(row.as_str()).map_err(|e| e.to_string())?;
+            if current.as_ref().map(|v| v.value()) != Some(expected.as_bytes()) {
+                return Err("Memory changed. Refresh before editing.".into());
+            }
+        }
         self.record_persona(&w, scope, &key, &value)?;
         w.open_table(PERSONA)
             .map_err(|e| e.to_string())?
@@ -1493,6 +1661,34 @@ fn workspace_id(root: &Path) -> u64 {
     xxhash_rust::xxh3::xxh3_64(root.to_string_lossy().as_bytes())
 }
 
+/// An alias is valid only if the original partition names this exact root.
+fn relocated_partition(
+    meta: &redb::Table<'_, &str, &[u8]>,
+    id: u64,
+    root: &Path,
+) -> Result<Option<u64>, String> {
+    let Some(binding) = meta
+        .get(format!("memory.relocated.{id}").as_str())
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let original = u64::from_be_bytes(
+        binding
+            .value()
+            .try_into()
+            .map_err(|_| "invalid memory relocation")?,
+    );
+    let recorded = meta
+        .get(format!("memory.v3.{original}").as_str())
+        .map_err(|e| e.to_string())?
+        .ok_or("missing relocated memory identity")?;
+    if recorded.value() != root.as_os_str().as_encoded_bytes() {
+        return Err("memory workspace identity mismatch".into());
+    }
+    Ok(Some(original))
+}
+
 /// The label a caller's key becomes. Writers and readers both go through it:
 /// a key the write path shortened or de-slashed has to be readable and
 /// removable by the spelling the user was shown.
@@ -1633,6 +1829,144 @@ mod tests {
 
     fn store(dir: &Path) -> MemoryStore {
         MemoryStore::open(&dir.join("m.db"), dir).unwrap()
+    }
+
+    #[test]
+    fn mismatched_memory_identity_without_a_relocation_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let db = temp.path().join("m.db");
+        let store = MemoryStore::open(&db, &root).unwrap();
+        let write = store.db.begin_write().unwrap();
+        let marker = format!("memory.v3.{}", store.workspace_id());
+        write
+            .open_table(META)
+            .unwrap()
+            .insert(marker.as_str(), &b"another project"[..])
+            .unwrap();
+        write.commit().unwrap();
+        assert!(MemoryStore::open(&db, &root).is_err());
+    }
+
+    #[test]
+    fn relocation_rejects_an_alias_pointing_at_another_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = store(temp.path());
+        let old = temp.path().join("old");
+        let current = temp.path().join("current");
+        let write = project.db.begin_write().unwrap();
+        let binding = format!("memory.relocated.{}", workspace_id(&old));
+        write
+            .open_table(META)
+            .unwrap()
+            .insert(
+                binding.as_str(),
+                project.workspace_id().to_be_bytes().as_slice(),
+            )
+            .unwrap();
+        write.commit().unwrap();
+        assert!(project.rebind_moved_workspace(&[old], &current).is_err());
+        assert_eq!(store(temp.path()).workspace_id(), project.workspace_id());
+        let target = MemoryStore::open_with(project.db.clone(), &current).unwrap();
+        assert_eq!(target.workspace_id(), workspace_id(&current));
+    }
+
+    #[test]
+    fn second_relocation_keeps_the_original_partition_and_releases_both_old_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("m.db");
+        let first = temp.path().join("first");
+        let middle = temp.path().join("middle");
+        let current = temp.path().join("current");
+        let open = |root: &Path| MemoryStore::open(&db, root).unwrap();
+        let owner = store(temp.path());
+        open(&first).upsert_fact("office", 0.8).unwrap();
+        owner
+            .rebind_moved_workspace(std::slice::from_ref(&first), &middle)
+            .unwrap();
+        let reused = open(&first);
+        let project = reused.workspace_id();
+        reused.upsert_fact("first project", 0.8).unwrap();
+        drop(reused);
+        let previous = [first.clone(), middle.clone()];
+        owner.rebind_moved_workspace(&previous, &current).unwrap();
+        open(&middle).upsert_fact("second project", 0.8).unwrap();
+        owner.rebind_moved_workspace(&previous, &current).unwrap();
+        drop(owner);
+        assert!(MemoryStore::close_if_idle(&db).unwrap());
+        for (root, id, text) in [
+            (&first, project, "first project"),
+            (&middle, workspace_id(&middle), "second project"),
+            (&current, workspace_id(&first), "office"),
+        ] {
+            let reopened = open(root);
+            assert_eq!(reopened.workspace_id(), id);
+            let facts = reopened.list_facts(2).unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].text, text);
+        }
+    }
+
+    #[test]
+    fn relocated_partition_survives_reopen_and_keeps_other_projects_isolated() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("m.db");
+        let previous = temp.path().join("old");
+        let current = temp.path().join("current");
+        let unrelated = temp.path().join("project");
+        let old = MemoryStore::open(&db, &previous).unwrap();
+        let id = old.workspace_id();
+        old.add_episode(Episode {
+            id: 0,
+            workspace_id: 0,
+            task: "prior task".into(),
+            outcome: "success".into(),
+            files: vec![],
+            correction: None,
+            created_at: now(),
+        })
+        .unwrap();
+        let other = MemoryStore::open(&db, &unrelated).unwrap();
+        let roots = [previous.clone()];
+        other.rebind_moved_workspace(&roots, &unrelated).unwrap();
+        assert!(other.recent_episodes(1).unwrap().is_empty());
+        other.rebind_moved_workspace(&roots, &current).unwrap();
+        other.rebind_moved_workspace(&roots, &current).unwrap();
+        drop(other);
+        drop(old);
+        assert!(MemoryStore::close_if_idle(&db).unwrap());
+        let moved = MemoryStore::open(&db, &current).unwrap();
+        assert_eq!(moved.workspace_id(), id);
+        assert_eq!(moved.workspace_root, current);
+        assert_eq!(moved.recent_episodes(1).unwrap()[0].task, "prior task");
+        let reused = MemoryStore::open(&db, &previous).unwrap();
+        let project_id = reused.workspace_id();
+        assert_ne!(project_id, id);
+        assert!(reused.recent_episodes(1).unwrap().is_empty());
+        reused
+            .add_episode(Episode {
+                id: 0,
+                workspace_id: 0,
+                task: "new project".into(),
+                outcome: "success".into(),
+                files: vec![],
+                correction: None,
+                created_at: now(),
+            })
+            .unwrap();
+        drop(reused);
+        drop(moved);
+        assert!(MemoryStore::close_if_idle(&db).unwrap());
+        let project = MemoryStore::open(&db, &previous).unwrap();
+        assert_eq!(project.workspace_id(), project_id);
+        assert_eq!(project.recent_episodes(1).unwrap()[0].task, "new project");
+        let office = MemoryStore::open(&db, &current).unwrap();
+        assert_eq!(office.recent_episodes(1).unwrap()[0].task, "prior task");
+        assert!(MemoryStore::open(&db, &unrelated)
+            .unwrap()
+            .recent_episodes(1)
+            .unwrap()
+            .is_empty());
     }
 
     /// Read the counter through the live store — a second `Database` on the
@@ -2649,4 +2983,27 @@ fn first_creation_and_subsequent_alias_share_one_database() {
     let a = MemoryStore::open(&alias.join("memory.db"), dir.path()).unwrap();
     let b = MemoryStore::open(&dir.path().join("memory.db"), dir.path()).unwrap();
     assert!(std::sync::Arc::ptr_eq(&a.db, &b.db));
+}
+
+#[test]
+fn memory_open_errors_distinguish_ownership_from_storage_failures() {
+    use redb::{DatabaseError as Db, StorageError};
+    assert_eq!(
+        memory_io_error(std::io::Error::other("Core /private/data 占用")),
+        "暂时无法读取记忆库"
+    );
+    assert!(memory_open_error(Db::DatabaseAlreadyOpen).contains("占用"));
+    assert!(memory_open_error(Db::LockProtocolMismatch).contains("协议"));
+    assert!(memory_open_error(Db::UpgradeRequired(1)).contains("升级"));
+    for (version, expected) in [(4, "过新"), (0, "损坏")] {
+        let reason = format!("Expected file format version <= 3, found {version}");
+        assert!(memory_open_error(Db::Storage(StorageError::Corrupted(reason))).contains(expected));
+    }
+    assert!(
+        memory_open_error(Db::Storage(StorageError::Corrupted("test".into()))).contains("损坏")
+    );
+    assert!(memory_open_error(Db::Storage(StorageError::Io(
+        std::io::ErrorKind::PermissionDenied.into()
+    )))
+    .contains("权限"));
 }

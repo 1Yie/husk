@@ -331,7 +331,10 @@ fn adopt_legacy(dir: &Path, spec: &FileSpec, target: &Path) {
         match std::fs::copy(&candidate, target) {
             Ok(_) => {
                 let _ = std::fs::write(stamp_path(target), format!("{}\n", expected_stamp(spec)));
-                tracing::info!(file = spec.name, "reused a verified model file from the old cache");
+                tracing::info!(
+                    file = spec.name,
+                    "reused a verified model file from the old cache"
+                );
                 return;
             }
             // Whatever went wrong here, the download below is the answer.
@@ -412,7 +415,11 @@ fn download(
                 }
             }
         }
-        tracing::info!(file = spec.name, route = route.label, "model fetch route exhausted");
+        tracing::info!(
+            file = spec.name,
+            route = route.label,
+            "model fetch route exhausted"
+        );
     }
     // Name what was tried: "connection refused" alone reads as "the app is
     // broken", while "tried proxy / direct" points at the proxy.
@@ -453,7 +460,9 @@ fn transfer(
         let mut seen = 0u64;
         while seen < have {
             let want = (have - seen).min(CHUNK as u64) as usize;
-            let n = prefix.read(&mut buf[..want]).map_err(|e| failed("无法读取续传文件", e))?;
+            let n = prefix
+                .read(&mut buf[..want])
+                .map_err(|e| failed("无法读取续传文件", e))?;
             if n == 0 {
                 break;
             }
@@ -487,11 +496,7 @@ fn transfer(
             let _ = std::fs::remove_file(part);
             return Err(FetchError::Failed("服务器拒绝续传范围".into()));
         }
-        code => {
-            return Err(FetchError::Failed(format!(
-                "请求 {url} 返回 HTTP {code}"
-            )))
-        }
+        code => return Err(FetchError::Failed(format!("请求 {url} 返回 HTTP {code}"))),
     }
 
     let mut file = std::fs::OpenOptions::new()
@@ -501,7 +506,8 @@ fn transfer(
         .write(true)
         .open(part)
         .map_err(|e| failed("无法写入模型缓存", e))?;
-    file.set_len(keep).map_err(|e| failed("无法写入模型缓存", e))?;
+    file.set_len(keep)
+        .map_err(|e| failed("无法写入模型缓存", e))?;
     file.seek(SeekFrom::End(0))
         .map_err(|e| failed("无法写入模型缓存", e))?;
 
@@ -558,8 +564,11 @@ fn finalise(spec: &FileSpec, part: &Path, final_path: &Path) -> Result<(), Fetch
         let _ = file.sync_all();
     }
     std::fs::rename(part, final_path).map_err(|e| failed("无法写入模型缓存", e))?;
-    std::fs::write(stamp_path(final_path), format!("{}\n", expected_stamp(spec)))
-        .map_err(|e| failed("无法写入模型缓存", e))?;
+    std::fs::write(
+        stamp_path(final_path),
+        format!("{}\n", expected_stamp(spec)),
+    )
+    .map_err(|e| failed("无法写入模型缓存", e))?;
     Ok(())
 }
 
