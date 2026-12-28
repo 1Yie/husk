@@ -20,11 +20,11 @@ async fn isolated_worker_round_trip() {
         return;
     }
 
-    // Cargo runs integration tests under deps/, not beside the installed
-    // worker. Re-exec a private copy with the actual siblings. An external
-    // test image may already have installed this test in its bin directory.
+    // Explicitly distinguish the installed child from the Cargo harness.
+    // Cargo can put test executables anywhere, independently of the worker.
     let exe = std::env::current_exe().unwrap();
-    if exe.parent().unwrap().ends_with("deps") {
+    const INSTALLED: &str = "HUSK_TEST_INSTALLED_TRANSPORT";
+    if std::env::var_os(INSTALLED).is_none() {
         let package = root.join("bin");
         husk_private_fs::private_dir(&package).unwrap();
         let copy = |file: &Path| {
@@ -37,6 +37,7 @@ async fn isolated_worker_round_trip() {
         #[cfg(target_os = "linux")]
         copy(&worker.with_file_name("agent-sandbox-launcher"));
         let status = std::process::Command::new(copy(&exe))
+            .env(INSTALLED, "1")
             .args(["--exact", "isolated_worker_round_trip", "--nocapture"])
             .status()
             .unwrap();
