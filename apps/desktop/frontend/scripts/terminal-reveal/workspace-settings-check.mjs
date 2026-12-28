@@ -42,8 +42,25 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 			.first()
 			.fill('settings lifecycle draft');
 		await page.locator('.stream-scroll').hover();
+		const stream = page.locator('.stream-scroll');
+		await page.evaluate(() => document.fonts.ready);
+		const bottom = await stream.evaluate((el) => el.scrollTop);
 		await page.mouse.wheel(0, -800);
-		await page.waitForTimeout(300);
+		// WebKit can keep scrolling after wheel() resolves. Take the baseline
+		// only after the scroll actually moved and layout stopped changing.
+		await page.waitForFunction(
+			({ el, bottom }) => {
+				const key = [el.scrollTop, el.scrollHeight, el.clientHeight].join('/');
+				if (el.scrollTop >= bottom || el.dataset.lastLayout !== key) {
+					el.dataset.lastLayout = key;
+					el.dataset.stableSince = String(performance.now());
+					return false;
+				}
+				return performance.now() - Number(el.dataset.stableSince) >= 200;
+			},
+			{ el: await stream.elementHandle(), bottom },
+			{ timeout: 5000 }
+		);
 		await page.evaluate(() => {
 			const shell = document.querySelector('.main-layout');
 			const textarea = shell.querySelector('textarea');

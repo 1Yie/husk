@@ -513,6 +513,17 @@ try {
 				page
 					.locator('#session-navigation')
 					.evaluate((el) => el.getBoundingClientRect().width);
+			const waitLeftWidth = (width) =>
+				page.waitForFunction(
+					(target) =>
+						Math.abs(
+							document
+								.querySelector('#session-navigation')
+								.getBoundingClientRect().width - target
+						) < 0.1,
+					width,
+					{ timeout: 5000 }
+				);
 			const sidebarHeaders = [];
 			const checkSidebar = async () => {
 				const rects = await page.evaluate(() =>
@@ -747,7 +758,7 @@ try {
 			await page
 				.getByRole('button', { name: '收起会话侧栏', exact: true })
 				.click();
-			await page.waitForTimeout(400);
+			await waitLeftWidth(0);
 			near(await leftWidth(), 0, 'sidebar close removes all layout width');
 			await page
 				.getByRole('separator', {
@@ -758,7 +769,7 @@ try {
 			await page
 				.getByRole('button', { name: '展开会话侧栏', exact: true })
 				.click();
-			await page.waitForTimeout(400);
+			await waitLeftWidth(340);
 			near(
 				await leftWidth(),
 				340,
@@ -790,11 +801,11 @@ try {
 			await page
 				.getByRole('button', { name: '收起会话侧栏', exact: true })
 				.click();
-			await page.waitForTimeout(400);
+			await waitLeftWidth(0);
 			await page
 				.getByRole('button', { name: '展开会话侧栏', exact: true })
 				.click();
-			await page.waitForTimeout(400);
+			await waitLeftWidth(200);
 			near(
 				await leftWidth(),
 				200,

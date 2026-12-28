@@ -179,7 +179,16 @@ async function checkCode(page, url) {
 			box.x +
 			((await view.locator('[data-code-line-number]').count()) ? 20 : 0);
 		const clip = { x, y: start.y, width: Math.floor(start.x - x), height: 38 };
-		const gutter = () => page.screenshot({ clip });
+		const gutter = async () => {
+			// WebKit may paint sticky line numbers a frame after scrollLeft changes.
+			await view.evaluate(
+				() =>
+					new Promise((resolve) =>
+						requestAnimationFrame(() => requestAnimationFrame(resolve))
+					)
+			);
+			return page.screenshot({ clip, animations: 'disabled', caret: 'hide' });
+		};
 		const initial = await gutter();
 		await view.evaluate((el) => (el.scrollLeft = el.scrollWidth));
 		assert.ok((await token.boundingBox()).x < start.x - box.width);

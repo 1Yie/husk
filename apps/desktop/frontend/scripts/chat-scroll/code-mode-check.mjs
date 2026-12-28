@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { inspectText } from '../terminal-reveal/appearance-check.mjs';
 
 export async function checkCodeMode(page, url, pageErrors) {
 	const parent = path.resolve(
@@ -485,38 +486,42 @@ export async function checkCodeMode(page, url, pageErrors) {
 		await page.waitForTimeout(300);
 		await card().evaluate((el) => el.scrollIntoView({ block: 'start' }));
 		if (width === 1100) {
-			await page.evaluate(() => {
-				window.__colorOptions = {
-					root:
-						document.querySelector('[role="group"][aria-label="Code Mode"]') ??
-						document.body,
-				};
-			});
-			await page.addScriptTag({
-				path: '/Users/ichiyo/.agents/skills/color/contrast.js',
-			});
+			const elements = card().locator('*');
+			const labels = await elements.evaluateAll((nodes) =>
+				nodes.flatMap((el, index) => {
+					if (
+						!el.getClientRects().length ||
+						getComputedStyle(el).visibility !== 'visible' ||
+						el.closest('pre')
+					)
+						return [];
+					const number = el.closest('[data-code-line-number]');
+					if (!number && el.closest('[data-code-line]')) return [];
+					const text = [...el.childNodes]
+						.filter((node) => node.nodeType === Node.TEXT_NODE)
+						.map((node) => node.textContent.trim())
+						.join('');
+					return text ? [{ index, text, number: Boolean(number) }] : [];
+				})
+			);
 			assert.ok(
-				await card().locator('[data-code-line-number]').count(),
+				labels.some((label) => label.number),
 				'source line numbers must be included in contrast checks'
 			);
-			const findings = await page.evaluate(() =>
-				window.__color.findings
-					.filter(
-						(finding) =>
-							!finding.element.closest('pre') &&
-							(!finding.element.closest('[data-code-line]') ||
-								finding.element.closest('[data-code-line-number]'))
-					)
-					.map((finding) => ({
-						where: finding.where,
-						detail: finding.detail,
-					}))
+			assert.ok(
+				labels.some((label) => !label.number),
+				'program labels must be included in contrast checks'
 			);
-			assert.deepEqual(
-				findings.map((finding) => `${finding.where} :: ${finding.detail}`),
-				[],
-				'dark program text contrast'
-			);
+			const findings = [];
+			for (const { index, text } of labels) {
+				const { ratio, fontSize, fontWeight } = await inspectText(
+					elements.nth(index)
+				);
+				const large =
+					parseFloat(fontSize) >= (Number(fontWeight) >= 700 ? 18.67 : 24);
+				if (ratio < (large ? 3 : 4.5)) findings.push({ text, ratio });
+			}
+			assert.deepEqual(findings, [], 'dark program text contrast');
 		}
 		await page.screenshot({
 			path: path.join(screenshots, `success-dark-${width}.png`),

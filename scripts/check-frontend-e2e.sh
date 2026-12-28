@@ -5,6 +5,11 @@ cd -P "$(dirname "$0")/../apps/desktop/frontend"
 if node -e 'process.exit(process.allowedNodeEnvironmentFlags.has("--no-experimental-webstorage") ? 0 : 1)'; then
   export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--no-experimental-webstorage"
 fi
+# Test harnesses must also work on fresh runners without developer skills.
+if git grep -nE '/(Users|home)/[^/]+/\.(agents|codex)/' -- scripts; then
+  echo 'Browser tests must not load scripts from a personal skills directory.' >&2
+  exit 1
+fi
 out="$PWD/test-results/browser"
 # The scroll harness appends the name reported by Playwright itself.
 export CHAT_SCROLL_OUTPUT="$out/code-mode"

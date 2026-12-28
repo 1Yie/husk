@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 // Resolve CSS colour-mix and ancestor opacity through the browser, rather than
 // approximating contrast from class names or assuming a white background.
-const inspectText = (locator) =>
+export const inspectText = (locator) =>
 	locator.evaluate((node) => {
 		const context = document
 			.createElement('canvas')
