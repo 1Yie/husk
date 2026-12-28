@@ -23,6 +23,7 @@ function Fixture() {
 				tabs={['files', 'changes', 'artifacts', 'jobs', 'subagents']}
 				counts={{
 					files: 0,
+					browser: 0,
 					changes: 104,
 					artifacts: 3,
 					jobs: 4,
@@ -39,6 +40,7 @@ function Fixture() {
 					<WorkspaceTools
 						root="/home/ichiyo/Workspace/agent-rs"
 						hasChanges
+						onBrowser={() => setActive('browser')}
 						onFiles={() => setActive('files')}
 						onReview={() => setActive('changes')}
 					/>

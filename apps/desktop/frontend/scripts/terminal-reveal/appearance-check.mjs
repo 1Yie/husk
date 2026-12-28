@@ -83,7 +83,7 @@ export async function checkAppearance(page) {
 		archivedSession: sidebar.getByText('已归档的会话', { exact: true }),
 		projectHint: sidebar.getByText('资料项目', { exact: true }).first(),
 		archiveToggle: sidebar.getByRole('button', { name: /^已归档\s+\d+$/ }),
-		officeTab: sidebar.getByRole('tab', { name: '切换到工作模式' }),
+		officeTab: sidebar.getByRole('button', { name: '切换到工作模式' }),
 	};
 	const legacyDefault = '-apple-system, BlinkMacSystemFont, "Segoe UI"';
 	const runs = [],

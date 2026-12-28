@@ -216,6 +216,17 @@ try {
 	// Drag across a sibling midpoint; release must not select/close another tab.
 	const firstBox = await tabs.nth(0).boundingBox();
 	const secondBox = await tabs.nth(1).boundingBox();
+	const cursor = () =>
+		tabs.first().evaluate((tab) => getComputedStyle(tab).cursor);
+	await page.mouse.move(firstBox.x + 20, firstBox.y + firstBox.height / 2);
+	assert.equal(await cursor(), 'pointer');
+	await page.mouse.down();
+	await page.mouse.move(secondBox.x + 20, secondBox.y + secondBox.height / 2);
+	assert.equal(await cursor(), 'grabbing');
+	await page.keyboard.press('Escape');
+	assert.equal(await cursor(), 'pointer');
+	await page.mouse.up();
+	assert.deepEqual(await readIds(), ids);
 	await page.mouse.move(firstBox.x + 20, firstBox.y + firstBox.height / 2);
 	await page.mouse.down();
 	await page.mouse.move(

@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { checkCursor } from './browser-check.mjs';
 
-export async function checkTerminalContextMenu(page) {
+export async function checkTerminalContextMenu(page, mac) {
+	const output =
+		process.env.CHAT_TERMINAL_OUTPUT ||
+		(await mkdtemp(path.join(tmpdir(), 'husk-menu-')));
+	await mkdir(output, { recursive: true });
 	const navigation = page.locator('#session-navigation');
 	const open = async () => {
 		await navigation
@@ -100,11 +108,20 @@ export async function checkTerminalContextMenu(page) {
 			normal,
 			`${theme}: hovering must not reset the destructive color`
 		);
-		await menu.screenshot({ path: `/tmp/terminal-context-menu-${theme}.png` });
+		await menu.screenshot({
+			path: path.join(output, `terminal-context-menu-${theme}.png`),
+		});
 		return { icons: items.length, normal, highlighted };
 	};
 
 	await open();
+	await checkCursor(
+		page.getByRole('button', { name: '新建终端', exact: true })
+	);
+	await checkCursor(
+		page.getByRole('separator', { name: '调整终端高度' }),
+		'ns-resize'
+	);
 	await page
 		.locator('.stream-scroll')
 		.click({ button: 'right', position: { x: 80, y: 50 } });
@@ -132,7 +149,9 @@ export async function checkTerminalContextMenu(page) {
 		'terminal and chat menus must share their minimum width'
 	);
 	const lightMenuStyle = await checkMenuStyle('light');
-	await page.screenshot({ path: '/tmp/terminal-context-current.png' });
+	await page.screenshot({
+		path: path.join(output, 'terminal-context-current.png'),
+	});
 	const during = await page.evaluate(() => ({
 		pointerEvents: document.body.style.pointerEvents,
 		width: document.querySelector('.main-col').getBoundingClientRect().width,
@@ -200,7 +219,7 @@ export async function checkTerminalContextMenu(page) {
 
 	await open();
 	await showMenu();
-	await page.keyboard.press('Control+Shift+J');
+	await page.keyboard.press(mac ? 'Meta+Shift+J' : 'Control+Shift+J');
 	await page.waitForFunction(
 		() => document.querySelector('.terminal-panel').dataset.open === 'false',
 		null,
@@ -209,6 +228,7 @@ export async function checkTerminalContextMenu(page) {
 	await menu.waitFor({ state: 'detached', timeout: 2000 });
 	await page.waitForTimeout(350);
 	return {
+		output,
 		before,
 		during,
 		referenceItemStyle,

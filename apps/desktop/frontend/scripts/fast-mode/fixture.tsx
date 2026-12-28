@@ -28,6 +28,10 @@ function Fixture() {
 	const [pending, setPending] = useState(false);
 	const [mode, setMode] = useState<OrchMode>('off');
 	const [thinking, setThinking] = useState('xhigh');
+	const [selection, setSelection] = useState({
+		provider: query.has('providers') ? 'OpenAI' : 'test',
+		model: 'model-a',
+	});
 	return (
 		<main className="flex h-full flex-col justify-between gap-6 p-4">
 			<input aria-label="其他输入" placeholder="点击此处检查菜单关闭与焦点" />
@@ -37,8 +41,8 @@ function Fixture() {
 				}
 			>
 				<ModelPicker
-					activeModel="model-a"
-					activeProvider={query.has('providers') ? 'OpenAI' : 'test'}
+					activeModel={selection.model}
+					activeProvider={selection.provider}
 					models={
 						query.has('providers')
 							? [
@@ -86,7 +90,10 @@ function Fixture() {
 						pending: false,
 						select: async (next) => setMode(next),
 					}}
-					onSelectModel={async () => setMode('off')}
+					onSelectModel={async (provider, model) => {
+						setSelection({ provider, model });
+						setMode('off');
+					}}
 					hasReasoning={!noReasoning}
 					activeThinkingLevel={thinking}
 					effectiveThinkingLevels={levels}

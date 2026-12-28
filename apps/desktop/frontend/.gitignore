@@ -9,6 +9,9 @@ lerna-debug.log*
 
 # Node / Build artifacts
 node_modules
+# npm ci uses package-lock.json. Keep alternative local locks untracked.
+bun.lock
+pnpm-lock.yaml
 dist
 dist-ssr
 *.local

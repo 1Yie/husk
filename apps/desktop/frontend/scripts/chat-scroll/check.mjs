@@ -1,19 +1,22 @@
 // npm run test:scroll                 — Chromium
 // npm run test:scroll -- --webkit     — WebKit (Tauri/macOS/Linux)
 // First install the chosen browser: npx playwright install chromium webkit.
-// Optional: CHAT_SCROLL_EXECUTABLE points at an existing browser executable.
+// Optional: CHAT_SCROLL_EXECUTABLE points at an existing Chromium executable.
 // jsdom cannot detect native scroll anchoring or real mixed-row layout.
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { createServer } from 'vite';
-import { chromium, webkit } from 'playwright';
+import {
+	checkOptions,
+	launchBrowser,
+} from '../terminal-reveal/browser-check.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
-const engine = process.argv.includes('--webkit') ? 'webkit' : 'chromium';
-const codeMode = process.argv.includes('--code-mode');
+const { mode, engine } = checkOptions(['code', 'table', 'code-mode']);
+const codeMode = mode === 'code-mode';
 const server = await createServer({
 	configFile: false,
 	root,
@@ -56,18 +59,13 @@ const server = await createServer({
 			{ find: '@', replacement: path.join(root, 'src') },
 		],
 	},
-	server: { host: '127.0.0.1', port: 0 },
+	server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
 });
 
 let browser;
 try {
 	await server.listen();
-	browser = await (engine === 'webkit' ? webkit : chromium).launch({
-		headless: true,
-		...(process.env.CHAT_SCROLL_EXECUTABLE
-			? { executablePath: process.env.CHAT_SCROLL_EXECUTABLE }
-			: {}),
-	});
+	browser = await launchBrowser(engine, process.env.CHAT_SCROLL_EXECUTABLE);
 	const page = await browser.newPage({
 		viewport: { width: 1100, height: 720 },
 	});
@@ -81,10 +79,11 @@ try {
 		const { checkCodeMode } = await import('./code-mode-check.mjs');
 		await checkCodeMode(page, url, pageErrors);
 	} else {
-		if (!process.argv.includes('--code')) await checkTable(page, url);
-		if (!process.argv.includes('--table')) await checkCode(page, url);
+		if (mode !== 'code') await checkTable(page, url);
+		if (mode !== 'table') await checkCode(page, url);
 		assert.deepEqual(pageErrors, []);
-		if (!process.argv.includes('--table') && !process.argv.includes('--code')) {
+		if (!mode) {
+			await checkStreamFade(page, url);
 			await checkDock(page, url);
 			assert.deepEqual(pageErrors, []);
 			await checkScroll(page, url, pageErrors);
@@ -93,6 +92,20 @@ try {
 } finally {
 	await browser?.close();
 	await server.close();
+}
+
+async function checkStreamFade(page, url) {
+	await page.emulateMedia({ reducedMotion: 'no-preference' });
+	await page.goto(url + '?stream');
+	const first = page.locator('.husk-answer [data-sd-animate]').first();
+	const result = await first.evaluate(async (word) => {
+		const name = getComputedStyle(word).animationName;
+		await Promise.all(
+			word.getAnimations().map((animation) => animation.finished)
+		);
+		return { name, filter: getComputedStyle(word).filter };
+	});
+	assert.deepEqual(result, { name: 'sd-blurIn', filter: 'none' });
 }
 
 async function checkDock(page, url) {
@@ -286,6 +299,16 @@ async function checkWheelScroll(page) {
 			'scrollTop'
 		);
 		let writes = 0;
+		let wheels = 0;
+		let lastWheel = 0;
+		let maxWheelGap = 0;
+		const recordWheel = (event) => {
+			if (!event.isTrusted) return;
+			const now = performance.now();
+			if (wheels++) maxWheelGap = Math.max(maxWheelGap, now - lastWheel);
+			lastWheel = now;
+		};
+		root.addEventListener('wheel', recordWheel, { passive: true });
 		Object.defineProperty(root, 'scrollTop', {
 			configurable: true,
 			get: () => prop.get.call(root),
@@ -327,7 +350,10 @@ async function checkWheelScroll(page) {
 			observer.disconnect();
 			tick.remove();
 			delete root.scrollTop;
+			root.removeEventListener('wheel', recordWheel);
 			return {
+				wheels,
+				maxWheelGap,
 				writes,
 				worstReverse,
 				distance,
@@ -335,13 +361,37 @@ async function checkWheelScroll(page) {
 			};
 		};
 	});
-	for (let i = 0; i < 36; i++) {
-		await page.mouse.wheel(0, -144);
-		await page.waitForTimeout(16);
+	const steps = 36;
+	const pixels = 144;
+	if (engine === 'chromium') {
+		// Chromium waits for wheel delivery on each Playwright round trip.
+		// A busy runner can then split one gesture into several idle commits.
+		// Let the browser pace the same travel as one native mouse gesture.
+		const box = await page.locator('.stream-scroll').boundingBox();
+		assert.ok(box);
+		const session = await page.context().newCDPSession(page);
+		try {
+			await session.send('Input.synthesizeScrollGesture', {
+				x: box.x + box.width / 2,
+				y: box.y + box.height / 2,
+				yDistance: steps * pixels,
+				speed: 4600,
+				gestureSourceType: 'mouse',
+				preventFling: true,
+			});
+		} finally {
+			await session.detach();
+		}
+	} else {
+		for (let i = 0; i < steps; i++) {
+			await page.mouse.wheel(0, -pixels);
+			await page.waitForTimeout(16);
+		}
 	}
 	await page.waitForTimeout(400);
 	const probe = await page.evaluate(() => window.stopWheelProbe());
 	console.log({ engine, probe });
+	assert.ok(probe.wheels > 1, 'multiple native wheel events reach the stream');
 	assert.ok(probe.distance > 3000, 'wheel must traverse unmeasured answers');
 	assert.ok(probe.worstReverse >= -1, 'upward wheel must not twitch back');
 	assert.ok(

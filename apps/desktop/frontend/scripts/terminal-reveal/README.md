@@ -3,8 +3,8 @@
 ## Production CSP regression
 
 ```sh
-npm --prefix crates/app-tauri/frontend run test:terminal:production -- --csp
-npm --prefix crates/app-tauri/frontend run test:terminal:production -- --csp --webkit
+npm --prefix apps/desktop/frontend run test:terminal:production -- --csp
+npm --prefix apps/desktop/frontend run test:terminal:production -- --csp --webkit
 ```
 
 These checks use the production fixture bundle and the application's CSP
@@ -19,13 +19,13 @@ check. Set `CHAT_TERMINAL_EXECUTABLE` to use an installed Chromium executable.
 ## Animated panel clipping
 
 ```sh
-NODE_OPTIONS=--no-experimental-webstorage CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' PANEL_CLIP_OUTPUT=/absolute/new-directory npm --prefix crates/app-tauri/frontend run test:terminal -- --panel-clip
+NODE_OPTIONS=--no-experimental-webstorage CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' PANEL_CLIP_OUTPUT=/absolute/new-directory npm --prefix apps/desktop/frontend run test:terminal -- --panel-clip
 ```
 
 Use a fresh absolute output directory for each run. The real ChatPage and
 SessionDock fixture runs light/dark at 1280px and 960px with simulated Mac inset
-and non-Mac flat layouts. It pauses the existing width/transform and height CSS
-transitions at four intermediate times in each direction, saving actual,
+and non-Mac flat layouts. It checks that only the Dock width and terminal
+height transition. At four points in each direction it saves the actual,
 matching-radius reference and alternate-clip PNGs plus `report.json`.
 The corner comparison counts pixels whose maximum RGB channel difference
 exceeds 2, allowing only minor rasterization rounding.
@@ -54,7 +54,7 @@ separate verification.
 ## Chat workspace file links
 
 ```sh
-CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm --prefix crates/app-tauri/frontend run test:terminal -- --workspace-links
+CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm --prefix apps/desktop/frontend run test:terminal -- --workspace-links
 ```
 
 This scenario uses the real ChatPage, Markdown renderer, SessionDock and file
@@ -69,7 +69,7 @@ uses its own ephemeral port and closes its browser and server on completion.
 ## HTTPS Markdown images
 
 ```sh
-NODE_OPTIONS=--no-experimental-webstorage CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm --prefix crates/app-tauri/frontend run test:terminal -- --remote-badges
+NODE_OPTIONS=--no-experimental-webstorage CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm --prefix apps/desktop/frontend run test:terminal -- --remote-badges
 ```
 
 The real file-tree preview intercepts the five exact README Shields URLs and one
@@ -91,7 +91,7 @@ Native Tauri, WebKit and other operating systems require separate verification.
 ## File-manager Markdown resources
 
 ```sh
-NODE_OPTIONS=--no-experimental-webstorage CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm --prefix crates/app-tauri/frontend run test:terminal -- --markdown-resources
+NODE_OPTIONS=--no-experimental-webstorage CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' npm --prefix apps/desktop/frontend run test:terminal -- --markdown-resources
 ```
 
 This scenario opens a nested Markdown document from the real file tree and
@@ -123,8 +123,8 @@ changes with explicit root/document plugin options.
 Run from the repository root:
 
 ```sh
-npm --prefix crates/app-tauri/frontend run test:terminal:production -- --repeat=3
-npm --prefix crates/app-tauri/frontend run test:terminal:production -- --reduced-motion
+npm --prefix apps/desktop/frontend run test:terminal:production -- --repeat=3
+npm --prefix apps/desktop/frontend run test:terminal:production -- --reduced-motion
 ```
 
 These commands require Python 3 with PyGObject, GTK 3, WebKit2 4.1 and a graphical
@@ -164,12 +164,12 @@ there must not be interpreted as proof of zero React commits.
 For development-mode Chromium checks:
 
 ```sh
-npm --prefix crates/app-tauri/frontend run test:terminal
-npm --prefix crates/app-tauri/frontend run test:terminal -- --tabs
-npm --prefix crates/app-tauri/frontend run test:terminal -- --split
-npm --prefix crates/app-tauri/frontend run test:terminal -- --resize
-npm --prefix crates/app-tauri/frontend run test:terminal -- --menu
-npm --prefix crates/app-tauri/frontend run test:terminal -- --settings
+npm --prefix apps/desktop/frontend run test:terminal
+npm --prefix apps/desktop/frontend run test:terminal -- --tabs
+npm --prefix apps/desktop/frontend run test:terminal -- --split
+npm --prefix apps/desktop/frontend run test:terminal -- --resize
+npm --prefix apps/desktop/frontend run test:terminal -- --menu
+npm --prefix apps/desktop/frontend run test:terminal -- --settings
 ```
 
 The settings check renders the real terminal settings pane at 320–1080px widths
@@ -182,9 +182,9 @@ run (the directory must not exist; its parent must exist):
 
 ```sh
 SETTINGS_SHELL_OUTPUT=/absolute/path/settings-mac-run \
-  npm --prefix crates/app-tauri/frontend run test:terminal -- --settings-shell
+  npm --prefix apps/desktop/frontend run test:terminal -- --settings-shell
 SETTINGS_SHELL_OUTPUT=/absolute/path/settings-nonmac-run \
-  npm --prefix crates/app-tauri/frontend run test:terminal -- --settings-shell --non-mac
+  npm --prefix apps/desktop/frontend run test:terminal -- --settings-shell --non-mac
 ```
 
 This scenario keeps the real MainLayout, ChatPage and xterm mounted beneath the
@@ -192,17 +192,16 @@ production-shaped fixed settings wrapper. It checks light/dark/custom-font
 geometry, transparent frame and opaque card surfaces, the retained private
 sidebar width and DOM/renderer identities, navigation, scrolling, shared menu
 hover/keyboard/Escape, terminal input and appearance-save calls. The settings
-content casts a shadow only at its top edge. The check verifies that the shadow
-stays on the frame, starts at the viewport edge and lets pointer events through. At 840, 600 and
-480px heights it also measures the navigation rail: the rail must scroll on its
-own, keep the title strip and return button in place, keep the return button as
-wide as the navigation rows, leave no horizontal overflow and stay independent
-of the content pane's scroll. The actual
-sidebar-glass hook runs against recorded mock IPC; native material, real PTYs
-and HMR are outside this browser scenario. `--settings-shell-baseline` records
-pre-change screenshots and geometry only; acceptance runs omit that flag.
+content must scroll without a shadow at either edge. At heights of 840, 600
+and 480px, the navigation rail must scroll independently of the content pane
+and keep the title strip and return button in place. Rows must align with the
+return button, allowing for native scrollbar width, without horizontal
+overflow. The sidebar-glass hook runs against recorded mock IPC. Native
+material, real PTYs and HMR are outside this browser scenario.
+`--settings-shell-baseline` records pre-change screenshots and geometry only.
+Acceptance runs omit that flag.
 
-`node crates/app-tauri/frontend/scripts/terminal-reveal/sidebar-glass-check.mjs`
+`node apps/desktop/frontend/scripts/terminal-reveal/sidebar-glass-check.mjs`
 checks the shared shell surface in light, dark and custom themes, with native
 material active or unavailable and at a narrow window width. It loads the
 production boot styles, compares boot and workspace-loading backgrounds with
@@ -215,31 +214,31 @@ The optional `--native-webkit` development check uses the same GTK assertions
 but loads through Vite's HTTP server; use the production checks above for
 packaged-resource acceptance.
 
-For the real ChatPage welcome activity card, use a fresh absolute output
+For the real ChatPage welcome page, use a fresh absolute output
 directory whose parent exists:
 
 ```sh
 WELCOME_RESPONSIVE_OUTPUT=/absolute/path/welcome-run \
   CHAT_TERMINAL_EXECUTABLE='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
   NODE_OPTIONS=--no-experimental-webstorage \
-  npm --prefix crates/app-tauri/frontend run test:terminal -- --welcome-responsive
+  npm --prefix apps/desktop/frontend run test:terminal -- --welcome-responsive
 ```
 
-This Chrome scenario uses fixture-only usage and recent-artifact IPC. It checks
-both welcome callers with loaded and zero records, 513/514/600px actual welcome
-content widths, light/dark themes and simulated Mac/non-Mac platforms. It verifies
-greeting, primary CTA and recents clicks, header/month-label geometry, a wide
-window squeezed by the real sidebar and Dock, width restoration, office
-artifacts, the existing-session empty greeting and the settings heatmap's
-unchanged 480px horizontal-scroll behavior. Screenshots and computed geometry
-are saved beside `report.json`; browser/server resources close on failure too.
-`--welcome-responsive-baseline` runs the first narrow regression assertion
-against a pre-fix implementation and preserves its screenshot and geometry.
+This Chrome scenario uses fixture IPC for usage and recent artifacts. It
+checks welcome pages with and without a project at 513, 514 and 600px of
+available width across light and dark themes and simulated Mac and non-Mac
+platforms. It measures centering, the 520px content limit and button bounds
+when both side panels open and close. It also verifies project and session
+actions, recent items, office artifacts and the existing-session greeting.
+Settings must show an empty state with no usage. With one session, the test
+checks the activity total, month labels and 480px scrollable heatmap.
+Screenshots and computed geometry are saved beside `report.json`.
+`--welcome-responsive-baseline` runs only the first narrow case.
 
 For the workspace welcome page and responsive tab overflow menu:
 
 ```sh
-node crates/app-tauri/frontend/scripts/terminal-reveal/workspace-check.mjs
+node apps/desktop/frontend/scripts/terminal-reveal/workspace-check.mjs
 ```
 
 This checks light/dark themes at 260–640px widths, keeps the Home control
@@ -250,7 +249,7 @@ It accepts the same `CHAT_TERMINAL_EXECUTABLE` browser override.
 For live terminal-settings performance:
 
 ```sh
-node crates/app-tauri/frontend/scripts/terminal-reveal/settings-performance-check.mjs
+node apps/desktop/frontend/scripts/terminal-reveal/settings-performance-check.mjs
 ```
 
 This uses eight real xterm renderers and the real settings controls, with mocked

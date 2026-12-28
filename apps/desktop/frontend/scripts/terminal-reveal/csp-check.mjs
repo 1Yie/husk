@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { readFile, mkdir } from 'node:fs/promises';
 import { preview } from 'vite';
-import { chromium, webkit } from 'playwright';
+import { launchBrowser } from './browser-check.mjs';
 
 export async function checkTerminalCsp({ root, outDir, output, engine }) {
 	const config = JSON.parse(
@@ -50,12 +50,6 @@ export async function checkTerminalCsp({ root, outDir, output, engine }) {
 		],
 		preview: { host: '127.0.0.1', port: 0 },
 	});
-	const browser = await (engine === 'webkit' ? webkit : chromium).launch({
-		headless: true,
-		...(engine === 'chromium' && process.env.CHAT_TERMINAL_EXECUTABLE
-			? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-			: {}),
-	});
 	const cases = [
 		{ policy: 'development', dark: false },
 		{ policy: 'production', dark: false },
@@ -63,8 +57,10 @@ export async function checkTerminalCsp({ root, outDir, output, engine }) {
 		{ policy: 'blocked-control', dark: false },
 	];
 	const results = [];
-	await mkdir(output, { recursive: true });
+	let browser;
 	try {
+		await mkdir(output, { recursive: true });
+		browser = await launchBrowser(engine, process.env.CHAT_TERMINAL_EXECUTABLE);
 		for (const test of cases) {
 			const page = await browser.newPage({
 				viewport: { width: test.dark ? 640 : 1100, height: 600 },
@@ -188,7 +184,7 @@ export async function checkTerminalCsp({ root, outDir, output, engine }) {
 		}
 		return { engine, output, results, ipc: 'mocked', bundle: 'production' };
 	} finally {
-		await browser.close();
+		await browser?.close();
 		await new Promise((resolve, reject) =>
 			server.httpServer.close((error) => (error ? reject(error) : resolve()))
 		);

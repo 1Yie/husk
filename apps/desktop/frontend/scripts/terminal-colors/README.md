@@ -2,9 +2,9 @@
 
 ```sh
 TERMINAL_BROWSER=/usr/bin/google-chrome \
-  node crates/app-tauri/frontend/scripts/terminal-colors/check.mjs
+  node apps/desktop/frontend/scripts/terminal-colors/check.mjs
 TERMINAL_BROWSER=/usr/bin/google-chrome \
-  node crates/app-tauri/frontend/scripts/terminal-colors/check.mjs --light
+  node apps/desktop/frontend/scripts/terminal-colors/check.mjs --light
 ```
 
 Runs the actual xterm parser and DOM renderer against **simulated PTY IPC**.

@@ -37,6 +37,13 @@ export async function checkPanelClip({ browser, base }) {
 				}, mac);
 				try {
 					await page.goto(`${base}terminal-reveal.html`);
+					// The loading stripes start 12px from the edge, inside the 14px
+					// corner sample. Freeze their opacity across the three captures
+					// without affecting the panel transitions or hiding any pixels.
+					await page.addStyleTag({
+						content:
+							'.terminal-panel__loading .animate-pulse { animation-play-state: paused; }',
+					});
 					await page.locator('#workspace-tools-sidebar').waitFor();
 					await page.waitForTimeout(600);
 					for (const theme of baseline ? ['light'] : ['light', 'dark']) {
@@ -71,14 +78,22 @@ export async function checkPanelClip({ browser, base }) {
 							report.cases.push(run);
 							for (const opening of [true, false]) {
 								await setOpen(opening);
-								const clocks = await root.evaluate((el, kind) => {
-									const animations = el
-										.getAnimations({ subtree: kind === 'dock' })
-										.filter((animation) =>
-											['width', 'transform', 'height'].includes(
-												animation.transitionProperty
-											)
-										);
+								const clocks = await root.evaluate(async (el, kind) => {
+									// React may commit the toggle after Playwright delivers the click.
+									const deadline = performance.now() + 1500;
+									const transitions = () =>
+										el
+											.getAnimations({ subtree: kind === 'dock' })
+											.filter((animation) =>
+												['width', 'transform', 'height'].includes(
+													animation.transitionProperty
+												)
+											);
+									let animations = transitions();
+									while (!animations.length && performance.now() < deadline) {
+										await new Promise(requestAnimationFrame);
+										animations = transitions();
+									}
 									window.__panelClipClocks = animations;
 									for (const animation of animations) {
 										animation.pause();
@@ -89,10 +104,12 @@ export async function checkPanelClip({ browser, base }) {
 										duration: animation.effect.getTiming().duration,
 									}));
 								}, kind);
-								assert.equal(
-									clocks.length,
-									kind === 'dock' ? 2 : 1,
-									'the real width/transform or height transitions run'
+								// The dock clips a full-width card with one width transition.
+								// A second transform would repaint large diffs in WebKit.
+								assert.deepEqual(
+									clocks.map((clock) => clock.property),
+									[kind === 'dock' ? 'width' : 'height'],
+									'only the outer panel size is animated'
 								);
 								assert.ok(
 									clocks.every(

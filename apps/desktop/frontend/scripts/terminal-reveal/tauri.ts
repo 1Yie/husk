@@ -1,6 +1,12 @@
 // Simulate the desktop boundary, not xterm. Real DOM/canvas/font layout and
 // the actual terminal/session code run in the browser.
-import type { LinkedRoot, ModelInfo } from '@/lib/agent-ipc/sessions';
+import type {
+	LinkedRoot,
+	ModelInfo,
+	SandboxInfo,
+} from '@/lib/agent-ipc/sessions';
+import type { CodeModeState } from '@/lib/agent-ipc/code-mode';
+import { unexpectedIpc } from './fixture-ipc';
 import type { UiCommand } from '@/types';
 
 export class Channel {
@@ -30,6 +36,7 @@ Object.assign(window, {
 const settingsShell = new URLSearchParams(location.search).has(
 	'settings-shell'
 );
+const welcome = new URLSearchParams(location.search).has('welcome-responsive');
 const nativeGlass =
 	settingsShell && !new URLSearchParams(location.search).has('fallback');
 export const isTauri = () => nativeGlass;
@@ -49,10 +56,12 @@ const appearance = {
 	contrast: 45,
 	currency: 'usd',
 };
-if (settingsShell)
+if (settingsShell || welcome)
 	Object.assign(window, { settingsShellMetrics: settingsMetrics });
 type Args = {
+	action?: string;
 	root?: string;
+	sessionId?: number;
 	cwd?: string;
 	id?: string;
 	path?: string;
@@ -62,6 +71,7 @@ type Args = {
 	op?: string;
 	cmd?: UiCommand;
 	payload?: {
+		tier?: ModelInfo['active_fast_mode'];
 		paths?: string[];
 		path?: string;
 		access?: string;
@@ -92,6 +102,28 @@ function redraw(output: Channel | undefined, cols = 80, rows = 24) {
 	output?.onmessage(new TextEncoder().encode(`\x1b[H${lines}`).buffer);
 }
 export async function invoke(command: string, args: Args = {}) {
+	// Markdown links must reach the address field without navigating to
+	// an external site. Saving settings is not part of this fixture.
+	if (command === 'browser_settings' && args.action === 'get')
+		return { config: { enabled: false } };
+	if (command === 'code_mode_state') {
+		if (
+			typeof args.root !== 'string' ||
+			typeof args.sessionId !== 'number' ||
+			!Number.isSafeInteger(args.sessionId)
+		)
+			return unexpectedIpc(command, 'invalid target');
+		return {
+			root: args.root,
+			session_id: args.sessionId,
+			revision: 0,
+			view_id: null,
+			execution_strategy: 'react',
+			runtime_available: true,
+			view: { publication: 'none' },
+			drain_pending: false,
+		} satisfies CodeModeState;
+	}
 	if (command === 'agent_cmd' && args.cmd && typeof args.cmd === 'object') {
 		const cmd = args.cmd;
 		if (
@@ -272,10 +304,14 @@ export async function invoke(command: string, args: Args = {}) {
 			text: content,
 		};
 	}
-	if (
-		new URLSearchParams(location.search).has('welcome-responsive') &&
-		command === 'agent_session'
-	) {
+	if (welcome && command === 'agent_session') {
+		if (
+			args.op === 'open_path' &&
+			args.payload?.path === '/repo/out/report.pdf'
+		) {
+			settingsMetrics.calls.push({ command, args });
+			return { success: true };
+		}
 		if (args.op === 'usage_stats')
 			return {
 				sessions: new URLSearchParams(location.search).has('zero')
@@ -304,9 +340,9 @@ export async function invoke(command: string, args: Args = {}) {
 			];
 	}
 	if (command === 'agent_session' && args.op === 'recent_artifacts') return [];
-	if (settingsShell) {
+	if (settingsShell || welcome) {
 		settingsMetrics.calls.push({ command, args });
-		if (command === 'sidebar_glass_update') {
+		if (settingsShell && command === 'sidebar_glass_update') {
 			// SAFETY: this fixture branch receives the sidebar-glass command's surface/revision payload.
 			const glass = args as unknown as { surface: unknown; revision: number };
 			settingsMetrics.glass.push(glass);
@@ -319,18 +355,31 @@ export async function invoke(command: string, args: Args = {}) {
 			return glass.surface !== null;
 		}
 		if (command === 'agent_session') {
+			if (args.op === 'notification_permission') return 'unavailable';
+			if (args.op === 'get_sandbox_info')
+				return {
+					backend: 'fixture',
+					tier: 'full',
+					is_fallback: false,
+					filesystem: true,
+					network: true,
+					command_limits: true,
+				} satisfies SandboxInfo;
 			if (args.op === 'get_dev_config') return { developer_ui: false };
 			if (args.op === 'get_default_prefs')
 				return { permission_mode: 'auto', thinking_level: 'medium' };
-			if (args.op === 'get_app_config') return { config: { providers: {} } };
-			if (args.op === 'get_appearance') return { ...appearance };
-			if (args.op === 'set_appearance') {
+			if (args.op === 'get_app_config')
+				return { revision: 'fixture', config: { providers: {} } };
+			if (settingsShell && args.op === 'set_appearance') {
 				Object.assign(appearance, args.payload);
 				return { success: true };
 			}
-			if (args.op === 'set_default_prefs') return { success: true };
+			if (settingsShell && args.op === 'set_default_prefs')
+				return { success: true };
 		}
 	}
+	if (command === 'agent_session' && args.op === 'get_appearance')
+		return { ...appearance };
 	if (command === 'terminal_fonts') return [];
 	// SAFETY: the fixture bootstrap owns this optional window property and its Metrics shape.
 	const metrics = (window as unknown as { __terminalMetrics?: Metrics })
@@ -371,7 +420,11 @@ export async function invoke(command: string, args: Args = {}) {
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		redraw(args.id ? outputs.get(args.id) : undefined, args.cols, args.rows);
 	}
-	if (command === 'terminal_close' && args.id) outputs.delete(args.id);
+	if (command === 'terminal_close' && args.id) {
+		outputs.delete(args.id);
+		return;
+	}
+	if (command === 'terminal_resize' || command === 'terminal_write') return;
 	if (command === 'workspace_list_files')
 		return { path: args.path ?? '', entries: [], truncated: false };
 	if (command === 'agent_session') {
@@ -420,20 +473,18 @@ export async function invoke(command: string, args: Args = {}) {
 			}
 			return structuredClone(fixtureLinks);
 		}
+		if (args.op === 'bg_list') return { jobs: [] };
 		if (
-			args.op?.startsWith('list_') ||
-			args.op === 'bg_list' ||
+			args.op === 'list_files' ||
+			args.op === 'list_skills' ||
 			args.op === 'plugin_commands'
 		)
 			return [];
 	}
-	if (settingsShell && command === 'terminal_resize') return;
-	if (settingsShell && command === 'terminal_close') return;
-	if (settingsShell)
-		throw new Error(
-			`Unhandled settings fixture IPC: ${command} / ${args.op ?? ''}`
-		);
-	return {};
+	return unexpectedIpc(
+		command,
+		args.op ?? (args.cmd && Object.keys(args.cmd)[0])
+	);
 }
 export const convertFileSrc = (src: string) => src;
 export async function listen<T>(

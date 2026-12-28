@@ -16,6 +16,10 @@ export async function checkWorkspaceLinks({ browser, base, root }) {
 	const errors = [];
 	const checks = [];
 	page.on('pageerror', (error) => errors.push(error.message));
+	// The active chat turn also uses aria-current="location".
+	const selectedLines = page.locator(
+		'.workspace-files-code-scroll [data-line][aria-current="location"]'
+	);
 	const located = async (line, column) => {
 		const target = page.locator(
 			`.workspace-files-code-scroll [data-line="${line}"][aria-current="location"]`
@@ -125,7 +129,7 @@ export async function checkWorkspaceLinks({ browser, base, root }) {
 			.getByRole('status', { name: '文件定位' })
 			.filter({ hasText: '预览范围' })
 			.waitFor();
-		assert.equal(await page.locator('[aria-current="location"]').count(), 0);
+		assert.equal(await selectedLines.count(), 0);
 		await page.getByRole('button', { name: '展开预览', exact: true }).waitFor();
 		await page.getByRole('link', { name: 'invalid line', exact: true }).click();
 		await page
@@ -144,7 +148,7 @@ export async function checkWorkspaceLinks({ browser, base, root }) {
 		await page.evaluate(() => window.workspaceLinksFixture.switch('/repo', 2));
 		await page.waitForTimeout(100);
 		assert.equal(
-			await page.locator('[aria-current="location"]').count(),
+			await selectedLines.count(),
 			0,
 			'session switches discard location'
 		);
@@ -155,7 +159,7 @@ export async function checkWorkspaceLinks({ browser, base, root }) {
 		await page.evaluate(() => window.workspaceLinksFixture.switch('/other', 1));
 		await page.waitForTimeout(100);
 		assert.equal(
-			await page.locator('[aria-current="location"]').count(),
+			await selectedLines.count(),
 			0,
 			'root switches discard location'
 		);

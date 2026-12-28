@@ -6,8 +6,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { createServer } from 'vite';
-import { chromium } from 'playwright';
+import {
+	checkOptions,
+	launchBrowser,
+} from '../terminal-reveal/browser-check.mjs';
 
+const { mode, engine } = checkOptions(['models', 'motion', 'settings']);
+const runtimeErrors = [];
 const root = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
 	'../..'
@@ -71,6 +76,7 @@ function luminance(color) {
 }
 
 async function navigate(page, url, clearErrors = () => {}) {
+	page.on('pageerror', (error) => runtimeErrors.push(error.message));
 	let changed = false;
 	const onFailure = (request) => {
 		if (request.failure()?.errorText.includes('ERR_NETWORK_CHANGED'))
@@ -98,16 +104,8 @@ async function navigate(page, url, clearErrors = () => {}) {
 let browser;
 try {
 	await server.listen();
-	browser = await chromium.launch({
-		executablePath: process.env.FAST_MODE_EXECUTABLE,
-		headless: true,
-		args: [
-			'--no-sandbox',
-			'--no-proxy-server',
-			'--disable-background-networking',
-		],
-	});
-	if (process.argv.includes('--models')) {
+	browser = await launchBrowser(engine, process.env.FAST_MODE_EXECUTABLE);
+	if (mode === 'models') {
 		for (const theme of ['light', 'dark']) {
 			const page = await browser.newPage({
 				viewport: { width: 360, height: 500 },
@@ -126,7 +124,7 @@ try {
 			await search.click();
 			await page.waitForTimeout(360);
 			const checkRing = async () => {
-				assert.equal((await menu.boundingBox()).width, 240);
+				assert.equal((await menu.boundingBox()).width, 320);
 				assert.equal(
 					(
 						await menu
@@ -173,7 +171,11 @@ try {
 			});
 			await search.fill('no-such-model');
 			await menu.getByText('没有匹配的模型').waitFor();
-			await menu.getByRole('button', { name: '清除搜索' }).click();
+			await menu
+				.getByRole('status')
+				.getByRole('button', { name: '清除搜索' })
+				.click();
+			assert.equal(await search.inputValue(), '');
 			await search.fill('gpt-6-luna');
 			await search.press('ArrowDown');
 			assert.ok(
@@ -183,9 +185,12 @@ try {
 			);
 			await page.keyboard.press('Enter');
 			await page.getByRole('menuitem', { name: /^思考/ }).waitFor();
+			await page
+				.getByRole('button', { name: /当前模型: .*OpenAI\/gpt-6-luna/ })
+				.waitFor({ timeout: 5000 });
 			await page.close();
 		}
-	} else if (process.argv.includes('--motion')) {
+	} else if (mode === 'motion') {
 		const page = await browser.newPage({
 			viewport: { width: 720, height: 500 },
 			reducedMotion: 'no-preference',
@@ -215,7 +220,8 @@ try {
 		const manualWidth = await menuWidth();
 		await page.getByRole('menuitem', { name: /^模型/ }).click();
 		const list = menu.getByRole('group');
-		assert.equal(await menuWidth(), manualWidth);
+		assert.equal(manualWidth, 240);
+		assert.equal(await menuWidth(), 320);
 		await list.getByRole('menuitem').first().press('End');
 		await page.waitForFunction(
 			() =>
@@ -245,26 +251,29 @@ try {
 			await page.waitForTimeout(100);
 		}
 		assert.ok(frames.size > 1);
-		const samples = await slider.evaluate(async (el) => {
-			const thumb = el.querySelector('[data-effort-thumb]');
-			const read = () => thumb.getBoundingClientRect().x;
-			const frames = [read()];
-			for (const type of ['pointerdown', 'pointerup']) {
-				el.dispatchEvent(
-					new PointerEvent(type, {
-						bubbles: true,
-						button: 0,
-						pointerId: 3,
-						clientX: el.getBoundingClientRect().left + 12,
-					})
-				);
-			}
-			for (let i = 0; i < 24; i++) {
-				await new Promise(requestAnimationFrame);
-				frames.push(read());
-			}
-			return frames;
+		// Start sampling before a real pointer press. Synthetic pointer IDs
+		// cannot acquire pointer capture in a browser.
+		await thumb.evaluate((el) => {
+			const read = () => el.getBoundingClientRect().x;
+			window.__effortSamples = [read()];
+			el.closest('[role="slider"]').addEventListener(
+				'pointerdown',
+				() => {
+					const sample = () => {
+						window.__effortSamples.push(read());
+						if (window.__effortSamples.length < 25)
+							requestAnimationFrame(sample);
+					};
+					requestAnimationFrame(sample);
+				},
+				{ once: true }
+			);
 		});
+		await slider.click({
+			position: { x: 12, y: (await slider.boundingBox()).height / 2 },
+		});
+		await page.waitForFunction(() => window.__effortSamples.length === 25);
+		const samples = await page.evaluate(() => window.__effortSamples);
 		assert.ok(samples[0] - samples.at(-1) > 150);
 		assert.ok(
 			samples.some((x) => x < samples[0] - 5 && x > samples.at(-1) + 5)
@@ -486,7 +495,7 @@ try {
 			'ASCII wave, tier glide, reduced motion and speed palettes passed.'
 		);
 		await ultraPage.close();
-	} else if (process.argv.includes('--settings')) {
+	} else if (mode === 'settings') {
 		for (const theme of ['light', 'dark']) {
 			for (const width of [720, 360]) {
 				const page = await browser.newPage({
@@ -556,10 +565,10 @@ try {
 					name: 'Fast 模式',
 					exact: true,
 				});
-				const otherSelect = dialog
-					.getByText('推理/思考支持', { exact: true })
-					.locator('..')
-					.getByRole('button');
+				const otherSelect = dialog.getByRole('button', {
+					name: '推理/思考支持',
+					exact: true,
+				});
 				const fastBox = await select.boundingBox();
 				const otherBox = await otherSelect.boundingBox();
 				assert.equal(
@@ -628,9 +637,13 @@ try {
 				await ultra
 					.getByRole('textbox', { name: 'Ultra Fast 参数 JSON' })
 					.waitFor();
-				assert.ok(
-					await ultra.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)
-				);
+				for (const form of [fast, ultra]) {
+					assert.ok(
+						await form.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+						`${await form.getAttribute('aria-label')} has no horizontal overflow`
+					);
+				}
+				await assertScrollEdges();
 				await ultra.screenshot({
 					path: path.join(output, `settings-${theme}-${width}-ultra.png`),
 					animations: 'disabled',
@@ -700,9 +713,10 @@ try {
 				await settled();
 				const choices = menu.getByRole('menuitem');
 				assert.equal(await choices.count(), 2);
-				assert.equal(await choices.first().innerText(), '编排器');
-				assert.equal(await choices.last().innerText(), '模型');
-				const automatic = menu.getByRole('menuitem', { name: '编排器' });
+				assert.match(await choices.first().innerText(), /^模型/);
+				assert.match(await choices.last().innerText(), /^思考/);
+				const automatic = menu.getByRole('switch', { name: '编排器' });
+				assert.equal(await automatic.getAttribute('aria-checked'), 'false');
 				assert.ok(
 					await automatic.locator('svg[aria-hidden="true"]').isVisible()
 				);
@@ -714,25 +728,25 @@ try {
 				await automatic.press('Enter');
 				await page.getByRole('button', { name: '当前模型: 编排器' }).waitFor();
 				assert.equal(await trigger.innerText(), '编排器');
-				await menu.waitFor({ state: 'hidden' });
-				await trigger.click();
 				await settled();
-				assert.equal(await automatic.getAttribute('aria-current'), 'true');
+				assert.equal(await automatic.getAttribute('aria-checked'), 'true');
+				assert.equal(await choices.count(), 0);
 				await menu.screenshot({
 					path: path.join(output, `${theme}-${width}-automatic.png`),
 				});
-				await menu.getByRole('menuitem', { name: '模型' }).press('Enter');
+				await automatic.press('Enter');
 				await settled();
+				assert.equal(await automatic.getAttribute('aria-checked'), 'false');
+				await automatic.press('ArrowDown');
 				const selectedModel = menu.getByRole('menuitem', { name: /^模型 / });
 				assert.equal(await choices.count(), 2);
 				assert.match(await choices.last().innerText(), /^思考/);
-				assert.ok(
-					await selectedModel.evaluate(
-						(node) => node === document.activeElement
-					)
-				);
+				// Radix schedules roving focus after keydown.
+				await selectedModel
+					.and(page.locator(':focus'))
+					.waitFor({ timeout: 5000 });
 				await menu.screenshot({
-					path: path.join(output, `${theme}-${width}-summary.png`),
+					path: path.join(output, `${theme}-${width}-summary-off.png`),
 				});
 				await page.keyboard.press('Enter');
 				await settled();
@@ -747,29 +761,28 @@ try {
 						)
 				);
 				assert.ok(
-					rootWidth < list.width && list.width <= 256,
+					rootWidth < list.width &&
+						list.width <= 320 &&
+						list.x >= 0 &&
+						list.x + list.width <= width + 1,
 					`Picker width ${rootWidth}, model list ${list.width}`
 				);
 				await menu.screenshot({
 					path: path.join(output, `${theme}-${width}-models.png`),
 				});
+				const modelHeader = await menu
+					.getByRole('button', { name: '返回', exact: true })
+					.locator('..')
+					.boundingBox();
 				await menu.getByRole('menuitem', { name: /model-a/ }).click();
 				await page
 					.getByRole('button', { name: /当前模型: .*test\/model-a/ })
 					.waitFor();
-				await menu.waitFor({ state: 'hidden' });
-				await trigger.click();
 				await settled();
 				assert.equal(
 					await page.getByRole('switch', { name: 'Fast 模式' }).count(),
 					0
 				);
-				await choices.last().click();
-				await settled();
-				const modelHeader = await page
-					.getByRole('button', { name: '返回', exact: true })
-					.locator('..')
-					.boundingBox();
 				try {
 					await page
 						.getByRole('menuitem', { name: /^思考/ })
@@ -796,12 +809,13 @@ try {
 					modelHeader.height,
 					'Model and thinking title rows have identical height'
 				);
+				const thinkingWidth = (await menu.boundingBox()).width;
 				assert.ok(
-					headerBox.width > modelHeader.width,
-					'The effort slider has room to expand'
+					rootWidth < thinkingWidth && thinkingWidth < list.width,
+					'The effort slider expands beyond the summary and stays narrower than the model list'
 				);
 				assert.equal(
-					(await menu.boundingBox()).width - headerBox.width,
+					thinkingWidth - headerBox.width,
 					list.width - modelHeader.width,
 					'Nested title has no additional horizontal inset'
 				);
@@ -955,7 +969,6 @@ try {
 			const parentMenu = page.getByRole('menu', { name: /^当前模型:/ });
 			const speedMenu = page.getByRole('menu', { name: /^加速模式/ });
 			await trigger.click();
-			await page.getByRole('menuitem', { name: '模型', exact: true }).click();
 			await page.getByRole('menuitem', { name: /^思考/ }).click();
 			await parentMenu.evaluate(async (node) => {
 				await new Promise(requestAnimationFrame);
@@ -1092,7 +1105,6 @@ try {
 			await page.getByRole('switch', { name: 'Fast 模式' }).count(),
 			0
 		);
-		await page.getByRole('menuitem', { name: '模型' }).click();
 		await page.getByRole('menuitem', { name: /^思考/ }).click();
 		await page.getByRole('switch', { name: 'Fast 模式' }).click();
 		assert.equal(
@@ -1103,6 +1115,7 @@ try {
 			`Fast and Ultra Fast menu browser checks passed: light/dark, 360/720px, long names, user font, keyboard, outside focus, no-reasoning model. Screenshots: ${output}`
 		);
 	}
+	assert.deepEqual(runtimeErrors, [], 'Fast mode browser runtime errors');
 } finally {
 	await browser?.close();
 	await server.close();

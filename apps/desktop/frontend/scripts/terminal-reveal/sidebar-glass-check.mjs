@@ -568,6 +568,7 @@ if (process.argv.includes('--build')) {
 		const flat = await browser.newPage({
 			viewport: { width: 780, height: 560 },
 		});
+		flat.on('pageerror', (error) => errors.push(error.message));
 		await flat.addInitScript(() => {
 			Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' });
 			Object.defineProperty(navigator, 'userAgent', {
@@ -608,6 +609,7 @@ if (process.argv.includes('--build')) {
 			if (width) await flat.locator('#toggle-sidebar').click();
 		}
 		await flat.close();
+		assert.deepEqual(errors, []);
 		const sorted = [...gaps].sort((a, b) => a - b);
 		console.log(
 			JSON.stringify({

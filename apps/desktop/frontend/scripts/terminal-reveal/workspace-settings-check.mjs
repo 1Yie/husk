@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { checkCursor } from './browser-check.mjs';
 
 export async function checkSettingsShell({ browser, base, engine, mac }) {
 	const output = process.env.SETTINGS_SHELL_OUTPUT;
@@ -170,7 +171,10 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 				}
 			}
 		}
-		if (process.argv.includes('--settings-shell-baseline')) return;
+		if (process.argv.includes('--settings-shell-baseline')) {
+			assert.deepEqual(report.errors, []);
+			return;
+		}
 		// The navigation rail scrolls on its own when the window is shorter than the
 		// list; the title strip and the return button stay in place.
 		report.navScroll = [];
@@ -192,6 +196,9 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 					viewport: innerHeight,
 					overflowY: getComputedStyle(rail).overflowY,
 					backWidth: back.getBoundingClientRect().width,
+					backLeft: back.getBoundingClientRect().left,
+					itemLeft: lastItem.left,
+					scrollbarWidth: rail.offsetWidth - rail.clientWidth,
 					itemWidth: itemWidths.length ? Math.max(...itemWidths) : 0,
 					clientHeight: rail.clientHeight,
 					scrollHeight: rail.scrollHeight,
@@ -233,8 +240,11 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 				'navigation has no horizontal overflow'
 			);
 			assert.ok(
-				Math.abs(before.backWidth - before.itemWidth) <= 1,
-				'return button spans the navigation list width'
+				Math.abs(before.backLeft - before.itemLeft) <= 1 &&
+					Math.abs(
+						before.backWidth - before.scrollbarWidth - before.itemWidth
+					) <= 1,
+				'navigation rows align with the return button, allowing for native scrollbars'
 			);
 			if (height === 480)
 				assert.ok(
@@ -451,6 +461,7 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 		await menu.waitFor();
 		const item = page.getByRole('menuitemradio', { name: '编程', exact: true });
 		await item.hover();
+		await checkCursor(item);
 		const menuEvidence = await menu.evaluate((el) => {
 			const r = el.getBoundingClientRect(),
 				hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
@@ -492,34 +503,28 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 		await content.evaluate((el) => {
 			el.scrollTop = 300;
 		});
-		await page.waitForFunction(() => {
-			const frame = document.querySelector(
-				'[data-settings-content]'
-			).parentElement;
-			return getComputedStyle(frame, '::before').opacity === '1';
-		});
+		await page.waitForFunction(
+			() => document.querySelector('[data-settings-content]').scrollTop > 0
+		);
 		const edges = await content.evaluate((el) => {
 			const frame = el.parentElement;
-			const top = getComputedStyle(frame, '::before');
 			return {
 				scrolled: el.scrollTop > 0,
-				position: top.position,
-				offset:
-					frame.getBoundingClientRect().top +
-					frame.clientTop +
-					parseFloat(top.top) -
-					el.getBoundingClientRect().top,
-				pointer: top.pointerEvents,
+				shadow: frame.hasAttribute('data-scroll-shadow'),
+				top: getComputedStyle(frame, '::before').content,
 				bottom: getComputedStyle(frame, '::after').content,
 			};
 		});
 		assert.deepEqual(edges, {
 			scrolled: true,
-			position: 'absolute',
-			offset: 0,
-			pointer: 'none',
+			shadow: false,
+			top: 'none',
 			bottom: 'none',
 		});
+		const sound = page.getByRole('group', { name: '提示音', exact: true });
+		await sound.scrollIntoViewIfNeeded();
+		await checkCursor(sound);
+		await checkCursor(sound.getByRole('switch'));
 		await page.getByRole('button', { name: '外观', exact: true }).click();
 		await page.getByRole('button', { name: '深色', exact: true }).click();
 		await page.waitForFunction(() =>

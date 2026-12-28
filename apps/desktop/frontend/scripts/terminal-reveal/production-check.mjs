@@ -8,18 +8,26 @@ import { spawn } from 'node:child_process';
 import react from '@vitejs/plugin-react';
 import { build } from 'vite';
 import assert from 'node:assert/strict';
+import { checkOptions } from './browser-check.mjs';
 import { checkTerminalCsp } from './csp-check.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
-const repeat = Number(
-	process.argv.find((arg) => arg.startsWith('--repeat='))?.split('=')[1] ?? 1
+const { mode, engine, values } = checkOptions(
+	['csp'],
+	['reduced-motion'],
+	['repeat']
 );
+const reducedMotion = !!values['reduced-motion'];
+if (mode === 'csp' && (reducedMotion || values.repeat !== undefined))
+	throw new Error('--repeat and --reduced-motion require the native GTK check');
+if (values.webkit && mode !== 'csp')
+	throw new Error('--webkit requires --csp for the production check');
+const repeat = Number(values.repeat ?? 1);
 assert.ok(
 	Number.isInteger(repeat) && repeat >= 1 && repeat <= 10,
 	'--repeat must be an integer from 1 to 10'
 );
-const reducedMotion = process.argv.includes('--reduced-motion');
 const outDir = await mkdtemp(path.join(tmpdir(), 'terminal-webkit-'));
 try {
 	await build({
@@ -42,14 +50,15 @@ try {
 			rollupOptions: { input: path.join(here, 'index.html') },
 		},
 	});
-	if (process.argv.includes('--csp')) {
-		const scratch = path.join(root, '.husk/scratch');
+	if (mode === 'csp') {
+		const scratch =
+			process.env.CHAT_TERMINAL_OUTPUT || path.join(root, '.husk/scratch');
 		await mkdir(scratch, { recursive: true });
 		const result = await checkTerminalCsp({
 			root,
 			outDir,
 			output: await mkdtemp(path.join(scratch, 'terminal-production-csp-')),
-			engine: process.argv.includes('--webkit') ? 'webkit' : 'chromium',
+			engine,
 		});
 		console.log(JSON.stringify(result, null, 2));
 	} else {

@@ -1,4 +1,11 @@
 """Optional Linux check: python3 + PyGObject, GTK 3, WebKit2 4.1, a display."""
+
+if not __debug__:
+    raise SystemExit(
+        "Native terminal checks require assertions. "
+        "Disable Python optimization (-O or PYTHONOPTIMIZE)."
+    )
+
 import json
 import argparse
 import mimetypes
@@ -235,7 +242,7 @@ manager.add_script(WebKit2.UserScript.new(r"""
     window.webkit.messageHandlers.terminalCheck.postMessage(JSON.stringify({ error: `${String(error)}\n${error.stack ?? ""}`, errors }));
   }
 })();
-""", WebKit2.UserContentInjectedFrames.TOP_FRAME, WebKit2.UserScriptInjectionTime.END, None, None))
+""", WebKit2.UserContentInjectedFrames.TOP_FRAME, WebKit2.UserScriptInjectionTime.START, None, None))
 view = WebKit2.WebView.new_with_user_content_manager(manager)
 if args.asset_root:
     asset_root = args.asset_root.resolve()

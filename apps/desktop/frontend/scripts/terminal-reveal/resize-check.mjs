@@ -13,15 +13,22 @@ export async function checkResizeGrip(page, handle, name) {
 		dark: document.documentElement.classList.contains('dark'),
 		height: window.workspacePanelsFixture.snapshot().terminal.panelHeight,
 	}));
-	const output = fileURLToPath(
-		new URL(
-			'../../../../../.husk/scratch/independent-workspace-panels/',
-			import.meta.url
-		)
-	);
+	const output = process.env.CHAT_TERMINAL_OUTPUT
+		? `${process.env.CHAT_TERMINAL_OUTPUT}/`
+		: fileURLToPath(
+				new URL(
+					'../../../../../.husk/scratch/independent-workspace-panels/',
+					import.meta.url
+				)
+			);
 	const platform = await page.evaluate(() =>
 		navigator.platform.startsWith('Mac') ? 'mac' : 'non-mac'
 	);
+	await handle.evaluate((el) => {
+		el.addEventListener('pointerdown', (event) => {
+			el.gripPointer = event.pointerId;
+		});
+	});
 	const sample = () =>
 		handle.evaluate((el) => {
 			const r = el.getBoundingClientRect(),
@@ -61,7 +68,8 @@ export async function checkResizeGrip(page, handle, name) {
 					y + height / 2 - r.top - r.height / 2,
 				],
 				clipped: y < panel.top || y + height > panel.bottom,
-				captured: el.hasPointerCapture(1),
+				captured:
+					el.gripPointer != null && el.hasPointerCapture(el.gripPointer),
 				dragging:
 					el.hasAttribute('data-dragging') ||
 					el.closest('.terminal-panel').hasAttribute('data-resizing'),
@@ -257,16 +265,25 @@ export async function checkResizeGrip(page, handle, name) {
 			settled.fits <= settled.panes && settled.resizes <= settled.panes,
 			JSON.stringify(settled)
 		);
-		for (const event of ['pointercancel', 'lostpointercapture']) {
+		for (const event of [
+			'pointercancel',
+			'lostpointercapture',
+			'Escape',
+			'pointermove',
+		]) {
 			p = await point();
 			await page.mouse.move(p.x, p.y);
 			await page.mouse.down();
-			await handle.dispatchEvent(event, { pointerId: 1 });
-			assert.equal(
-				(await sample()).dragging,
-				false,
-				`${event} clears the marker`
-			);
+			assert.equal((await sample()).captured, true);
+			if (event === 'Escape') await page.keyboard.press(event);
+			else
+				await handle.dispatchEvent(event, {
+					pointerId: await handle.evaluate((el) => el.gripPointer),
+					buttons: 0,
+				});
+			const ended = await sample();
+			assert.equal(ended.dragging, false, `${event} clears the marker`);
+			assert.equal(ended.captured, false, `${event} releases capture`);
 			await page.mouse.up();
 		}
 		console.log(

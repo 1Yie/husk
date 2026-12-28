@@ -146,7 +146,12 @@ Object.assign(window, {
 						{
 							id: 'fixture-job',
 							command: 'fixture command',
-							state: { kind: 'done', label: 'exited(0)', code: 0 },
+							state: {
+								kind: 'done',
+								label: 'exited(0)',
+								code: 0,
+								reason: 'exited',
+							},
 							started_at_ms: 1,
 							elapsed_ms: 1000,
 							notify: true,

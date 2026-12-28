@@ -66,6 +66,32 @@ export async function checkMarkdownResources({ browser, base, root }) {
 			'true'
 		);
 	};
+	const openLink = async (name, target) => {
+		const before = await page.evaluate(() => window.workspaceFileCalls.length);
+		await markdown().getByRole('link', { name, exact: true }).click();
+		await page.waitForFunction(
+			({ before, target }) =>
+				window.workspaceFileCalls
+					.slice(before)
+					.some(
+						(call) =>
+							call.command === 'workspace_preview_file' &&
+							call.root === '/repo' &&
+							call.path === target
+					),
+			{ before, target }
+		);
+		const preview = page.getByRole('region', { name: '文件预览', exact: true });
+		await preview
+			.locator('header')
+			.getByText(path.basename(target), { exact: true })
+			.waitFor();
+		await preview
+			.getByLabel(name === 'encoded' ? '文件源码' : 'Markdown 预览', {
+				exact: true,
+			})
+			.waitFor();
+	};
 	const images = async (scope = markdown()) => {
 		for (const name of ['PNG alt', 'JPEG alt', 'GIF alt', 'WebP alt']) {
 			const img = scope.getByRole('img', { name, exact: true });
@@ -253,13 +279,7 @@ export async function checkMarkdownResources({ browser, base, root }) {
 					)
 					.waitFor();
 				await treeFile('start.md');
-				await markdown()
-					.getByRole('link', { name: 'parent', exact: true })
-					.click();
-				await page
-					.getByLabel('文件路径', { exact: true })
-					.filter({ hasText: 'README.md' })
-					.waitFor();
+				await openLink('parent', 'README.md');
 				checks.push({
 					theme,
 					office,
@@ -277,11 +297,7 @@ export async function checkMarkdownResources({ browser, base, root }) {
 			['file URL', 'guide.md'],
 		]) {
 			await treeFile('start.md');
-			await markdown().getByRole('link', { name, exact: true }).click();
-			await page
-				.getByLabel('文件路径', { exact: true })
-				.filter({ hasText: expected })
-				.waitFor();
+			await openLink(name, `docs/${expected}`);
 		}
 		for (const [name, expected] of [
 			['heading', 'start.md'],
@@ -294,11 +310,7 @@ export async function checkMarkdownResources({ browser, base, root }) {
 					.count(),
 				2
 			);
-			await markdown().getByRole('link', { name, exact: true }).click();
-			await page
-				.getByLabel('文件路径', { exact: true })
-				.filter({ hasText: expected })
-				.waitFor();
+			await openLink(name, `docs/${expected}`);
 			await page
 				.getByRole('status', { name: '文件定位' })
 				.filter({ hasText: '暂不支持标题锚点定位' })
@@ -338,7 +350,9 @@ export async function checkMarkdownResources({ browser, base, root }) {
 				).length >= 2
 		);
 		await page.evaluate(() => window.workspaceLinksFixture.switch('/other', 1));
-		await page.getByRole('button', { name: 'docs', exact: true }).waitFor();
+		await page
+			.getByRole('button', { name: '展开工具侧栏', exact: true })
+			.click();
 		await treeFile('other.md');
 		await page.waitForTimeout(650);
 		const other = markdown().getByRole('img', {
@@ -354,6 +368,14 @@ export async function checkMarkdownResources({ browser, base, root }) {
 			0
 		);
 		const calls = await page.evaluate(() => window.workspaceFileCalls);
+		assert.ok(
+			calls.some(
+				(call) =>
+					call.command === 'workspace_preview_file' &&
+					call.root === '/other' &&
+					call.path === 'docs/other.md'
+			)
+		);
 		assert.ok(
 			calls.every(
 				(call) =>

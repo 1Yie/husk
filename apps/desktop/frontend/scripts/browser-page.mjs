@@ -8,7 +8,13 @@ for (const engine of [webkit, chromium]) {
 	try {
 		const page = await browser.newPage();
 		const script = (name) =>
-			readFileSync(new URL(`../../../agent-browser/src/scripts/${name}.js`, import.meta.url), 'utf8');
+			readFileSync(
+				new URL(
+					`../../../../crates/browser/src/scripts/${name}.js`,
+					import.meta.url
+				),
+				'utf8'
+			);
 		// Observe the closed shadow tree from the test harness only.
 		await page.addInitScript({
 			content: `(() => {
@@ -59,7 +65,10 @@ for (const engine of [webkit, chromium]) {
 				return [width, height];
 			});
 		const before = await size();
-		assert.equal((await run({ action: 'highlight', target: input })).highlighted, true);
+		assert.equal(
+			(await run({ action: 'highlight', target: input })).highlighted,
+			true
+		);
 		await page.waitForTimeout(100);
 		assert.equal(
 			await field.evaluate((el) => {
@@ -81,29 +90,44 @@ for (const engine of [webkit, chromium]) {
 		);
 		assert.equal(await field.inputValue(), '');
 		assert.deepEqual(await size(), before);
-		await field.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+		await field.evaluate((el) =>
+			Promise.all(el.getAnimations().map((a) => a.finished))
+		);
 		assert.equal(await field.getAttribute('style'), original);
-		assert.equal(await field.evaluate((el) => getComputedStyle(el).boxShadow), 'none');
-		assert.equal(await field.evaluate((el) => getComputedStyle(el).filter), 'none');
+		assert.equal(
+			await field.evaluate((el) => getComputedStyle(el).boxShadow),
+			'none'
+		);
+		assert.equal(
+			await field.evaluate((el) => getComputedStyle(el).filter),
+			'none'
+		);
 		await field.evaluate((el) => el.removeAttribute('style'));
 		await page.emulateMedia({ reducedMotion: 'no-preference' });
-		await page.waitForFunction(() => !matchMedia('(prefers-reduced-motion: reduce)').matches);
-		await page.evaluate(() => new Promise((resolve) =>
-			requestAnimationFrame(() => requestAnimationFrame(resolve))
-		));
+		await page.waitForFunction(
+			() => !matchMedia('(prefers-reduced-motion: reduce)').matches
+		);
+		await page.evaluate(
+			() =>
+				new Promise((resolve) =>
+					requestAnimationFrame(() => requestAnimationFrame(resolve))
+				)
+		);
 		assert.equal(
 			(await run({ action: 'fill', target: input, value: '合同一' })).result,
 			'Updated'
 		);
-		const pointer = () => page.evaluate(() => {
-			const tip = window.testRoot.getElementById('pointer');
-			return {
-				x: tip.getBoundingClientRect().x,
-				pressed: tip.classList.contains('pressed'),
-				hidden: tip.hidden,
-			};
-		});
-		const preview = (target, options = {}) => run({action:'highlight',target,...options});
+		const pointer = () =>
+			page.evaluate(() => {
+				const tip = window.testRoot.getElementById('pointer');
+				return {
+					x: tip.getBoundingClientRect().x,
+					pressed: tip.classList.contains('pressed'),
+					hidden: tip.hidden,
+				};
+			});
+		const preview = (target, options = {}) =>
+			run({ action: 'highlight', target, ...options });
 		await preview(input, { smooth: false });
 		const start = await pointer();
 		assert.equal((await preview(select)).moving, true);
@@ -111,30 +135,41 @@ for (const engine of [webkit, chromium]) {
 		const mid = await pointer();
 		await page.waitForTimeout(350);
 		const end = await pointer();
-		assert.ok(start.x < mid.x && mid.x < end.x, JSON.stringify({ start, mid, end }));
+		assert.ok(
+			start.x < mid.x && mid.x < end.x,
+			JSON.stringify({ start, mid, end })
+		);
 		await run({ action: 'select', target: select, options: 'b' });
 		assert.ok((await pointer()).pressed);
-		await preview(query, {smooth:false, clickFeedback:false});
-		await run({action:'cursor_clear'}, 2);
+		await preview(query, { smooth: false, clickFeedback: false });
+		await run({ action: 'cursor_clear' }, 2);
 		assert.equal((await pointer()).hidden, false);
 		assert.equal(await page.locator('select').inputValue(), 'b');
 		for (const mismatch of [{ name: '删除' }, { role: 'link' }]) {
 			assert.equal(
-				(await run({ action: 'click', target: { ...elements[2], ...mismatch } })).interrupted,
+				(
+					await run({
+						action: 'click',
+						target: { ...elements[2], ...mismatch },
+					})
+				).interrupted,
 				true
 			);
 		}
 		assert.equal(await page.locator('p').innerText(), '待查询');
-		assert.equal((await run({ action: 'click', target: elements[2] })).clickDispatched, true);
+		assert.equal(
+			(await run({ action: 'click', target: elements[2] })).clickDispatched,
+			true
+		);
 		assert.equal(
 			(await run({ action: 'wait_for', target: { text: '已查询' } })).result,
 			'Matched'
 		);
 		assert.equal((await pointer()).pressed, false);
-		await preview(remove, {smooth:false});
+		await preview(remove, { smooth: false });
 		await run({ action: 'click', target: remove });
 		assert.equal((await pointer()).pressed, true);
-		await run({action:'cursor_clear'});
+		await run({ action: 'cursor_clear' });
 		assert.ok((await pointer()).hidden);
 		assert.equal(await page.getByText('已删除', { exact: true }).count(), 1);
 		await preview(input, { smooth: false });
@@ -149,10 +184,18 @@ for (const engine of [webkit, chromium]) {
 			(await run({ action: 'wait_for_load', waitForPage: true })).result,
 			'Loaded'
 		);
-		assert.match((await run({ action: 'capture_check' })).error, /sensitive input/);
-		await page.locator('[type=password]').evaluate((el) => el.removeAttribute('value'));
+		assert.match(
+			(await run({ action: 'capture_check' })).error,
+			/sensitive input/
+		);
+		await page
+			.locator('[type=password]')
+			.evaluate((el) => el.removeAttribute('value'));
 		assert.ok((await run({ action: 'capture_check' })).stamp);
-		assert.match((await run({ action: 'capture_check', target: input })).error, /Stale screenshot reference/);
+		assert.match(
+			(await run({ action: 'capture_check', target: input })).error,
+			/Stale screenshot reference/
+		);
 		assert.equal(
 			(await run({ action: 'click', target: query })).interrupted,
 			true
@@ -171,7 +214,10 @@ for (const engine of [webkit, chromium]) {
 		await preview(fresh.elements[0].ref, { smooth: false });
 		assert.ok((await run({ action: 'capture_check' })).stamp);
 		assert.ok((await pointer()).hidden);
-		assert.equal(await page.evaluate(() => window.testRoot.host.isConnected), false);
+		assert.equal(
+			await page.evaluate(() => window.testRoot.host.isConnected),
+			false
+		);
 		await page.locator('[type=password]').focus();
 		assert.equal((await run({ action: 'read' })).wait, 'private');
 		assert.equal((await run({ action: 'capture_check' })).wait, 'private');
@@ -306,7 +352,9 @@ for (const engine of [webkit, chromium]) {
 			target: search.elements[0].ref,
 			value: '哔哩哔哩',
 		});
-		await page.evaluate(() => document.querySelector('textarea')?.setSelectionRange(1, 3));
+		await page.evaluate(() =>
+			document.querySelector('textarea')?.setSelectionRange(1, 3)
+		);
 		assert.equal((await run(clickBox)).clickDispatched, true);
 		assert.deepEqual(
 			await page.evaluate(() => {
@@ -328,11 +376,22 @@ for (const engine of [webkit, chromium]) {
 			el.addEventListener('focus', () => el.replaceWith(el.cloneNode()));
 		});
 		const replaced = (await read()).elements[0].ref;
-		assert.equal((await run({ action: 'click', target: replaced })).interrupted, true);
+		assert.equal(
+			(await run({ action: 'click', target: replaced })).interrupted,
+			true
+		);
+		await page.evaluate(() => {
+			document.body.innerHTML =
+				'<form class="nav-search"><input name="q" placeholder="今日热门"><div class="nav-search-btn">装饰</div></form>';
+		});
+		assert.deepEqual(
+			(await read()).elements.map((el) => el.role),
+			['textbox']
+		);
 		await page.evaluate(() => {
 			document.body.innerHTML = `
-				<form class="nav-search"><input placeholder="今日热门" required>
-				<div class="nav-search-btn"><svg><title>搜索视频</title></svg></div>
+				<form role="search"><input aria-label="搜索内容" placeholder="今日热门" required>
+				<div role="button"><svg><title>搜索视频</title></svg></div>
 				<button aria-labelledby="send"><svg></svg></button></form>
 				<span id="send">提交查询</span><output></output>`;
 			const form = document.querySelector('form');
@@ -345,8 +404,13 @@ for (const engine of [webkit, chromium]) {
 				output.textContent += 'submit';
 			};
 		});
-		const controls = JSON.parse((await run({ action: 'find', target: { text: '搜索' } })).result);
-		assert.deepEqual(controls.elements.map((e) => e.role), ['searchbox', 'button']);
+		const controls = JSON.parse(
+			(await run({ action: 'find', target: { text: '搜索' } })).result
+		);
+		assert.deepEqual(
+			controls.elements.map((e) => e.role),
+			['searchbox', 'button']
+		);
 		assert.equal(controls.elements[1].name, '搜索视频');
 		const form = await read();
 		assert.equal(form.elements[2].name, '提交查询');
@@ -355,12 +419,20 @@ for (const engine of [webkit, chromium]) {
 		await run({ action: 'submit', target });
 		assert.equal(await output.textContent(), '');
 		await run({ action: 'fill', target, value: 'test' });
-		assert.equal((await run({ action: 'press', key: 'Enter', target })).actionDispatched, true);
+		assert.equal(
+			(await run({ action: 'press', key: 'Enter', target })).actionDispatched,
+			true
+		);
 		assert.equal(await output.textContent(), 'Enter');
 		assert.ok((await run({ action: 'press', key: 'Meta', target })).error);
-		assert.equal((await run({ action: 'submit', target })).actionDispatched, true);
+		assert.equal(
+			(await run({ action: 'submit', target })).actionDispatched,
+			true
+		);
 		assert.equal(await output.textContent(), 'Entersubmit');
-		await page.evaluate(() => document.querySelector('form').setAttribute('action', '/other'));
+		await page.evaluate(() =>
+			document.querySelector('form').setAttribute('action', '/other')
+		);
 		assert.ok((await run({ action: 'submit', target })).interrupted);
 		await page.evaluate(() => {
 			const form = document.querySelector('form');
@@ -369,13 +441,18 @@ for (const engine of [webkit, chromium]) {
 		});
 		assert.ok((await run({ action: 'submit', target })).error);
 		await read();
-		assert.ok((await run({ action: 'press', key: 'Enter', target })).interrupted);
+		assert.ok(
+			(await run({ action: 'press', key: 'Enter', target })).interrupted
+		);
 		assert.equal(await output.textContent(), 'Entersubmit');
 		await page.evaluate(() => {
-			document.body.innerHTML = '<button draggable="true">A</button><button>B</button><button>C</button>';
+			document.body.innerHTML =
+				'<button draggable="true">A</button><button>B</button><button>C</button>';
 			document.body.style.height = '2000px';
 			window.drops = [];
-			document.addEventListener('drop', e => window.drops.push(e.target.textContent));
+			document.addEventListener('drop', (e) =>
+				window.drops.push(e.target.textContent)
+			);
 		});
 		const [source, dest] = (await read()).elements;
 		const drag = { action: 'drag_start', target: source, to: dest };
@@ -384,16 +461,33 @@ for (const engine of [webkit, chromium]) {
 		await run({ action: 'cursor_clear' });
 		assert.ok((await run({ action: 'drag_end', x: 1, y: 1 })).interrupted);
 		const roleChangeDrag = await run({ ...drag, to: dest.ref });
-		await page.locator('button').nth(1).evaluate(el => el.setAttribute('role', 'link'));
-		assert.ok((await run({ action: 'drag_end', x: roleChangeDrag.to[0], y: roleChangeDrag.to[1] })).interrupted);
-		await page.locator('button').nth(1).evaluate(el => el.removeAttribute('role'));
+		await page
+			.locator('button')
+			.nth(1)
+			.evaluate((el) => el.setAttribute('role', 'link'));
+		assert.ok(
+			(
+				await run({
+					action: 'drag_end',
+					x: roleChangeDrag.to[0],
+					y: roleChangeDrag.to[1],
+				})
+			).interrupted
+		);
+		await page
+			.locator('button')
+			.nth(1)
+			.evaluate((el) => el.removeAttribute('role'));
 		for (const covered of [false, true]) {
-			const { to: [x, y] } = await run(drag);
+			const {
+				to: [x, y],
+			} = await run(drag);
 			await run({ action: 'drag_move', x, y });
-			if (covered) await page.evaluate(() => {
-				document.querySelectorAll('button')[2].style.cssText =
-					'position:fixed;inset:0;width:100%;height:100%;z-index:10';
-			});
+			if (covered)
+				await page.evaluate(() => {
+					document.querySelectorAll('button')[2].style.cssText =
+						'position:fixed;inset:0;width:100%;height:100%;z-index:10';
+				});
 			const end = await run({ action: 'drag_end', x, y });
 			assert.equal(!!end.interrupted, covered);
 		}

@@ -68,8 +68,10 @@ export async function checkRemoteMarkdownImages({ browser, base, root }) {
 			name: '返回文件列表',
 			exact: true,
 		});
-		if (await back.count()) await back.click();
 		const docs = page.getByRole('button', { name: 'docs', exact: true });
+		// Radix can still hide the file pane from the accessibility tree as the dialog closes.
+		await back.or(docs).waitFor();
+		if (await back.isVisible()) await back.click();
 		await docs.waitFor();
 		if ((await docs.getAttribute('aria-expanded')) !== 'true')
 			await docs.click();
@@ -127,6 +129,7 @@ export async function checkRemoteMarkdownImages({ browser, base, root }) {
 			'Version badge'
 		);
 		const logo = dimensions.find((image) => image.alt === 'Husk');
+		assert.equal(logo.widthAttribute, '112');
 		assert.equal(logo.width, 112);
 		assert.ok(
 			Math.abs(
@@ -283,6 +286,11 @@ export async function checkRemoteMarkdownImages({ browser, base, root }) {
 					exact: true,
 				});
 				const expanded = dialog.getByLabel('Markdown 预览', { exact: true });
+				await dialog.evaluate(async (element) => {
+					await Promise.all(
+						element.getAnimations().map((animation) => animation.finished)
+					);
+				});
 				const expandedDimensions = await images(expanded);
 				checks.push({
 					label: `${label}-expanded`,
@@ -329,6 +337,13 @@ export async function checkRemoteMarkdownImages({ browser, base, root }) {
 			await page.evaluate(() => window.workspaceFileCalls.length),
 			before
 		);
+		await page.getByRole('tab', { name: '浏览器', selected: true }).waitFor();
+		await page.waitForFunction(
+			() =>
+				document.querySelector('input[aria-label="网址"]')?.value ===
+				'https://github.com/1Yie/husk/releases'
+		);
+		await page.getByRole('tab', { name: '文件', exact: true }).click();
 		await file('remote-error.md');
 		await preview()
 			.getByRole('alert')
@@ -337,9 +352,20 @@ export async function checkRemoteMarkdownImages({ browser, base, root }) {
 		await file('remote.md');
 		await images(preview());
 		await page.evaluate(() => window.workspaceLinksFixture.switch('/other', 2));
+		await page
+			.getByRole('button', { name: '展开工具侧栏', exact: true })
+			.click();
 		await file('remote.md');
 		await images(preview());
 		const calls = await page.evaluate(() => window.workspaceFileCalls);
+		assert.ok(
+			calls.some(
+				(call) =>
+					call.command === 'workspace_preview_file' &&
+					call.root === '/other' &&
+					call.path === 'docs/remote.md'
+			)
+		);
 		assert.ok(
 			calls.every(
 				(call) => !call.path?.includes('://') && !call.path?.includes('secret')

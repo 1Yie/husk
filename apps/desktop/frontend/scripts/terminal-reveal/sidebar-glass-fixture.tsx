@@ -10,6 +10,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { applyAppearance } from '@/lib/appearance';
 import { isMac } from '@/lib/platform';
 import type { AppearanceConfig } from '@/lib/agent-ipc';
+import { unexpectedIpc } from './fixture-ipc';
 import '@/index.css';
 
 const native = isTauri();
@@ -32,7 +33,18 @@ if (!native) {
 	Object.assign(window, { isTauri: true });
 	mockWindows('main');
 	mockIPC(async (command, args) => {
+		if (command === 'plugin:event|listen') return 1;
+		if (command === 'plugin:event|unlisten') return;
+		if (
+			!args ||
+			Array.isArray(args) ||
+			args instanceof ArrayBuffer ||
+			ArrayBuffer.isView(args)
+		)
+			return unexpectedIpc(command, 'missing arguments');
 		if (command === 'sidebar_glass_update') {
+			if (typeof args.revision !== 'number' || !('surface' in args))
+				return unexpectedIpc(command, 'invalid glass update');
 			metrics.maxActive = Math.max(metrics.maxActive, ++metrics.active);
 			const call = {
 				at: performance.now(),
@@ -57,9 +69,7 @@ if (!native) {
 				return { path: name, name, mtime };
 			});
 		}
-		if (command === 'agent_session') return [];
-		if (command === 'plugin:event|listen') return 1;
-		return null;
+		return unexpectedIpc(command, args.op);
 	});
 }
 const config = {

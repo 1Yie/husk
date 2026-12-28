@@ -1,6 +1,6 @@
 // npm run test:terminal [-- --webkit]
 // CHAT_TERMINAL_CPU=4 simulates a slower CPU in Chromium.
-// CHAT_TERMINAL_EXECUTABLE optionally selects an existing browser executable.
+// CHAT_TERMINAL_EXECUTABLE optionally selects an existing Chromium executable.
 // Requires: npx playwright install chromium (or webkit).
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -9,7 +9,12 @@ import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import react from '@vitejs/plugin-react';
 import { createServer } from 'vite';
-import { chromium, webkit } from 'playwright';
+import {
+	checkCursor,
+	checkPointerMove,
+	checkOptions,
+	launchBrowser,
+} from './browser-check.mjs';
 import { checkTerminalResize } from './resize-check.mjs';
 import { checkTerminalContextMenu } from './context-check.mjs';
 import { checkTerminalTabs } from './tabs-check.mjs';
@@ -25,8 +30,45 @@ import { checkPanelClip } from './panel-clip-check.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
-const engine = process.argv.includes('--webkit') ? 'webkit' : 'chromium';
-const mac = !process.argv.includes('--non-mac');
+const standaloneChecks = {
+	'panel-clip': checkPanelClip,
+	'welcome-responsive': checkWelcomeResponsive,
+	'remote-badges': checkRemoteMarkdownImages,
+	'markdown-resources': checkMarkdownResources,
+	'workspace-links': checkWorkspaceLinks,
+	'settings-shell': checkSettingsShell,
+};
+const baselines = [
+	'panel-clip-baseline',
+	'welcome-responsive-baseline',
+	'settings-shell-baseline',
+];
+const { mode, engine, values } = checkOptions(
+	[
+		...Object.keys(standaloneChecks),
+		'native-webkit',
+		'resize',
+		'tabs',
+		'split',
+		'settings',
+		'appearance',
+		'panels',
+		'menu',
+	],
+	['non-mac', ...baselines]
+);
+for (const baseline of baselines) {
+	const required = baseline.replace(/-baseline$/, '');
+	if (values[baseline] && mode !== required)
+		throw new Error(`--${baseline} requires --${required}`);
+}
+const mac = !values['non-mac'];
+if (mode === 'native-webkit' && (values.webkit || !mac))
+	throw new Error(
+		'--native-webkit runs WebKitGTK without Playwright modifiers'
+	);
+if (!mac && standaloneChecks[mode] && mode !== 'settings-shell')
+	throw new Error(`--${mode} does not support --non-mac`);
 const server = await createServer({
 	configFile: false,
 	root,
@@ -59,81 +101,23 @@ const server = await createServer({
 			{ find: '@', replacement: path.join(root, 'src') },
 		],
 	},
-	server: { host: '127.0.0.1', port: 0 },
+	server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
 });
 
 let browser;
 try {
 	await server.listen();
-	if (process.argv.includes('--panel-clip')) {
-		browser = await chromium.launch({
-			headless: true,
-			...(process.env.CHAT_TERMINAL_EXECUTABLE
-				? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-				: {}),
-		});
-		await checkPanelClip({ browser, base: server.resolvedUrls.local[0] });
-	} else if (process.argv.includes('--welcome-responsive')) {
-		browser = await chromium.launch({
-			headless: true,
-			...(process.env.CHAT_TERMINAL_EXECUTABLE
-				? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-				: {}),
-		});
-		await checkWelcomeResponsive({
-			browser,
-			base: server.resolvedUrls.local[0],
-		});
-	} else if (process.argv.includes('--remote-badges')) {
-		browser = await chromium.launch({
-			headless: true,
-			...(process.env.CHAT_TERMINAL_EXECUTABLE
-				? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-				: {}),
-		});
-		await checkRemoteMarkdownImages({
+	if (mode !== 'native-webkit')
+		browser = await launchBrowser(engine, process.env.CHAT_TERMINAL_EXECUTABLE);
+	if (standaloneChecks[mode]) {
+		await standaloneChecks[mode]({
 			browser,
 			base: server.resolvedUrls.local[0],
 			root,
-		});
-	} else if (process.argv.includes('--markdown-resources')) {
-		browser = await chromium.launch({
-			headless: true,
-			...(process.env.CHAT_TERMINAL_EXECUTABLE
-				? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-				: {}),
-		});
-		await checkMarkdownResources({
-			browser,
-			base: server.resolvedUrls.local[0],
-			root,
-		});
-	} else if (process.argv.includes('--workspace-links')) {
-		browser = await chromium.launch({
-			headless: true,
-			...(process.env.CHAT_TERMINAL_EXECUTABLE
-				? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-				: {}),
-		});
-		await checkWorkspaceLinks({
-			browser,
-			base: server.resolvedUrls.local[0],
-			root,
-		});
-	} else if (process.argv.includes('--settings-shell')) {
-		browser = await (engine === 'webkit' ? webkit : chromium).launch({
-			headless: true,
-			...(process.env.CHAT_TERMINAL_EXECUTABLE
-				? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-				: {}),
-		});
-		await checkSettingsShell({
-			browser,
-			base: server.resolvedUrls.local[0],
 			engine,
 			mac,
 		});
-	} else if (process.argv.includes('--native-webkit')) {
+	} else if (mode === 'native-webkit') {
 		const child = spawn(
 			'python3',
 			[
@@ -155,12 +139,6 @@ try {
 			child.once('exit', (code) => resolve(code ?? 1));
 		});
 	} else {
-		browser = await (engine === 'webkit' ? webkit : chromium).launch({
-			headless: true,
-			...(process.env.CHAT_TERMINAL_EXECUTABLE
-				? { executablePath: process.env.CHAT_TERMINAL_EXECUTABLE }
-				: {}),
-		});
 		const page = await browser.newPage({
 			viewport: { width: 1280, height: 840 },
 		});
@@ -255,13 +233,13 @@ try {
 				true
 			);
 		}, mac);
-		const resizing = process.argv.includes('--resize');
-		const tabs = process.argv.includes('--tabs');
-		const splits = process.argv.includes('--split');
-		const settings = process.argv.includes('--settings');
-		const appearance = process.argv.includes('--appearance');
+		const resizing = mode === 'resize';
+		const tabs = mode === 'tabs';
+		const splits = mode === 'split';
+		const settings = mode === 'settings';
+		const appearance = mode === 'appearance';
 		await page.goto(
-			`${server.resolvedUrls.local[0]}terminal-reveal.html${appearance ? '?appearance' : settings ? '?settings' : resizing || tabs || splits ? '?resize' : process.argv.includes('--panels') ? '?panels' : ''}`
+			`${server.resolvedUrls.local[0]}terminal-reveal.html${appearance ? '?appearance' : settings ? '?settings' : resizing || tabs || splits ? '?resize' : mode === 'panels' ? '?panels' : ''}`
 		);
 		await page
 			.waitForSelector(
@@ -334,7 +312,7 @@ try {
 				rate: Number(process.env.CHAT_TERMINAL_CPU),
 			});
 		}
-		if (process.argv.includes('--panels')) {
+		if (mode === 'panels') {
 			const output =
 				process.env.CHAT_TERMINAL_OUTPUT ||
 				path.resolve(
@@ -405,6 +383,9 @@ try {
 					reference.style.color = 'var(--husk-fg-muted)';
 					el.append(reference);
 					const color = getComputedStyle(reference).color;
+					reference.style.color =
+						'color-mix(in srgb, var(--husk-fg-muted) 65%, transparent)';
+					const muted = getComputedStyle(reference).color;
 					reference.remove();
 					return {
 						x:
@@ -424,6 +405,8 @@ try {
 						height: css.height,
 						color: css.backgroundColor,
 						neutral: color,
+						muted,
+						trackHeight: r.height,
 						opacity: Number(css.opacity),
 					};
 				});
@@ -432,20 +415,19 @@ try {
 					JSON.stringify(g)
 				);
 				if (mac) assert.ok(Math.abs(g.x - g.gutter) <= 0.5, JSON.stringify(g));
-				assert.equal(g.width, '3px');
-				assert.equal(g.height, '26px');
-				assert.equal(
-					g.color,
-					g.neutral,
-					'grips use the existing neutral, not accent'
+				assert.equal(g.width, '2px');
+				near(
+					Number.parseFloat(g.height),
+					g.trackHeight - 16,
+					'8px vertical grip insets'
 				);
-				if (state.includes('idle'))
-					assert.equal(g.opacity, 0, `${state}: grip is hidden`);
-				else
-					assert.ok(
-						g.opacity >= 0.79 && g.opacity <= 0.81,
-						`${state}: grip has visible feedback`
-					);
+				const dragging = state === 'drag';
+				assert.equal(g.color, dragging ? g.neutral : g.muted, state);
+				assert.equal(
+					g.opacity,
+					dragging ? 1 : state.includes('idle') ? 0 : 0.7,
+					state
+				);
 				await page.screenshot({
 					path: path.join(
 						output,
@@ -501,6 +483,31 @@ try {
 			});
 			const leftHandle = page.getByRole('separator', {
 				name: '调整会话侧栏宽度',
+			});
+			const session = page
+				.locator('#session-navigation')
+				.getByText('Session 1 — long session label', { exact: true })
+				.first();
+			const interruptResize = async (handle, type) => {
+				if (type === 'Escape') await page.keyboard.press('Escape');
+				else if (type === 'blur')
+					await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+				else
+					await handle.dispatchEvent(type, {
+						pointerId: await page.evaluate(() => window.__gripPointer),
+						buttons: 0,
+					});
+				await checkPointerMove(session);
+				await page.mouse.up();
+			};
+			await page.evaluate(() => {
+				window.addEventListener(
+					'pointerdown',
+					(event) => {
+						window.__gripPointer = event.pointerId;
+					},
+					true
+				);
 			});
 			const leftWidth = () =>
 				page
@@ -560,7 +567,7 @@ try {
 					assert.equal(
 						await page
 							.locator('#session-navigation')
-							.getByRole('tab', { name: `切换到${tab}模式`, exact: true })
+							.getByRole('button', { name: `切换到${tab}模式`, exact: true })
 							.evaluate((el) => {
 								const r = el.getBoundingClientRect(),
 									p = el.closest('aside').getBoundingClientRect();
@@ -594,11 +601,11 @@ try {
 			};
 			const checkSidebarModes = async (state) => {
 				const sidebar = page.locator('#session-navigation');
-				const build = sidebar.getByRole('tab', {
+				const build = sidebar.getByRole('button', {
 					name: '切换到编程模式',
 					exact: true,
 				});
-				const office = sidebar.getByRole('tab', {
+				const office = sidebar.getByRole('button', {
 					name: '切换到工作模式',
 					exact: true,
 				});
@@ -609,7 +616,8 @@ try {
 				await page.screenshot({
 					path: path.join(output, `sidebar-${state}-tooltip.png`),
 				});
-				await page.mouse.move(700, 18);
+				// Cross the hoverable tooltip's pointer grace area before waiting.
+				await page.mouse.move(700, 18, { steps: 8 });
 				await page
 					.getByRole('tooltip', { name: /编程 — 在项目中读写代码、运行命令/ })
 					.waitFor({ state: 'hidden' });
@@ -621,14 +629,14 @@ try {
 					.waitFor();
 				await office.click();
 				assert.equal(
-					await office.getAttribute('aria-selected'),
+					await office.getAttribute('aria-pressed'),
 					'true',
 					'pointer invokes the real mode callback'
 				);
 				await build.focus();
 				await page.keyboard.press('Enter');
 				assert.equal(
-					await build.getAttribute('aria-selected'),
+					await build.getAttribute('aria-pressed'),
 					'true',
 					'keyboard invokes the real mode callback'
 				);
@@ -726,23 +734,13 @@ try {
 				'blur',
 				'pointercancel',
 				'lostpointercapture',
+				'pointermove',
 			]) {
 				const b = await leftHandle.boundingBox();
 				await page.mouse.move(b.x + 3, b.y + 100);
 				await page.mouse.down();
 				await page.mouse.move(b.x + 43, b.y + 100);
-				if (cancel === 'Escape') await page.keyboard.press('Escape');
-				else
-					await page.evaluate((type) => {
-						const target =
-							type === 'lostpointercapture'
-								? document.querySelector('.session-navigation-resize')
-								: window;
-						target.dispatchEvent(
-							type === 'blur' ? new Event(type) : new PointerEvent(type)
-						);
-					}, cancel);
-				await page.mouse.up();
+				await interruptResize(leftHandle, cancel);
 				near(await leftWidth(), 340, `${cancel} restores committed width`);
 				assert.equal(await leftHandle.getAttribute('data-resizing'), null);
 			}
@@ -1023,14 +1021,14 @@ try {
 				348,
 				'dock drag adds to the card width, not the gutter'
 			);
-			await page.mouse.move(box.x - 45, box.y + 80);
-			await page.mouse.down();
-			await page.mouse.move(box.x - 65, box.y + 80);
-			await page.evaluate(() =>
-				window.dispatchEvent(new PointerEvent('pointercancel'))
-			);
-			await page.mouse.up();
-			assert.equal(await dockHandle.getAttribute('data-resizing'), null);
+			for (const cancel of ['blur', 'Escape', 'pointercancel', 'pointermove']) {
+				const b = await dockHandle.boundingBox();
+				await page.mouse.move(b.x + 3, b.y + 80);
+				await page.mouse.down();
+				await page.mouse.move(b.x - 17, b.y + 80);
+				await interruptResize(dockHandle, cancel);
+				assert.equal(await dockHandle.getAttribute('data-resizing'), null);
+			}
 			await terminalHandle.focus();
 			await page.keyboard.press('ArrowUp');
 			await page.waitForTimeout(400);
@@ -1039,12 +1037,7 @@ try {
 			await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2);
 			await page.mouse.down();
 			await page.mouse.move(t.x + t.width / 2, t.y - 30);
-			await page.evaluate(() =>
-				document
-					.querySelector('.terminal-panel__separator')
-					.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }))
-			);
-			await page.mouse.up();
+			await interruptResize(terminalHandle, 'pointercancel');
 			await page.waitForTimeout(500);
 			assert.equal(
 				await page.locator('.terminal-panel').getAttribute('data-resizing'),
@@ -1171,6 +1164,8 @@ try {
 				name: '更多工作区标签',
 				exact: true,
 			});
+			await checkCursor(more);
+			await checkCursor(page.getByRole('button', { name: '工作区工具' }));
 			for (const theme of ['light', 'dark']) {
 				await page.evaluate(
 					(value) => window.workspacePanelsFixture.theme(value),
@@ -1288,10 +1283,10 @@ try {
 		} else if (tabs) {
 			await checkTerminalTabs(page);
 			assert.equal(errors.length, 0, 'no browser runtime errors');
-		} else if (process.argv.includes('--menu')) {
+		} else if (mode === 'menu') {
 			console.log(
 				JSON.stringify(
-					{ engine, ...(await checkTerminalContextMenu(page)), errors },
+					{ engine, ...(await checkTerminalContextMenu(page, mac)), errors },
 					null,
 					2
 				)
@@ -1308,13 +1303,57 @@ try {
 			assert.equal(errors.length, 0, 'no browser runtime errors');
 		} else {
 			// A cancelled cold reveal must never start a hidden shell.
+			// Interrupt on a real transition frame. A second Playwright click can
+			// wait for actionability until after the entire reveal has finished.
+			await page.evaluate(() => {
+				const navigation = document.getElementById('session-navigation');
+				const panel = document.querySelector('.terminal-panel');
+				navigation.addEventListener(
+					'click',
+					() => {
+						const opening = window.__terminalMetrics;
+						const interrupt = () => {
+							const height = panel.getBoundingClientRect().height;
+							if (!height) return requestAnimationFrame(interrupt);
+							window.__interrupted = {
+								height,
+								target: Number.parseFloat(panel.style.height),
+								opening,
+							};
+							navigation.querySelector('button[aria-label="隐藏终端"]').click();
+						};
+						requestAnimationFrame(interrupt);
+					},
+					{ once: true }
+				);
+			});
 			await page
 				.locator('#session-navigation')
 				.getByRole('button', { name: '打开终端', exact: true })
 				.click();
-			await page.waitForTimeout(40);
-			await page.getByRole('button', { name: '隐藏终端', exact: true }).click();
+			await page.waitForFunction(
+				() => window.__interrupted && !window.__terminalMetrics.opening
+			);
 			await page.waitForTimeout(450);
+			const interrupted = await page.evaluate(() => {
+				const { height, target, opening } = window.__interrupted;
+				return {
+					height,
+					target,
+					opens: [...opening.ipc, ...window.__terminalMetrics.ipc].filter(
+						(call) => call.command === 'terminal_open'
+					).length,
+				};
+			});
+			assert.ok(
+				interrupted.height > 0 && interrupted.height < interrupted.target,
+				'interrupt while the panel is still revealing'
+			);
+			assert.equal(
+				interrupted.opens,
+				0,
+				'interrupted opening never starts a PTY'
+			);
 			assert.equal(
 				await page.locator('.xterm').count(),
 				0,
@@ -1541,6 +1580,7 @@ try {
 			});
 			console.log(
 				JSON.stringify({
+					interrupted,
 					retainedChatAndTerminalHosts: true,
 					sidebarToggleExtraPtys: 0,
 				})

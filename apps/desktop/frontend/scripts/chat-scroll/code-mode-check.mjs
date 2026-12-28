@@ -3,7 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 export async function checkCodeMode(page, url, pageErrors) {
-	const screenshots = path.resolve('.husk/scratch/code-mode-browser');
+	const parent = path.resolve(
+		process.env.CHAT_SCROLL_OUTPUT || '.husk/scratch/code-mode-browser'
+	);
+	const engine = page.context().browser().browserType().name();
+	const screenshots = path.join(parent, engine);
 	await fs.mkdir(screenshots, { recursive: true });
 	const results = [];
 	const card = () =>
@@ -14,6 +18,30 @@ export async function checkCodeMode(page, url, pageErrors) {
 	};
 	const open = async (target = card().first()) => {
 		await target.getByRole('button', { name: /Code Mode/ }).click();
+	};
+	// RowDetail clips its descendants while the grid is expanding. WebKit
+	// can hit a different row if the click lands before that transition ends.
+	const waitForExpansion = async (target) => {
+		await target.evaluate(async (el) => {
+			await Promise.all(
+				el
+					.getAnimations({ subtree: true })
+					.filter(
+						(animation) => animation.transitionProperty === 'grid-template-rows'
+					)
+					.map((animation) => animation.finished)
+			);
+		});
+	};
+	const openDetails = async (target = card()) => {
+		const button = target.getByRole('button', { name: '执行详情' });
+		await button.waitFor();
+		await waitForExpansion(target);
+		await button.click();
+		await target
+			.getByRole('button', { name: '执行详情', expanded: true })
+			.waitFor();
+		await waitForExpansion(target);
 	};
 	const text = async (target = card()) => await target.innerText();
 	// WebKit can omit text from innerText while the row is expanding.
@@ -28,7 +56,8 @@ export async function checkCodeMode(page, url, pageErrors) {
 		const offset = await parent.evaluate((button) => {
 			const icon = button.querySelector('svg').getBoundingClientRect();
 			const guide = button.parentElement.querySelector(':scope > div.border-l');
-			const center = guide.getBoundingClientRect().left +
+			const center =
+				guide.getBoundingClientRect().left +
 				parseFloat(getComputedStyle(guide).borderLeftWidth) / 2;
 			return Math.abs(icon.left + icon.width / 2 - center);
 		});
@@ -80,10 +109,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 	await checkGuide(script);
 	assert.equal(await script.getAttribute('aria-expanded'), 'false');
 	assert.equal(await page.locator('[data-code-line]').count(), 0);
-	assert.equal(
-		await page.getByRole('button', { name: /^已读取/ }).count(),
-		2
-	);
+	assert.equal(await page.getByRole('button', { name: /^已读取/ }).count(), 2);
 	assert.equal(await card().count(), 0);
 	await page.screenshot({
 		path: path.join(screenshots, 'script.png'),
@@ -151,7 +177,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 			.count(),
 		0
 	);
-	await card().getByRole('button', { name: '执行详情' }).click();
+	await openDetails();
 	await card()
 		.getByRole('button', { name: /fs.readDir/ })
 		.click();
@@ -211,15 +237,11 @@ export async function checkCodeMode(page, url, pageErrors) {
 			'the error must be shown once'
 		);
 		if (scenario !== 'prepare') {
+			await waitForExpansion(card());
 			await card()
 				.getByRole('button', { name: /定位第 2 行/ })
 				.click();
-			assert.equal(
-				await page.evaluate(() =>
-					document.activeElement?.getAttribute('data-code-line')
-				),
-				'2'
-			);
+			await card().locator('[data-code-line="2"]:focus').waitFor();
 		} else
 			assert.equal(
 				await card()
@@ -239,7 +261,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 			await text(),
 			/child stdout|child stderr|路径访问被拒绝/
 		);
-		await card().getByRole('button', { name: '执行详情' }).click();
+		await openDetails();
 		await card()
 			.getByRole('button', {
 				name: scenario === 'process' ? /process.run/ : /fs.readDir/,
@@ -258,7 +280,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 	assert.match(await text(), /超时/);
 	assert.match(await text(), /执行超时：parent execution deadline exceeded/);
 	await open();
-	await card().getByRole('button', { name: '执行详情' }).click();
+	await openDetails();
 	const failureGroup = card().getByRole('button', {
 		name: 'fs.readDir 本地操作失败 × 3',
 	});
@@ -320,7 +342,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 	for (let index = 0; index < 2; index++) {
 		const target = card().nth(index);
 		await open(target);
-		await target.getByRole('button', { name: '执行详情' }).click();
+		await openDetails(target);
 		await target
 			.getByText(`folder-${index === 0 ? 'a' : 'b'}`, { exact: true })
 			.waitFor();
@@ -542,7 +564,7 @@ export async function checkCodeMode(page, url, pageErrors) {
 	await go('success');
 	await open();
 	await card().locator('[data-code-line]').first().waitFor();
-	await card().getByRole('button', { name: '执行详情' }).click();
+	await openDetails();
 	await card()
 		.getByRole('button', { name: /fs.readDir/ })
 		.click();

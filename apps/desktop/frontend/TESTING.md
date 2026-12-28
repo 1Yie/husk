@@ -1,10 +1,10 @@
 # 前端测试
 
-前端使用 Vitest 3、React Testing Library、user-event 和 jsdom。测试与业务源码放在一起，公共测试工具位于 `src/test/`。不需要启动 Rust 后端、Tauri 窗口或模型服务。
+前端使用 Node.js 24。Vitest、React Testing Library、user-event 和 jsdom 用例与业务源码放在一起，公共测试工具位于 `src/test/`。这层测试无需启动 Rust 后端、Tauri 窗口或模型服务。真实排版在 Playwright 中检查，桌面主窗口和 Core 的联调另在 macOS 上运行。
 
 ## 运行
 
-在 `crates/app-tauri/frontend` 中执行：
+在 `apps/desktop/frontend` 中执行：
 
 ```sh
 npm ci
@@ -23,7 +23,7 @@ npm test -- src/stores/__tests__/agent-store.test.tsx
 npm test -- -t 'stale restored tier'
 ```
 
-Bun 也可以用 `bun run test` / `bun run test:watch` 调用相同的 Vitest 配置。请勿使用 `bun test`：本项目的测试运行器是 Vitest。CI 和发布使用 npm；依赖变更须同步 `package-lock.json` 与 `bun.lock`。
+开发、CI 和发布均使用 npm。更新依赖时一起提交 `package.json` 和 `package-lock.json`。
 
 ## 目录与测试层次
 
@@ -69,15 +69,25 @@ store 的事件订阅通过 `initAgentStore()` 安装，返回 disposer；集成
 
 jsdom 不计算真实排版，也不模拟 GPU、CSS 动画性能、Tauri WebView 或网络延迟。本套件验证业务状态、生命周期与交互；帧率、滚动几何和原生兼容性应另用浏览器或 Tauri 实测。不要在这些测试中用固定毫秒数声称性能通过。
 
+## 浏览器和桌面窗口
+
+完成 `npm ci` 后，在 `apps/desktop/frontend` 中运行下列命令。Linux CI 安装浏览器时还使用 `--with-deps`。
+
+```sh
+npx playwright install chromium webkit
+bash ../../../scripts/check-frontend-e2e.sh
+```
+
+[浏览器检查脚本](../../../scripts/check-frontend-e2e.sh)分别在 Chromium 和 WebKit 中检查会话首次打开、快速切换、浏览器页面、对话和代码模式滚动、生产构建的终端 CSP、工作区面板、终端菜单、设置窗口、Markdown 本地资源与远程徽章。Chromium 还检查 Fast 和 Ultra Fast 的选择与设置、欢迎页窄窗口布局与最近文件的打开路径。脚本核对每项报告的浏览器，任何一项失败或缺少引擎记录都会让脚本失败。单项复验示例见[终端与资源检查](scripts/terminal-reveal/README.md)。
+
+首发回归使用真实输入栏和模拟 IPC。依次检查权限被拒、回读结果与选择不符、回执丢失，以及等待确认时用户改选只读。每次都要求模型提交次数为零，文字和附件仍在草稿中。最后一次按当前选择重试，整个过程只创建一个会话并提交一次。
+
+运行日志和截图按场景与引擎分别保存在 `test-results/browser/<场景>/<引擎>/`。例如，`panels/webkit/` 中的结果来自 WebKit。浏览器页面脚本在同一进程内运行两个引擎，合并日志保存在 `browser-page/both/`。
+
+浏览器夹具模拟了桌面 IPC。要检查真实 Tauri 窗口、默认功能 Core 和本机回环服务的连接，请按[桌面复验说明](../../../docs/goals/husk-core-daemon.md#双版本和-macos-本地签名包)运行。浏览器和原生窗口检查均独立于 `npm run check`。
+
 ## 覆盖率与 CI
 
 `npm run test:coverage` 输出整个 `src` 的覆盖率，包含尚未覆盖的页面，避免只报告已测模块而掩盖缺口。思考档位、历史导航边界和输入栏更新判定设置了独立门槛；后续新增测试可逐步扩大门槛范围，不宣称整个前端已经覆盖完整。
 
-CI 的 frontend job 执行：
-
-1. `npm ci`
-2. `npm run typecheck`
-3. `npm run test:ci`（测试、V8 覆盖率、JUnit）
-4. `npm run build`
-
-`coverage/`（HTML、LCOV、JSON）和 `test-results/`（JUnit）已被 Git 忽略；CI 将其上传为保留 7 天的报告，测试夹具和正式用例才进入版本管理。
+[CI 的 frontend 任务](../../../.github/workflows/ci.yml)依次安装依赖、执行类型检查和 `npm run test:ci`、安装并运行浏览器检查，最后执行生产构建。CI 上传 `coverage/`（HTML、LCOV、JSON）和 `test-results/`（JUnit 和浏览器检查记录），保留 7 天。这两个目录都已被 Git 忽略。

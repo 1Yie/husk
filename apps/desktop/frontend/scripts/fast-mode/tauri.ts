@@ -1,3 +1,5 @@
+import { unexpectedIpc } from '../terminal-reveal/fixture-ipc';
+
 const config = {
 	providers: {
 		OpenAI: {
@@ -27,7 +29,7 @@ export async function invoke(command: string, args?: { op?: string }) {
 		if (args?.op === 'get_default_prefs')
 			return { active_provider: 'OpenAI', active_model: 'gpt-6.1-sol' };
 	}
-	return {};
+	return unexpectedIpc(command, args?.op);
 }
 export const convertFileSrc = (source: string) => source;
 export const listen = async () => () => {};

@@ -6,6 +6,8 @@ import { MemoStreamdown } from '@/features/chat/components/chat-stream/markdown-
 import { SessionDock } from '@/features/chat/components/dock';
 import { ChatStream } from '@/features/chat/components/chat-stream';
 import { ToolChips } from '@/features/chat/components/tool-chips';
+import { applyEvents } from '@/features/chat/hooks/apply-event';
+import { emptyView } from '@/features/chat/hooks/stream-view';
 import { viewFromHistory } from '@/features/chat/hooks/view-from-history';
 import type { ChatMessage } from '@/types';
 
@@ -60,11 +62,13 @@ const ordinaryHistory: ChatMessage[] = Array.from({ length: 72 }, (_, i) => [
 	},
 ]).flat();
 const params = new URLSearchParams(location.search);
-const view = viewFromHistory(
-	params.has('turns') ? ordinaryHistory : history,
-	null,
-	0
-);
+const view = params.has('stream')
+	? applyEvents(emptyView(), [
+			{ UserPrompt: '检查流式回答' },
+			{ StateChanged: 'Reasoning' },
+			{ TextDelta: { text: '正在输出正文。', parent: null } },
+		])
+	: viewFromHistory(params.has('turns') ? ordinaryHistory : history, null, 0);
 const paging = params.has('paging');
 // The first message of a page may be an answer or part of a long tool run.
 // Prepend the older items separately, preserving references like the store.

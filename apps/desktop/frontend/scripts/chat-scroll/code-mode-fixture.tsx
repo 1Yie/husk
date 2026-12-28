@@ -29,7 +29,7 @@ function makeView(session = 7) {
 						'await tools.smart_grep({ pattern: "workspace" });',
 						'for (const path of [".", "crates"]) await tools.list_dir({ path });',
 						'await tools.smart_read({ path: "Cargo.toml" });',
-						'await tools.list_dir({ path: "crates/app-tauri/frontend/src" });',
+						'await tools.list_dir({ path: "apps/desktop/frontend/src" });',
 						'return await tools.smart_read({ path: "README.md" });',
 					].join('\n')
 				: [
@@ -55,7 +55,7 @@ function makeView(session = 7) {
 						['list_dir', '.'],
 						['list_dir', 'crates'],
 						['smart_read', 'Cargo.toml'],
-						['list_dir', 'crates/app-tauri/frontend/src'],
+						['list_dir', 'apps/desktop/frontend/src'],
 						['smart_read', 'README.md'],
 					]
 				: [
