@@ -65,24 +65,24 @@ grep-regex = "0.1"
 grep-matcher = "0.1"
 
 # The kernel and its extensions live in their own repositories.
-agent-ipc = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
-agent-llm-core = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
-agent-tool = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
-agent-kernel = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
-agent-testkit = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
-agent-capabilities = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-sandbox = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-code-mode = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-plugin = { default-features = false, git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-paths = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-tools-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-tools-fs = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-tools-office = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-tools-serena = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-tools-shell = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-skills = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-ipc = { git = "https://github.com/1Yie/korei.git", rev = "5431ef485f43ac26502354c5d1d465095ad22b3e" }
+agent-llm-core = { git = "https://github.com/1Yie/korei.git", rev = "5431ef485f43ac26502354c5d1d465095ad22b3e" }
+agent-tool = { git = "https://github.com/1Yie/korei.git", rev = "5431ef485f43ac26502354c5d1d465095ad22b3e" }
+agent-kernel = { git = "https://github.com/1Yie/korei.git", rev = "5431ef485f43ac26502354c5d1d465095ad22b3e" }
+agent-testkit = { git = "https://github.com/1Yie/korei.git", rev = "5431ef485f43ac26502354c5d1d465095ad22b3e" }
+agent-capabilities = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-sandbox = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-code-mode = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-plugin = { default-features = false, git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-paths = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-tools-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-tools-fs = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-tools-office = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-tools-serena = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-tools-shell = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-skills = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
+agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "449af3ba96d21a32cf78c443ed46a6a3ce6f754f" }
 
 [profile.dev]
 panic = "unwind"       # tests need unwinding; debug UX needs backtraces
@@ -118,8 +118,7 @@ panic = "abort"        # no unwinding → smaller, faster; crash = process death
 strip = true
 debug = "line-tables-only"   # keep symbols for crash reports without full debuginfo
 
-# Ship pending desktop, sandbox and tool fixes with clean checkouts. Remove these
-# workspace members and overrides together when the git revision includes them.
+# Keep synchronized workspace targets for the sandbox launcher and native tests.
 [patch."https://github.com/1Yie/korei-ext.git"]
 agent-sandbox = { path = "vendor/korei-ext/sandbox" }
 agent-computer = { path = "vendor/korei-ext/computer" }
@@ -127,6 +126,6 @@ agent-tools-computer = { path = "vendor/korei-ext/tools-computer" }
 agent-tools-fs = { path = "vendor/korei-ext/tools-fs" }
 agent-tools-office = { path = "vendor/korei-ext/tools-office" }
 
-# Keep the compaction API available until the next coordinated Korei pin.
+# The Unix Core checks run the kernel compaction tests as a workspace target.
 [patch."https://github.com/1Yie/korei.git"]
 agent-kernel = { path = "vendor/korei/kernel" }
