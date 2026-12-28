@@ -27,6 +27,7 @@ pub mod plugins;
 pub mod prefs;
 pub mod profile;
 pub mod repeat_guard;
+mod request_inspector;
 pub mod rules;
 pub mod runtime;
 pub mod sandbox_prefs;

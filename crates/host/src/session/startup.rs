@@ -470,6 +470,7 @@ impl SessionActor {
             subagent_model.as_ref(),
             subagent_thinking.as_deref(),
             &conversation,
+            checkpoint.as_ref(),
         )));
         // Child ids are persisted — in transcript file names and in this session's
         // log — and the counter restarts with each process. Starting past every
@@ -528,6 +529,9 @@ impl SessionActor {
         tool_ctx.install_ui(channels.event_tx.clone());
         crate::control::install(&mut tool_ctx);
         crate::tool_loading::install(&mut tool_ctx);
+        if let Some(c) = &checkpoint {
+            tool_ctx.ext.insert(c.breakdown_observer().trace.clone());
+        }
         let desktop = crate::desktop::DesktopSession::install(
             |spec| registry.register(crate::tool_text::builtin(spec)),
             crate::session_manager::Controlled::new(

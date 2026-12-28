@@ -158,10 +158,6 @@ impl Router {
             Some(&self.conversation),
         )
         .map_err(|_| format!("无法初始化编排器提供商 {}", target.provider))?;
-        let provider = match &self.checkpoint {
-            Some(c) => c.breakdown_observer().wrap(provider),
-            None => provider,
-        };
         self.providers.insert(target.clone(), provider.clone());
         Ok(provider)
     }
@@ -280,6 +276,7 @@ impl RoundRouter for Router {
         }
         let target = self.current.clone()?;
         let turn = self.book.lock().unwrap().turn;
+        let inspection = self.checkpoint.as_ref().map(|c| c.breakdown_observer());
         let (book, store, app, policy, mode, ui, context, conversation) = (
             self.book.clone(),
             self.store.clone(),
@@ -300,6 +297,7 @@ impl RoundRouter for Router {
                 engine.set_secrets(app.resolved_secrets());
                 engine.set_round_router(Some(Box::new(Router {
                     child: Some(Child {
+                        inspection: inspection.clone(),
                         id,
                         turn,
                         target: target.clone(),
@@ -472,9 +470,27 @@ impl RoundRouter for Router {
         if let Some(observer) = &self.observer {
             observer.reset();
         }
+        // Attach decisions only to the selected request, never to budget probes
+        // or cached providers reused for a different role.
+        let selected = crate::capabilities::Capabilities::from_schema(schema.as_ref());
+        let role = crate::capabilities::Capabilities::from_schema(tools)
+            .names()
+            .filter(|name| crate::tool_text::get(name).is_some() && !selected.has(name))
+            .map(|name| (name.to_string(), "role"))
+            .collect();
         let provider = match &self.checkpoint {
-            Some(c) => c.wrap_routed(provider, target.provider.clone(), window as u32),
-            None => provider,
+            Some(c) => {
+                let observed = c.breakdown_observer().routed(provider, None, role);
+                c.wrap_routed(observed, target.provider.clone(), window as u32)
+            }
+            None => match &self.child {
+                Some(child) => child.inspection.clone().unwrap_or_default().routed(
+                    provider,
+                    Some(crate::context_breakdown::ChildSource::Routed(child.id)),
+                    role,
+                ),
+                None => provider,
+            },
         };
         Ok(Some(RoundModel {
             provider,

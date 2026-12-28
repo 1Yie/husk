@@ -158,6 +158,7 @@ impl Session {
 }
 
 struct Child {
+    inspection: Option<Arc<crate::context_breakdown::RequestObserver>>,
     id: u64,
     turn: u32,
     target: Target,

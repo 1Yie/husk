@@ -236,6 +236,7 @@ impl SessionActor {
             self.subagent_model.as_ref(),
             self.subagent_thinking.as_deref(),
             &self.conversation,
+            self.checkpoint.as_ref(),
         );
         *self.child_route.write().expect("child route lock poisoned") = route;
     }

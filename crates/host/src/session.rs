@@ -511,6 +511,7 @@ fn routed_child(
     default: Option<&(String, String)>,
     thinking: Option<&str>,
     conversation: &str,
+    checkpoint: Option<&Arc<TurnCheckpoint>>,
 ) -> agent_kernel::tools::delegate::ChildRoute {
     let cfg =
         husk_llm::AppConfig::load(crate::profile::model_dir(config_dir), None).unwrap_or_default();
@@ -524,6 +525,10 @@ fn routed_child(
         thinking,
         conversation,
     );
+    let observer = checkpoint
+        .map(|c| c.breakdown_observer())
+        .unwrap_or_default();
+    route.provider = observer.wrap_child(route.provider);
     route
 }
 

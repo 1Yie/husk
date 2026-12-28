@@ -6,6 +6,7 @@
 //! ~1100/image). The UI scales the shares to the reported total, so only
 //! the proportions have to be right.
 
+use crate::request_inspector::{self, Reasons};
 use husk_llm::types::{ChatMessage, NoticeKind, Role};
 use husk_llm::{BoxStream, Capabilities, LlmProvider, ModelParams, StreamChunk};
 use husk_store::ContextBreakdown;
@@ -21,10 +22,23 @@ pub(crate) const CONTEXT_BREAKDOWN: &str = "husk:context_breakdown";
 #[derive(Default)]
 pub(crate) struct RequestObserver {
     latest: Mutex<Option<Sample>>,
+    pub(crate) trace: Arc<husk_coding::policy::VisibilityTrace>,
+    session: Mutex<Option<SessionVisibility>>,
+    // Bound IPC size for large fan-outs. Ordinary shared routes carry no ID.
+    children: Mutex<std::collections::VecDeque<(Option<u64>, serde_json::Value)>>,
+}
+
+struct SessionVisibility {
+    live: std::sync::Weak<crate::live_context::LiveContext>,
+    requested: bool,
+    enabled: bool,
 }
 
 struct Sample {
     breakdown: ContextBreakdown,
+    tool_count: usize,
+    inspection: serde_json::Value,
+    message_count: usize,
     tokens: Sources<u32>,
     // Compare locally, never serialize values or hashes.
     signatures: Sources<u64>,
@@ -45,12 +59,38 @@ impl RequestObserver {
         let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         let sample = guard.as_ref()?;
         let mut row = serde_json::to_value(sample.breakdown).ok()?;
+        row["tool_inspection"] = sample.inspection.clone();
+        let children = self.children.lock().unwrap();
+        for (id, view) in children.iter() {
+            if let Some(id) = id {
+                row["child_tool_inspections"][id.to_string()] = view.clone();
+            } else {
+                row["child_tool_inspection"] = view.clone();
+            }
+        }
+        row["tool_count"] = sample.tool_count.into();
+        row["message_count"] = sample.message_count.into();
         row["sources"] = serde_json::json!(sample.tokens);
         row["changed_sources"] = serde_json::json!(sample.changed);
         Some(row)
     }
 
-    fn observe(&self, messages: &[ChatMessage], tools: Option<&serde_json::Value>) {
+    fn observe(&self, messages: &[ChatMessage], tools: Option<&serde_json::Value>, role: &Reasons) {
+        let mut inspection = request_inspector::inspect(tools);
+        let mut reasons = self.trace.0.lock().unwrap().clone();
+        // The shared mode slot may change during a turn. A previous mode's
+        // policy decision cannot explain a tool excluded by the new registry.
+        if let Some(state) = self.session.lock().unwrap().as_ref() {
+            if let Some(live) = state.live.upgrade() {
+                reasons.extend(request_inspector::session_reasons(
+                    live.tool_mode(),
+                    state.requested,
+                    state.enabled,
+                ));
+            }
+        }
+        reasons.extend(role.clone());
+        request_inspector::explain(&mut inspection, &reasons);
         let (tokens, signatures) = sources(messages, tools);
         let mut breakdown = estimate(messages, None, crate::session::is_memory_context);
         breakdown.tools = tokens.get("schemas").copied().unwrap_or_default();
@@ -71,6 +111,11 @@ impl RequestObserver {
         tracing::debug!(estimated_input=agent_kernel::compaction::estimate_tokens(messages)
                 + agent_kernel::compaction::tool_tokens(tools), estimated_tokens=?tokens, changed_sources=?changed, "request context estimates");
         *latest = Some(Sample {
+            inspection,
+            tool_count: crate::capabilities::Capabilities::from_schema(tools)
+                .names()
+                .count(),
+            message_count: messages.len(),
             breakdown,
             tokens,
             signatures,
@@ -79,16 +124,57 @@ impl RequestObserver {
     }
 
     pub(crate) fn wrap(self: &Arc<Self>, inner: Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
+        self.routed(inner, None, Reasons::new())
+    }
+
+    pub(crate) fn begin_turn(
+        &self,
+        live: &Arc<crate::live_context::LiveContext>,
+        requested: bool,
+        enabled: bool,
+    ) {
+        self.children.lock().unwrap().clear();
+        self.trace.0.lock().unwrap().clear();
+        *self.session.lock().unwrap() = Some(SessionVisibility {
+            live: Arc::downgrade(live),
+            requested,
+            enabled,
+        });
+    }
+
+    pub(crate) fn wrap_child(
+        self: &Arc<Self>,
+        inner: Arc<dyn LlmProvider>,
+    ) -> Arc<dyn LlmProvider> {
+        self.routed(inner, Some(ChildSource::Shared), Reasons::new())
+    }
+
+    pub(crate) fn routed(
+        self: &Arc<Self>,
+        inner: Arc<dyn LlmProvider>,
+        child: Option<ChildSource>,
+        role: Reasons,
+    ) -> Arc<dyn LlmProvider> {
         Arc::new(ObservedProvider {
             inner,
             observer: self.clone(),
+            child,
+            role,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ChildSource {
+    Shared,
+    Routed(u64),
 }
 
 struct ObservedProvider {
     inner: Arc<dyn LlmProvider>,
     observer: Arc<RequestObserver>,
+    child: Option<ChildSource>,
+    role: Reasons,
 }
 
 #[async_trait::async_trait]
@@ -114,7 +200,30 @@ impl LlmProvider for ObservedProvider {
         reasoning_effort: Option<&str>,
         params: &ModelParams,
     ) -> anyhow::Result<BoxStream<StreamChunk>> {
-        self.observer.observe(messages, tools.as_ref());
+        let mut tools = tools;
+        if let Some(child) = self.child {
+            if let Some(serde_json::Value::Array(items)) = tools.as_mut() {
+                let service = items.iter().any(|t| t["function"]["name"] == "service");
+                for item in items {
+                    crate::tool_text::script(item);
+                    if !service && item["function"]["name"] == "bash" {
+                        crate::session::catalog::strip_persistent(&mut item["function"]);
+                    }
+                }
+            }
+            let mut view = request_inspector::inspect(tools.as_ref());
+            request_inspector::explain(&mut view, &self.role);
+            let id = match child {
+                ChildSource::Shared => None,
+                ChildSource::Routed(id) => Some(id),
+            };
+            let mut children = self.observer.children.lock().unwrap();
+            children.retain(|(key, _)| *key != id);
+            children.push_front((id, view));
+            children.truncate(8);
+        } else {
+            self.observer.observe(messages, tools.as_ref(), &self.role);
+        }
         let trace = tracing::enabled!(tracing::Level::DEBUG);
         let stream = self
             .inner
@@ -174,12 +283,25 @@ fn sources(
                 }
                 record(source, line, est_text(line));
             }
+        } else if m.role == Role::System && text.starts_with("## Current session state") {
+            let (runtime, guidance) = text
+                .split_once(crate::capabilities::GUIDANCE_HEADER)
+                .unwrap_or((text, ""));
+            record("runtime", runtime, est_text(runtime) + MESSAGE_OVERHEAD);
+            if !guidance.is_empty() {
+                record(
+                    "tool_guidance",
+                    guidance,
+                    est_text(guidance) + est_text(crate::capabilities::GUIDANCE_HEADER),
+                );
+            }
         } else if m.notice == Some(NoticeKind::Hidden)
             && text.starts_with(crate::live_context::OBSERVATIONS)
         {
             for line in text.lines() {
                 let label = match line.split_once(": ").map(|p| p.0) {
                     _ if line.contains("Partial index (") => "deferred",
+                    Some("plugin_context") => "plugins",
                     Some("git") => "git",
                     Some("skill") => "skills",
                     Some("agent") => "subagents",
@@ -192,7 +314,6 @@ fn sources(
             let key = match (&m.role, &m.notice) {
                 (_, Some(NoticeKind::CompactedMemory)) => "compaction",
                 (_, Some(NoticeKind::Host)) => "events",
-                (Role::System, _) if text.starts_with("## Current session state") => "runtime",
                 (Role::System, _) => "system",
                 (Role::Tool, _) => "tool_results",
                 _ if crate::session::is_memory_context(m) => "memory",
@@ -273,13 +394,17 @@ mod tests {
             "{}git: secret-branch",
             crate::live_context::OBSERVATIONS
         ));
-        observer.observe(&[message], None);
+        let schema = serde_json::json!([{"function":{"name":"private-name","description":"private-description"}}]);
+        observer.observe(&[message], Some(&schema), &Reasons::new());
         let first = observer.live_payload().unwrap();
         assert!(first["sources"]["git"].as_u64().unwrap() > 0);
         assert_eq!(first["changed_sources"], serde_json::json!([]));
         assert!(!first.to_string().contains("secret-branch"));
         assert!(first.get("signatures").is_none());
-        observer.observe(&[ChatMessage::user("secret-text")], None);
+        assert_eq!(first["message_count"], 1);
+        assert_eq!(first["tool_count"], 1);
+        assert!(!first.to_string().contains("private-"));
+        observer.observe(&[ChatMessage::user("secret-text")], None, &Reasons::new());
         let next = observer.live_payload().unwrap();
         assert!(next["changed_sources"]
             .as_array()

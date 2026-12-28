@@ -3236,3 +3236,93 @@ async fn optional_tools_load_only_on_matching_search_and_reset_next_turn() {
         assert!(!tools.has("service"));
     }
 }
+
+#[tokio::test]
+async fn child_inspection_is_separate_and_resets_with_turn() {
+    let f = Fixture::new();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    f.provider.scripted.script_text("ok");
+    prompt(&mut actor, "main").await;
+    let observer = actor.checkpoint.as_ref().unwrap().breakdown_observer();
+    let before = observer.live_payload().unwrap();
+    let child = actor.child_route.read().unwrap().provider.clone();
+    let mut script = agent_kernel::code_mode::script_schema();
+    script["function"]["description"] = "old description".into();
+    f.provider.scripted.script_text("child");
+    let _stream = child
+        .chat_stream(
+            "test-model",
+            &[ChatMessage::user("child-private-sentinel")],
+            Some(serde_json::json!([script])),
+            0.0,
+            None,
+            &ModelParams::EMPTY,
+        )
+        .await
+        .unwrap();
+    let after = observer.live_payload().unwrap();
+    assert_eq!(after["tool_inspection"], before["tool_inspection"]);
+    assert_eq!(
+        after["child_tool_inspection"]["sent"]["codemode"]["description"],
+        crate::tool_text::entry("codemode").description
+    );
+    assert!(after["child_tool_inspection"]["omitted"]
+        .get("codemode")
+        .is_none());
+    assert_eq!(after["tool_inspection"]["excluded"]["submit_plan"], "mode");
+    assert!(!after.to_string().contains("child-private-sentinel"));
+    let reg = crate::session::base_registries().0;
+    let bash = reg.filtered(|s| s.name == "bash").request_schema();
+    for (id, tools) in [
+        (Some(2), Some(bash.clone())),
+        (Some(3), Some(bash)),
+        (Some(3), None),
+        (None, None),
+    ] {
+        let provider = if let Some(id) = id {
+            observer.routed(
+                f.provider.clone(),
+                Some(crate::context_breakdown::ChildSource::Routed(id)),
+                [("service".into(), "role")].into(),
+            )
+        } else {
+            child.clone()
+        };
+        f.provider.scripted.script_text("ok");
+        let _stream = provider
+            .chat_stream(
+                "test-model",
+                &[ChatMessage::user("child-private-sentinel")],
+                tools,
+                0.0,
+                None,
+                &ModelParams::EMPTY,
+            )
+            .await
+            .unwrap();
+    }
+    let after = observer.live_payload().unwrap();
+    assert_eq!(after["tool_inspection"], before["tool_inspection"]);
+    assert_eq!(
+        after["child_tool_inspection"]["sent"],
+        serde_json::json!({})
+    );
+    let routed = &after["child_tool_inspections"];
+    assert_eq!(routed["3"]["sent"], serde_json::json!({}));
+    assert_eq!(routed["2"]["excluded"]["service"], "role");
+    let fields = &routed["2"]["sent"]["bash"]["parameters"]["properties"];
+    assert!(fields.get("command").is_some() && fields.get("persistent").is_none());
+    assert!(!after.to_string().contains("child-private-sentinel"));
+    f.provider.scripted.script_text("again");
+    prompt(&mut actor, "new task").await;
+    assert!(observer
+        .live_payload()
+        .unwrap()
+        .get("child_tool_inspections")
+        .is_none());
+    assert!(observer
+        .live_payload()
+        .unwrap()
+        .get("child_tool_inspection")
+        .is_none());
+}

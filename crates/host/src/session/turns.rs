@@ -118,6 +118,13 @@ impl SessionActor {
         let turn = self.hunks.lock().begin_turn();
 
         crate::tool_loading::reset(&self.ctx);
+        if let Some(c) = &self.checkpoint {
+            c.breakdown_observer().begin_turn(
+                &self.live_context,
+                self.script_tool_requested,
+                self.engine.script_tool_enabled(),
+            );
+        }
         self.refresh_prompt();
         Some(turn)
     }
