@@ -1,3 +1,8 @@
+import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
+import {
+	scriptToolStatus,
+	type ScriptToolStatus,
+} from '@/lib/agent-ipc/code-mode';
 import { useEffect, useState } from 'react';
 
 type Options = {
@@ -20,10 +25,7 @@ type Options = {
 		supports_ultra_fast_mode: boolean;
 	}[];
 };
-type Execution = {
-	execution_strategy: string;
-	script_tool_enabled?: boolean;
-	requested_strategy: string;
+type Execution = ScriptToolStatus & {
 	fallback_reason?: string;
 	fallback_detail?: string;
 	view_id?: string;
@@ -40,8 +42,6 @@ const labels: Record<string, string> = {
 	build: 'Build',
 	plan: 'Plan',
 	goal: 'Goal',
-	react: '关闭',
-	code_mode: '开启',
 	off: 'Off',
 	fast: 'Fast',
 	ultra_fast: 'Ultra Fast',
@@ -99,11 +99,7 @@ export function Controls({
 					value={chosen ?? ''}
 					onChange={(e) => {
 						const value = e.target.value;
-						void update(
-							key === 'strategy'
-								? { op: 'strategy', strategy: value }
-								: { op: 'configure', key, value }
-						);
+						void update({ op: 'configure', key, value });
 					}}
 				>
 					{(!chosen || !values.includes(chosen)) && (
@@ -178,16 +174,20 @@ export function Controls({
 			)}
 			{execution && (
 				<>
-					{select('Code Mode 工具', 'strategy', execution.requested_strategy, [
-						'react',
-						'code_mode',
-					])}
+					<label>
+						<input
+							type="checkbox"
+							checked={scriptToolStatus(execution).requested}
+							disabled={busy}
+							onChange={(e) =>
+								void update({ op: 'script_tool', enabled: e.target.checked })
+							}
+						/>
+						脚本工具（{displayToolLabel('codemode')}）
+					</label>
 					<small>
 						当前状态 ·{' '}
-						{(execution.script_tool_enabled ??
-						execution.execution_strategy === 'code_mode')
-							? '已开启'
-							: '未开启'}{' '}
+						{scriptToolStatus(execution).enabled ? '已开启' : '未开启'}{' '}
 						{execution.fallback_detail ?? execution.fallback_reason}
 					</small>
 					{execution.view_id &&

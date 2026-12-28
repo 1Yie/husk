@@ -244,29 +244,36 @@ export async function readCodeModeOutput(
 	throw new Error('输出超过分页读取上限');
 }
 
-export type ExecutionStrategy = 'react' | 'code_mode';
+export type ExecutionStrategy = 'react' | 'codemode' | 'code_mode';
+function selectsScript(strategy?: ExecutionStrategy) {
+	return strategy === 'codemode' || strategy === 'code_mode';
+}
 export type PublicationDecision = 'publish' | 'discard';
 
-export const EXECUTION_STRATEGIES = [
-	{ value: 'react', label: '普通工具', description: '直接调用会话中的工具。' },
-	{
-		value: 'code_mode',
-		label: '普通工具 + codemode',
-		description: '也可用 JavaScript 组合多次工具调用，编辑直接生效。',
-	},
-] satisfies {
-	value: ExecutionStrategy;
-	label: string;
-	description: string;
-}[];
+// Older Core versions only include the two strategy strings.
+export interface ScriptToolStatus {
+	script_tool_enabled?: boolean;
+	script_tool_requested?: boolean;
+	execution_strategy?: ExecutionStrategy;
+	requested_strategy?: ExecutionStrategy;
+}
 
-export interface CodeModeState {
+export function scriptToolStatus(state: ScriptToolStatus) {
+	const enabled =
+		state.script_tool_enabled ?? selectsScript(state.execution_strategy);
+	const requested =
+		state.script_tool_requested ??
+		(state.requested_strategy === undefined
+			? enabled
+			: selectsScript(state.requested_strategy));
+	return { enabled, requested };
+}
+
+export interface CodeModeState extends ScriptToolStatus {
 	root: string;
 	session_id: number;
-	execution_strategy: ExecutionStrategy;
 	runtime_available: boolean;
 	handoff?: string;
-	requested_strategy?: ExecutionStrategy;
 	command_backend?: string | null;
 	fallback_detail?: string | null;
 	fallback_reason?:
@@ -316,8 +323,12 @@ export function acceptCodeModeState(
 		state.session_id !== sessionId ||
 		!Number.isSafeInteger(state.revision) ||
 		state.revision < 0 ||
-		(state.execution_strategy !== 'react' &&
-			state.execution_strategy !== 'code_mode') ||
+		(state.script_tool_requested !== undefined &&
+			typeof state.script_tool_requested !== 'boolean') ||
+		(state.script_tool_enabled === undefined
+			? state.execution_strategy !== 'react' &&
+				!selectsScript(state.execution_strategy)
+			: typeof state.script_tool_enabled !== 'boolean') ||
 		typeof state.runtime_available !== 'boolean' ||
 		(state.view_id !== null && typeof state.view_id !== 'string') ||
 		!state.view ||
@@ -338,15 +349,15 @@ export function codeModeState(root: string, sessionId: number) {
 	return invoke<CodeModeState>('code_mode_state', { root, sessionId });
 }
 
-export function setExecutionStrategy(
+export function setScriptToolEnabled(
 	root: string,
 	sessionId: number,
-	executionStrategy: ExecutionStrategy
+	enabled: boolean
 ) {
-	return invoke<CodeModeState>('execution_strategy_set', {
+	return invoke<CodeModeState>('script_tool_set', {
 		root,
 		sessionId,
-		executionStrategy,
+		enabled,
 	});
 }
 
@@ -357,8 +368,6 @@ export function resolveCodeMode(
 	return invoke<CodeModeState>('code_mode_resolve', { ...identity, decision });
 }
 
-export function setDefaultExecutionStrategy(
-	executionStrategy: ExecutionStrategy
-) {
-	return invoke<void>('execution_strategy_default_set', { executionStrategy });
+export function setDefaultScriptToolEnabled(enabled: boolean) {
+	return invoke<void>('script_tool_default_set', { enabled });
 }

@@ -2,8 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
 	codeModeState,
 	resolveCodeMode,
-	setExecutionStrategy,
-	type ExecutionStrategy,
+	setScriptToolEnabled,
 	type PublicationDecision,
 	type PublicationIdentity,
 } from '@/lib/agent-ipc/code-mode';
@@ -78,10 +77,10 @@ export function useCodeMode(
 		[root, sessionId, key]
 	);
 
-	const switchStrategy = useCallback(
-		async (strategy: ExecutionStrategy) => {
+	const toggleScriptTool = useCallback(
+		async (enabled: boolean) => {
 			if (!root || sessionId === undefined) return;
-			await run(() => setExecutionStrategy(root, sessionId, strategy));
+			await run(() => setScriptToolEnabled(root, sessionId, enabled));
 		},
 		[run, root, sessionId]
 	);
@@ -104,5 +103,5 @@ export function useCodeMode(
 		},
 		[run, root, sessionId, key]
 	);
-	return { state, busy, error, switchStrategy, resolve };
+	return { state, busy, error, toggleScriptTool, resolve };
 }

@@ -1102,7 +1102,7 @@ export function deleteRule(name: string, scope?: 'workspace' | 'global') {
 
 export interface DefaultPrefs {
 	permission_modes?: string[];
-	execution_strategy?: import('./code-mode').ExecutionStrategy;
+	script_tool_enabled?: boolean;
 	permission_mode?: string;
 	thinking_level?: string;
 	agent_mode?: string;

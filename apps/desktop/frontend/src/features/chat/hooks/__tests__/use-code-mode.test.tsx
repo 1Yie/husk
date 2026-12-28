@@ -4,7 +4,7 @@ import { LegacyChangeRecovery } from '@/features/chat/pages/chat/legacy-change-r
 import { renderWithProviders } from '@/test/render';
 import { useCodeMode } from '../use-code-mode';
 import {
-	setDefaultExecutionStrategy,
+	setDefaultScriptToolEnabled,
 	type CodeModeState,
 	type PublicationIdentity,
 } from '@/lib/agent-ipc/code-mode';
@@ -28,21 +28,47 @@ beforeEach(() => {
 	mockCommand('code_mode_state', () => state());
 });
 
-test('strategy rejection keeps the actor strategy and shows its reason', async () => {
-	mockCommand('execution_strategy_set', () =>
-		Promise.reject('session is running')
-	);
+test('boolean preferences distinguish temporary unavailability from an explicit opt-out', async () => {
+	const { scriptToolStatus, acceptCodeModeState } =
+		await import('@/lib/agent-ipc/code-mode');
+	const current = state({
+		execution_strategy: undefined,
+		script_tool_enabled: false,
+		script_tool_requested: true,
+	});
+	expect(acceptCodeModeState(undefined, current, '/project', 1)).toBe(current);
+	expect(scriptToolStatus(current)).toEqual({
+		enabled: false,
+		requested: true,
+	});
+	expect(scriptToolStatus(state({ execution_strategy: 'codemode' }))).toEqual({
+		enabled: true,
+		requested: true,
+	});
+	expect(scriptToolStatus(state({ requested_strategy: 'code_mode' }))).toEqual({
+		enabled: false,
+		requested: true,
+	});
+	expect(
+		scriptToolStatus(
+			state({ requested_strategy: 'code_mode', script_tool_requested: false })
+		).requested
+	).toBe(false);
+});
+
+test('toggle rejection keeps the actor preference and shows its reason', async () => {
+	mockCommand('script_tool_set', () => Promise.reject('session is running'));
 	const { result } = renderHook(() => useCodeMode('/project', 1));
 	await waitFor(() =>
 		expect(result.current.state?.execution_strategy).toBe('react')
 	);
-	await act(() => result.current.switchStrategy('code_mode'));
+	await act(() => result.current.toggleScriptTool(true));
 	expect(result.current.state?.execution_strategy).toBe('react');
 	expect(result.current.error).toBe('session is running');
-	expect(tauri.invoke).toHaveBeenCalledWith('execution_strategy_set', {
+	expect(tauri.invoke).toHaveBeenCalledWith('script_tool_set', {
 		root: '/project',
 		sessionId: 1,
-		executionStrategy: 'code_mode',
+		enabled: true,
 	});
 });
 
@@ -124,12 +150,11 @@ test('a response from the previous session cannot update the new session', async
 });
 
 test('default strategy uses the dedicated command', async () => {
-	mockCommand('execution_strategy_default_set', () => undefined);
-	await setDefaultExecutionStrategy('code_mode');
-	expect(tauri.invoke).toHaveBeenLastCalledWith(
-		'execution_strategy_default_set',
-		{ executionStrategy: 'code_mode' }
-	);
+	mockCommand('script_tool_default_set', () => undefined);
+	await setDefaultScriptToolEnabled(true);
+	expect(tauri.invoke).toHaveBeenLastCalledWith('script_tool_default_set', {
+		enabled: true,
+	});
 });
 
 test('recovery shows applied files without offering another publication', async () => {
