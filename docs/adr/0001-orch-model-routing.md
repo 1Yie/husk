@@ -36,4 +36,4 @@ Superseded by: [0002-orch-session-routing.md](./0002-orch-session-routing.md)
 
 只在适配器中换模型会错过预处理和权限检查。每轮专门调用调度模型会增加延迟和计费。给每个角色新开子任务需要多份历史和额外的交接协议。保留单一前台循环的代价是需要维护任务版本、证据引用、视图失效与并发预留的一致性。
 
-以[宿主测试](../../crates/husk-host/src/orch_tests.rs)和[本地请求测试](../../crates/husk-host/src/session_live_context_tests.rs)验证边界，费用及成功率按[目标与验收](../goals/orch.md)单独评测。更改历史归属、切换边界或权限模型时另立 ADR 并双向链接。
+以[宿主测试](../../crates/host/src/orch_tests.rs)和[本地请求测试](../../crates/host/src/session_live_context_tests.rs)验证边界，费用及成功率按[目标与验收](../goals/orch.md)单独评测。更改历史归属、切换边界或权限模型时另立 ADR 并双向链接。

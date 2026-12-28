@@ -1,7 +1,9 @@
 +++
-owns = ["crates/agent-tools-shell/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-shell` 维护 `agent-tools-shell`。
 
 进程工具：命令执行、测试运行器、后台服务与后台任务，含沙盒配置派生与风险分级。
 

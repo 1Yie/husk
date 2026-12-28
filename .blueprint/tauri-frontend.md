@@ -1,5 +1,5 @@
 +++
-owns = ["crates/app-tauri/frontend/**"]
+owns = ["apps/desktop/frontend/**"]
 forbidden_deps = ["tauri-backend", "kernel-core", "kernel-tools"]
 invariants = ["会话侧栏每项目/归档筛选默认每页30行；折叠不挂载列表，展开按需读取，滚动到该列表页末约200px才续页；无overflow时仅响应向下wheel或PageDown/End滚动意图，不因渲染/轮询/尺寸变化自动耗尽所有页；错误页不自动重试且不阻挡后续项目，一次滚动意图最多推进一个可加载列表", "右侧 dock 的各视图共用 `dock/panel-ui.tsx` 的工具条、行、药丸、内嵌面与空态语法：工具条 36px 且固定不随列表滚动、列表行 32px、目录行 28px，图标与文字列在各面板对齐；选中标签是带细边框的浮起卡片，窄宽度由既有更多菜单收纳，不改标签顺序与交互", "项目计数、全部全局置顶和跨项目非归档最近6条来自后端全量轻量快照摘要，不能由已加载页推断；活动会话独立恢复，不能用未加载判断不存在或驱逐缓存；成功摘要明确无active且无本地active时结束启动加载并显示welcome，归档仍可展开", "侧栏刷新保留已加载行并按root:id去重；请求单飞且迟到响应按前端代际与后端快照代际丢弃，旧finally不能清除新请求；仅明确sidebar_snapshot_expired允许一次自动恢复，列表等待新generation后废弃旧cursor并只重建已读页预算，连续失效或真实加载错误保留显式重试；续页失败不冻结已加载行刷新，不自动重试失败续页", "侧栏分页的忙碌提示使用约300ms延迟阈值，快速请求不闪烁，不新增toast", "侧栏截断标题仅用于展示；重命名按需读取完整session_title再打开编辑器，不把截断显示值当成完整标题保存", "终端默认和不可用字体的兜底直接使用随包 JetBrains Mono（含 Nerd Mono 图标）；显式系统字体优先于随包字体，最终才是 monospace，不继承应用代码字体；字体选项源于宿主真实 family 列表并优先展示等宽字体，加载失败仍可使用内置字体"]
 +++
@@ -10,6 +10,11 @@ Husk 桌面端 React 前端：聊天流、会话侧栏、设置与产物面板�
 
 ## 职责
 
+- [主窗口入口](../apps/desktop/frontend/src/app/bootstrap.ts)先从 Core 读取[桌面偏好](../apps/desktop/frontend/src/lib/desktop-preferences.ts)，再初始化依赖这些偏好的界面。首次导入只补充旧 WebView 中已知且尚未保存的项。窗口按键提交修改，Core 串行合并到同一份[原生设置](../apps/core/README.md#资料目录)。断线时记录编辑和删除，重连后读取已保存的值并合并本窗口的修改。恢复 SSH 项目列表不会发起连接。诊断窗口只保留内存状态。
+
+- ACP 占用会话时，聊天页保留滚动、复制和历史浏览，允许编辑草稿，写入操作由会话所有权校验保护。编辑器释放后重新读取视图。只采用当前工作区最新一次 Git 查询的结果。
+- 设备主窗口按项目和会话绑定。诊断窗口使用 Core 代次。设备截图按需从会话请求预览，普通文件继续经过工作区授权检查。设备回执只用于绑定通道，侧栏只响应当前会话真实的打开页面事件。
+
 - `browser-panel` 为原生网页和显式选择的 Browser Pilot 共用标签行、导航和地址栏，两个目标独立保留页面。只有 Pilot 使用串流画面和输入转发。侧栏尺寸与可见性同步到原生子视图；设置覆盖时隐藏该视图。macOS 在收展与弹层期间用内存中的单帧画面保留网页，缩放时更新该帧，结束后恢复原视图。
 
 - 「设置 → 模型」内有「模型」和「编排器」两个标签。前者管理提供商、模型和降级链，原样保留已有模型数据。模型行以图标展示输入模态（文本/图片）、思考等级、Fast 和 Ultra Fast；配置思考等级映射即显示思考图标。`OrchSettings` 原地展开四个角色，编辑主备模型、推理等级和工具权限。调度角色的独立委派默认关闭，要求工具权限跟随会话。切换标签保留草稿。
@@ -18,11 +23,13 @@ Husk 桌面端 React 前端：聊天流、会话侧栏、设置与产物面板�
 - `apply-event` 用父请求的 `orch.route` 或手动请求的 `usage.deployment` 标记用量。实时与历史视图按 `(provider, model)` 匹配报价；只有模型名时须唯一匹配。部署不明或没有报价时保留 Token，隐藏成本。
 - 删除与分叉确认绑定发起时的工作区、编号和导航代际。队列编辑提交原有序列表 `expected`，过期请求不得恢复已经消费的任务。
 - 渲染 `UiEvent`（`apply-event`）并发出命令；设置页与产物面板
-- 前端类型与 `agent-ipc` 的事件契约保持一致
+- 前端的 `lib/agent-ipc/` 是 TypeScript 调用层。事件跟随 [Korei 的 agent-ipc](agent-ipc.md)，会话命令与 [husk-ipc](../crates/ipc/src/command.rs) 保持一致。
 - 无工作区及工作区无活动会话共用 `WorkspaceWelcome`；活跃对话卡按欢迎内容的本地 inline-size container 决定显隐，阈值由 `index.css` 的 `workspace-welcome` 查询定义。问候、主操作和最近入口独立显示；office 展示最近产物，已有会话空问候与设置统计保持各自布局。
 - 两个视图源保持同构：`applyEvent`（实时）与 `viewFromHistory`（重开）必须画出同一条流；新增仅存在于事件里的内容时，历史侧要能从持久化的 args/结果重建
 - 审批卡多于一问一答：`ApprovalRequested.actions` 非空时，条带渲染的是那些动作（关联本会话 / 关联并记住）+ 拒绝，点击回传 `decideTool(id, true, actionId)`；为空时维持原来的 允许 / 拒绝。动作的 `id` 对前端不透明，不许在界面上解释它
-- 改动面板与会话产物是**会话级摘要**，不是页级：打开会话时与分页并行拉 `changes_feed`，用 `applyChangesFeed` 以整份日志重建 `changes` / `artifacts`。`viewFromHistory` 只看到最新一页，单靠它会让重开的长会话少文件（实时视图则是整个进程累积的，所以此前只有在重启后才显形）。当前页已是整份日志时不拉 feed
+- 改动面板与会话产物覆盖整个会话。打开长会话时，并行读取历史页和 `changes_feed`，由 `applyChangesFeed` 重建 `changes` 和 `artifacts`。当前页已覆盖整份日志时可省略请求。[readFeed](../apps/desktop/frontend/src/lib/agent-ipc/sessions.ts) 依照游标读取后续页，过滤后的空页也要继续，游标停滞或失效时报错。
+- [消息提交](../apps/desktop/frontend/src/lib/agent-ipc/commands.ts)给每个新意图生成一次请求编号。丢失回包只查原回执。重连后核对 Core 代次、会话实例及队列，中断请求留给用户核对。保存冲突时保留当前窗口的本地记录，直到用户明确另存副本或重新加载。
+- 主窗口不展示后台进程名、编号和连接协议。[会话界面](../apps/desktop/frontend/src/app/App.tsx)在短暂重连期间保留记录和草稿，暂停发送。需要用户处理时，[桌面调用](../apps/desktop/frontend/src/lib/agent-ipc/invoke.ts)读取结构化错误。只有发送结果不确定时才检查回执，业务错误文本不触发查询。
 - 工作区改动按 root 缓存成功快照：初次读取前 `repo:null`，仅明确 `repo:false` 才回退会话改动；失败保留上次成功的文件、仓库判定与时间戳，在 dock（包括零文件工具空态）显示明确失败、初次未读/旧结果可能过期和重试。后续成功清除错误，项目切换只读新 root，迟到结果不得展示为另一项目；这是错误表达修复，不是 Git 扫描阻塞/安全性修复
 - `SUMMARY_TOOLS`（`apply-event.ts`）是 feed 工具清单的唯一来源：写工具 + 产物写入/触碰工具，随请求传给后端
 - 右侧 dock 是会话产出的唯一侧栏：改动 / 产物 / 后台 / 子代理四个列表视图加一个只读 files 视图，工具落地页是空 dock 的入口；后台视图读 `husk:bg_jobs` 快照，日志按需经 `bg_logs` 拉取，控制经 `bg_control`；输入框上方的任务胶囊与 dock 胶囊并列，点击切到后台视图；任务状态的措辞集中在 `lib/bg-jobs.ts`。各视图的视觉语法由 `dock/panel-ui.tsx` 统一（工具条、列表行、状态药丸、内嵌代码/日志面与空态），`workspace-files` 的文件头与目录行沿用同一高度和间距；面板只提供内容与行为，不各自发明表面样式
@@ -31,7 +38,7 @@ Husk 桌面端 React 前端：聊天流、会话侧栏、设置与产物面板�
 - 文件树使用 `DOCK_ROW` 及侧栏共用图标列；文件名与预览标题对齐，父目录只占剩余空间。Markdown 的预览和源码使用共享 Tabs，侧栏不足 20rem 时模式切换独占第二行。源码与放大窗口的行号和代码使用用户配置的代码字体。
 - 文件管理的 Markdown「预览」由 `workspace-files/markdown-resources.tsx` 独立渲染。资源以当前文档目录为基准，规范化后仍须位于可信工作区内；文件链接复用已有 reader，数字行列沿用源码定位。普通标题片段打开对应文档并提示标题定位尚未支持，本地 URL 查询参数显示明确的不支持原因。本地图片经受限预览 IPC 读取后端验证的 raster 数据，保留 alt、错误与大小限制；无凭据的绝对 HTTPS 图片通过原生 `<img>` 和 `no-referrer` 加载，SVG 限于图片上下文，失败显示错误；HTTP 与其他未授权来源保持占位。安全 width/height 属性传给图片，按真实比例显示并受预览宽度约束，同段图片自然 inline 排列和换行。文件或 root 切换废弃旧响应。小预览和展开预览使用同一策略，保留 `skipHtml` 以及默认 raw、sanitize、harden。
 - Streamdown 本地引用插件将 root（文件预览还包括文档路径）放入标准插件 tuple 的显式选项；processor 缓存按插件名称及选项区分上下文。聊天默认解析规则仍由 `file-reference.ts` 的 `parseWorkspaceFileReference` 管理，文档相对资源使用独立入口。
-- `App` 按点击顺序执行宿主切换，只有最后一次选择可以发布工作区与会话、揭开加载层；失败时从 `workspace_info` 同步实际会话。输入框、排队消息与子会话插话携带渲染时的 `(root, id)`，拒绝投递时保留输入。
+- `App` 按点击顺序执行宿主切换，只有最后一次选择可以发布工作区与会话、揭开加载层。打开结果丢失时，按 `workspace_info` 确认的会话补读 `recover_view`。临时事件缓冲无法证明历史为空，首次加载时保留同一实例在快照之后收到的新消息。输入框、排队消息与子会话插话携带渲染时的 `(root, id)`，拒绝投递时保留输入。
 - 「关联工作区」入口在 composer 权限选择器右侧。`useLinkedRoots` 按工作区路径和正会话 id 隔离列表，挂载和打开时重读，忽略过期读取、写入与目录选择结果。`LinkedRootRow` 按宿主返回值显示生效权限和来源，双层同路径只显示一行，失效目录只能移除。新增目录默认限本会话，可在同一行切换为本工作区。写入失败提示原因并重读；读取失败保留最近确认的列表，并提示重新打开菜单。
 - 通知中心（`lib/notifications.ts`）：循环通知投递到铃铛与系统通知；后台任务失败按会话记住已通知的任务 id，每个失败只通知一次，前台会话且窗口在前时交给页面 toast。`SystemMessage` 的非空反馈直接进入共享 toast，不投递收件箱、OS 通知或提示音，也不进入实时或回放的会话投影。
 - 提示音（`lib/notification-sound.ts`）：agent loop 停下（回合结束 / 等审批或回答 / 失败）时用 Web Audio 合成一段短音，不受窗口可见性门控，也不依赖系统通知开关；`notification_sound` 偏好独立控制
@@ -81,7 +88,7 @@ macOS 的 `MainLayout` 以 panel 外框包住透明的 `main-col` 排布层，�
 
 ## 状态栏与共享控件
 
-模块、默认可见集合、排序、隐藏与恢复默认由 `components/title-bar/strip.tsx` 定义。工作区栏只展示状态；外观页将同一个 `TitleBar` 放入 `StripPreview` 的仿真窗口，用非零示例数据呈现状态与未显示托盘。拖动在释放时提交一次，Escape 取消；布局保存经 `APPEARANCE_CHANGED` 刷新常驻栏，持久化结构归 `husk-host` 的 `AppearanceSettings`。
+模块、默认可见集合、排序、隐藏与恢复默认由 `components/title-bar/strip.tsx` 定义。工作区栏只展示状态；外观页将同一个 `TitleBar` 放入 `StripPreview` 的仿真窗口，用非零示例数据呈现状态与未显示托盘。拖动在释放时提交一次，Escape 取消；布局保存经 `APPEARANCE_CHANGED` 刷新常驻栏，[AppearanceSettings](../crates/ipc/src/appearance.rs) 由 `husk-ipc` 定义，Core 负责合并和保存。
 
 可点击的状态栏统计项在图标、文字和留白处均显示手形指针。禁用项、只读文本、输入和拖动区域保留各自的指针。详情卡共享 `StatPopoverGroup`，悬浮可替换固定卡，关闭后恢复触发器焦点。共享浮层及浮动胶囊使用 `lib/theme.ts` 的磨砂 surface；思考等级词直接使用 `lib/thinking.ts` 的语义色。composer 外框随换肤立即切色，Todo 内层保留折叠动画。
 

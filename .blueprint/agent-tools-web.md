@@ -1,8 +1,11 @@
 +++
-owns = ["crates/agent-tools-web/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 invariants = ["网络只经 web_fetch / assets 等显式工具（net.rs）"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-web` 维护 `agent-tools-web`。
+
 网络工具：网页抓取与资源获取。
 
 关键词：web fetch, assets, http, markdown extraction, net

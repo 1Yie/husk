@@ -1,7 +1,9 @@
 +++
-owns = ["crates/agent-tools-fs/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host"]
+owns = ["vendor/korei-ext/tools-fs/**"]
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-fs` 维护 `agent-tools-fs`。Husk 独立构建使用[同步副本](../vendor/korei-ext/tools-fs/)，详见[依赖说明](workspace-tooling.md#工程结构)。
 
 工作区文件工具：读取、补丁、列目录、搜索、结构大纲。
 
@@ -14,7 +16,7 @@ forbidden_deps = ["agent-kernel", "agent-coding", "husk-host"]
 
 ## 不做
 - 不依赖内核：工具泛型到 `WorkspaceCtx`，只读宿主装进 ctx 的工作区
-- 不决定关联哪些目录，也不询问用户：越界就报 `PathEscape`，是否借此发起关联由宿主决定
+- 越界时使用 `OutOfScope` 请求宿主判断是否允许关联。符号链接逃逸等 `PathEscape` 错误直接拒绝。
 
 ## 对外契约
 - 写工具经 `Commit { verify, apply }` 交引擎在权限决定之后落盘

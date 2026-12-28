@@ -1,7 +1,9 @@
 +++
-owns = ["crates/agent-kernel/src/tools/**"]
+owns = []
 invariants = ["工具输出必须经过截断预算", "内置工具只有通用会话工具，不含任何产品能力", "写类工具只暂存 Commit，不自行落盘"]
 +++
+
+[Korei](https://github.com/1Yie/korei) 在 `korei/crates/kernel/src/tools` 维护 `agent-kernel`。
 
 内核内置工具与注册表：通用会话工具 + 扩展槽，具体能力由宿主注册。
 

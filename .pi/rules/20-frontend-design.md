@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "crates/app-tauri/frontend/src/**, crates/app-tauri/frontend/scripts/**, crates/app-tauri/frontend/tailwind.config.js"
+globs: "apps/desktop/frontend/src/**, apps/desktop/frontend/scripts/**, apps/desktop/frontend/tailwind.config.js"
 description: Preserve Husk's existing design system, shared component styling, interaction behavior, and measured performance.
 ---
 
@@ -20,7 +20,7 @@ description: Preserve Husk's existing design system, shared component styling, i
 
 ## Read the actual sources before changing styles
 
-Paths below are relative to `crates/app-tauri/frontend/`:
+Paths below are relative to `apps/desktop/frontend/`:
 
 | Concern | Source of truth |
 | --- | --- |
@@ -147,7 +147,7 @@ Example for the compact workspace overflow menu:
 5. Check light/dark themes, narrow supported widths, long labels/counts, user
    fonts, and relevant hover/focus/disabled/loading states. Inspect the actual
    popup screenshot, not only the closed trigger. Exercise keyboard behavior.
-6. Run targeted tests and `npm --prefix crates/app-tauri/frontend run typecheck`.
+6. Run targeted tests and `npm --prefix apps/desktop/frontend run typecheck`.
    Use the documented browser checks when applicable; check LSP before a build.
    If a required browser/native check cannot run, name the gap rather than claiming
    the interface was verified.

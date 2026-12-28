@@ -1,7 +1,10 @@
 +++
-owns = ["crates/agent-tools-serena/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/tools-serena` 维护 `agent-tools-serena`。
+
 serena 桥：把 serena 的 MCP 子进程包成一组代码智能工具。
 
 关键词：serena, mcp bridge, code intelligence, stdio child, symbol tools

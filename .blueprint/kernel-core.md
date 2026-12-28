@@ -1,8 +1,10 @@
 +++
-owns = ["crates/agent-kernel/Cargo.toml", "crates/agent-kernel/src/{channels,compaction,engine,hooks,lib,permissions,plugins,turn_policy}.rs", "crates/agent-kernel/{tests,examples}/**"]
-forbidden_deps = ["iced*", "tauri*", "ratatui*", "agent-coding", "husk-host"]
-invariants = ["模型请求一律经 agent-llm 归一化的 StreamChunk，内核不含厂商字段", "写工具只暂存 Commit，落盘由引擎在权限决定之后执行", "内核不命名任何产品概念（plan / goal / blueprint / office / husk）", "越界授权的 access 跟着触发工具走：只读工具申请 read，写工具与 bash 申请 readwrite"]
+owns = []
+forbidden_deps = ["iced*", "tauri*", "ratatui*", "husk-coding", "husk-host"]
+invariants = ["内核按 agent-llm-core 的 StreamChunk 处理模型输出，不含厂商字段", "写工具只暂存 Commit，落盘由引擎在权限决定之后执行", "内核不命名任何产品概念（plan / goal / blueprint / office / husk）", "越界授权的 access 跟着触发工具走：只读工具申请 read，写工具与 bash 申请 readwrite"]
 +++
+
+[Korei](https://github.com/1Yie/korei) 在 `korei/crates/kernel` 维护 `agent-kernel`。
 
 内核主干：ReAct 回合循环、会话状态机、权限门、压缩、hook 链与插件路由——纯引擎，不含产品语义。
 
@@ -25,10 +27,10 @@ invariants = ["模型请求一律经 agent-llm 归一化的 StreamChunk，内核
 - 工具注册表与扩展槽的内核侧实现（见 kernel-tools）
 
 ## 不做
-- 不渲染 UI；只经 agent-ipc 的 UiEvent/UiCommand 交互
-- 不含 Coding 语义（plan / goal / blueprint / office / computer 策略）——属于 agent-coding
+- 事件类型来自 `agent-ipc`。命令通道对类型泛型，Husk 通过 `husk-ipc` 定义自己的会话命令。
+- 不含 Coding 语义（plan / goal / blueprint / office / computer 策略）——属于 husk-coding
 - 不实现具体工具（属于 kernel-tools 与 agent-tools-*），不依赖任何 agent-tools-*
-- 不持有会话装配、持久化、技能与用户设置——分别属于 husk-host / agent-store / agent-skills
+- 不持有会话装配、持久化、技能与用户设置——分别属于 husk-host / husk-store / agent-skills
 - 不知道「关联工作区」是什么意思：越界只问宿主，宿主没装槽时就是一句普通拒绝
 
 ## 对外契约
@@ -36,4 +38,4 @@ invariants = ["模型请求一律经 agent-llm 归一化的 StreamChunk，内核
 - `decision_slot()` 交出 `Option<(u64, ToolVerdict)>`；宿主把 `ToolDecision { request_id, approved, action }` 直接写进去，绕过命令泵
 - `set_permissions_shared(Arc<RwLock<PermissionGate>>)`：宿主与子代理派发器共享同一个门，回合中途切模式连已经派出去的子代理一起生效
 - `ToolCtx::{has_scope_grant, grant_scope(action, path, access)}`：`access` 由引擎按 `is_readonly` 决定，宿主只负责把它落地
-- 内核正常依赖闭包 = agent-ipc / agent-llm / agent-tool
+- Korei 内核的常规内部依赖为 `agent-ipc`、`agent-llm-core`、`agent-tool`。测试可用 `agent-testkit`。

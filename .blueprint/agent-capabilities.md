@@ -1,7 +1,9 @@
 +++
-owns = ["crates/agent-capabilities/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-tools-fs", "agent-tools-shell"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host", "agent-tools-fs", "agent-tools-shell"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/capabilities` 维护 `agent-capabilities`。
 
 可选宿主能力适配器：把工作区、沙盒、桌面接到通用工具上下文上。
 
@@ -21,5 +23,4 @@ forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-tools-fs",
 
 ## 对外契约
 - 能力由 trait + 扩展槽提供；保留 `SandboxLimitsSlot(pub SandboxLimits)` 和 `with_sandbox_limits` 静态 API。
-- 真实实现位于关联仓库 korei-ext/crates/agent-capabilities；本节点 owns 保留抽取前概念路径，不声称已验证跨仓库所有权。
 - `WorkspaceCtx::roots()` 提供审计和挂载使用的根快照。

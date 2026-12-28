@@ -4,20 +4,23 @@
 
 ## 当前文档
 
-- 根 `README.md`：项目入口、构建与运行方式。
-- 各包的 `README.md`：包契约、使用方式、验证入口和能力边界。
-- `.blueprint/<模块>.md`：当前模块设计与依赖边界。
+- [项目入口](../README.md)说明安装、配置、开发与构建。
+- `apps/` 与 `crates/` 下各包的 `README.md` 说明包契约、使用方式与验证入口。
+- [工程结构与依赖](../.blueprint/workspace-tooling.md)说明进程入口、内部库和外部代码的归属。各模块的设计位于 `.blueprint/`。
 
 当前文档只陈述现状；实现或约束改变时直接改写相应事实。同一事实只在一个位置维护，
 其余位置使用链接；代码或配置已有的事实引用其来源，不再复制一份清单。
 
-- [侧栏浏览器](../crates/husk-host/README.md#侧栏浏览器)说明同页操作、中断和附件限制。[agent-browser](../crates/agent-browser/README.md)记录实现和测试。
+- [桌面后端](../.blueprint/tauri-backend.md)和[前端](../.blueprint/tauri-frontend.md)共用 `apps/desktop/`。前端验证见 [TESTING.md](../apps/desktop/frontend/TESTING.md)。
+- [宿主](../crates/host/README.md)说明会话、编排器与 [Code Mode](../crates/host/README.md#code-mode-runtime)。[会话存储](../crates/store/README.md)、[上下文与记忆](../crates/context/README.md)、[编码策略](../crates/coding/README.md)和[模型接入](../.blueprint/husk-llm.md)各自记录契约。
+- [设备与浏览器](../.blueprint/husk-device.md)记录窗口与宿主的分工。[侧栏浏览器](../crates/host/README.md#侧栏浏览器)说明同页操作、中断和附件限制。[husk-browser](../crates/browser/README.md)记录实现和测试。
 
 ## 架构决策与目标
 
 `docs/adr/` 记录架构选择、理由和代价，`docs/goals/` 持续跟踪目标、阶段进度和验收证据。
 
-- 编排器与普通会话的职责 · [ADR 0002](./adr/0002-orch-session-routing.md) · [配置与使用](../crates/husk-host/README.md#编排器) · [目标与验收](./goals/orch.md)
+- Husk Core Daemon · [运行、迁移和恢复](../apps/core/README.md) · [架构](../.blueprint/husk-core.md) · [验收记录](./goals/husk-core-daemon.md)
+- 编排器与普通会话的职责 · [ADR 0002](./adr/0002-orch-session-routing.md) · [配置与使用](../crates/host/README.md#编排器) · [目标与验收](./goals/orch.md)
 
 ## 记录
 
@@ -40,7 +43,7 @@
 已实施提案：
 
 - [初始引导](./proposals/implemented/2026-12-21-onboarding/proposal.md) 记录全新安装 3 步引导、模型预设与真实链路连通探测、欢迎页兜底与设置页重开验收。
-- [agent-browser](./proposals/implemented/2026-12-18-agent-browser/proposal.md) 统一用户与智能体使用的侧栏标签和内置网页工具。
+- [husk-browser](./proposals/implemented/2026-12-18-agent-browser/proposal.md) 统一用户与智能体使用的侧栏标签和内置网页工具。
 - 会话与执行：[会话身份和存储结果](./proposals/implemented/2026-12-17-session-targets/proposal.md)、[宿主命令提交](./proposals/implemented/2026-12-17-host-command-ownership/proposal.md)。
 - 展示：[部署用量](./proposals/implemented/2026-12-17-deployment-usage/proposal.md)、[Git 状态计数](./proposals/implemented/2026-12-17-git-status-count/proposal.md)。
 

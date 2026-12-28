@@ -1,8 +1,10 @@
 +++
-owns = ["crates/agent-plugin/**"]
+owns = []
 forbidden_deps = ["agent-kernel"]
 invariants = ["manifest 未声明的权限一律拒绝", "MCP 声明 sandboxed 或 permissions 时，启动前必须通过 SandboxBackend::wrap_spawn_sandboxed；禁止回退到裸宿主进程"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/plugin` 维护 `agent-plugin`。
 
 插件系统：manifest、MCP stdio 桥、WASM 运行时、hook 声明。
 
@@ -20,4 +22,3 @@ invariants = ["manifest 未声明的权限一律拒绝", "MCP 声明 sandboxed �
 ## 对外契约
 - hook 线协议：stdin 一份 JSON 载荷，stdout 一份 JSON 判决；失败降级为 continue。
 - MCP 声明沙盒的能力不满足时在 spawn 前报错，不用 `Some(Command)` 作为约束证明。
-- 真实实现位于关联仓库 korei-ext/crates/agent-plugin；owns 保留抽取前概念路径，本节点只记录集成边界。

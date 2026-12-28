@@ -1,7 +1,9 @@
 +++
-owns = ["crates/agent-tool/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-capabilities"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host", "agent-capabilities"]
 +++
+
+[Korei](https://github.com/1Yie/korei) 在 `korei/crates/tool` 维护 `agent-tool`。
 
 工具契约：工具声明什么、返回什么、抛什么错——不认识任何产品。
 
@@ -16,7 +18,7 @@ forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-capabiliti
 
 ## 不做
 - 不命名内核的 `ToolCtx`：内核用类型别名实例化，工具泛型到 `C: ToolContext`
-- 只依赖 agent-llm（工具结果可携带的线类型），不依赖任何产品
+- 工作区内只依赖 `agent-llm-core` 的模型消息类型。
 - 不决定「越界之后怎么办」：请求授权、重试还是放弃，是引擎与宿主的事
 
 ## 对外契约

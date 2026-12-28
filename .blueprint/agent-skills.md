@@ -1,7 +1,10 @@
 +++
-owns = ["crates/agent-skills/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-store"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host", "husk-store"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/skills` 维护 `agent-skills`。
+
 技能：按需加载的可复用指令集（`SKILL.md`）——是知识，不是能力。
 
 关键词：skills, SKILL.md, skill catalog, skill scanner, skill loader, frontmatter, did-you-mean
@@ -11,5 +14,5 @@ forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-store"]
 - 兼容 `.agents/skills/`、`.claude/skills/`、`.pi/skills/`
 
 ## 不做
-- 不执行技能内容，不触碰会话状态；skill 工具与调用时机由 agent-coding 决定
+- 不执行技能内容，不触碰会话状态；skill 工具与调用时机由 husk-coding 决定
 - 不依赖内核或任何产品

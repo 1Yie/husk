@@ -1,7 +1,10 @@
 +++
-owns = ["crates/agent-testkit/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-store"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host", "husk-store"]
 +++
+
+[Korei](https://github.com/1Yie/korei) 在 `korei/crates/testkit` 维护 `agent-testkit`。
+
 仅测试用：跨集成测试目标共享的脚本化 LLM provider。
 
 关键词：testkit, scripted provider, dev-only, integration tests

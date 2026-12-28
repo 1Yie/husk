@@ -1,6 +1,6 @@
 # 编排器目标与验收
 
-[配置与使用](../../crates/husk-host/README.md#编排器) · [架构决策](../adr/0002-orch-session-routing.md) · [实施记录](../proposals/implemented/2026-12-14-orch-session-routing/proposal.md)
+[配置与使用](../../crates/host/README.md#编排器) · [架构决策](../adr/0002-orch-session-routing.md) · [实施记录](../proposals/implemented/2026-12-14-orch-session-routing/proposal.md)
 
 ## 目标
 
@@ -8,7 +8,7 @@
 
 ## 本地对照
 
-[重复读取测试](../../crates/husk-host/src/orch_tests.rs)在同一个临时工作区使用相同的提示、模型和脚本。两种模式都连续读取同一个未变化的文件三次，再给出相同答复。下面统计实际送入脚本提供商的消息中，一段唯一文件内容的出现次数。
+[重复读取测试](../../crates/host/src/orch_tests.rs)在同一个临时工作区使用相同的提示、模型和脚本。两种模式都连续读取同一个未变化的文件三次，再给出相同答复。下面统计实际送入脚本提供商的消息中，一段唯一文件内容的出现次数。
 
 | 观察值 | 手动模型 | 编排器 |
 | --- | ---: | ---: |
@@ -23,13 +23,13 @@
 
 | 范围 | 可观察结果 | 入口 |
 | --- | --- | --- |
-| 普通会话 | 过期交接和遗留待办无法阻断正常答复。手动和编排模式对 Plan、Goal、项目检查给出相同的续跑和完成判断 | [宿主测试](../../crates/husk-host/src/orch_tests.rs) |
-| 工具选模 | 临时查询保留当前工作。独立探索可选浏览，分轮、直接或批量读取不同文件可选推理，修改后连续核对保留执行能力。同一文件的别名、失败和拒绝的子项不会增加独立材料数 | [选模规则](../../crates/husk-host/README.md#如何选择下一次请求的模型) · [宿主回归](../../crates/husk-host/src/orch_tests.rs) |
-| 多模型工作 | 搜索、读取、修改、检查与失败恢复共用历史。输入抢占使旧动作失效，写入只执行一次。只读角色和当前工作区授权均有效 | [工具与权限](../../crates/husk-host/src/orch_tests.rs) |
-| 窗口与附件 | 请求保留完整工具组。大窗口可再次访问较早的原文。目标不支持必需图片时，合格部署继续工作。修改文件或撤销目录权限使旧读取失效 | [请求视图](../../crates/husk-host/src/orch/context.rs) |
-| 提供商 | 只在输出前按正常重试规则使用角色备用目标，部分输出中断时保留已有内容。私有推理和协议状态按实际来源隔离 | [本地 HTTP 回归](../../crates/husk-host/src/session_live_context_tests.rs) |
-| 配置 | JSON、TOML 和 IPC 保留四个角色的主备目标、推理等级和工具权限。迁移保留手选模型、配置密钥和提供商信息。旧会话唤醒不重放任务 | [模型配置](../../crates/agent-llm/src/config/orch.rs) · [IPC 回归](../../crates/app-tauri/backend/ipc/sessions.rs) |
-| 桌面 | 单个聊天按钮可切回手动模式。设置页保留未保存的角色草稿，保存失败可再次编辑。实际父请求决定聊天用量归属 | [聊天入口](../../crates/app-tauri/frontend/src/features/chat/components/composer-bar/__tests__/orch.test.tsx) · [设置](../../crates/app-tauri/frontend/src/features/settings/pages/agent/model/__tests__/fast-mode.test.tsx) |
+| 普通会话 | 过期交接和遗留待办无法阻断正常答复。手动和编排模式对 Plan、Goal、项目检查给出相同的续跑和完成判断 | [宿主测试](../../crates/host/src/orch_tests.rs) |
+| 工具选模 | 临时查询保留当前工作。独立探索可选浏览，分轮、直接或批量读取不同文件可选推理，修改后连续核对保留执行能力。同一文件的别名、失败和拒绝的子项不会增加独立材料数 | [选模规则](../../crates/host/README.md#如何选择下一次请求的模型) · [宿主回归](../../crates/host/src/orch_tests.rs) |
+| 多模型工作 | 搜索、读取、修改、检查与失败恢复共用历史。输入抢占使旧动作失效，写入只执行一次。只读角色和当前工作区授权均有效 | [工具与权限](../../crates/host/src/orch_tests.rs) |
+| 窗口与附件 | 请求保留完整工具组。大窗口可再次访问较早的原文。目标不支持必需图片时，合格部署继续工作。修改文件或撤销目录权限使旧读取失效 | [请求视图](../../crates/host/src/orch/context.rs) |
+| 提供商 | 只在输出前按正常重试规则使用角色备用目标，部分输出中断时保留已有内容。私有推理和协议状态按实际来源隔离 | [本地 HTTP 回归](../../crates/host/src/session_live_context_tests.rs) |
+| 配置 | JSON、TOML 和 IPC 保留四个角色的主备目标、推理等级和工具权限。迁移保留手选模型、配置密钥和提供商信息。旧会话唤醒不重放任务 | [模型配置](../../crates/llm/src/config/orch.rs) · [IPC 回归](../../apps/desktop/backend/ipc/sessions.rs) |
+| 桌面 | 单个聊天按钮可切回手动模式。设置页保留未保存的角色草稿，保存失败可再次编辑。实际父请求决定聊天用量归属 | [聊天入口](../../apps/desktop/frontend/src/features/chat/components/composer-bar/__tests__/orch.test.tsx) · [设置](../../apps/desktop/frontend/src/features/settings/pages/agent/model/__tests__/fast-mode.test.tsx) |
 
 ## 线上对照
 

@@ -1,7 +1,10 @@
 +++
-owns = ["crates/agent-paths/**"]
-forbidden_deps = ["agent-kernel", "agent-coding", "husk-host", "agent-store"]
+owns = []
+forbidden_deps = ["agent-kernel", "husk-coding", "husk-host", "husk-store"]
 +++
+
+[Korei-ext](https://github.com/1Yie/korei-ext) 在 `korei-ext/crates/paths` 维护 `agent-paths`。
+
 应用路径解析：配置/数据目录的纯路径计算，不命名任何产品。
 
 关键词：app paths, config dir, data dir, workspace dir, path resolution
