@@ -1229,7 +1229,11 @@ try {
 			await page
 				.getByRole('button', { name: '隐藏终端面板', exact: true })
 				.click();
-			await page.waitForTimeout(400);
+			await page.waitForFunction(
+				() =>
+					document.querySelector('.terminal-panel')?.getBoundingClientRect()
+						.height === 0
+			);
 			g = await layout();
 			near(g.panel.height, 0, 'closed terminal removes its whole gutter');
 			near(g.chat.bottom, g.main.bottom, 'chat fills the closed terminal slot');
