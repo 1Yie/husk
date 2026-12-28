@@ -48,6 +48,31 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev libdbus-1-dev libssl-dev libgtk-layer-shell-dev \
             bubblewrap socat
+      - name: Verify unprivileged Bubblewrap namespaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() {
+            /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --symlink usr/lib /lib \
+              --symlink usr/lib64 /lib64 --proc /proc --dev /dev --chdir / /usr/bin/true
+          }
+          if ! probe; then
+            # Ubuntu 24.04 may require an explicit userns grant. Keep the
+            # system-wide restriction and grant only the packaged executable.
+            [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 ]]
+            if [[ -f /etc/apparmor.d/bwrap ]]; then
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            else
+              sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            fi
+            probe
+          fi
       - name: Test Core client isolation, restart and upgrade fencing
         timeout-minutes: 55
         shell: bash
