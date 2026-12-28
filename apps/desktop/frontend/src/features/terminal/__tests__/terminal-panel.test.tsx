@@ -14,7 +14,8 @@ import { TerminalDock } from '../components/terminal-dock';
 import { renderWithProviders as render } from '@/test/render';
 import { TerminalToggle } from '@/components/layout-controls';
 import { useLayoutStore } from '@/app/layout/layout-store';
-import { isLayoutResizing } from '@/lib/layout-resize';
+import { beginLayoutResize, isLayoutResizing } from '@/lib/layout-resize';
+import * as renderQueue from '../lib/render-queue';
 import {
 	DEFAULT_TERMINAL_PREFS,
 	useTerminalPrefs,
@@ -160,6 +161,39 @@ test('closing during the reveal cancels startup instead of creating a hidden she
 	paintedHeight = 280;
 	act(() => vi.advanceTimersByTime(1000));
 	expect(sessions).toHaveLength(0);
+});
+
+test('closing after reveal cancels queued startup until the next open', () => {
+	vi.useFakeTimers();
+	const queued = vi.spyOn(renderQueue, 'queueTerminalWork');
+	const view = render(<TerminalPanel open onOpenChange={() => {}} />);
+	for (let frame = 0; frame < 10 && !queued.mock.calls.length; frame++)
+		act(() => vi.advanceTimersToNextFrame());
+	expect(queued).toHaveBeenCalledOnce();
+	expect(sessions).toHaveLength(0);
+	view.rerender(<TerminalPanel open={false} onOpenChange={() => {}} />);
+	act(() => vi.advanceTimersByTime(500));
+	expect(sessions).toHaveLength(0);
+	view.rerender(<TerminalPanel open onOpenChange={() => {}} />);
+	for (let frame = 0; frame < 10; frame++)
+		act(() => vi.advanceTimersToNextFrame());
+	expect(sessions).toHaveLength(1);
+});
+
+test('automatic sidebar clamping keeps window width changes debounced', async () => {
+	render(<TerminalPanel open onOpenChange={() => {}} />);
+	await waitFor(() => expect(sessions).toHaveLength(1));
+	const fit = sessions[0].scheduleFit;
+	fit.mockClear();
+	for (let i = 0; i < 4; i++) {
+		const release = beginLayoutResize('window');
+		release();
+	}
+	expect(fit).toHaveBeenCalledWith({ widthChanged: true });
+	expect(fit).not.toHaveBeenCalledWith({ immediate: true });
+	const commit = beginLayoutResize();
+	commit();
+	expect(fit).toHaveBeenLastCalledWith({ immediate: true });
 });
 
 test('only starts after opening, and hiding/reopening preserves the process', async () => {
@@ -310,10 +344,20 @@ test('pointer moves preview at frame rate without React commits until release', 
 	await waitFor(() => expect(sessions).toHaveLength(1));
 	vi.useFakeTimers();
 	const handle = screen.getByRole('separator', { name: '调整终端高度' });
-	fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientY: 500 });
+	fireEvent.pointerDown(handle, {
+		button: 0,
+		buttons: 1,
+		isPrimary: true,
+		pointerId: 1,
+		clientY: 500,
+	});
 	onRender.mockClear();
 	for (let n = 1; n <= 20; n++) {
-		fireEvent.pointerMove(handle, { pointerId: 1, clientY: 500 - n * 2 });
+		fireEvent.pointerMove(handle, {
+			buttons: 1,
+			pointerId: 1,
+			clientY: 500 - n * 2,
+		});
 	}
 	expect(onRender).not.toHaveBeenCalled();
 	act(() => vi.advanceTimersByTime(20));
@@ -331,14 +375,88 @@ test('pointer moves preview at frame rate without React commits until release', 
 	expect(onRender).toHaveBeenCalledTimes(1);
 });
 
+test.each([
+	{ name: '调整终端高度', initial: '280', preview: '320' },
+	{ name: '调整终端分屏宽度', initial: '50', preview: '65' },
+])(
+	'$name releases only its own drag, including missed mouse-up and Escape',
+	async ({ name, initial, preview }) => {
+		render(<TerminalPanel open onOpenChange={() => {}} />);
+		await waitFor(() => expect(sessions).toHaveLength(1));
+		if (name === '调整终端分屏宽度') {
+			fireEvent.click(screen.getByRole('button', { name: '左右分屏' }));
+			await waitFor(() => expect(sessions).toHaveLength(2));
+		}
+		const handle = screen.getByRole('separator', { name });
+		const capture = vi.fn(),
+			release = vi.fn();
+		Object.defineProperties(handle, {
+			setPointerCapture: { value: capture },
+			hasPointerCapture: { value: (id: number) => id === 23 },
+			releasePointerCapture: { value: release },
+		});
+		vi.useFakeTimers();
+		const press = {
+			pointerId: 23,
+			isPrimary: true,
+			button: 0,
+			buttons: 1,
+			clientX: 400,
+			clientY: 500,
+		};
+		const move = { ...press, clientX: 520, clientY: 460 };
+		fireEvent.pointerDown(handle, { ...press, isPrimary: false });
+		fireEvent.pointerDown(handle, { ...press, button: 2, buttons: 2 });
+		expect(capture).not.toHaveBeenCalled();
+		fireEvent.pointerDown(handle, press);
+		expect(capture).toHaveBeenCalledWith(23);
+		fireEvent.pointerMove(handle, move);
+		act(() => vi.advanceTimersByTime(32));
+		expect(handle).toHaveAttribute('aria-valuenow', preview);
+		fireEvent.pointerCancel(handle, { pointerId: 77 });
+		fireEvent.lostPointerCapture(handle, { pointerId: 77 });
+		fireEvent.pointerMove(handle, { pointerId: 77, buttons: 0 });
+		fireEvent.pointerUp(handle, { pointerId: 77 });
+		expect(release).not.toHaveBeenCalled();
+		fireEvent.keyDown(handle, { key: 'Home' });
+		expect(fireEvent.keyDown(window, { key: 'Escape' })).toBe(false);
+		expect(release).toHaveBeenCalledTimes(1);
+		expect(release).toHaveBeenCalledWith(23);
+		expect(handle).toHaveAttribute('aria-valuenow', initial);
+		fireEvent.pointerDown(handle, press);
+		fireEvent.pointerMove(handle, move);
+		fireEvent.pointerMove(handle, {
+			pointerId: 23,
+			buttons: 0,
+			clientX: 10,
+			clientY: 10,
+		});
+		expect(release).toHaveBeenCalledTimes(2);
+		fireEvent.pointerUp(handle, press);
+		act(() => vi.advanceTimersByTime(150));
+		expect(handle).toHaveAttribute('aria-valuenow', preview);
+		expect(handle).not.toHaveAttribute('data-dragging');
+		expect(handle.closest('.terminal-panel')).not.toHaveAttribute(
+			'data-resizing'
+		);
+		expect(isLayoutResizing()).toBe(false);
+	}
+);
+
 test('hiding during a drag discards the preview and cancels later frame writes', async () => {
 	const onOpenChange = vi.fn();
 	const view = render(<TerminalPanel open onOpenChange={onOpenChange} />);
 	await waitFor(() => expect(sessions).toHaveLength(1));
 	vi.useFakeTimers();
 	const handle = screen.getByRole('separator', { name: '调整终端高度' });
-	fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientY: 500 });
-	fireEvent.pointerMove(handle, { pointerId: 1, clientY: 400 });
+	fireEvent.pointerDown(handle, {
+		button: 0,
+		buttons: 1,
+		isPrimary: true,
+		pointerId: 1,
+		clientY: 500,
+	});
+	fireEvent.pointerMove(handle, { buttons: 1, pointerId: 1, clientY: 400 });
 	act(() => vi.advanceTimersByTime(20));
 	expect(handle).toHaveAttribute('aria-valuenow', '380');
 	view.rerender(<TerminalPanel open={false} onOpenChange={onOpenChange} />);
@@ -363,8 +481,14 @@ test('hiding during a drag discards the preview and cancels later frame writes',
 	});
 	expect(sessions).toHaveLength(1);
 	const panel = view.container.querySelector('.terminal-panel');
-	fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientY: 500 });
-	fireEvent.pointerMove(handle, { pointerId: 1, clientY: 400 });
+	fireEvent.pointerDown(handle, {
+		button: 0,
+		buttons: 1,
+		isPrimary: true,
+		pointerId: 1,
+		clientY: 500,
+	});
+	fireEvent.pointerMove(handle, { buttons: 1, pointerId: 1, clientY: 400 });
 	expect(panel).toHaveAttribute('data-resizing');
 	view.unmount();
 	act(() => vi.advanceTimersByTime(100));
@@ -590,13 +714,20 @@ test('split dragging previews without React renders and fits only after release'
 	const handle = screen.getByRole('separator', { name: '调整终端分屏宽度' });
 	fireEvent.pointerDown(handle, {
 		button: 0,
+		buttons: 1,
+		isPrimary: true,
 		pointerId: 30,
 		clientX: 400,
 		clientY: 100,
 	});
 	onRender.mockClear();
 	for (const session of sessions) session.scheduleFit.mockClear();
-	fireEvent.pointerMove(handle, { pointerId: 30, clientX: 520, clientY: 100 });
+	fireEvent.pointerMove(handle, {
+		buttons: 1,
+		pointerId: 30,
+		clientX: 520,
+		clientY: 100,
+	});
 	act(() => vi.advanceTimersByTime(20));
 	expect(view.container.querySelector('[data-pane-key="1"]')).toHaveStyle({
 		width: '65%',
@@ -612,11 +743,18 @@ test('split dragging previews without React renders and fits only after release'
 	}
 	fireEvent.pointerDown(handle, {
 		button: 0,
+		buttons: 1,
+		isPrimary: true,
 		pointerId: 30,
 		clientX: 520,
 		clientY: 100,
 	});
-	fireEvent.pointerMove(handle, { pointerId: 30, clientX: 560, clientY: 100 });
+	fireEvent.pointerMove(handle, {
+		buttons: 1,
+		pointerId: 30,
+		clientX: 560,
+		clientY: 100,
+	});
 	expect(handle).toHaveAttribute('data-dragging');
 	view.unmount();
 	act(() => vi.advanceTimersByTime(100));

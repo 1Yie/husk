@@ -8,6 +8,7 @@ import { useDockStore } from '@/features/chat/components/dock/state';
 import { SessionSidebar } from '@/features/chat/components/session-sidebar';
 import { LeftSidebarToggle, RightSidebarToggle } from '../layout-controls';
 import { isMac } from '@/lib/platform';
+import { isLayoutResizing } from '@/lib/layout-resize';
 
 vi.mock('@/lib/platform', async (original) => ({
 	...(await original<object>()),
@@ -206,6 +207,58 @@ test('sidebar keyboard widths remain window-local and survive collapse without r
 	expect(root).toHaveClass('isolate', 'z-0');
 	expect(handle).toHaveClass('z-20');
 	expect(handle).not.toHaveClass('z-50');
+});
+
+test('the sidebar lets go before a later hover can resize it', () => {
+	shell();
+	const handle = screen.getByRole('separator', { name: '调整会话侧栏宽度' });
+	const pointer = { pointerId: 17, isPrimary: true, buttons: 1, clientX: 240 };
+	vi.spyOn(handle, 'hasPointerCapture').mockReturnValue(true);
+	const release = vi.spyOn(handle, 'releasePointerCapture');
+	fireEvent.pointerDown(handle, pointer);
+	fireEvent.pointerCancel(window, { pointerId: 18 });
+	fireEvent.lostPointerCapture(handle, { pointerId: 18 });
+	expect(handle).toHaveAttribute('data-resizing');
+	fireEvent.pointerMove(window, { ...pointer, clientX: 285 });
+	fireEvent.pointerMove(window, { ...pointer, buttons: 0, clientX: 35 });
+	expect(release).toHaveBeenCalledWith(17);
+	expect(isLayoutResizing()).toBe(false);
+	expect(handle).not.toHaveAttribute('data-resizing');
+	fireEvent.pointerUp(window, { pointerId: 17, clientX: 35 });
+	expect(handle).toHaveAttribute('aria-valuenow', '240');
+});
+
+test('covering the workspace cancels a captured sidebar drag before the next move', () => {
+	const workspace = (covered: boolean) => (
+		<MainLayout sidebar={null} workspaceCovered={covered}>
+			{null}
+		</MainLayout>
+	);
+	const { rerender } = renderWithProviders(workspace(false));
+	const handle = screen.getByRole('separator', { name: '调整会话侧栏宽度' });
+	const pointer = { pointerId: 17, isPrimary: true, buttons: 1, clientX: 240 };
+	vi.spyOn(handle, 'hasPointerCapture').mockReturnValue(true);
+	const release = vi.spyOn(handle, 'releasePointerCapture');
+	fireEvent.pointerDown(handle, pointer);
+	expect(handle).toHaveAttribute('data-resizing');
+	rerender(workspace(true));
+	expect(release).toHaveBeenCalledWith(17);
+	expect(handle).not.toHaveAttribute('data-resizing');
+	fireEvent.pointerMove(window, { ...pointer, clientX: 30 });
+	fireEvent.pointerUp(window, { pointerId: 17, clientX: 30 });
+	expect(handle).toHaveAttribute('aria-valuenow', '240');
+	expect(isLayoutResizing()).toBe(false);
+});
+
+test('an expired pointer cannot leave the sidebar in resize mode', () => {
+	shell();
+	const handle = screen.getByRole('separator', { name: '调整会话侧栏宽度' });
+	vi.spyOn(handle, 'setPointerCapture').mockImplementationOnce(() => {
+		throw new DOMException('inactive pointer', 'NotFoundError');
+	});
+	fireEvent.pointerDown(handle, { pointerId: 5, isPrimary: true, button: 0 });
+	expect(handle).not.toHaveAttribute('data-resizing');
+	expect(isLayoutResizing()).toBe(false);
 });
 
 test('the terminal entry sits apart at the far end of the sidebar footer', async () => {

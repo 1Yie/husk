@@ -1,4 +1,4 @@
-/** Dev-feature bootstrap — reads `~/.config/husk/settings.toml` once at
+/** Dev-feature bootstrap — reads the desktop's `settings.toml` once at
  *  boot via `agent_session get_dev_config` and installs the gated knobs:
  *
  *   - `monitor_panel = true` → Ctrl+Shift+P toggles a tiny HUD showing

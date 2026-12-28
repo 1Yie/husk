@@ -12,7 +12,7 @@ export const STATUS_MODULES = [
 	{ id: 'context', label: '上下文窗口', defaultOn: true },
 	{ id: 'todos', label: '任务清单', defaultOn: false },
 	{ id: 'subagents', label: '子代理', defaultOn: false },
-	{ id: 'cost', label: '本轮成本', defaultOn: true },
+	{ id: 'cost', label: '会话成本', defaultOn: true },
 ] as const;
 
 export type StatusModuleId = (typeof STATUS_MODULES)[number]['id'];

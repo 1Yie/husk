@@ -1,9 +1,9 @@
 // Terminal preferences — colour scheme, font, cursor and scrollback. A
-// window-local UI preference like the dock and layout stores, persisted in
-// localStorage. Kept free of xterm so the settings page can import it without
-// pulling the renderer into its chunk.
+// desktop preference like the dock and layout stores. Kept free of xterm so
+// settings can import it without pulling the renderer into its chunk.
 
 import { create } from 'zustand';
+import { preferences } from '@/lib/desktop-preferences';
 import {
 	BUNDLED_TERMINAL_FONT_STACK,
 	normalizeTerminalFont,
@@ -328,7 +328,7 @@ export function sanitizeTerminalPrefs(
 
 function load(): TerminalPrefs {
 	try {
-		const raw = localStorage.getItem(STORAGE_KEY);
+		const raw = preferences.getItem(STORAGE_KEY);
 		return raw
 			? sanitizeTerminalPrefs(JSON.parse(raw))
 			: DEFAULT_TERMINAL_PREFS;
@@ -337,9 +337,9 @@ function load(): TerminalPrefs {
 	}
 }
 
-function save(prefs: TerminalPrefs) {
+function save(prefs: TerminalPrefs, fields: string[]) {
 	try {
-		localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+		preferences.setFields(STORAGE_KEY, prefs, fields);
 	} catch {
 		// A blocked/full quota must not break the terminal.
 	}
@@ -361,14 +361,19 @@ export const useTerminalPrefs = create<TerminalPrefsState>((set, get) => ({
 	update: (patch) => {
 		const next = sanitizeTerminalPrefs({ ...prefsOf(get()), ...patch });
 		set(next);
-		save(next);
+		save(next, Object.keys(patch));
 	},
 	reset: () => {
 		const next = { ...DEFAULT_TERMINAL_PREFS, panelHeight: get().panelHeight };
 		set(next);
-		save(next);
+		save(
+			next,
+			Object.keys(next).filter((key) => key !== 'panelHeight')
+		);
 	},
 }));
+
+preferences.onRefresh(STORAGE_KEY, () => useTerminalPrefs.setState(load()));
 
 export function terminalPrefsNow(): TerminalPrefs {
 	return prefsOf(useTerminalPrefs.getState());

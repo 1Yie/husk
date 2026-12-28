@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { beginLayoutResize } from '@/lib/layout-resize';
+import { beginLayoutResize, captureResizePointer } from '@/lib/layout-resize';
 import {
 	layoutRectangles,
 	MIN_PANE_WIDTH,
@@ -123,26 +123,28 @@ export function SplitHandle({
 	const frame = useRef<number>(undefined);
 	const clamp = (ratio: number, min = 0.1, max = 0.9) =>
 		Math.max(min, Math.min(max, ratio));
-	const finish = useCallback(() => {
-		const current = drag.current;
-		if (!current) return;
-		if (frame.current !== undefined) cancelAnimationFrame(frame.current);
-		frame.current = undefined;
-		paint(current.root, resizeSplit(current.layout, split.key, current.ratio));
-		drag.current = undefined;
-		handle.current?.removeAttribute('data-dragging');
-		if (handle.current?.hasPointerCapture(current.pointer))
-			handle.current.releasePointerCapture(current.pointer);
-		onResize(groupKey, split.key, current.ratio);
-		current.release();
-	}, [groupKey, onResize, split.key]);
+	const finish = useCallback(
+		(cancel = false) => {
+			const current = drag.current;
+			if (!current) return;
+			if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+			frame.current = undefined;
+			paint(
+				current.root,
+				cancel
+					? current.layout
+					: resizeSplit(current.layout, split.key, current.ratio)
+			);
+			drag.current = undefined;
+			handle.current?.removeAttribute('data-dragging');
+			if (!cancel) onResize(groupKey, split.key, current.ratio);
+			current.release();
+		},
+		[groupKey, onResize, split.key]
+	);
 	useEffect(() => {
 		if (!active) finish();
 	}, [active, finish]);
-	useEffect(() => {
-		window.addEventListener('blur', finish);
-		return () => window.removeEventListener('blur', finish);
-	}, [finish]);
 	useEffect(() => {
 		const element = handle.current;
 		return () => {
@@ -151,8 +153,6 @@ export function SplitHandle({
 			const current = drag.current;
 			drag.current = undefined;
 			element?.removeAttribute('data-dragging');
-			if (current && element?.hasPointerCapture(current.pointer))
-				element.releasePointerCapture(current.pointer);
 			current?.release();
 		};
 	}, []);
@@ -186,7 +186,13 @@ export function SplitHandle({
 			data-split-key={split.key}
 			style={splitBox(split)}
 			onPointerDown={(event) => {
-				if (event.button !== 0 || !active || drag.current) return;
+				if (
+					event.button !== 0 ||
+					event.isPrimary === false ||
+					!active ||
+					drag.current
+				)
+					return;
 				const root = event.currentTarget.closest<HTMLElement>(
 					'.terminal-panel__group'
 				);
@@ -194,8 +200,13 @@ export function SplitHandle({
 				const bounds = root.getBoundingClientRect();
 				if (!bounds.width || !bounds.height) return;
 				event.preventDefault();
-				event.currentTarget.setPointerCapture(event.pointerId);
 				const limits = ratioBounds(layout, split, bounds);
+				const release = captureResizePointer(
+					event.currentTarget,
+					event.pointerId,
+					finish
+				);
+				if (!release) return;
 				drag.current = {
 					pointer: event.pointerId,
 					root,
@@ -203,7 +214,7 @@ export function SplitHandle({
 					bounds,
 					ratio: split.ratio,
 					...limits,
-					release: beginLayoutResize(),
+					release,
 				};
 				event.currentTarget.setAttribute('data-dragging', '');
 			}}
@@ -225,11 +236,7 @@ export function SplitHandle({
 				if (drag.current?.pointer !== event.pointerId) return;
 				update(event.clientX, event.clientY);
 				finish();
-				if (event.currentTarget.hasPointerCapture(event.pointerId))
-					event.currentTarget.releasePointerCapture(event.pointerId);
 			}}
-			onPointerCancel={finish}
-			onLostPointerCapture={finish}
 			onDoubleClick={(event) => {
 				if (!active) return;
 				const root = event.currentTarget.closest<HTMLElement>(

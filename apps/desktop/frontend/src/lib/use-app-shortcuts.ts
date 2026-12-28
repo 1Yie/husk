@@ -73,6 +73,9 @@ export function useAppShortcuts() {
 				useShortcutStore.getState().bindings
 			);
 			if (!action || !shortcutAllowed(action)) return;
+			// The shortcut editor must see a binding conflict without first
+			// executing it (in particular, opening Settings over its own tab).
+			if (document.querySelector('[data-shortcut-capture]')) return;
 			if (!runCommand(action)) return;
 			event.preventDefault();
 			event.stopPropagation();

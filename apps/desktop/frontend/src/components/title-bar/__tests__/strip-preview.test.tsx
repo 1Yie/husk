@@ -23,6 +23,7 @@ function pointer(element: Element, type: string, x = 10, y = 10) {
 	const event = new MouseEvent(type, {
 		bubbles: true,
 		button: 0,
+		buttons: type === 'pointerdown' || type === 'pointermove' ? 1 : 0,
 		clientX: x,
 		clientY: y,
 	});
@@ -81,7 +82,7 @@ describe('StripPreview', () => {
 	test('draws the real chips and keeps hidden modules in the tray', () => {
 		renderPreview();
 		expect(screen.getByText('git-chip')).toBeTruthy();
-		expect(screen.getByRole('button', { name: '本轮成本' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: '会话成本' })).toBeTruthy();
 		expect(
 			screen.getByText('cost-chip').closest('[data-strip-zone=hidden]')
 		).toBeTruthy();
@@ -92,7 +93,7 @@ describe('StripPreview', () => {
 		const { onToggle } = renderPreview();
 		await user.click(screen.getByRole('button', { name: '隐藏Git 分支' }));
 		expect(onToggle).toHaveBeenCalledWith('git', false);
-		await user.click(screen.getByRole('button', { name: '本轮成本' }));
+		await user.click(screen.getByRole('button', { name: '会话成本' }));
 		expect(onToggle).toHaveBeenCalledWith('cost', true);
 	});
 
@@ -209,31 +210,35 @@ describe('StripPreview', () => {
 		}
 	);
 
-	test.each(['pointercancel', 'lostpointercapture', 'Escape'])(
-		'a %s cancels dragging and removes the drag ghost',
-		(end) => {
-			const { onCommit, container } = renderPreview();
-			const editor = dragTo(
-				screen.getByText('git-chip').closest('[data-strip-item]')!,
-				screen.getByText('tokens-chip')
-			);
-			expect(document.querySelector('[data-strip-drag-ghost]')).toBeTruthy();
-			if (end === 'Escape') fireEvent.keyDown(window, { key: end });
-			else pointer(editor, end);
-			expect(document.querySelector('[data-strip-drag-ghost]')).toBeNull();
-			expect(
-				container
-					.querySelector('[data-strip-zone=shown] [data-strip-item]')
-					?.getAttribute('aria-label')
-			).toBe('Git 分支');
-			expect(onCommit).not.toHaveBeenCalled();
-		}
-	);
+	test.each([
+		'pointercancel',
+		'lostpointercapture',
+		'Escape',
+		'buttons released',
+	])('a %s cancels dragging and removes the drag ghost', (end) => {
+		const { onCommit, container } = renderPreview();
+		const editor = dragTo(
+			screen.getByText('git-chip').closest('[data-strip-item]')!,
+			screen.getByText('tokens-chip')
+		);
+		expect(document.querySelector('[data-strip-drag-ghost]')).toBeTruthy();
+		if (end === 'Escape') fireEvent.keyDown(window, { key: end });
+		else if (end === 'buttons released')
+			fireEvent.pointerMove(editor, { pointerId: 1, buttons: 0 });
+		else pointer(editor, end);
+		expect(document.querySelector('[data-strip-drag-ghost]')).toBeNull();
+		expect(
+			container
+				.querySelector('[data-strip-zone=shown] [data-strip-item]')
+				?.getAttribute('aria-label')
+		).toBe('Git 分支');
+		expect(onCommit).not.toHaveBeenCalled();
+	});
 
 	test('dropping a hidden module commits its position and visibility together', () => {
 		const { onCommit, onToggle } = renderPreview();
 		const editor = dragTo(
-			screen.getByRole('button', { name: '本轮成本' }),
+			screen.getByRole('button', { name: '会话成本' }),
 			screen.getByText('git-chip')
 		);
 		pointer(editor, 'pointerup', 30, 30);
@@ -262,7 +267,7 @@ describe('StripPreview', () => {
 			'[data-status-preview-window]'
 		)!.firstElementChild!;
 		const editor = dragTo(
-			screen.getByRole('button', { name: '本轮成本' }),
+			screen.getByRole('button', { name: '会话成本' }),
 			header
 		);
 		pointer(editor, 'pointerup', 30, 30);
@@ -286,7 +291,7 @@ describe('StripPreview', () => {
 
 	test('cancelling a hidden chip drag does not turn the release click into a restore', () => {
 		const { onCommit, onToggle } = renderPreview();
-		const chip = screen.getByRole('button', { name: '本轮成本' });
+		const chip = screen.getByRole('button', { name: '会话成本' });
 		dragTo(chip, screen.getByText('git-chip'));
 		fireEvent.keyDown(window, { key: 'Escape' });
 		fireEvent.click(chip, { detail: 1 });

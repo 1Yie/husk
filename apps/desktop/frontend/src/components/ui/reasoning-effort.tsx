@@ -1,4 +1,5 @@
 import { ASCII_FRAME_MS } from '@/lib/ascii-timing';
+import { captureDragPointer } from '@/lib/pointer-drag';
 import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { EffortWave } from './effort-wave';
 import s from './reasoning-effort.module.css';
@@ -133,7 +134,12 @@ export function ReasoningEffort({
 	const bounded = (n: number) => Math.min(max, Math.max(0, n));
 	const [preview, setPreview] = useState(() => bounded(Math.round(value)));
 	const [drag, setDrag] = useState<number | null>(null);
-	const gesture = useRef<{ id: number; x: number; start: number } | null>(null);
+	const gesture = useRef<{
+		id: number;
+		x: number;
+		start: number;
+		release: () => void;
+	} | null>(null);
 	const notify = useRef(onDraggingChange);
 	const index = bounded(preview);
 	const level = stops[index];
@@ -142,7 +148,11 @@ export function ReasoningEffort({
 	}, [onDraggingChange]);
 	useLayoutEffect(
 		() => () => {
-			if (gesture.current) notify.current?.(false);
+			const g = gesture.current;
+			if (!g) return;
+			gesture.current = null;
+			g.release();
+			notify.current?.(false);
 		},
 		[]
 	);
@@ -158,17 +168,14 @@ export function ReasoningEffort({
 			? bounded(((event.clientX - rect.left - INSET) * max) / width)
 			: index;
 	}
-	function finish(event: PointerEvent<HTMLDivElement>, commit: boolean) {
+	function finish(event?: PointerEvent<HTMLDivElement>) {
 		const g = gesture.current;
-		if (!g || event.pointerId !== g.id) return;
+		if (!g || (event && event.pointerId !== g.id)) return;
 		gesture.current = null;
+		g.release();
 		setDrag(null);
-		onDraggingChange?.(false);
-		if (!commit) {
-			setPreview(g.start);
-			return;
-		}
-		const next = Math.round(read(event));
+		notify.current?.(false);
+		const next = event ? Math.round(read(event)) : g.start;
 		setPreview(next);
 		if (next !== g.start) onChange?.(next);
 	}
@@ -198,20 +205,20 @@ export function ReasoningEffort({
 				aria-disabled={!max}
 				onPointerDown={(event) => {
 					if (!max || gesture.current || event.button !== 0) return;
+					const release = captureDragPointer(
+						event.currentTarget,
+						event.pointerId,
+						() => finish()
+					);
+					if (!release) return;
 					const next = Math.round(read(event));
 					gesture.current = {
 						id: event.pointerId,
 						x: event.clientX,
 						start: index,
+						release,
 					};
 					event.currentTarget.focus({ preventScroll: true });
-					if (event.currentTarget.setPointerCapture) {
-						try {
-							event.currentTarget.setPointerCapture(event.pointerId);
-						} catch {
-							/* Synthetic input has no native pointer. */
-						}
-					}
 					onDraggingChange?.(true);
 					setPreview(next);
 				}}
@@ -227,9 +234,7 @@ export function ReasoningEffort({
 					setDrag(next);
 					setPreview(Math.round(next));
 				}}
-				onPointerUp={(event) => finish(event, true)}
-				onPointerCancel={(event) => finish(event, false)}
-				onLostPointerCapture={(event) => finish(event, false)}
+				onPointerUp={finish}
 				onKeyDown={(event) => {
 					if (gesture.current || !max) return;
 					const keys: Record<string, number> = {

@@ -78,11 +78,11 @@ function enableModules(...ids: string[]) {
 }
 
 describe('TitleBar stat chips', () => {
-	it('shows only the default four when a model price is available', () => {
+	it('shows the default four for a session with a known zero cost', () => {
 		const { container } = render(
 			<TooltipProvider>
 				<TitleBar
-					view={viewWith()}
+					view={{ ...viewWith(), sessionCost: { total: 0, partial: false } }}
 					gitInfo={{ repo: true, branch: 'main', dirty: 2 }}
 					modelCost={{ input: 0, output: 0 }}
 				/>
@@ -91,7 +91,8 @@ describe('TitleBar stat chips', () => {
 		const labels = [
 			...container.querySelectorAll('button[aria-haspopup=dialog]'),
 		].map((button) => button.getAttribute('aria-label')?.split(' ')[0]);
-		expect(labels).toEqual(['Git', 'Token', '上下文窗口', '本轮成本']);
+		expect(labels).toEqual(['Git', 'Token', '上下文窗口', '会话成本']);
+		expect(screen.getByRole('button', { name: '会话成本 $0.00' })).toBeTruthy();
 		expect(screen.queryByRole('button', { name: '生成活动' })).toBeNull();
 		expect(
 			screen.queryByRole('button', { name: /任务清单|子代理/ })
@@ -169,6 +170,37 @@ function mousePointer(type: 'pointerover' | 'pointerout') {
 }
 
 describe('context card', () => {
+	it('shows estimated occupancy after compaction without changing the actual request', () => {
+		const view = viewWith();
+		view.compactedPrompt = 20_000;
+		view.contextBreakdown = {
+			system: 100,
+			tools: 0,
+			user: 0,
+			memory: 0,
+			assistant: 0,
+			reasoning: 0,
+			tool_calls: 0,
+			tool_results: 0,
+			other: 0,
+			sources: { system: 100 },
+		};
+		renderBar(view);
+		const context = screen.getByRole('button', { name: '上下文窗口' });
+		expect(context).toHaveTextContent('10%');
+		fireEvent.click(context);
+		const card = within(screen.getByRole('dialog'));
+		expect(card.getByText('~20K / 200K')).toBeTruthy();
+		expect(card.getByText('~180K')).toBeTruthy();
+		expect(card.queryByText('来源明细')).toBeNull();
+		expect(card.queryByText('系统提示词')).toBeNull();
+		expect(card.queryByText(/90%/)).toBeNull();
+		fireEvent.click(screen.getByRole('button', { name: 'Token 用量' }));
+		const tokens = within(screen.getByRole('dialog'));
+		expect(tokens.getByText('102,000 tok')).toBeTruthy();
+		expect(tokens.getByText('90,000 tok')).toBeTruthy();
+	});
+
 	it('scales the estimated breakdown to the reported prompt', async () => {
 		const v = viewWith();
 		v.contextBreakdown = {
@@ -192,14 +224,14 @@ describe('context card', () => {
 	});
 
 	it.each([
-		['code_mode', null, 'Code Mode', null],
-		['react', null, 'ReAct', null],
-		['react', 'office', 'ReAct', /工作模式使用/],
-		['react', 'runtime_path_conflict', 'ReAct', /隔离目录与工作区/],
-		['react', 'runtime_unavailable', 'ReAct', /运行时不可用/],
+		['code_mode', null],
+		['react', null],
+		['react', 'office'],
+		['react', 'runtime_path_conflict'],
+		['react', 'runtime_unavailable'],
 	] as const)(
-		'shows effective strategy %s and reason %s',
-		async (strategy, reason, label, detail) => {
+		'keeps strategy %s and reason %s out of the context card',
+		async (strategy, reason) => {
 			const v = viewWith();
 			v.codeMode = {
 				root: '/project',
@@ -212,12 +244,15 @@ describe('context card', () => {
 				requested_strategy: reason ? 'code_mode' : strategy,
 				runtime_available: !reason || reason === 'office',
 				fallback_reason: reason,
+				fallback_detail:
+					reason === 'runtime_unavailable' ? '需要委派 cgroup v2 子树。' : null,
 			};
 			renderBar(v);
 			fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
-			expect(await screen.findByText(label)).toBeTruthy();
-			if (detail) expect(screen.getByText(detail)).toBeTruthy();
-			else expect(screen.queryByText(/已切换到|未启用 Code Mode/)).toBeNull();
+			expect(await screen.findByText('剩余空间')).toBeTruthy();
+			expect(screen.getByRole('dialog').textContent).not.toMatch(
+				/当前执行策略|Code Mode|ReAct|已切换到|需要委派 cgroup v2 子树/
+			);
 		}
 	);
 
@@ -770,13 +805,99 @@ describe('TitleBar new status modules', () => {
 		expect(screen.queryByRole('button', { name: /子代理/ })).toBeNull();
 	});
 
+	it('keeps prices and the session total out of the token chip and card', () => {
+		const view = viewWith();
+		view.sessionCost = { total: 1.25, partial: false };
+		view.usage.cacheWriteTokens = 500;
+		render(
+			<TooltipProvider>
+				<TitleBar view={view} modelCost={{ input: 0, output: 3.6 }} />
+			</TooltipProvider>
+		);
+		const cost = screen.getByRole('button', { name: '会话成本 $1.25' });
+		expect(cost.textContent).toBe('$1.25');
+		const tokens = screen.getByRole('button', { name: 'Token 用量' });
+		expect(tokens).not.toHaveTextContent('$');
+		fireEvent.click(tokens);
+		const dialog = screen.getByRole('dialog');
+		expect(dialog).not.toHaveTextContent(
+			/\$|会话累计|基础价|按最近一次请求统计/
+		);
+		const card = within(dialog);
+		expect(card.getByText('102,000 tok')).toBeTruthy();
+		expect(card.getByText('100,000 tok')).toBeTruthy();
+		expect(card.getByText('2,000 tok')).toBeTruthy();
+		expect(card.getByText('90,000 tok')).toBeTruthy();
+		expect(card.getByText('500 tok')).toBeTruthy();
+		expect(card.getByText('9,500 tok')).toBeTruthy();
+	});
+
+	it('shows one session total above the model rates without a footnote', () => {
+		const view = viewWith();
+		view.sessionCost = { total: 6.89, partial: true };
+		render(
+			<TooltipProvider>
+				<TitleBar
+					view={view}
+					modelCost={{ input: 10, cache_read: 1, output: 50 }}
+				/>
+			</TooltipProvider>
+		);
+		fireEvent.click(screen.getByRole('button', { name: '会话成本 ≥$6.89' }));
+		const card = within(screen.getByRole('dialog'));
+		expect(card.getByText('≥$6.89')).toBeTruthy();
+		expect(card.queryByText('会话累计')).toBeNull();
+		expect(card.queryByText('仅统计有记录的费用')).toBeNull();
+		expect(card.getByText('当前基础价')).toBeTruthy();
+		expect(card.getByText('每百万 Token')).toBeTruthy();
+		expect(card.getAllByRole('definition').map((d) => d.textContent)).toEqual([
+			'$10',
+			'$1',
+			'$50',
+		]);
+	});
+
+	it('keeps the partial amount alone when there are no current prices', () => {
+		const view = viewWith();
+		view.sessionCost = { total: 0.15, partial: true };
+		renderBar(view);
+		fireEvent.click(screen.getByRole('button', { name: '会话成本 ≥$0.150' }));
+		const card = within(screen.getByRole('dialog'));
+		expect(card.getByText('≥$0.150')).toBeTruthy();
+		expect(card.queryByText('仅统计有记录的费用')).toBeNull();
+		expect(card.queryByText('当前基础价')).toBeNull();
+	});
+
+	it('respects an explicitly unavailable total even with a model price', () => {
+		const view = viewWith();
+		view.sessionCost = { total: null, partial: true };
+		render(
+			<TooltipProvider>
+				<TitleBar view={view} modelCost={{ input: 0, output: 3.6 }} />
+			</TooltipProvider>
+		);
+		expect(screen.queryByRole('button', { name: /会话成本/ })).toBeNull();
+	});
+
+	it('never substitutes a legacy last request for the session total', () => {
+		render(
+			<TooltipProvider>
+				<TitleBar view={viewWith()} modelCost={{ input: 0, output: 3.6 }} />
+			</TooltipProvider>
+		);
+		expect(screen.queryByRole('button', { name: /会话成本/ })).toBeNull();
+		expect(
+			screen.getByRole('button', { name: 'Token 用量' })
+		).not.toHaveTextContent('$');
+	});
+
 	it('keeps the cost chip hidden when the model declares no price', () => {
 		const { unmount } = renderBar(viewWith());
-		expect(screen.queryByRole('button', { name: /本轮成本/ })).toBeNull();
+		expect(screen.queryByRole('button', { name: /会话成本/ })).toBeNull();
 		unmount();
 		renderBar(viewWith(), { repo: true, branch: 'main', dirty: 0 }, {});
 		// `modelCost` absent is the same as a model without a cost block.
-		expect(screen.queryByRole('button', { name: /本轮成本/ })).toBeNull();
+		expect(screen.queryByRole('button', { name: /会话成本/ })).toBeNull();
 	});
 
 	it.each([false, true])(
@@ -785,7 +906,10 @@ describe('TitleBar new status modules', () => {
 			const { container } = render(
 				<TooltipProvider>
 					<TitleBar
-						view={viewWith()}
+						view={{
+							...viewWith(),
+							sessionCost: { total: 0.0072, partial: false },
+						}}
 						modelCost={{ input: 0, output: 3.6 }}
 						preview={
 							preview
@@ -802,10 +926,10 @@ describe('TitleBar new status modules', () => {
 				</TooltipProvider>
 			);
 			const cost = container.querySelector(
-				'button[aria-label^="本轮成本 "]'
+				'button[aria-label^="会话成本 "]'
 			) as HTMLButtonElement;
 			expect(cost.textContent).toBe('$0.0072');
-			expect(cost).toHaveAccessibleName('本轮成本 $0.0072');
+			expect(cost).toHaveAccessibleName('会话成本 $0.0072');
 			expect(cost.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
 			if (!preview) {
 				fireEvent.click(cost);

@@ -12,12 +12,14 @@ import {
 import { RotateCcw, X } from '@keyline-icons/react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { captureDragPointer } from '@/lib/pointer-drag';
 import { STATUS_MODULES, moveStatusItem } from './strip';
 
 type DropTarget = { zone: 'shown' | 'hidden'; id: string | null };
 type DragGesture = {
 	id: string;
 	pointer: number;
+	release: () => void;
 	x: number;
 	y: number;
 	offsetX: number;
@@ -65,9 +67,7 @@ export function StripPreview({
 		gesture.current = null;
 		if (current.active) suppressClick.current = true;
 		current.ghost?.remove();
-		if (editor.current?.hasPointerCapture(current.pointer)) {
-			editor.current.releasePointerCapture(current.pointer);
-		}
+		current.release();
 		if (repaint) {
 			setDragging(null);
 			setDropTarget(null);
@@ -109,30 +109,7 @@ export function StripPreview({
 		setDraft([...order]);
 	}, [order, hidden]);
 
-	useEffect(() => {
-		const onKey = (e: KeyboardEvent) => {
-			if (e.key !== 'Escape') return;
-			if (gesture.current) {
-				e.preventDefault();
-				e.stopPropagation();
-				cancelDrag();
-				return;
-			}
-		};
-		const onBlur = () => cancelDrag();
-		const onVisibility = () => {
-			if (document.hidden) cancelDrag();
-		};
-		window.addEventListener('keydown', onKey, true);
-		window.addEventListener('blur', onBlur);
-		document.addEventListener('visibilitychange', onVisibility);
-		return () => {
-			window.removeEventListener('keydown', onKey, true);
-			window.removeEventListener('blur', onBlur);
-			document.removeEventListener('visibilitychange', onVisibility);
-			cancelDrag(false);
-		};
-	}, []);
+	useEffect(() => () => cancelDrag(false), []);
 
 	const shown = draft.filter((id) => !hidden.has(id));
 	const tray = draft.filter((id) => hidden.has(id));
@@ -174,9 +151,13 @@ export function StripPreview({
 		const source = event.currentTarget;
 		const rect = source.getBoundingClientRect();
 		source.focus({ preventScroll: true });
-		editor.current!.setPointerCapture(event.pointerId);
+		const release = captureDragPointer(editor.current!, event.pointerId, () =>
+			cancelDrag()
+		);
+		if (!release) return;
 		gesture.current = {
 			id,
+			release,
 			pointer: event.pointerId,
 			x: event.clientX,
 			y: event.clientY,
@@ -255,11 +236,7 @@ export function StripPreview({
 	}
 
 	const renderChip = (id: string) => (
-		<span
-			inert
-			aria-hidden
-			className="pointer-events-none contents"
-		>
+		<span inert aria-hidden className="pointer-events-none contents">
 			{nodes[id]}
 		</span>
 	);
@@ -306,8 +283,8 @@ export function StripPreview({
 						dragging &&
 							dropTarget === id &&
 							dragging !== id && [
-								`after:pointer-events-none after:absolute after:inset-y-0
-								after:w-0.5 after:rounded-full after:bg-accent`,
+								`after:bg-accent after:pointer-events-none after:absolute
+								after:inset-y-0 after:w-0.5 after:rounded-full`,
 								draft.indexOf(dragging) < draft.indexOf(id)
 									? 'after:-right-0.5'
 									: 'after:-left-0.5',
@@ -321,10 +298,10 @@ export function StripPreview({
 						onClick={() => onToggle(id, false)}
 						className={cn(
 							`rounded p-0.5 text-neutral-500 opacity-0 transition-opacity
-							hover:text-neutral-800 focus-visible:opacity-100
 							group-focus-within/stripchip:opacity-100
-							group-hover/stripchip:opacity-100`,
-							'absolute -right-1 -top-1.5 z-10 bg-panel'
+							group-hover/stripchip:opacity-100 hover:text-neutral-800
+							focus-visible:opacity-100`,
+							'bg-panel absolute -top-1.5 -right-1 z-10'
 						)}
 					>
 						<X className="h-2.5 w-2.5" />
@@ -347,8 +324,6 @@ export function StripPreview({
 			}}
 			onPointerMove={moveDrag}
 			onPointerUp={finishDrag}
-			onPointerCancel={() => cancelDrag()}
-			onLostPointerCapture={() => cancelDrag()}
 			onClickCapture={(event) => {
 				if (!suppressClick.current || event.detail === 0) return;
 				event.preventDefault();
@@ -379,7 +354,7 @@ export function StripPreview({
 			<div
 				ref={desktop}
 				data-status-preview-desktop
-				className="overflow-x-auto rounded-xl border border-hairline
+				className="border-hairline overflow-x-auto rounded-xl border
 					bg-gradient-to-br from-sky-200 via-indigo-200 to-rose-200
 					dark:from-slate-800 dark:via-indigo-950 dark:to-slate-900"
 			>
@@ -389,10 +364,10 @@ export function StripPreview({
 				>
 					<div
 						data-status-preview-window
-						className="overflow-hidden rounded-t-2xl border border-b-0
-							border-hairline
+						className="border-hairline shadow-popup overflow-hidden
+							rounded-t-2xl border border-b-0
 							bg-[color-mix(in_srgb,var(--husk-panel)_80%,transparent)]
-							shadow-popup backdrop-blur-md"
+							backdrop-blur-md"
 					>
 						<div
 							data-strip-zone="shown"
@@ -401,25 +376,26 @@ export function StripPreview({
 								dragging &&
 									dropTarget &&
 									dropTarget !== 'tray' &&
-									`ring-2 ring-inset
-									ring-[color-mix(in_srgb,var(--husk-accent)_45%,transparent)]`
+									`ring-2
+									ring-[color-mix(in_srgb,var(--husk-accent)_45%,transparent)]
+									ring-inset`
 							)}
 						>
 							{renderBar(row)}
 						</div>
 						<div aria-hidden className="flex h-44 gap-2 px-2">
 							<div
-								className="flex min-w-0 flex-1 flex-col gap-3 rounded-t-2xl
-									bg-workspace p-5"
+								className="bg-workspace flex min-w-0 flex-1 flex-col gap-3
+									rounded-t-2xl p-5"
 							>
 								<div className="h-2 w-28 rounded-full bg-neutral-200" />
 								<div className="mt-1 h-2 w-2/3 rounded-full bg-neutral-100" />
 								<div className="h-2 w-1/2 rounded-full bg-neutral-100" />
 							</div>
-							<div className="w-[28%] rounded-t-2xl bg-workspace">
+							<div className="bg-workspace w-[28%] rounded-t-2xl">
 								<div
-									className="flex h-10 items-center gap-2 border-b
-										border-hairline px-4 text-xs text-neutral-600"
+									className="border-hairline flex h-10 items-center gap-2
+										border-b px-4 text-xs text-neutral-600"
 								>
 									<span className="h-2 w-14 rounded-full bg-neutral-200" />
 								</div>
@@ -442,8 +418,8 @@ export function StripPreview({
 			<div
 				data-strip-zone="hidden"
 				className={cn(
-					`flex min-h-12 flex-wrap items-center gap-2 rounded-xl border
-					border-dashed border-hairline p-2`,
+					`border-hairline flex min-h-12 flex-wrap items-center gap-2 rounded-xl
+					border border-dashed p-2`,
 					dragging &&
 						!hidden.has(dragging) &&
 						dropTarget === 'tray' &&
@@ -475,9 +451,9 @@ export function StripPreview({
 						}}
 						title={`点击显示「${label(id)}」`}
 						className={cn(
-							`flex flex-none cursor-grab touch-none items-center rounded-lg
-							border border-hairline bg-white px-2 py-1 outline-none
-							hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent
+							`border-hairline hover:bg-hover focus-visible:ring-accent flex
+							flex-none cursor-grab touch-none items-center rounded-lg border
+							bg-white px-2 py-1 outline-none focus-visible:ring-2
 							active:cursor-grabbing`,
 							dragging === id && 'opacity-40'
 						)}

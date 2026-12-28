@@ -7,11 +7,14 @@
 /** The pages a local command can land on. */
 export type SettingsTarget =
 	| 'general'
+	| 'shortcuts'
 	| 'model'
 	| 'orch'
 	| 'skills'
 	| 'memory'
 	| 'terminal'
+	| 'control'
+	// Existing links can still target a section of the control page.
 	| 'browser'
 	| 'computer';
 

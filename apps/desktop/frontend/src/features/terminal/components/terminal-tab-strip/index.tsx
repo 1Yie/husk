@@ -6,6 +6,7 @@ import {
 	type ReactNode,
 } from 'react';
 import { ChevronLeft, ChevronRight } from '@keyline-icons/react';
+import { captureDragPointer } from '@/lib/pointer-drag';
 import './terminal-tab-strip.css';
 
 type Drag = {
@@ -15,7 +16,7 @@ type Drag = {
 	startY: number;
 	x: number;
 	y: number;
-	started: boolean;
+	release?: () => void;
 	before: number | null;
 };
 const TAB = '[data-terminal-tab-key]';
@@ -59,7 +60,7 @@ export function TerminalTabStrip({
 		const tab = node?.querySelector<HTMLElement>(
 			`${TAB}[data-terminal-tab-key="${key}"]`
 		);
-		if (!node || !tab || drag.current?.started) return;
+		if (!node || !tab || drag.current?.release) return;
 		const clip = node.getBoundingClientRect(),
 			box = tab.getBoundingClientRect();
 		// Scroll this viewport, never the page or the terminal's scrollback.
@@ -104,16 +105,15 @@ export function TerminalTabStrip({
 		const cancel = () => {
 			if (frame !== undefined) cancelAnimationFrame(frame);
 			frame = undefined;
-			const pointer = drag.current?.pointer;
+			const release = drag.current?.release;
 			drag.current = null;
 			clearMarkers();
-			if (pointer !== undefined && node.hasPointerCapture(pointer))
-				node.releasePointerCapture(pointer);
+			release?.();
 		};
 		cancelDrag.current = cancel;
 		const updateTarget = () => {
 			const d = drag.current;
-			if (!d?.started) return;
+			if (!d?.release) return;
 			clearMarkers();
 			const source = node.querySelector<HTMLElement>(
 				`${TAB}[data-terminal-tab-key="${d.key}"]`
@@ -140,7 +140,7 @@ export function TerminalTabStrip({
 		const tick = (time: number) => {
 			frame = undefined;
 			const d = drag.current;
-			if (!d?.started) return;
+			if (!d?.release) return;
 			const box = node.getBoundingClientRect();
 			const elapsed = previousTime ? Math.min(32, time - previousTime) : 16;
 			previousTime = time;
@@ -160,13 +160,14 @@ export function TerminalTabStrip({
 		const move = (event: PointerEvent) => {
 			const d = drag.current;
 			if (!d || d.pointer !== event.pointerId) return;
+			if (!(event.buttons & 1)) return cancel();
 			d.x = event.clientX;
 			d.y = event.clientY;
-			if (!d.started && Math.hypot(d.x - d.startX, d.y - d.startY) < 6) return;
-			if (!d.started) {
-				d.started = true;
+			if (!d.release && Math.hypot(d.x - d.startX, d.y - d.startY) < 6) return;
+			if (!d.release) {
+				d.release = captureDragPointer(node, event.pointerId, cancel);
+				if (!d.release) return cancel();
 				suppressClick.current = true;
-				node.setPointerCapture(event.pointerId);
 				previousTime = 0;
 				frame = requestAnimationFrame(tick);
 			}
@@ -180,15 +181,12 @@ export function TerminalTabStrip({
 			d.y = event.clientY;
 			updateTarget();
 			const box = node.getBoundingClientRect();
-			const drop = d.started && d.y >= box.top - 24 && d.y <= box.bottom + 24;
+			const drop = d.release && d.y >= box.top - 24 && d.y <= box.bottom + 24;
 			cancel();
 			if (drop) reorder.current(d.key, d.before);
 		};
 		const pointerCancel = (event: PointerEvent) => {
 			if (drag.current?.pointer === event.pointerId) cancel();
-		};
-		const lostCapture = (event: PointerEvent) => {
-			if (event.target === node) pointerCancel(event);
 		};
 		const wheel = (event: WheelEvent) => {
 			if (event.ctrlKey || node.scrollWidth <= node.clientWidth) return;
@@ -213,7 +211,6 @@ export function TerminalTabStrip({
 		window.addEventListener('pointermove', move, { passive: false });
 		window.addEventListener('pointerup', up);
 		window.addEventListener('pointercancel', pointerCancel);
-		node.addEventListener('lostpointercapture', lostCapture);
 		window.addEventListener('blur', cancel);
 		return () => {
 			cancel();
@@ -221,7 +218,6 @@ export function TerminalTabStrip({
 			window.removeEventListener('pointermove', move);
 			window.removeEventListener('pointerup', up);
 			window.removeEventListener('pointercancel', pointerCancel);
-			node.removeEventListener('lostpointercapture', lostCapture);
 			window.removeEventListener('blur', cancel);
 		};
 	}, []);
@@ -256,7 +252,6 @@ export function TerminalTabStrip({
 						startY: event.clientY,
 						x: event.clientX,
 						y: event.clientY,
-						started: false,
 						before: null,
 					};
 				}}
@@ -267,7 +262,7 @@ export function TerminalTabStrip({
 					}
 				}}
 				onContextMenuCapture={(event) => {
-					if (drag.current?.started || suppressClick.current) {
+					if (drag.current?.release || suppressClick.current) {
 						event.preventDefault();
 						event.stopPropagation();
 					}

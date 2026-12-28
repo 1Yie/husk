@@ -7,6 +7,7 @@ import {
 } from '@/lib/theme';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { useSwitchRow } from '@/components/ui/use-switch-row';
 import {
 	Popover,
 	PopoverContent,
@@ -100,6 +101,11 @@ export interface KvRowProps extends React.HTMLAttributes<HTMLDivElement> {
 
 export const KvRow = React.forwardRef<HTMLDivElement, KvRowProps>(
 	({ label, description, icon, children, className, ...props }, ref) => {
+		const toggle = useSwitchRow(
+			label,
+			description,
+			props.onClick ? null : children
+		);
 		return (
 			<div
 				ref={ref}
@@ -107,6 +113,7 @@ export const KvRow = React.forwardRef<HTMLDivElement, KvRowProps>(
 					`flex min-h-[60px] items-center justify-between px-5 py-3.5 text-sm
 					transition-colors
 					hover:bg-[color-mix(in_srgb,var(--husk-n50)_40%,transparent)]`,
+					toggle && 'relative',
 					className
 				)}
 				{...props}
@@ -114,16 +121,28 @@ export const KvRow = React.forwardRef<HTMLDivElement, KvRowProps>(
 				<div className="flex min-w-0 items-center gap-3 pr-4">
 					{icon && <div className="shrink-0 text-neutral-500">{icon}</div>}
 					<div className="flex min-w-0 flex-col">
-						<span className="font-normal text-neutral-800">{label}</span>
+						<span className="font-normal text-neutral-800">
+							{toggle?.label ?? label}
+						</span>
 						{description && (
-							<span className="mt-0.5 text-xs text-neutral-500">
+							<span
+								id={toggle?.descriptionId}
+								className="mt-0.5 text-xs text-neutral-500"
+							>
 								{description}
 							</span>
 						)}
 					</div>
 				</div>
 
-				<div className="flex shrink-0 items-center gap-2">{children}</div>
+				<div
+					className={cn(
+						'flex shrink-0 items-center gap-2',
+						toggle && 'relative'
+					)}
+				>
+					{toggle?.control ?? children}
+				</div>
 			</div>
 		);
 	}

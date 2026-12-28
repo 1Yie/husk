@@ -226,7 +226,7 @@ describe('reasoning effort tier colour', () => {
 		const down = () =>
 			fireEvent.pointerDown(slider, { button: 0, clientX: 12, pointerId: 1 });
 		down();
-		fireEvent.pointerMove(slider, { clientX: 280, pointerId: 1 });
+		fireEvent.pointerMove(slider, { clientX: 280, pointerId: 1, buttons: 1 });
 		expect(slider).toHaveAttribute('aria-valuenow', '3');
 		fireEvent.pointerCancel(slider, { pointerId: 1 });
 		expect(slider).toHaveAttribute('aria-valuenow', '1');
@@ -236,6 +236,59 @@ describe('reasoning effort tier colour', () => {
 		fireEvent.lostPointerCapture(slider, { pointerId: 1 });
 		expect(onChange.mock.calls).toEqual([[3]]);
 		expect(notify.mock.calls).toEqual([[true], [false], [true], [false]]);
+	});
+
+	test.each(['blur', 'Escape', 'missed release', 'unmount'])(
+		'%s ends the effort preview without selecting a tier',
+		(reason) => {
+			const change = vi.fn();
+			const notify = vi.fn();
+			const { unmount } = render(
+				<ReasoningEffort onChange={change} onDraggingChange={notify} />
+			);
+			const slider = screen.getByRole('slider');
+			vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue(
+				new DOMRect(0, 0, 264, 72)
+			);
+			const release = vi.fn();
+			Object.defineProperties(slider, {
+				hasPointerCapture: { value: (id: number) => id === 5 },
+				releasePointerCapture: { value: release },
+			});
+			const point = { pointerId: 5, button: 0, clientX: 250 };
+			fireEvent.pointerDown(slider, { ...point, buttons: 1, isPrimary: true });
+			expect(slider).toHaveAttribute('aria-valuenow', '3');
+			fireEvent.pointerMove(window, { pointerId: 9, buttons: 0 });
+			expect(notify.mock.calls).toEqual([[true]]);
+			if (reason === 'blur') fireEvent.blur(window);
+			if (reason === 'Escape') fireEvent.keyDown(slider, { key: 'Escape' });
+			if (reason === 'missed release')
+				fireEvent.pointerMove(window, { ...point, buttons: 0 });
+			if (reason === 'unmount') unmount();
+			else {
+				fireEvent.pointerUp(slider, point);
+				expect(slider).toHaveAttribute('aria-valuenow', '1');
+			}
+			expect(release).toHaveBeenCalledExactlyOnceWith(5);
+			expect(notify.mock.calls).toEqual([[true], [false]]);
+			expect(change).not.toHaveBeenCalled();
+		}
+	);
+
+	test('a failed capture leaves no active gesture or preview', () => {
+		const notify = vi.fn();
+		const change = vi.fn();
+		render(<ReasoningEffort onChange={change} onDraggingChange={notify} />);
+		const slider = screen.getByRole('slider');
+		Object.defineProperty(slider, 'setPointerCapture', {
+			value: () => {
+				throw new DOMException('expired pointer', 'NotFoundError');
+			},
+		});
+		fireEvent.pointerDown(slider, { button: 0, pointerId: 4, isPrimary: true });
+		expect(notify).not.toHaveBeenCalled();
+		fireEvent.keyDown(slider, { key: 'ArrowRight' });
+		expect(change).toHaveBeenCalledExactlyOnceWith(2);
 	});
 
 	test('keyboard uses only the supplied stops, including a single fixed tier', () => {

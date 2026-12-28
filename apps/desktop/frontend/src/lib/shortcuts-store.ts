@@ -1,3 +1,4 @@
+import { preferences } from '@/lib/desktop-preferences';
 import { create } from 'zustand';
 import {
 	defaultBindings,
@@ -12,9 +13,7 @@ export type ShortcutBindings = Record<ShortcutAction, string>;
 function load(): ShortcutBindings {
 	const bindings = defaultBindings();
 	try {
-		const raw = JSON.parse(
-			localStorage.getItem(STORAGE_KEY) ?? '{}'
-		) as unknown;
+		const raw = JSON.parse(preferences.getItem(STORAGE_KEY) ?? '{}') as unknown;
 		if (!raw || typeof raw !== 'object') return bindings;
 		for (const action of SHORTCUT_ACTIONS) {
 			const value = (raw as Record<string, unknown>)[action];
@@ -28,9 +27,9 @@ function load(): ShortcutBindings {
 	return bindings;
 }
 
-function save(bindings: ShortcutBindings) {
+function save(bindings: ShortcutBindings, fields: readonly string[]) {
 	try {
-		localStorage.setItem(STORAGE_KEY, JSON.stringify(bindings));
+		preferences.setFields(STORAGE_KEY, bindings, fields);
 		return true;
 	} catch {
 		return false;
@@ -39,7 +38,7 @@ function save(bindings: ShortcutBindings) {
 
 interface ShortcutState {
 	bindings: ShortcutBindings;
-	/** Persist first, then apply, so a failed write leaves the old binding. */
+	/** Browser writes fail synchronously. Desktop edits survive a reconnect. */
 	setBinding: (action: ShortcutAction, binding: string) => boolean;
 	clearBinding: (action: ShortcutAction) => boolean;
 	resetAll: () => boolean;
@@ -49,20 +48,24 @@ export const useShortcutStore = create<ShortcutState>((set, get) => ({
 	bindings: load(),
 	setBinding: (action, binding) => {
 		const next = { ...get().bindings, [action]: binding };
-		if (!save(next)) return false;
+		if (!save(next, [action])) return false;
 		set({ bindings: next });
 		return true;
 	},
 	clearBinding: (action) => {
 		const next = { ...get().bindings, [action]: '' };
-		if (!save(next)) return false;
+		if (!save(next, [action])) return false;
 		set({ bindings: next });
 		return true;
 	},
 	resetAll: () => {
 		const next = defaultBindings();
-		if (!save(next)) return false;
+		if (!save(next, SHORTCUT_ACTIONS)) return false;
 		set({ bindings: next });
 		return true;
 	},
 }));
+
+preferences.onRefresh(STORAGE_KEY, () =>
+	useShortcutStore.setState({ bindings: load() })
+);

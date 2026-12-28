@@ -6,7 +6,7 @@ import {
 	useRef,
 	useState,
 } from 'react';
-import { beginLayoutResize } from '@/lib/layout-resize';
+import { beginLayoutResize, captureResizePointer } from '@/lib/layout-resize';
 import { framedShell } from '@/lib/platform';
 import type { TerminalAppearance } from '../../lib/terminal-session';
 import {
@@ -152,21 +152,16 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 			preview.current?.cancel();
 			root.current?.removeAttribute('data-resizing');
 			separator.current?.setAttribute('aria-valuenow', String(shownHeight));
-			if (d && separator.current?.hasPointerCapture(d.pointer))
-				separator.current.releasePointerCapture(d.pointer);
 			d?.releaseLayout();
 		}
 	}, [open]);
 	useEffect(() => {
-		const element = root.current,
-			handle = separator.current;
+		const element = root.current;
 		return () => {
 			preview.current?.cancel();
 			const d = drag.current;
 			drag.current = null;
 			element?.removeAttribute('data-resizing');
-			if (d && handle?.hasPointerCapture(d.pointer))
-				handle.releasePointerCapture(d.pointer);
 			d?.releaseLayout();
 		};
 	}, []);
@@ -197,26 +192,25 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 		};
 	}, []);
 
-	const endDrag = useCallback(() => {
-		const d = drag.current;
-		if (!d) return;
-		drag.current = null;
-		const finalHeight = clamp(d.next);
-		preview.current?.flush(finalHeight);
-		// Commit the last pointer size while transitions are still disabled.
-		// Otherwise a not-yet-painted final move can start a new 240ms ease.
-		root.current?.getBoundingClientRect();
-		updatePrefs({ panelHeight: finalHeight });
-		setResizeEpoch((epoch) => epoch + 1);
-		root.current?.removeAttribute('data-resizing');
-		if (separator.current?.hasPointerCapture(d.pointer))
-			separator.current.releasePointerCapture(d.pointer);
-		d.releaseLayout();
-	}, [clamp, updatePrefs]);
-	useEffect(() => {
-		window.addEventListener('blur', endDrag);
-		return () => window.removeEventListener('blur', endDrag);
-	}, [endDrag]);
+	const endDrag = useCallback(
+		(cancel = false) => {
+			const d = drag.current;
+			if (!d) return;
+			drag.current = null;
+			const finalHeight = cancel ? targetHeight.current : clamp(d.next);
+			preview.current?.flush(finalHeight);
+			// Commit the last pointer size while transitions are still disabled.
+			// Otherwise a not-yet-painted final move can start a new 240ms ease.
+			root.current?.getBoundingClientRect();
+			if (!cancel) {
+				updatePrefs({ panelHeight: finalHeight });
+				setResizeEpoch((epoch) => epoch + 1);
+			}
+			root.current?.removeAttribute('data-resizing');
+			d.releaseLayout();
+		},
+		[clamp, updatePrefs]
+	);
 
 	return (
 		<section
@@ -247,6 +241,7 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 				aria-valuenow={shownHeight}
 				tabIndex={open ? 0 : -1}
 				onKeyDown={(event) => {
+					if (drag.current) return;
 					const next =
 						event.key === 'ArrowUp'
 							? shownHeight + 20
@@ -263,19 +258,30 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 					}
 				}}
 				onPointerDown={(event) => {
-					if (event.button !== 0 || !open || drag.current) return;
+					if (
+						event.button !== 0 ||
+						event.isPrimary === false ||
+						!open ||
+						drag.current
+					)
+						return;
 					event.preventDefault();
 					const bounds = root.current?.getBoundingClientRect().height;
 					const initialHeight = clamp(
 						bounds ? bounds - PANEL_GAP : shownHeight
 					);
-					event.currentTarget.setPointerCapture(event.pointerId);
+					const release = captureResizePointer(
+						event.currentTarget,
+						event.pointerId,
+						endDrag
+					);
+					if (!release) return;
 					drag.current = {
 						pointer: event.pointerId,
 						y: event.clientY,
 						height: initialHeight,
 						next: initialHeight,
-						releaseLayout: beginLayoutResize(),
+						releaseLayout: release,
 					};
 					root.current?.setAttribute('data-resizing', 'true');
 					preview.current?.flush(initialHeight);
@@ -294,12 +300,6 @@ export function TerminalPanel({ open, onOpenChange, cwd }: TerminalPanelProps) {
 						drag.current.height + drag.current.y - event.clientY
 					);
 					endDrag();
-					if (event.currentTarget.hasPointerCapture(event.pointerId))
-						event.currentTarget.releasePointerCapture(event.pointerId);
-				}}
-				onPointerCancel={endDrag}
-				onLostPointerCapture={() => {
-					if (drag.current) endDrag();
 				}}
 				onDoubleClick={() =>
 					updatePrefs({

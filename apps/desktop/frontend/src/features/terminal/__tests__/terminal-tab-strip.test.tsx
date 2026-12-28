@@ -135,6 +135,7 @@ function pointer(
 ) {
 	const event = createEvent[type](target, {
 		button: 0,
+		buttons: type === 'pointerDown' || type === 'pointerMove' ? 1 : 0,
 		clientX: x,
 		clientY: y,
 		bubbles: true,
@@ -237,6 +238,8 @@ test('sorts after threshold, preserves selection, and suppresses release clicks 
 test.each([
 	'pointerCancel',
 	'captureLost',
+	'escape',
+	'buttons released',
 	'blur',
 	'outside',
 	'hidden',
@@ -247,6 +250,9 @@ test.each([
 	pointer(window, 'pointerMove', 190);
 	expect(document.querySelector('[data-dragging]')).not.toBeNull();
 	if (reason === 'pointerCancel') pointer(window, 'pointerCancel', 190);
+	else if (reason === 'escape') fireEvent.keyDown(window, { key: 'Escape' });
+	else if (reason === 'buttons released')
+		pointer(window, 'pointerMove', 190, 32, { buttons: 0 });
 	else if (reason === 'captureLost') {
 		const event = new Event('lostpointercapture', { bubbles: true });
 		Object.assign(event, { pointerId: 1 });
@@ -259,6 +265,20 @@ test.each([
 	expect(document.querySelector('[data-dragging]')).toBeNull();
 	pointer(window, 'pointerUp', 190);
 	expect(reordered).not.toHaveBeenCalled();
+});
+
+test('abandons a drag when the pointer expires before capture', () => {
+	render(<Fixture initial={1} />);
+	vi.spyOn(viewport(), 'setPointerCapture').mockImplementationOnce(() => {
+		throw new DOMException('Pointer expired', 'NotFoundError');
+	});
+	pointer(tab(1), 'pointerDown', 30);
+	pointer(window, 'pointerMove', 190);
+	pointer(window, 'pointerUp', 190);
+	expect(viewport()).not.toHaveAttribute('data-dragging');
+	expect(reordered).not.toHaveBeenCalled();
+	fireEvent.click(tab(2), { detail: 1 });
+	expect(tab(2)).toHaveAttribute('aria-selected', 'true');
 });
 
 test('a secondary touch cannot clear release-click protection or cancel the primary drag', () => {

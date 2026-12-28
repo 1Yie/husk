@@ -47,13 +47,6 @@ import type {
 } from '@/features/chat/hooks/stream-view';
 import type { GitInfo, ModelItem } from '@/lib/agent-ipc/index';
 
-const fallbackReasons = {
-	office: '工作模式使用 ReAct，未启用 Code Mode。',
-	runtime_unavailable: 'Code Mode 运行时不可用，已切换到 ReAct。',
-	runtime_path_conflict:
-		'Code Mode 的隔离目录与工作区或关联目录重叠，已切换到 ReAct。',
-};
-
 interface TitleBarProps {
 	preview?: Pick<
 		ComponentProps<typeof StripPreview>,
@@ -66,8 +59,7 @@ interface TitleBarProps {
 	/** Active model's context window — used as the meter denominator before
 	 * the first `Usage` event arrives. */
 	contextWindowHint?: number;
-	/** Active model's $/1M-token pricing — the cost chip renders only when
-	 * the model carries a `cost` block. */
+	/** Configured base rates for the latest deployment, for details only. */
 	modelCost?: ModelItem['cost'];
 	/** Opens the raw-JSON history viewer for the active session. */
 	onShowRaw?: () => void;
@@ -377,31 +369,6 @@ function fmtCost(n: number, sym: string) {
 	return `${sym}${n.toFixed(2)}`;
 }
 
-/** Running $ for the displayed usage — fresh prompt at `input`, cache hits
- * at `cache_read`, cache writes at `cache_write`, completion at `output`.
- * Prices are $/1M tokens. Anthropic reports writes separately; OpenAI-style
- * wires leave `cacheWriteTokens` at 0. */
-function turnCost(
-	prompt: number,
-	cached: number,
-	cacheWrite: number,
-	completion: number,
-	cost: ModelItem['cost']
-): number | null {
-	if (!cost) return null;
-	const input = cost.input ?? 0;
-	const cacheRead = cost.cache_read ?? input;
-	const cacheWritePrice = cost.cache_write ?? input;
-	const output = cost.output ?? 0;
-	return (
-		(Math.max(0, prompt - cached - cacheWrite) * input +
-			cached * cacheRead +
-			cacheWrite * cacheWritePrice +
-			completion * output) /
-		1e6
-	);
-}
-
 export function TitleBar({
 	title = '新会话',
 	view,
@@ -424,15 +391,45 @@ export function TitleBar({
 	// Share of this request's prompt served from the provider cache. Kept as a
 	// truncated decimal string: 99.9x% must not round up to 100%.
 	const cacheRate = formatCacheRate(cached, prompt);
+	const compacted = view?.compactedPrompt != null;
+	const contextUsed = view?.compactedPrompt ?? prompt;
 	// The hint (active model's window) wins over the turn-level usage: usage
 	// remembers whatever model produced the LAST turn, so after a mid-session
 	// model switch it would keep showing the old window until the next turn.
 	// Switching down past current usage just reads ">100%" and goes red.
 	const ctxWin = contextWindowHint || view?.usage.contextWindow || 256000;
-	const pct = Math.round((prompt / ctxWin) * 100);
+	const pct = Math.round((contextUsed / ctxWin) * 100);
 	const toks = view?.toksPerSec ?? 0;
-	const cost = turnCost(prompt, cached, cacheWrite, completion, modelCost);
 	const sym = useCurrencySymbol();
+	const { total: amount, partial } = view?.sessionCost ?? {};
+	const cost =
+		amount == null ? null : (partial ? '≥' : '') + fmtCost(amount, sym);
+	const rates = [
+		['输入', modelCost?.input],
+		['缓存读取', modelCost?.cache_read],
+		['输出', modelCost?.output],
+	] as const;
+	const baseRates = rates.some(([, rate]) => rate != null) && (
+		<div className="px-3 py-2.5">
+			<div className="text-text-muted flex items-center justify-between">
+				<span>当前基础价</span>
+				<span>每百万 Token</span>
+			</div>
+			<dl className="mt-1.5 flex flex-wrap justify-between gap-x-2 gap-y-1">
+				{rates.map(([label, rate]) =>
+					rate == null ? null : (
+						<div key={label} className="flex items-baseline gap-1">
+							<dt className="text-text-secondary">{label}</dt>
+							<dd className="font-mono text-[11.5px] font-medium tabular-nums">
+								{sym}
+								{rate}
+							</dd>
+						</div>
+					)
+				)}
+			</dl>
+		</div>
+	);
 	const ctxColor =
 		pct >= 80 ? INK_OVERLAY_ERROR : pct >= 50 ? INK_OVERLAY_WARNING : undefined;
 
@@ -483,14 +480,19 @@ export function TitleBar({
 	// compaction. Only snapshots older than the counts fall back to the slice.
 	const runs = view?.runTotal ?? assistantRuns;
 	const tasks = view?.taskTotal ?? toolSteps;
-	const breakdown = view?.contextBreakdown;
-	const composition = contextComposition(
-		breakdown,
-		prompt,
-		cached,
-		cacheWrite,
-		uncached
-	);
+	// The cache split and sources belong to the measured request. The
+	// summarized context has only an estimate until the next sample.
+	const breakdown = compacted ? undefined : view?.contextBreakdown;
+	const composition = compacted
+		? [
+				{
+					key: 'compacted',
+					label: '压缩后',
+					swatch: 'bg-neutral-400',
+					tokens: contextUsed,
+				},
+			]
+		: contextComposition(breakdown, prompt, cached, cacheWrite, uncached);
 	const totalTokens = prompt + completion;
 	// A manual `/compact` can't start mid-turn, and a running pass blocks another.
 	const busy = view?.streaming ?? false;
@@ -601,20 +603,32 @@ export function TitleBar({
 						{!compact && cacheRate !== null && (
 							<span className="text-text-muted">缓存 {cacheRate}</span>
 						)}
-						{!compact && cost !== null && (
-							<span className="text-text-muted">{fmtCost(cost, sym)}</span>
-						)}
 					</>
 				}
 			>
 				<CardHeader
 					icon={<Database className="h-3.5 w-3.5" />}
-					title="Token 用量"
+					title="本次 Token 用量"
 					value={`${fmtNum(totalTokens)} tok`}
 				/>
 				<CardDivider />
 				<CardBody>
+					<CardRow label="输入" value={`${fmtNum(prompt)} tok`} />
+					<CardRow label="输出" value={`${fmtNum(completion)} tok`} />
+				</CardBody>
+				<CardDivider />
+				<CardBody>
 					<CardRow label="缓存命中" value={cacheRate ?? '—'} />
+					{prompt > 0 && (
+						<SegmentBar
+							total={prompt}
+							segments={[
+								{ value: cached, className: 'bg-emerald-500' },
+								{ value: cacheWrite, className: 'bg-amber-500' },
+								{ value: uncached, className: 'bg-neutral-400' },
+							]}
+						/>
+					)}
 					<CardRow
 						label="缓存读取"
 						value={`${fmtNum(cached)} tok`}
@@ -632,34 +646,7 @@ export function TitleBar({
 						value={`${fmtNum(uncached)} tok`}
 						swatch="bg-neutral-400"
 					/>
-					<CardRow
-						label="输出"
-						value={`${fmtNum(completion)} tok`}
-						swatch="bg-accent"
-					/>
 				</CardBody>
-				{cost !== null && (
-					<>
-						<CardDivider />
-						<CardBody>
-							<CardRow label="本轮花费" value={fmtCost(cost, sym)} />
-							<CardRow
-								label="单价 / M"
-								muted
-								value={
-									`入 ${sym}${modelCost?.input ?? 0}` +
-									(modelCost?.cache_read != null
-										? ` · 读 ${sym}${modelCost.cache_read}`
-										: '') +
-									` · 出 ${sym}${modelCost?.output ?? 0}`
-								}
-							/>
-						</CardBody>
-					</>
-				)}
-				<p className="text-text-muted px-3 pb-2.5 text-[11px]">
-					按最近一次请求统计
-				</p>
 			</StatPopover>
 		),
 		context: (
@@ -674,7 +661,7 @@ export function TitleBar({
 					</>
 				}
 			>
-				<div className="flex items-center gap-1.5 px-3 pt-2.5">
+				<div className="flex items-center gap-1.5 px-3 py-2.5">
 					<span className="text-text-primary text-[12px] font-medium">
 						上下文已用
 					</span>
@@ -691,9 +678,10 @@ export function TitleBar({
 							bg-[var(--husk-n100)] px-1.5 py-0.5 font-mono text-[11px]
 							leading-none tabular-nums dark:bg-[var(--husk-hover)]"
 					>
-						~{fmtCompact(prompt)} / {fmtCompact(ctxWin)}
+						~{fmtCompact(contextUsed)} / {fmtCompact(ctxWin)}
 					</span>
 				</div>
+				<CardDivider />
 				<SegmentBar
 					total={ctxWin}
 					segments={composition.map((c) => ({
@@ -701,26 +689,6 @@ export function TitleBar({
 						className: c.swatch,
 					}))}
 				/>
-				{view?.codeMode && (
-					<>
-						<CardBody>
-							<CardRow
-								label="当前执行策略"
-								value={
-									view.codeMode.execution_strategy === 'code_mode'
-										? 'Code Mode'
-										: 'ReAct'
-								}
-							/>
-							{view.codeMode.fallback_reason && (
-								<p className="text-text-muted px-3 py-1 text-xs leading-relaxed">
-									{fallbackReasons[view.codeMode.fallback_reason]}
-								</p>
-							)}
-						</CardBody>
-						<CardDivider />
-					</>
-				)}
 				<CardBody>
 					{composition.map((c) => (
 						<CardRow
@@ -732,7 +700,7 @@ export function TitleBar({
 					))}
 					<CardRow
 						label="剩余空间"
-						value={`~${fmtCompact(Math.max(0, ctxWin - prompt))}`}
+						value={`~${fmtCompact(Math.max(0, ctxWin - contextUsed))}`}
 						swatch="bg-[color-mix(in_srgb,var(--husk-fg)_15%,transparent)]"
 						muted
 					/>
@@ -742,7 +710,9 @@ export function TitleBar({
 					<CardRow
 						label="缓存命中"
 						value={
-							cacheRate !== null ? `${cacheRate} · ~${fmtCompact(cached)}` : '—'
+							!compacted && cacheRate !== null
+								? `${cacheRate} · ~${fmtCompact(cached)}`
+								: '—'
 						}
 						muted
 					/>
@@ -853,35 +823,26 @@ export function TitleBar({
 		cost:
 			cost !== null ? (
 				<StatPopover
-					label={`本轮成本 ${fmtCost(cost, sym)}`}
+					label={`会话成本 ${cost}`}
 					className="w-64"
 					trigger={
 						<>
 							<Receipt aria-hidden="true" className={CHIP_ICON} />
-							{!compact && <span>{fmtCost(cost, sym)}</span>}
+							{!compact && <span>{cost}</span>}
 						</>
 					}
 				>
 					<CardHeader
 						icon={<Receipt aria-hidden="true" className="h-3.5 w-3.5" />}
-						title="本轮成本"
-						value={fmtCost(cost, sym)}
+						title="会话成本"
+						value={cost}
 					/>
-					<CardDivider />
-					<CardBody>
-						<CardRow label="本轮花费" value={fmtCost(cost, sym)} />
-						<CardRow
-							label="单价 / M"
-							muted
-							value={
-								`入 ${sym}${modelCost?.input ?? 0}` +
-								(modelCost?.cache_read != null
-									? ` · 读 ${sym}${modelCost.cache_read}`
-									: '') +
-								` · 出 ${sym}${modelCost?.output ?? 0}`
-							}
-						/>
-					</CardBody>
+					{baseRates && (
+						<>
+							<CardDivider />
+							{baseRates}
+						</>
+					)}
 				</StatPopover>
 			) : null,
 	});

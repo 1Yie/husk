@@ -213,7 +213,13 @@ export const TerminalView = memo(function TerminalView({
 	}, []);
 	const [started, setStarted] = useState(false);
 	useEffect(() => {
-		if (!activated || started) return;
+		if (!activated) {
+			// A reveal can close while initialization is still in the render queue.
+			// Cancel only a pending launch, keeping an existing shell alive.
+			if (started && !session.current) setStarted(false);
+			return;
+		}
+		if (started) return;
 		let frame: number | undefined;
 		const schedule = () => {
 			if (isLayoutResizing() || frame !== undefined) return;
@@ -283,12 +289,14 @@ export const TerminalView = memo(function TerminalView({
 					if (isLayoutResizing()) pendingFonts = true;
 					else instance.remeasureFonts();
 				};
-				const unsubscribe = onLayoutResizeEnd(() => {
+				const unsubscribe = onLayoutResizeEnd((source) => {
 					if (pendingFonts) {
 						pendingFonts = false;
 						instance.remeasureFonts();
 					}
-					instance.scheduleFit({ immediate: true });
+					instance.scheduleFit(
+						source === 'window' ? { widthChanged: true } : { immediate: true }
+					);
 				});
 				document.fonts?.addEventListener?.('loadingdone', fontsChanged);
 				dispose = () => {
