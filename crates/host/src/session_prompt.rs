@@ -8,6 +8,7 @@ use std::path::Path;
 pub(super) struct SessionPrompt {
     opening_git: Option<String>,
     last_render: Option<u64>,
+    custom_tail: Option<(usize, u64)>,
 }
 
 impl SessionPrompt {
@@ -22,6 +23,7 @@ impl SessionPrompt {
         Self {
             opening_git,
             last_render: None,
+            custom_tail: None,
         }
     }
 
@@ -37,9 +39,67 @@ impl SessionPrompt {
         out
     }
 
+    // Only replace a suffix that we appended ourselves. An edited hook
+    // prompt may contain literal examples of every legacy section marker.
+    pub fn remember_tail(&mut self, text: &str, start: usize) {
+        self.custom_tail = Some((
+            text.len() - start,
+            xxhash_rust::xxh3::xxh3_64(&text.as_bytes()[start..]),
+        ));
+    }
+
+    fn detach_tail(&mut self, text: &mut String) -> bool {
+        let Some((len, hash)) = self.custom_tail.take() else {
+            return false;
+        };
+        let Some(start) = text.len().checked_sub(len) else {
+            return false;
+        };
+        if !text.is_char_boundary(start)
+            || xxhash_rust::xxh3::xxh3_64(&text.as_bytes()[start..]) != hash
+        {
+            return false;
+        }
+        text.truncate(start);
+        true
+    }
+
+    pub fn refresh(
+        &mut self,
+        content: &mut String,
+        root: &Path,
+        paths: &AppPaths,
+    ) -> Vec<(&'static str, String)> {
+        if self.owns(content) {
+            *content = self.render(root, paths);
+            return self.observations(root, paths);
+        }
+        let refresh_tail = self.detach_tail(content);
+        // Custom and hook-managed prompts opt in to individual marked regions.
+        let mut rows = Vec::new();
+        if content.contains("<!-- skills -->") {
+            let (builtins, installed) = skill_rows(root);
+            rows = builtins;
+            let catalog = agent_skills::prompt::catalog_lines(
+                &installed,
+                agent_skills::prompt::CATALOG_LIMIT,
+                agent_skills::prompt::DESC_CHARS,
+            );
+            *content = super::replace_block(content, "skills", &catalog);
+        }
+        let agents = crate::subagents::catalog(root, paths);
+        *content = super::replace_block(content, "subagents", &agents);
+        if refresh_tail {
+            let start = content.len();
+            append_prompt_tail(content, root, paths);
+            self.remember_tail(content, start);
+        }
+        rows
+    }
+
     /// Read the same manifests as the tool each turn. A newest-mtime stamp
     /// misses deletions and edits to older manifests.
-    pub fn observations(&self, root: &Path, paths: &AppPaths) -> Vec<(&'static str, String)> {
+    fn observations(&self, root: &Path, paths: &AppPaths) -> Vec<(&'static str, String)> {
         let (mut rows, installed) = skill_rows(root);
         if let Some(git) = &self.opening_git {
             rows.push(("git", git.clone()));
@@ -68,7 +128,7 @@ impl SessionPrompt {
 
 /// Keep the required tool with each built-in until the request's actual
 /// tool schemas are known. Ordinary manifests also back custom prompt blocks.
-pub(super) fn skill_rows(
+fn skill_rows(
     root: &Path,
 ) -> (
     Vec<(&'static str, String)>,
@@ -292,7 +352,7 @@ pub(super) fn lookup_spec() -> agent_kernel::tools::registry::ToolSpec {
     ToolSpec {
         name: "context_lookup",
         schema: json!({
-            "description":"Read a named rule from the host index (rule), or discover subagents (agents=true, offset for next page). Metadata only, no delegation.",
+            "description":crate::tool_text::entry("context_lookup").description,
             "parameters":{"type":"object","properties":{
                 "rule":{"type":"string"},"agents":{"type":"boolean"},"offset":{"type":"integer","minimum":0}
             },"additionalProperties":false}

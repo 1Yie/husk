@@ -226,10 +226,13 @@ impl SessionActor {
         self.history.push(ChatMessage::notice(line));
     }
 
-    /// `UiCommand::Prompt` / `UiCommand::Retry` shared path — slash-command
-    /// intercept + the `on_user_input` hook chain, then `run_prompt`. Kept
-    /// out of the `match` so `Retry` can re-enter it without recursion.
     pub(super) async fn handle_prompt(&mut self, text: String) {
+        self.submit_prompt(text, false).await;
+    }
+
+    /// History contains an expanded snapshot. Re-run input checks and hooks
+    /// but never reinterpret an attachment or plugin reply as a new command.
+    async fn submit_prompt(&mut self, text: String, replay: bool) {
         if self.lifecycle.conflicted() {
             return;
         }
@@ -261,6 +264,20 @@ impl SessionActor {
         {
             return;
         }
+        if text.split_whitespace().next() == Some("/browser")
+            && (self.engine.agent_mode() == "plan" || self.session_id <= 0)
+        {
+            let message = "请在支持网页操作的非计划模式对话中使用 /browser。".to_string();
+            let _ = self.io.ui_tx.send(UiEvent::SystemMessage(message.clone()));
+            self.history.push(ChatMessage::notice(message));
+            return;
+        }
+        if replay {
+            let original = crate::commands::original_device_prompt(&text);
+            let target = crate::control::requested(&original);
+            return self.run_checked_input(text, target).await;
+        }
+        let target = crate::control::requested(&text);
         // `/x` slash commands intercept before the ReAct loop — zero
         // tokens. Unknown `/x` falls through as a prompt.
         let workspace_root = self.workspace_root.clone();
@@ -275,15 +292,7 @@ impl SessionActor {
                 .map(|m| m.commands())
                 .unwrap_or_default()
         };
-        let target = crate::control::requested(&text);
-        if text.split_whitespace().next() == Some("/browser")
-            && (self.engine.agent_mode() == "plan" || self.session_id <= 0)
-        {
-            let message = "请在支持网页操作的非计划模式对话中使用 /browser。".to_string();
-            let _ = self.io.ui_tx.send(UiEvent::SystemMessage(message.clone()));
-            self.history.push(ChatMessage::notice(message));
-            return;
-        }
+
         let cmd_result = {
             let linked = self.linked_roots.snapshot();
             let current_permission_mode = self.current_permission_mode();
@@ -328,6 +337,10 @@ impl SessionActor {
             Some(CommandResult::FeedToAgent(expanded)) => expanded,
             None => text,
         };
+        self.run_checked_input(input, target).await;
+    }
+
+    async fn run_checked_input(&mut self, input: String, target: husk_device::control::Target) {
         match self.hooks.run_on_user_input(&input).await {
             agent_kernel::hooks::HookAction::BlockTurn(reason) => {
                 let _ = self.io.ui_tx.send(UiEvent::SystemMessage(reason.clone()));
@@ -335,15 +348,11 @@ impl SessionActor {
                 return;
             }
             agent_kernel::hooks::HookAction::InjectSystemNote(note) => {
-                if self.managed_binding.is_some() {
-                    self.live_context
-                        .plugin_data
-                        .write()
-                        .unwrap()
-                        .push_str(&note);
-                } else {
-                    self.history.push(ChatMessage::system(note));
-                }
+                self.live_context
+                    .plugin_data
+                    .write()
+                    .unwrap()
+                    .push_str(&note);
             }
             agent_kernel::hooks::HookAction::MutateMessages(msgs) => {
                 self.history = msgs;
@@ -404,14 +413,7 @@ impl SessionActor {
     }
 
     async fn retry_last_prompt(&mut self) {
-        // Regenerate the last turn: rewind `history` to just before
-        // its user prompt and re-run the text through the full
-        // Prompt path (slash intercept + hooks), so a retried `/x`
-        // behaves exactly like a hand-typed resend. `TurnRetry`
-        // tells the UI to drop the old turn's items before the
-        // fresh `UserPrompt` echo lands. Idle-only — a live turn
-        // owns the prompt slot and a pending approval/question is
-        // mid-flight state a rewind can't safely discard.
+        // Replay the exact snapshot, including across session restores.
         if self.state.is_active() {
             return;
         }
@@ -423,7 +425,7 @@ impl SessionActor {
         });
         if let Some(idx) = idx {
             let text = self.history[idx].content.clone().unwrap_or_default();
-            let text = crate::commands::original_device_prompt(&text).into_owned();
+
             if text.is_empty() {
                 return;
             }
@@ -439,7 +441,7 @@ impl SessionActor {
             self.forget_after(idx);
             self.warming.cancel();
             let _ = self.io.ui_tx.send(UiEvent::TurnRetry);
-            self.handle_prompt(text).await;
+            self.submit_prompt(text, true).await;
         }
     }
 

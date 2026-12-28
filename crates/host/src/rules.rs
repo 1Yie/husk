@@ -84,6 +84,26 @@ pub fn find_rule_file(root: &Path, paths: &AppPaths, name: &str) -> Option<PathB
 /// Scan both rule dirs. Workspace first so its copy shadows a global one, then
 /// sorted by name so the prompt and the settings list agree.
 pub fn discover_rules(root: &Path, paths: &AppPaths) -> Vec<Rule> {
+    discover(root, paths, &mut Vec::new())
+}
+
+/// Keep documented project precedence visible. A same-name rule is not a
+/// second active instruction, even when the project entry is deferred.
+pub(crate) fn instructions(root: &Path, paths: &AppPaths, lookup: bool) -> String {
+    let mut shadowed = Vec::new();
+    let rules = discover(root, paths, &mut shadowed);
+    let mut block = render_for(&rules, lookup);
+    if !shadowed.is_empty() {
+        shadowed.sort();
+        block.push_str(&format!(
+            "Project rules replace same-name user rules {}. Report this overlap when relevant.\n",
+            serde_json::to_string(&shadowed).unwrap()
+        ));
+    }
+    block
+}
+
+fn discover(root: &Path, paths: &AppPaths, shadowed: &mut Vec<String>) -> Vec<Rule> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let dirs = project_rules_dirs(root, paths)
@@ -103,7 +123,13 @@ pub fn discover_rules(root: &Path, paths: &AppPaths) -> Vec<Rule> {
                 .file_stem()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if name.is_empty() || !seen.insert(name.clone()) {
+            if name.is_empty() {
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                if global {
+                    shadowed.push(name);
+                }
                 continue;
             }
             let base = if global {
@@ -140,6 +166,12 @@ pub fn discover_rules(root: &Path, paths: &AppPaths) -> Vec<Rule> {
 /// Inline complete standing rules and defer scoped or oversized bodies by name.
 /// Quoting keeps headings inside a file distinct from host section boundaries.
 pub fn prompt_block(rules: &[Rule]) -> String {
+    render_for(rules, true)
+}
+
+/// Restricted children cannot fetch deferred bodies. Include complete scoped
+/// rules with their selectors when they fit, without changing their scope.
+pub(crate) fn render_for(rules: &[Rule], lookup: bool) -> String {
     if rules.is_empty() {
         return String::new();
     }
@@ -150,7 +182,7 @@ pub fn prompt_block(rules: &[Rule]) -> String {
     for rule in rules {
         let body = rule.body.trim();
         let tokens = crate::context_breakdown::est_text(body);
-        if rule.always
+        if (rule.always || !lookup)
             && !body.is_empty()
             && used + body.len() <= INLINE_BUDGET
             && tokens <= remaining_tokens
@@ -158,8 +190,16 @@ pub fn prompt_block(rules: &[Rule]) -> String {
             remaining_tokens -= tokens;
             used += body.len();
             let source = if rule.global { "user" } else { "project" };
+            let scope = if rule.always {
+                String::new()
+            } else {
+                format!(
+                    " (only matching {})",
+                    serde_json::to_string(&rule.globs).unwrap()
+                )
+            };
             inline.push_str(&format!(
-                "### {source} rule {}\n> {}\n\n",
+                "### {source} rule {}{scope}\n> {}\n\n",
                 serde_json::to_string(&rule.name).unwrap(),
                 body.replace('\n', "\n> ")
             ));
@@ -177,10 +217,11 @@ pub fn prompt_block(rules: &[Rule]) -> String {
         out.push('\n');
     }
     if !index.is_empty() {
-        out.push_str(
-            "\nRead each deferred standing rule before work and scoped rules before matching edits \
-             with `context_lookup` by rule name:\n",
-        );
+        out.push_str(if lookup {
+            "\nRead deferred standing rules before work and scoped rules before matching edits. Use `context_lookup` by rule name when available. If unavailable, report missing rules before dependent work.\n"
+        } else {
+            "\nThese rules could not be included. Report the missing rules to the parent before dependent work.\n"
+        });
         out.push_str(&index.join("\n"));
         out.push('\n');
     }
@@ -407,6 +448,9 @@ mod tests {
         assert!(!hits[0].global);
         assert_eq!(hits[0].body, "PROJECT");
         assert_eq!(hits[0].description, "project");
+        let prompt = instructions(dir.path(), &paths, true);
+        assert!(prompt.contains("same-name user rules [\"style\"]"));
+        assert!(!prompt.contains("GLOBAL"));
         // Sorted by name, and a global-only rule still shows up.
         let names: Vec<&str> = found.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["shared", "style"], "{found:?}");
@@ -445,6 +489,9 @@ mod tests {
             "{block}"
         );
         assert!(block.contains("context_lookup"), "{block}");
+        let restricted = render_for(&discover_rules(dir.path(), &paths), false);
+        assert!(!restricted.contains("context_lookup"));
+        assert!(restricted.contains("USE EDITION 2021") && restricted.contains("src/**/*.rs"));
         let rust_file = workspace_rules_dir(dir.path(), &paths)
             .join("rust.md")
             .to_string_lossy()

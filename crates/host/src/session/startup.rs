@@ -186,12 +186,19 @@ impl SessionActor {
         strip_memory_history(&mut history);
         match history.first_mut() {
             Some(sys) if sys.role == husk_llm::Role::System && sys.notice.is_none() => {
-                sys.content = Some(resume_prompt(
+                let resumed = resume_prompt(
                     sys.content.as_deref().unwrap_or_default(),
                     system_prompt,
                     &cfg.workspace_root,
                     &cfg.paths,
-                ));
+                );
+                if !prompt.owns(&resumed) {
+                    prompt.remember_tail(
+                        &resumed,
+                        prompt_tail_start(&resumed).unwrap_or(resumed.len()),
+                    );
+                }
+                sys.content = Some(resumed);
             }
             _ => history.insert(0, ChatMessage::system(system_prompt)),
         }

@@ -423,7 +423,7 @@ fn collapse_inlined_blocks(text: &str) -> String {
         {
             continue;
         }
-        // Drop inline `<skill name="...">` wrappers expanded by `expand_skill_refs`.
+        // Drop inline `<skill name="...">` wrappers expanded by `expand_user_tokens`.
         if let Some(name) = trimmed
             .strip_prefix("`<skill name=\"")
             .and_then(|s| s.strip_suffix("\">`"))
@@ -473,182 +473,133 @@ fn backtick_fence(text: &str) -> String {
     "`".repeat((longest + 1).max(3))
 }
 
-/// Inline `@path` mentions — each `@rel/path` token is replaced by a fenced
-/// content block so the model reads the file, not just its name. Missing /
-/// binary / oversized files degrade to a bracketed note rather than
-/// silently dropping the mention.
-fn expand_mentions(text: &str, root: &Path, linked: &[agent_capabilities::LinkedRoot]) -> String {
-    if !text.contains('@') {
-        return text.to_string();
-    }
-    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('@') {
-        // `@` must start a token — preceded by whitespace or string start —
-        // or it's an email/mention literal we leave alone.
-        let boundary = at == 0 || rest.as_bytes()[at - 1].is_ascii_whitespace();
-        if !boundary {
-            out.push_str(&rest[..at + 1]);
-            rest = &rest[at + 1..];
-            continue;
-        }
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        // Path token = up to the next whitespace; reject empties and pure `@`.
-        let end = after.find(char::is_whitespace).unwrap_or(after.len());
-        let token = &after[..end];
-        if token.is_empty() || token.starts_with('@') {
-            out.push('@');
-            rest = after;
-            continue;
-        }
-        // Resolve inside the workspace, or inside a linked workspace for an
-        // absolute token — that is the only way to name a file the workspace
-        // root cannot reach. A relative token always means the workspace.
-        // `..`/`.` are normalized lexically first so a non-existent escape
-        // target is still caught (canonicalize fails on missing files).
-        let rel = Path::new(token);
-        let mut norm = PathBuf::new();
-        let mut escapes = rel.is_absolute();
-        for comp in rel.components() {
-            use std::path::Component::*;
-            match comp {
-                ParentDir => {
-                    if !norm.pop() {
-                        escapes = true;
-                    }
-                }
-                CurDir => {}
-                Normal(c) => norm.push(c),
-                RootDir | Prefix(_) => escapes = true,
-            }
-        }
-        let canon = if rel.is_absolute() {
-            rel.canonicalize().unwrap_or_else(|_| rel.to_path_buf())
-        } else {
-            let joined = root_canon.join(&norm);
-            joined.canonicalize().unwrap_or_else(|_| joined.clone())
-        };
-        let in_workspace = !escapes && canon.starts_with(&root_canon);
-        let in_linked = linked.iter().any(|r| canon.starts_with(&r.path));
-        if !in_workspace && !in_linked {
-            out.push_str(&format!("`@{token}` (outside workspace — not inlined)"));
-            rest = &after[end..];
-            continue;
-        }
-        let read_bounded = || -> std::io::Result<(Vec<u8>, u64)> {
-            use std::io::Read as _;
-            let file = std::fs::File::open(&canon)?;
-            let total = file.metadata()?.len();
-            let mut buf = Vec::with_capacity((total as usize).min(MAX_MENTION_BYTES + 1));
-            file.take((MAX_MENTION_BYTES + 1) as u64)
-                .read_to_end(&mut buf)?;
-            Ok((buf, total))
-        };
-        match read_bounded() {
-            Ok((bytes, total)) if !bytes.contains(&0) => {
-                let truncated =
-                    bytes.len() > MAX_MENTION_BYTES || total as usize > MAX_MENTION_BYTES;
-                let cut = if bytes.len() > MAX_MENTION_BYTES {
-                    let mut n = MAX_MENTION_BYTES;
-                    // Back off at most 3 bytes to avoid splitting a multi-byte UTF-8 sequence.
-                    while n > 0 && (bytes[n] & 0b1100_0000) == 0b1000_0000 {
-                        n -= 1;
-                    }
-                    &bytes[..n]
-                } else {
-                    &bytes[..]
-                };
-                let body = String::from_utf8_lossy(cut);
-                let trunc = if truncated {
-                    let dropped = total.saturating_sub(cut.len() as u64);
-                    format!("\n… ({dropped} bytes truncated)")
-                } else {
-                    String::new()
-                };
-                let fence = backtick_fence(&body);
-                out.push_str(&format!(
-                    "\n\n`<workspace-file path=\"{token}\">`\n{fence}\n{body}{trunc}\n{fence}\n"
-                ));
-            }
-            Ok(_) => {
-                out.push_str(&format!("`@{token}` (binary file — not inlined)"));
-            }
-            Err(_) => {
-                out.push_str(&format!("`@{token}` (not found — left as literal)"));
-            }
-        }
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Inline `$skill` mentions mid-text — like [`expand_mentions`] but for
-/// skills: a whitespace/start-bounded `$name` token that resolves via
-/// [`find_skill`] is replaced by the skill's instructions (same wrapper
-/// the dispatch path emits, minus args). Unresolvable tokens stay
-/// literal — `$HOME`, `$5`, `$(cmd)` are shell syntax, not intent.
-fn expand_skill_refs(text: &str, root: &Path) -> String {
-    if !text.contains('$') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('$') {
-        // Same boundary rule as `@` — start-of-string or after whitespace.
-        let boundary = at == 0 || rest.as_bytes()[at - 1].is_ascii_whitespace();
-        if !boundary {
-            out.push_str(&rest[..at + 1]);
-            rest = &rest[at + 1..];
-            continue;
-        }
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let end = after.find(char::is_whitespace).unwrap_or(after.len());
-        let token = &after[..end];
-        // `$$` drops the first char and re-scans (same convention as
-        // `@@`); empties stay literal.
-        if token.is_empty() || token.starts_with('$') {
-            out.push('$');
-            rest = after;
-            continue;
-        }
-        // A skill name can't start with a digit/paren — `$5`, `$(x)`
-        // skip the filesystem lookup entirely.
-        let looks_like_name = token
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_');
-        let resolved = looks_like_name
-            .then(|| crate::skill::Catalog::new(root).load(token, None).ok())
-            .flatten();
-        if let Some(skill) = resolved {
-            out.push_str(&format!(
-                "\n\n`<skill name=\"{token}\">`\n{}\n",
-                agent_skills::prompt::for_user(&skill, &format!("${token}"))
-            ));
-            rest = &after[end..];
-        } else {
-            out.push('$');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Expand every inline mention token in user text — `$skill` refs first
-/// (only the user's own text is scanned, no injected content yet), then
-/// `@path` mentions over the result (so `@` tokens inside an injected
-/// skill body still resolve).
+/// Parse only original tokens. File contents and skill bodies are opaque,
+/// including when they contain references to other files or procedures.
 fn expand_user_tokens(
     text: &str,
     root: &Path,
     linked: &[agent_capabilities::LinkedRoot],
 ) -> String {
-    expand_mentions(&expand_skill_refs(text, root), root, linked)
+    if !text.contains(['@', '$']) {
+        return text.to_owned();
+    }
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        let suffix = &part[word.len()..];
+        if let Some(token) = word.strip_prefix('$').filter(|v| !v.is_empty()) {
+            // A skill name can't start with a digit/paren — `$5`, `$(x)`
+            // skip the filesystem lookup entirely.
+            let looks_like_name = token
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_');
+            let resolved = looks_like_name
+                .then(|| crate::skill::Catalog::new(root).load(token, None).ok())
+                .flatten();
+            if let Some(skill) = resolved {
+                out.push_str(&format!(
+                    "\n\n`<skill name=\"{token}\">`\n{}\n",
+                    agent_skills::prompt::for_user(&skill, &format!("${token}"))
+                ));
+            } else {
+                out.push_str(word);
+            }
+        } else if let Some(token) = word
+            .strip_prefix('@')
+            .filter(|v| !v.is_empty() && !v.starts_with('@'))
+        {
+            append_file(&mut out, token, &root_canon, linked);
+        } else {
+            out.push_str(word);
+        }
+        out.push_str(suffix);
+    }
+    out
+}
+
+fn append_file(
+    out: &mut String,
+    token: &str,
+    root_canon: &Path,
+    linked: &[agent_capabilities::LinkedRoot],
+) {
+    // Resolve inside the workspace, or inside a linked workspace for an
+    // absolute token — that is the only way to name a file the workspace
+    // root cannot reach. A relative token always means the workspace.
+    // `..`/`.` are normalized lexically first so a non-existent escape
+    // target is still caught (canonicalize fails on missing files).
+    let rel = Path::new(token);
+    let mut norm = PathBuf::new();
+    let mut escapes = rel.is_absolute();
+    for comp in rel.components() {
+        use std::path::Component::*;
+        match comp {
+            ParentDir => {
+                if !norm.pop() {
+                    escapes = true;
+                }
+            }
+            CurDir => {}
+            Normal(c) => norm.push(c),
+            RootDir | Prefix(_) => escapes = true,
+        }
+    }
+    let canon = if rel.is_absolute() {
+        rel.canonicalize().unwrap_or_else(|_| rel.to_path_buf())
+    } else {
+        let joined = root_canon.join(&norm);
+        joined.canonicalize().unwrap_or_else(|_| joined.clone())
+    };
+    let in_workspace = !escapes && canon.starts_with(root_canon);
+    let in_linked = linked.iter().any(|r| canon.starts_with(&r.path));
+    if !in_workspace && !in_linked {
+        out.push_str(&format!("`@{token}` (outside workspace — not inlined)"));
+
+        return;
+    }
+    let read_bounded = || -> std::io::Result<(Vec<u8>, u64)> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(&canon)?;
+        let total = file.metadata()?.len();
+        let mut buf = Vec::with_capacity((total as usize).min(MAX_MENTION_BYTES + 1));
+        file.take((MAX_MENTION_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        Ok((buf, total))
+    };
+    match read_bounded() {
+        Ok((bytes, total)) if !bytes.contains(&0) => {
+            let truncated = bytes.len() > MAX_MENTION_BYTES || total as usize > MAX_MENTION_BYTES;
+            let cut = if bytes.len() > MAX_MENTION_BYTES {
+                let mut n = MAX_MENTION_BYTES;
+                // Back off at most 3 bytes to avoid splitting a multi-byte UTF-8 sequence.
+                while n > 0 && (bytes[n] & 0b1100_0000) == 0b1000_0000 {
+                    n -= 1;
+                }
+                &bytes[..n]
+            } else {
+                &bytes[..]
+            };
+            let body = String::from_utf8_lossy(cut);
+            let trunc = if truncated {
+                let dropped = total.saturating_sub(cut.len() as u64);
+                format!("\n… ({dropped} bytes truncated)")
+            } else {
+                String::new()
+            };
+            let fence = backtick_fence(&body);
+            out.push_str(&format!(
+                "\n\n`<workspace-file path=\"{token}\">`\n{fence}\n{body}{trunc}\n{fence}\n"
+            ));
+        }
+        Ok(_) => {
+            out.push_str(&format!("`@{token}` (binary file — not inlined)"));
+        }
+        Err(_) => {
+            out.push_str(&format!("`@{token}` (not found — left as literal)"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -835,9 +786,23 @@ mod tests {
     }
 
     #[test]
+    fn inserted_content_is_never_expanded_as_user_input() {
+        let (_dir, root) = skill_ws();
+        std::fs::write(
+            root.join(".agents/skills/deploy/SKILL.md"),
+            "inspect @main.rs",
+        )
+        .unwrap();
+        std::fs::write(root.join("input.txt"), "$review @main.rs").unwrap();
+        let text = expand_user_tokens("use $deploy and @input.txt", &root, &[]);
+        assert_eq!(text.matches("@main.rs").count(), 2);
+        assert!(!text.contains("fn main") && !text.contains("Look for bugs"));
+    }
+
+    #[test]
     fn mid_text_skill_ref_inlines_body() {
         let (_d, root) = skill_ws();
-        let out = expand_skill_refs("用 $review 检查这段代码", &root);
+        let out = expand_user_tokens("用 $review 检查这段代码", &root, &[]);
         assert!(out.contains("<skill name=\"review\">"), "{out}");
         assert!(out.contains("Look for bugs."), "{out}");
         assert!(out.contains("invoked the `$review` skill"), "{out}");
@@ -849,11 +814,11 @@ mod tests {
     fn skill_refs_stay_literal_when_shell_or_unknown() {
         let (_d, root) = skill_ws();
         let t = "echo $HOME 和 $5 和 $(cmd) 和 $unknown";
-        assert_eq!(expand_skill_refs(t, &root), t);
+        assert_eq!(expand_user_tokens(t, &root, &[]), t);
     }
 
     #[test]
-    fn user_tokens_expand_dollar_then_at() {
+    fn user_tokens_expand_both_kinds_in_a_single_pass() {
         let (_d, root) = skill_ws();
         let out = expand_user_tokens("用 $review 检查 @main.rs", &root, &[]);
         assert!(out.contains("<skill name=\"review\">"), "{out}");

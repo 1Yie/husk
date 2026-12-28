@@ -488,9 +488,7 @@ pub(crate) fn append_instructions(out: &mut String, base: &Path, label: &str) {
 fn append_prompt_tail(out: &mut String, root: &Path, paths: &agent_paths::AppPaths) {
     append_instructions(out, &paths.config_dir, "user");
     append_instructions(out, root, "project");
-    out.push_str(&crate::rules::prompt_block(&crate::rules::discover_rules(
-        root, paths,
-    )));
+    out.push_str(&crate::rules::instructions(root, paths, true));
 }
 
 /// Where the re-rendered tail starts: the first of the two markers. The rules
@@ -1402,27 +1400,10 @@ impl SessionActor {
         let Some(content) = sys.content.as_mut() else {
             return;
         };
-        if self.prompt.owns(content) {
-            self.live_context
-                .set_observations(self.prompt.observations(&self.workspace_root, &self.paths));
-            *content = self.prompt.render(&self.workspace_root, &self.paths);
-            return;
-        }
-        // Custom and hook-managed prompts opt in to individual marked regions.
-        let mut rows = Vec::new();
-        if content.contains("<!-- skills -->") {
-            let (builtins, installed) = prompt::skill_rows(&self.workspace_root);
-            rows = builtins;
-            let catalog = agent_skills::prompt::catalog_lines(
-                &installed,
-                agent_skills::prompt::CATALOG_LIMIT,
-                agent_skills::prompt::DESC_CHARS,
-            );
-            *content = replace_block(content, "skills", &catalog);
-        }
+        let rows = self
+            .prompt
+            .refresh(content, &self.workspace_root, &self.paths);
         self.live_context.set_observations(rows);
-        let agents = crate::subagents::catalog(&self.workspace_root, &self.paths);
-        *content = replace_block(content, "subagents", &agents);
     }
 
     /// Bypass the serial pump while the engine is parked mid-turn.

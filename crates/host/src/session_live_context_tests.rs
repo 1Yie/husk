@@ -3094,3 +3094,80 @@ async fn desktop_is_installed_and_a_plain_turn_preserves_user_shots() {
     prompt(&mut actor, "ordinary prompt").await;
     assert_eq!(std::fs::read(attachment).unwrap(), b"user file");
 }
+
+#[tokio::test]
+async fn retry_preserves_the_attachment_snapshot_without_parsing_its_body() {
+    let f = Fixture::new();
+    std::fs::write(f.root.join("first.txt"), "see @second.txt").unwrap();
+    std::fs::write(f.root.join("second.txt"), "not requested").unwrap();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    f.provider.scripted.script_text("initial");
+    prompt(&mut actor, "inspect @first.txt").await;
+    std::fs::write(f.root.join("first.txt"), "changed").unwrap();
+    f.provider.scripted.script_text("retry");
+    actor.handle(UiCommand::Retry).await;
+    let requests = f.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let body = request.messages.last().unwrap().content.as_deref().unwrap();
+        assert!(body.contains("see @second.txt"), "{body}");
+        assert!(!body.contains("not requested") && !body.contains("changed"));
+    }
+}
+
+#[tokio::test]
+async fn resumed_custom_prompt_refreshes_only_the_generated_tail() {
+    let f = Fixture::new();
+    let history = vec![ChatMessage::system("custom prefix")];
+    let (mut actor, _channels) = SessionActor::resume(f.config("build"), 7, history);
+    for instruction in ["first rule", "second rule", ""] {
+        std::fs::write(f.root.join("AGENTS.md"), instruction).unwrap();
+        f.provider.scripted.script_text("answer");
+        prompt(&mut actor, "continue").await;
+        let seen = f.provider.requests.lock().unwrap();
+        let fixed = seen.last().unwrap().messages[0].content.as_deref().unwrap();
+        assert!(fixed.starts_with("custom prefix"));
+        for rule in ["first rule", "second rule"] {
+            assert_eq!(fixed.contains(rule), instruction == rule);
+        }
+    }
+}
+
+#[tokio::test]
+async fn hook_notes_are_request_data_and_never_persist_as_system_instructions() {
+    use agent_kernel::hooks::{AgentHook, HookAction};
+    struct Hook;
+    #[async_trait::async_trait]
+    impl AgentHook for Hook {
+        fn id(&self) -> &str {
+            "note"
+        }
+        async fn on_user_input(&self, input: &str) -> anyhow::Result<HookAction> {
+            Ok(if input == "first" {
+                HookAction::InjectSystemNote("fixture note".into())
+            } else {
+                HookAction::Continue
+            })
+        }
+    }
+    let f = Fixture::new();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    let mut chain = HookChain::new();
+    chain.register(Arc::new(Hook));
+    actor.set_hooks(chain);
+    for task in ["first", "second"] {
+        f.provider.scripted.script_text("answer");
+        prompt(&mut actor, task).await;
+    }
+    let has_note = |m: &ChatMessage| {
+        m.content
+            .as_deref()
+            .is_some_and(|s| s.contains("fixture note"))
+    };
+    let requests = f.provider.requests.lock().unwrap();
+    let note = requests[0].messages.iter().find(|m| has_note(m)).unwrap();
+    assert_eq!(note.role, Role::User);
+    assert_eq!(note.notice, Some(NoticeKind::Hidden));
+    assert!(!requests[1].messages.iter().any(has_note));
+    assert!(!actor.history().iter().any(has_note));
+}
