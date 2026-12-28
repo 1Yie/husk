@@ -629,13 +629,7 @@ pub fn run() -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    while !MemoryStore::close_if_idle(&db).map_err(anyhow::Error::msg)? {
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "Memory store still in use at shutdown"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    drain_memory(&db, deadline)?;
     result?;
     if automatic {
         // A lock alone cannot distinguish orderly shutdown from a crash.
@@ -647,6 +641,17 @@ pub fn run() -> Result<()> {
         receipt.as_file_mut().sync_all()?;
         receipt.persist(&retired)?;
         crate::format::sync(retired.parent().unwrap())?;
+    }
+    Ok(())
+}
+
+fn drain_memory(db: &Path, deadline: std::time::Instant) -> Result<()> {
+    while !MemoryStore::close_if_idle(db).map_err(anyhow::Error::msg)? {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "Memory store still in use at shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(25));
     }
     Ok(())
 }

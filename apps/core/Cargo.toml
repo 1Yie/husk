@@ -43,6 +43,9 @@ sha2 = "0.11"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Security"] }
 
+[dev-dependencies]
+husk-store = { workspace = true, features = ["test-support"] }
+
 [features]
 default = ["semantic", "wasm"]
 semantic = ["husk-host/semantic"]

@@ -52,11 +52,31 @@ fn lost_upgrade_owner_cannot_commit_while_disconnect_waits_for_the_lease() {
 
 #[test]
 fn opening_a_workspace_after_a_manager_panic_never_reuses_the_poisoned_state() {
+    // Exercise the actual process-wide store, without a parallel test owning
+    // an actor or replacing the data directory during shutdown.
+    const CHILD: &str = "HUSK_TEST_MANAGER_PANIC_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap()])
+            .env(CHILD, "1")
+            .env_remove("AGENT_SESSION_DB")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{output}{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let root = home.join("project");
     std::fs::create_dir(&root).unwrap();
     let core = test_service(&home);
+    husk_host::office::init_store(core.paths.data_dir.clone());
     let open = || Selection::open(&core, &root, None, false, None, true);
     let first = open().unwrap();
     let old = Arc::downgrade(&first.manager);
@@ -95,7 +115,11 @@ fn opening_a_workspace_after_a_manager_panic_never_reuses_the_poisoned_state() {
         });
     assert!(core.idle());
     drop(core);
-    assert!(MemoryStore::close_if_idle(&home.join("data/memory.db")).unwrap());
+    let db = home.join("data/memory.db");
+    assert_eq!(husk_store::app_data_dir().unwrap(), home.join("data"));
+    drain_memory(&db, std::time::Instant::now() + Duration::from_secs(10)).unwrap();
+    // The next owner must actually be able to acquire the database.
+    drop(redb::Database::open(&db).unwrap());
 }
 
 #[cfg(test)]
@@ -109,6 +133,7 @@ fn a_blocked_workspace_read_is_independent_of_controls_and_selection() {
     let b = tmp.path().join("b");
     std::fs::create_dir(&a).unwrap();
     std::fs::create_dir(&b).unwrap();
+    husk_store::enable_test_storage();
     let paths =
         agent_paths::AppPaths::new(tmp.path().join("config"), tmp.path().join("data"), ".husk");
     let (mgr, _events) =
@@ -161,6 +186,7 @@ fn submissions_require_the_active_workspace_and_session() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
+    husk_store::enable_test_storage();
     let paths =
         agent_paths::AppPaths::new(tmp.path().join("config"), tmp.path().join("data"), ".husk");
     let (mgr, _events) = SessionManager::spawn_at(Some(root), paths).unwrap();

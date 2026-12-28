@@ -198,6 +198,7 @@ mod tests {
 
     #[test]
     fn session_operations_reject_a_stale_workspace_before_touching_the_same_id() {
+        husk_store::enable_test_storage();
         let tmp = tempfile::tempdir().unwrap();
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
