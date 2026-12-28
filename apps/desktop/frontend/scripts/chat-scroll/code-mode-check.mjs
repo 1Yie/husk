@@ -443,26 +443,38 @@ export async function checkCodeMode(page, url, pageErrors) {
 
 	await go('virtual');
 	await page.waitForSelector('[data-step-mounted]');
-	await page.waitForTimeout(700);
+	const stream = page.locator('.stream-scroll');
 	const revealProgram = async () => {
-		for (let attempt = 0; attempt < 12; attempt++) {
-			await page.locator('.stream-scroll').hover();
-			await page.mouse.wheel(0, -100000);
-			await page.waitForTimeout(350);
-			if (await card().first().isVisible()) return;
-		}
-		throw new Error('virtual history did not reveal its Code Mode record');
+		// Each prepend restores the previous viewport. Continue only after
+		// that compensation, until the oldest card actually mounts.
+		await page.waitForFunction(
+			() => {
+				const el = document.querySelector('.stream-scroll');
+				if (el.querySelector('[aria-label="Code Mode"]')) return true;
+				if (el.scrollTop > 0) {
+					el.dispatchEvent(
+						new WheelEvent('wheel', { deltaY: -1000, bubbles: true })
+					);
+					el.scrollTop = 0;
+				}
+				return false;
+			},
+			undefined,
+			{ polling: 100 }
+		);
+		await card().first().waitFor();
 	};
+	await page.waitForFunction(
+		() => document.querySelector('.stream-scroll')?.scrollTop > 0
+	);
 	await revealProgram();
-	await card().first().waitFor();
 	await open();
 	await card().locator('[data-code-line]').first().waitFor();
-	await page.locator('.stream-scroll').evaluate((el) => {
+	await stream.evaluate((el) => {
 		el.scrollTop = el.scrollHeight;
 	});
-	await page.waitForTimeout(700);
+	await card().first().waitFor({ state: 'detached' });
 	await revealProgram();
-	await card().first().waitFor();
 	results.push('real virtual history reveal/remount');
 	await go('success');
 	await open();
