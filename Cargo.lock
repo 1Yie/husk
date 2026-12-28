@@ -3931,6 +3931,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "url",
 ]
 
@@ -3955,6 +3956,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "xxhash-rust",
 ]
 

@@ -6,6 +6,7 @@ description = "The coding product's semantics: plan/goal contracts and the codin
 license = "MIT"
 
 [dependencies]
+toml.workspace = true
 agent-kernel = { workspace = true }
 agent-capabilities = { workspace = true }
 husk-context.workspace = true

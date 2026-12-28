@@ -18,25 +18,18 @@ use agent_capabilities::WorkspaceCtx;
 use agent_kernel::turn_policy::TurnPolicy;
 use futures::FutureExt;
 
-use agent_kernel::tools::registry::{schema_for, ExecFn, ToolCtx, ToolError, ToolResult, ToolSpec};
+use agent_kernel::tools::registry::{ExecFn, ToolCtx, ToolError, ToolResult, ToolSpec};
 use agent_skills::SkillMetadata;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct SkillArgs {
-    /// Exact name from the current catalog. If unsure, omit and use list=true first.
     name: Option<String>,
-    /// Arguments for the skill. An object keyed by the names the skill
-    /// declares (`{"path": "src/x.rs"}`) is validated against them; a plain
-    /// string is passed through for free-form skills.
     #[serde(default)]
     args: Option<serde_json::Value>,
-    /// List a page of metadata, including entries absent from the initial index.
     #[serde(default)]
     list: Option<bool>,
-    /// Optional substring of the name or full description when listing.
     #[serde(default)]
     query: Option<String>,
-    /// Start at this result when listing.
     #[serde(default)]
     offset: Option<usize>,
 }
@@ -114,9 +107,7 @@ pub fn spec() -> ToolSpec {
 
     ToolSpec {
         name: "skill",
-        schema: schema_for::<SkillArgs>(
-            "Load only an exact name from the current skill catalog. If unsure, discover via list=true with optional query and offset (16 per page). Never guess names. If none matches, continue without a skill. Pass declared args as an object.",
-        ),
+        schema: crate::tool_catalog::schema::<SkillArgs>("skill"),
         // Reads instruction files only — no workspace mutation, so it is
         // auto-approved and stays available in plan mode.
         readonly: true,

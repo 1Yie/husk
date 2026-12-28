@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 
-use agent_kernel::tools::registry::{schema_for, Args, ToolCtx, ToolError, ToolResult, ToolSpec};
+use agent_kernel::tools::registry::{Args, ToolCtx, ToolError, ToolResult, ToolSpec};
 
 /// Whether the model has declared its plan this turn.
 #[repr(u8)]
@@ -35,12 +35,9 @@ impl PlanState {
 /// One step of the plan — a unit of work the executor walks top to bottom.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlanStep {
-    /// Short imperative title — the step list's headline.
     pub title: String,
-    /// What the step changes and why — enough to execute without re-asking.
     #[serde(default)]
     pub detail: String,
-    /// Repo-relative paths the step touches.
     #[serde(default)]
     pub files: Vec<String>,
 }
@@ -105,15 +102,10 @@ impl Default for PlanController {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SubmitPlanArgs {
-    /// One-paragraph outcome the plan achieves.
     summary: String,
-    /// Ordered implementation steps — each with a title, what it changes,
-    /// and the repo-relative files it touches.
     steps: Vec<PlanStep>,
-    /// How the result is proven — commands to run, checks to eyeball.
     #[serde(default)]
     verification: Vec<String>,
-    /// Known risks and open questions the approver should weigh.
     #[serde(default)]
     risks: Vec<String>,
 }
@@ -121,12 +113,7 @@ struct SubmitPlanArgs {
 pub fn spec_submit() -> ToolSpec {
     ToolSpec {
         name: "submit_plan",
-        schema: schema_for::<SubmitPlanArgs>(
-            "Submit the implementation plan — the plan-mode deliverable. Call ONCE when the \
-             analysis is complete: summary, ordered steps (title/detail/files), \
-             verification and risks. The user \
-             reviews this card and decides whether to execute it in build mode.",
-        ),
+        schema: crate::tool_catalog::schema::<SubmitPlanArgs>("submit_plan"),
         readonly: true, // control signal — declares, never mutates
         class: agent_kernel::tools::registry::ToolClass::Control,
         network: false,

@@ -67,7 +67,7 @@ fn hidden_texts(actor: &SessionActor) -> Vec<String> {
         .iter()
         .filter(|m| m.notice == Some(NoticeKind::Hidden))
         .filter_map(|m| m.content.clone())
-        .filter(|c| c.contains("目标尚未宣告完成"))
+        .filter(|c| c.contains(husk_coding::tool_catalog::PROMPTS.goal_nudge.as_str()))
         .collect()
 }
 

@@ -292,7 +292,7 @@ async fn waiting_parent(mode: &'static str, question: bool) {
             .history()
             .iter()
             .filter_map(|message| message.content.as_deref())
-            .filter(|body| body.contains("目标尚未宣告完成"))
+            .filter(|body| body.contains(husk_coding::tool_catalog::PROMPTS.goal_nudge.as_str()))
             .count(),
         0,
         "a live wait must not produce goal nudges"

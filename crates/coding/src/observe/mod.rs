@@ -24,7 +24,6 @@ mod shell;
 pub use ledger::ObservationLedger;
 pub use shell::{shell_observation, ObservationKind, ShellObservation};
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use agent_capabilities::WorkspaceCtx;
@@ -115,9 +114,11 @@ pub fn bash(inner: ToolSpec) -> ToolSpec {
                         .to_string()
                 })
             });
-            out.content.push('\n');
-            out.content
-                .push_str(&routing_note(&observation, unchanged.as_deref(), repeat));
+            let note = routing_note(&ctx, &observation, unchanged.as_deref(), repeat);
+            if !note.is_empty() {
+                out.content.push('\n');
+                out.content.push_str(&note);
+            }
             Ok(out)
         }
         .boxed()
@@ -144,11 +145,8 @@ fn settle(
     match result {
         Ok(mut out) => {
             if ledger.is_some_and(|l| l.record_ok(key, &out.content)) {
-                out.content.push_str(
-                    "\n[note: identical to the output this same call returned earlier — nothing \
-                     changed since. If that result is still in your context, work from it \
-                     instead of observing again.]",
-                );
+                out.content
+                    .push_str(crate::tool_catalog::PROMPTS.repeat.as_str());
             }
             Ok(out)
         }
@@ -160,19 +158,11 @@ fn settle(
                 return Err(e);
             }
             let mut message = e.to_string();
-            if matches!(e, ToolError::PathEscape(_)) {
-                message.push_str(
-                    "\n[note: the file tools reach the workspace and the workspaces linked to \
-                     it. To work in another directory, call `link_workspace` on its project root \
-                     (the user approves the grant), then run this call again; `bash` reads it \
-                     once but leaves nothing behind for the next edit.]",
-                );
+            if matches!(e, ToolError::PathEscape(_)) && available(ctx, "link_workspace") {
+                message.push_str(crate::tool_catalog::PROMPTS.escape.as_str());
             }
             if ledger.is_some_and(|l| l.record_err(key, &e.to_string())) {
-                message.push_str(
-                    "\n[note: this exact call already failed with this exact error. Change the \
-                     arguments or the approach — retrying it unchanged will fail again.]",
-                );
+                message.push_str(crate::tool_catalog::PROMPTS.failed.as_str());
             }
             Err(ToolError::Failed(message))
         }
@@ -193,10 +183,11 @@ fn note_file_change(ctx: &ToolCtx, content: &mut String) {
         return;
     };
     if let Some(old) = ledger.record_file(resolved, &hash) {
-        let _ = write!(
-            content,
-            "\n[note: this file changed since your previous read (content_hash {old} → {hash}) — \
-             line numbers and text from earlier reads of it are stale.]"
+        content.push_str(
+            &crate::tool_catalog::PROMPTS
+                .changed
+                .replace("{old}", &old)
+                .replace("{hash}", &hash),
         );
     }
 }
@@ -208,32 +199,51 @@ fn read_header(content: &str) -> Option<(&str, &str)> {
     Some((path, rest.strip_suffix(')')?))
 }
 
-fn routing_note(observation: &ShellObservation, unchanged: Option<&str>, repeat: bool) -> String {
+fn available(ctx: &ToolCtx, name: &str) -> bool {
+    let present = ctx
+        .active_registry
+        .read()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|r| r.spec(name).is_some());
+    present && crate::policy::exclusion(ctx, name).is_none()
+}
+
+fn routing_note(
+    ctx: &ToolCtx,
+    observation: &ShellObservation,
+    unchanged: Option<&str>,
+    repeat: bool,
+) -> String {
+    let p = &*crate::tool_catalog::PROMPTS;
     if repeat {
-        return "[routing: identical to the output this same command returned earlier — nothing \
-                changed since. Work from that result.]"
-            .into();
+        return p.bash_repeat.clone();
     }
-    if let Some(file) = unchanged {
-        return format!(
-            "[routing: `{file}` is unchanged since your smart_read of it (same content_hash). If \
-             that read covered these lines, reuse it; for other lines use smart_read `range`.]"
-        );
+    if let Some(file) = unchanged.filter(|_| available(ctx, "smart_read")) {
+        return p.unchanged.replace("{file}", file);
     }
-    let tools: Vec<&str> = observation
+    let tools: Vec<_> = observation
         .kinds
         .iter()
-        .map(|k| match k {
-            ObservationKind::Read => "smart_read (`range`/`search`)",
-            ObservationKind::Search => "smart_grep (`context` for surrounding lines)",
-            ObservationKind::List => "list_dir",
+        .filter_map(|k| {
+            let (name, text) = match k {
+                ObservationKind::Read => ("smart_read", &p.read),
+                ObservationKind::Search => ("smart_grep", &p.search),
+                ObservationKind::List => ("list_dir", &p.list),
+            };
+            available(ctx, name).then_some(text.as_str())
         })
         .collect();
-    format!(
-        "[routing: this command only looked at workspace files — {} does that with line \
-         numbers and a content_hash, and batch_execute runs several in one call. Keep bash for \
-         builds, tests, git and what the file tools cannot reach.]",
-        tools.join(" / ")
+    if tools.is_empty() {
+        return String::new();
+    }
+    p.routing.replace("{tools}", &tools.join(" / ")).replace(
+        "{batch}",
+        if available(ctx, "batch_execute") {
+            &p.batch
+        } else {
+            ""
+        },
     )
 }
 

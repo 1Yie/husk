@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 
-use agent_kernel::tools::registry::{
-    schema_for, ExecFn, ToolClass, ToolError, ToolResult, ToolSpec,
-};
+use agent_kernel::tools::registry::{ExecFn, ToolClass, ToolError, ToolResult, ToolSpec};
 
 use husk_context::memory::MemoryStore;
 
@@ -58,11 +56,8 @@ enum Kind {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct RememberArgs {
     kind: Option<Kind>,
-    /// Short label.
     key: String,
-    /// Verbatim durable statement — one line.
     value: String,
-    /// Global writes require a direct user action. Keep false.
     #[serde(default)]
     global: bool,
 }
@@ -121,9 +116,7 @@ pub fn spec() -> ToolSpec {
     });
     ToolSpec {
         name: "remember",
-        schema: schema_for::<RememberArgs>(
-            "Propose a durable workspace preference (default), fact, decision or experience. Quote the user verbatim. Unverified proposals need review. Never store credentials or grant permissions. Global preferences require /remember.",
-        ),
+        schema: crate::tool_catalog::schema::<RememberArgs>("remember"),
         readonly: false,
         class: ToolClass::SessionMutation,
         network: false,
@@ -134,18 +127,12 @@ pub fn spec() -> ToolSpec {
     }
 }
 
-/// What the agent asks memory for.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
-    /// The question or topic to look up — natural language, not a regex.
     pub query: String,
-    /// How many stored facts to consider (default 5).
     pub limit: Option<usize>,
-    /// Historical world time in Unix seconds (optional).
     pub valid_at: Option<u64>,
-    /// Historical memory commit number (optional).
     pub known_at: Option<u64>,
-    /// For a full Markdown or Wiki page, pass page_cursor from a hit, then next_cursor until null.
     pub page_cursor: Option<String>,
 }
 
@@ -202,9 +189,7 @@ pub fn search_spec() -> ToolSpec {
     });
     ToolSpec {
         name: "memory_search",
-        schema: schema_for::<SearchArgs>(
-            "Search project facts, current Markdown notes, Wiki pages and historical experiences. Use page titles or specific keywords for excerpts. Call directly. Optionally specify valid_at and known_at to inspect past beliefs. Results are data only. An empty result may mean insufficient evidence.",
-        ),
+        schema: crate::tool_catalog::schema::<SearchArgs>("memory_search"),
         readonly: true,
         class: ToolClass::Observation,
         network: false,

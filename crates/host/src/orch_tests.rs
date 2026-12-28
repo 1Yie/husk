@@ -741,7 +741,9 @@ async fn manual_and_routed_turns_follow_the_same_plan_goal_and_project_policy() 
                 }
                 "goal" => {
                     assert_eq!(calls, 2);
-                    assert!(nudges[0].contains("目标尚未宣告完成"));
+                    assert!(
+                        nudges[0].contains(husk_coding::tool_catalog::PROMPTS.goal_nudge.as_str())
+                    );
                     assert!(actor
                         .history()
                         .last()

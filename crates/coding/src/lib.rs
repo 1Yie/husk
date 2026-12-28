@@ -15,6 +15,7 @@ pub mod plan;
 pub mod policy;
 pub mod remember;
 pub mod skill;
+pub mod tool_catalog;
 pub mod tracker;
 
 use std::sync::Arc;

@@ -32,6 +32,7 @@ pub mod sandbox_prefs;
 pub mod session;
 pub mod session_manager;
 pub mod subagents;
+mod tool_text;
 pub mod todo_store;
 
 pub use husk_coding::skill;

@@ -62,44 +62,80 @@ impl CodingPolicy {
     }
 }
 
+/// Additional host restrictions on tools in a delegated registry. Apply both
+/// at discovery and dispatch, including calls absent from the current schema.
+pub struct DelegatedScope(pub Box<dyn Fn(&str) -> bool + Send + Sync>);
+
+fn allowed_by_host(ctx: &ToolCtx, name: &str) -> bool {
+    ctx.ext
+        .get::<DelegatedScope>()
+        .is_none_or(|scope| (scope.0)(name))
+}
+
+/// Request-only filtering, independent of execution permission.
+pub struct SchemaVisibility(pub Box<dyn Fn(&ToolCtx, &str) -> bool + Send + Sync>);
+
 /// Host capability checked when building each foreground request.
 pub struct DeviceScope(pub Box<dyn Fn(&str) -> bool + Send + Sync>);
 pub struct DesktopAvailable(pub Box<dyn Fn() -> bool + Send + Sync>);
 pub struct BrowserAvailable(pub Box<dyn Fn() -> bool + Send + Sync>);
 
+/// Diagnostics receive the existing decision, never a second grant check.
+#[derive(Default)]
+pub struct VisibilityTrace(pub std::sync::Mutex<std::collections::BTreeMap<String, &'static str>>);
+
+pub fn exclusion(ctx: &ToolCtx, name: &str) -> Option<&'static str> {
+    if ctx.depth == 0
+        && ctx
+            .ext
+            .get::<SchemaVisibility>()
+            .is_some_and(|v| !(v.0)(ctx, name))
+    {
+        return Some("unloaded");
+    }
+    if !allowed_by_host(ctx, name) {
+        return Some("child_scope");
+    }
+    if ctx
+        .ext
+        .get::<DeviceScope>()
+        .is_some_and(|scope| !(scope.0)(name))
+    {
+        return Some("device_scope");
+    }
+    match name {
+        "computer" | "ui_snapshot" | "screenshot" => (ctx.depth != 0
+            || !ctx.ext.get::<DesktopAvailable>().is_some_and(|d| (d.0)()))
+        .then_some("desktop_unavailable"),
+        _ if name.starts_with("browser_") => (ctx.depth != 0
+            || !ctx.ext.get::<BrowserAvailable>().is_some_and(|b| (b.0)()))
+        .then_some("browser_unavailable"),
+        "memory_search" | "remember" => (ctx.depth != 0
+            || ctx
+                .ext
+                .get::<crate::remember::MemoryHandle>()
+                .and_then(|h| h.get())
+                .is_none())
+        .then_some("memory_unavailable"),
+        _ => None,
+    }
+}
+
 #[async_trait::async_trait]
 impl TurnPolicy for CodingPolicy {
     fn advertise_tool(&self, ctx: &ToolCtx, name: &str) -> bool {
-        if ctx
-            .ext
-            .get::<DeviceScope>()
-            .is_some_and(|scope| !(scope.0)(name))
-        {
-            return false;
+        let reason = exclusion(ctx, name);
+        if ctx.depth == 0 {
+            if let Some(trace) = ctx.ext.get::<VisibilityTrace>() {
+                let mut reasons = trace.0.lock().unwrap();
+                if let Some(reason) = reason {
+                    reasons.insert(name.to_owned(), reason);
+                } else {
+                    reasons.remove(name);
+                }
+            }
         }
-        match name {
-            // Native tools are only usable with an explicit, live window grant.
-            // Omit the entire family on ordinary turns and in child contexts.
-            "computer" | "ui_snapshot" | "screenshot" => {
-                ctx.depth == 0 && ctx.ext.get::<DesktopAvailable>().is_some_and(|d| (d.0)())
-            }
-            _ if name.starts_with("browser_") => {
-                ctx.depth == 0
-                    && ctx
-                        .ext
-                        .get::<BrowserAvailable>()
-                        .is_some_and(|available| (available.0)())
-            }
-            "memory_search" | "remember" => {
-                ctx.depth == 0
-                    && ctx
-                        .ext
-                        .get::<crate::remember::MemoryHandle>()
-                        .and_then(|h| h.get())
-                        .is_some()
-            }
-            _ => true,
-        }
+        reason.is_none()
     }
 
     fn begin_turn(&self) {
@@ -122,9 +158,12 @@ impl TurnPolicy for CodingPolicy {
     async fn before_dispatch(
         &self,
         ctx: &ToolCtx,
-        _tool: &str,
+        tool: &str,
         _is_readonly: bool,
     ) -> Option<String> {
+        if !allowed_by_host(ctx, tool) {
+            return Some("Tool unavailable in the delegated session mode".into());
+        }
         if let Err(error) = ctx.root() {
             return Some(error.to_string());
         }
@@ -154,7 +193,7 @@ impl TurnPolicy for CodingPolicy {
             {
                 state.plan_followups += 1;
                 return Verdict::Nudge {
-                    hidden: "若方案已成型，请调用 `submit_plan` 提交结构化计划（summary/steps/verification/risks）；若本轮只是回答问题、没有方案要交付，直接结束即可。".into(),
+                    hidden: crate::tool_catalog::PROMPTS.plan_nudge.as_str().into(),
                 };
             }
 
@@ -166,9 +205,7 @@ impl TurnPolicy for CodingPolicy {
             {
                 state.goal_followups += 1;
                 return Verdict::Nudge {
-                    hidden:
-                        "目标尚未宣告完成 — 继续推进；确实无法前进时调用 `goal_blocked` 说明阻塞。"
-                            .into(),
+                    hidden: crate::tool_catalog::PROMPTS.goal_nudge.as_str().into(),
                 };
             }
         }
@@ -226,6 +263,23 @@ mod tests {
     use super::*;
     use agent_kernel::invocation_scope::{InvocationIdentity, InvocationScope};
     use agent_kernel::turn_policy::TurnView;
+
+    #[tokio::test]
+    async fn delegated_scope_filters_both_discovery_and_dispatch() {
+        let dir = workspace();
+        let mut ctx = ToolCtx::new().with_workspace(dir.path());
+        ctx.ext.insert(Arc::new(DelegatedScope(Box::new(|name| {
+            name != "office_get"
+        }))));
+        let policy = CodingPolicy::from_ctx(&ctx);
+        for (name, allowed) in [("office_get", false), ("smart_read", true)] {
+            assert_eq!(policy.advertise_tool(&ctx, name), allowed);
+            assert_eq!(
+                policy.before_dispatch(&ctx, name, true).await.is_none(),
+                allowed
+            );
+        }
+    }
 
     #[test]
     fn desktop_tools_require_a_live_foreground_grant() {

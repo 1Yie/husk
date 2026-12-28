@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 use serde::Deserialize;
 
-use agent_kernel::tools::registry::{schema_for, Args, ToolCtx, ToolError, ToolResult, ToolSpec};
+use agent_kernel::tools::registry::{Args, ToolCtx, ToolError, ToolResult, ToolSpec};
 
 /// The declared lifecycle state — the model's claim, not a verified fact.
 #[repr(u8)]
@@ -138,27 +138,19 @@ impl Default for GoalController {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct GoalCompleteArgs {
-    /// What was achieved — becomes the turn's final report.
     summary: String,
-    /// Model-REPORTED acceptance notes: the checks you ran and their
-    /// outcomes (tests passed, build green). Declared, not verified.
     reported_evidence: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct GoalBlockedArgs {
-    /// The concrete blocker — the missing decision, broken dependency, or
-    /// external action required. Becomes the turn's final report.
     reason: String,
 }
 
 pub fn spec_complete() -> ToolSpec {
     ToolSpec {
         name: "goal_complete",
-        schema: schema_for::<GoalCompleteArgs>(
-            "Declare the goal achieved — ends the turn. Only call this when the goal is \
-             verifiably met; a declared completion IS the result the user sees.",
-        ),
+        schema: crate::tool_catalog::schema::<GoalCompleteArgs>("goal_complete"),
         readonly: true, // auto-allowed control signal, not a filesystem read
         class: agent_kernel::tools::registry::ToolClass::Control,
         network: false,
@@ -172,10 +164,7 @@ pub fn spec_complete() -> ToolSpec {
 pub fn spec_blocked() -> ToolSpec {
     ToolSpec {
         name: "goal_blocked",
-        schema: schema_for::<GoalBlockedArgs>(
-            "Declare the goal unreachable — ends the turn with the blocker as the report. \
-             Call when you cannot make progress without outside input.",
-        ),
+        schema: crate::tool_catalog::schema::<GoalBlockedArgs>("goal_blocked"),
         readonly: true, // auto-allowed control signal
         class: agent_kernel::tools::registry::ToolClass::Control,
         network: false,
