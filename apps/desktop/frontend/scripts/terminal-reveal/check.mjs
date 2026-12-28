@@ -437,7 +437,21 @@ try {
 				return g;
 			};
 			const check = async () => {
-				const g = await layout();
+				// Preferences commit before the CSS resize finishes, especially
+				// under load. Compare geometry only once both cards have settled.
+				const gutter = mac ? 8 : 0;
+				const deadline = Date.now() + 5000;
+				let g = await layout();
+				while (
+					Date.now() < deadline &&
+					(Math.abs(g.surface.height - g.height) >= 0.1 ||
+						Math.abs(g.panel.height - g.height - gutter) >= 0.1 ||
+						Math.abs(g.dock.width - g.width) >= 0.1 ||
+						Math.abs(g.wrapperWidth - g.width - gutter) >= 0.1)
+				) {
+					await page.evaluate(() => new Promise(requestAnimationFrame));
+					g = await layout();
+				}
 				assert.deepEqual(
 					g.radii,
 					mac ? ['14px', '14px', '14px'] : ['0px', '0px', '0px']
@@ -1042,7 +1056,10 @@ try {
 			}
 			await terminalHandle.focus();
 			await page.keyboard.press('ArrowUp');
-			await page.waitForTimeout(400);
+			await page.waitForFunction(
+				() =>
+					window.workspacePanelsFixture.snapshot().terminal.panelHeight === 300
+			);
 			near((await check()).height, 300, 'terminal keyboard stores card height');
 			const t = await terminalHandle.boundingBox();
 			await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2);
@@ -1137,7 +1154,12 @@ try {
 			await page
 				.getByRole('button', { name: '收起工具侧栏', exact: true })
 				.click();
-			await page.waitForTimeout(400);
+			await page.waitForFunction(
+				() =>
+					document
+						.getElementById('workspace-tools-sidebar')
+						?.parentElement.getBoundingClientRect().width === 0
+			);
 			let g = await layout();
 			near(g.wrapperWidth, 0, 'closed dock removes its whole gutter');
 			near(g.chat.right, g.main.right, 'chat fills the closed dock slot');
