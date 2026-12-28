@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 agent-tool.workspace = true
 agent-capabilities = { workspace = true, features = ["desktop"] }
-agent-computer = { path = "../agent-computer" }
+agent-computer = { path = "../computer" }
 agent-paths.workspace = true
 agent-llm-core.workspace = true
 futures.workspace = true

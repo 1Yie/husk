@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "vendor/korei-ext/agent-computer", "vendor/korei-ext/agent-tools-computer"]
+members = ["apps/*", "crates/*", "vendor/korei-ext/computer", "vendor/korei-ext/tools-computer"]
 # Local-only application clients stay outside the shared workspace.
 exclude = [
     "crates/app-desktop",
@@ -95,5 +95,5 @@ debug = "line-tables-only"   # keep symbols for crash reports without full debug
 # Ship the two pending desktop fixes with independent checkouts. Remove these
 # workspace members and overrides together when the git revision includes them.
 [patch."https://github.com/1Yie/korei-ext.git"]
-agent-computer = { path = "vendor/korei-ext/agent-computer" }
-agent-tools-computer = { path = "vendor/korei-ext/agent-tools-computer" }
+agent-computer = { path = "vendor/korei-ext/computer" }
+agent-tools-computer = { path = "vendor/korei-ext/tools-computer" }

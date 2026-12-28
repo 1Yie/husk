@@ -15,7 +15,7 @@ build = "build.rs"
 # `Contents/MacOS/` is still unsigned.
 [[bin]]
 name = "husk-code-mode-worker"
-path = "../husk-host/src/bin/husk-code-mode-worker.rs"
+path = "../../crates/host/src/bin/husk-code-mode-worker.rs"
 
 [[bin]]
 name = "husk"
@@ -55,15 +55,15 @@ harness = false
 agent-testkit.workspace = true
 
 [dependencies]
-agent-context = { path = "../agent-context" }
+agent-context = { path = "../../crates/context" }
 agent-code-mode = { workspace = true }
 agent-kernel = { workspace = true }
-agent-store = { path = "../agent-store" }
-husk-host = { path = "../husk-host" }
-husk-terminal = { path = "../husk-terminal" }
+agent-store = { path = "../../crates/store" }
+husk-host = { path = "../../crates/host" }
+husk-terminal = { path = "../../crates/terminal" }
 agent-skills.workspace = true
 agent-ipc = { workspace = true }
-agent-llm = { path = "../agent-llm" }
+agent-llm = { path = "../../crates/llm" }
 agent-paths = { workspace = true }
 agent-sandbox = { workspace = true }
 dirs.workspace = true
