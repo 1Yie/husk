@@ -1,3 +1,4 @@
+import { activity } from './display-label';
 import type { ToolChipRow } from './index';
 
 import { parseControlReceipt, type ControlStep } from './control-receipt';
@@ -14,19 +15,7 @@ export interface BrowserBatchReport {
 	observationError?: string;
 }
 
-export const BROWSER_ACTION_VERBS: Record<string, string> = {
-	click: '点击',
-	fill: '填写',
-	press: '按键',
-	submit: '提交表单',
-	select: '选择',
-	scroll: '滚动',
-	hover: '悬停',
-	drag: '拖拽',
-	wait_for: '等待',
-	wait_for_load: '等待加载',
-	assert_text: '校验文本',
-};
+export const BROWSER_ACTION_VERBS = activity.verbs;
 
 function decodeQuoted(raw: string): string {
 	try {
@@ -48,11 +37,15 @@ function formatBrowserStepTarget(action: string, summary: string): string {
 		const dx = /deltaX=(-?\d+)/.exec(rest)?.[1];
 		if (dy && Number(dy)) {
 			const n = Number(dy);
-			parts.push(`${n < 0 ? '向上' : '向下'} ${Math.abs(n)}px`);
+			parts.push(
+				`${n < 0 ? activity.directions.up : activity.directions.down} ${Math.abs(n)}px`
+			);
 		}
 		if (dx && Number(dx)) {
 			const n = Number(dx);
-			parts.push(`${n < 0 ? '向左' : '向右'} ${Math.abs(n)}px`);
+			parts.push(
+				`${n < 0 ? activity.directions.left : activity.directions.right} ${Math.abs(n)}px`
+			);
 		}
 		if (ref) parts.push(ref);
 		return parts.join(' ') || '未移动';

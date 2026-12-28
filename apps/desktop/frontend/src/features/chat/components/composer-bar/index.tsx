@@ -1,3 +1,5 @@
+import { toolIconFor } from '../tool-chips/tool-activity';
+import { displayToolLabel } from '../tool-chips/display-label';
 // Composer — floating input bar with config.toml-based model selection & Orb-driven send button.
 
 import {
@@ -24,11 +26,7 @@ import {
 	CursorSparkles,
 	Globe,
 	Sparkles,
-	GitCompare,
-	FolderOpen,
-	Search,
 	ListCheck,
-	Wrench,
 	Image,
 	Image as ImageIcon,
 	Paperclip,
@@ -143,21 +141,9 @@ function isImeKeyDown(event: KeyboardEvent): boolean {
 	return event.isComposing || event.keyCode === 229;
 }
 
-/** Tool name → icon for the approval strip. */
 function toolIcon(name: string) {
-	const cls = 'h-3.5 w-3.5';
-	if (name === 'bash' || name === 'pty' || name === 'shell')
-		return <Terminal className={cls} />;
-	if (name === 'fuzzy_patch' || name === 'apply_patch')
-		return <GitCompare className={cls} />;
-	if (name === 'write_file' || name === 'fs_patch')
-		return <FileText className={cls} />;
-	if (name === 'list_dir' || name === 'read_dir')
-		return <FolderOpen className={cls} />;
-	if (name === 'grep' || name === 'smart_read' || name === 'fs_read')
-		return <Search className={cls} />;
-	if (name === 'todo') return <ListCheck className={cls} />;
-	return <Wrench className={cls} />;
+	const Icon = toolIconFor(name);
+	return <Icon className="h-3.5 w-3.5" />;
 }
 
 // A rejection or failed queue rollback can arrive after navigation. Keep
@@ -2038,7 +2024,9 @@ function ComposerBarContent({
 												transition-colors
 												hover:bg-[color-mix(in_srgb,var(--husk-black)_7%,transparent)]"
 										>
-											{pending.args || pending.diff || pending.toolName}
+											{pending.args ||
+												pending.diff ||
+												displayToolLabel(pending.toolName)}
 										</span>
 									</TooltipSimple>
 									{/* A refusal the host can turn into a grant offers that

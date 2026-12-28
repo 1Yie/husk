@@ -1,3 +1,4 @@
+import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -70,7 +71,7 @@ export function CodeModePublication({
 				: '待发布';
 	return (
 		<section
-			aria-label="Code Mode 私有改动"
+			aria-label={`${displayToolLabel('codemode')} 私有改动`}
 			className="flex min-w-0 flex-col gap-2 px-3 py-1 text-xs text-neutral-700"
 		>
 			{pending && (
@@ -106,7 +107,7 @@ export function CodeModePublication({
 					)}
 					{state?.drain_pending && <p>执行清理或持久审计仍在处理中。</p>}
 					{state?.audit_error && (
-						<p className="break-words text-error">
+						<p className="text-error break-words">
 							审计错误：{state.audit_error}
 						</p>
 					)}
@@ -119,7 +120,7 @@ export function CodeModePublication({
 							{blockers.map((operation, index) => (
 								<div key={index} className="min-w-0 select-text">
 									<p className="break-words">{operation.summary}</p>
-									<pre className="whitespace-pre-wrap break-all font-mono">
+									<pre className="font-mono break-all whitespace-pre-wrap">
 										{operation.tool} {JSON.stringify(operation.args)}
 									</pre>
 								</div>
@@ -129,7 +130,7 @@ export function CodeModePublication({
 				</>
 			)}
 			{error && (
-				<p role="alert" className="select-text break-words text-error">
+				<p role="alert" className="text-error break-words select-text">
 					{error}
 				</p>
 			)}
@@ -137,7 +138,7 @@ export function CodeModePublication({
 				open={!!discard}
 				onOpenChange={(open) => !open && setDiscard(undefined)}
 				title="丢弃当前私有改动？"
-				description="这会删除当前 Code Mode 私有视图中的改动，工作区中已发布的文件保持不变。"
+				description={`这会删除当前 ${displayToolLabel('codemode')} 私有视图中的改动，工作区中已发布的文件保持不变。`}
 				confirmLabel="丢弃改动"
 				onConfirm={() => discard && void resolve(discard, 'discard')}
 			/>

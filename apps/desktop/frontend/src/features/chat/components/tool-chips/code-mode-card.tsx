@@ -1,3 +1,4 @@
+import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
 import { mixedOperations } from './tool-activity';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ActivityChevron } from '../activity-chevron';
@@ -39,8 +40,8 @@ function ArtifactText({ children }: { children: ReactNode }) {
 				tabIndex={0}
 				role="region"
 				aria-label="执行输出"
-				className="max-h-72 select-text overflow-auto whitespace-pre font-mono
-					text-xs text-text-primary"
+				className="text-text-primary max-h-72 overflow-auto font-mono text-xs
+					whitespace-pre select-text"
 			>
 				{children}
 			</pre>
@@ -76,7 +77,7 @@ function OperationResult({
 		};
 	}, [open, owner, operation.result]);
 	return (
-		<div className="min-w-0 text-xs text-text-secondary">
+		<div className="text-text-secondary min-w-0 text-xs">
 			<button
 				type="button"
 				aria-expanded={open}
@@ -133,7 +134,7 @@ function OperationFailureGroup({
 				? '外部工具失败'
 				: '操作失败';
 	return (
-		<div className="min-w-0 text-xs text-text-secondary">
+		<div className="text-text-secondary min-w-0 text-xs">
 			<button
 				type="button"
 				aria-expanded={open}
@@ -408,11 +409,11 @@ export function CodeModeCard({
 	return (
 		<div
 			role="group"
-			aria-label="Code Mode"
+			aria-label={displayToolLabel('codemode')}
 			className="w-full min-w-0 overflow-hidden rounded-xl border
 				border-[color-mix(in_srgb,var(--husk-n200)_80%,transparent)]
-				[--code-bg:color-mix(in_srgb,var(--husk-n100)_45%,var(--husk-bg))]
-				bg-[color:var(--code-bg)]"
+				bg-[color:var(--code-bg)]
+				[--code-bg:color-mix(in_srgb,var(--husk-n100)_45%,var(--husk-bg))]"
 		>
 			<button
 				type="button"
@@ -441,15 +442,15 @@ export function CodeModeCard({
 						)}
 					/>
 				)}
-				<span className="shrink-0 text-xs font-medium text-text-primary">
-					Code Mode
+				<span className="text-text-primary shrink-0 text-xs font-medium">
+					{displayToolLabel('codemode')}
 				</span>
-				<span className="min-w-0 flex-1 truncate text-xs text-text-secondary">
+				<span className="text-text-secondary min-w-0 flex-1 truncate text-xs">
 					{current.summary}
 				</span>
 				<span
 					data-code-mode-status
-					className="shrink-0 text-xs text-text-secondary"
+					className="text-text-secondary shrink-0 text-xs"
 				>
 					{partial ? `${count} 个失败` : statusText}
 					{live && elapsed >= 1000 ? (
@@ -467,7 +468,7 @@ export function CodeModeCard({
 				</p>
 			)}
 			{pendingPublication && (
-				<p role="status" className="px-2.5 pb-2 text-xs text-text-secondary">
+				<p role="status" className="text-text-secondary px-2.5 pb-2 text-xs">
 					改动待发布
 				</p>
 			)}
@@ -476,13 +477,13 @@ export function CodeModeCard({
 				<div inert={!open} className="flex min-w-0 flex-col gap-3 px-2.5 pb-2">
 					<div className="min-w-0 space-y-0.5">
 						<p
-							className="break-words text-sm font-medium leading-5
-								text-text-primary"
+							className="text-text-primary text-sm leading-5 font-medium
+								break-words"
 						>
 							{current.summary}
 						</p>
 						{current.expectedEffect ? (
-							<p className="break-words text-xs leading-5 text-text-secondary">
+							<p className="text-text-secondary text-xs leading-5 break-words">
 								预期：{current.expectedEffect}
 							</p>
 						) : null}
@@ -490,7 +491,7 @@ export function CodeModeCard({
 					{executionError && (
 						<div
 							role="alert"
-							className="break-words text-xs text-rose-600 dark:text-rose-400"
+							className="text-xs break-words text-rose-600 dark:text-rose-400"
 						>
 							{executionError.kind}：{executionError.message}
 							{validLine != null && (
@@ -510,25 +511,25 @@ export function CodeModeCard({
 						</div>
 					)}
 					{!display && (
-						<p role="alert" className="text-xs text-text-secondary">
+						<p role="alert" className="text-text-secondary text-xs">
 							缺少结构化执行详情，保留此执行记录。
 							{detail && !detail.trim().startsWith('{') ? detail : ''}
 						</p>
 					)}
 					{!owner && (
-						<p role="alert" className="text-xs text-text-secondary">
+						<p role="alert" className="text-text-secondary text-xs">
 							执行来源缺失，无法读取程序和输出。
 						</p>
 					)}
 					{eventsError && (
-						<p role="alert" className="break-words text-xs text-rose-600">
+						<p role="alert" className="text-xs break-words text-rose-600">
 							{eventsError}
 						</p>
 					)}
 					<section className="min-w-0">
 						<div
-							className="mb-1 flex items-center justify-between gap-2 text-xs
-								font-medium text-text-primary"
+							className="text-text-primary mb-1 flex items-center
+								justify-between gap-2 text-xs font-medium"
 						>
 							<h4>程序</h4>
 							{program && (
@@ -547,7 +548,7 @@ export function CodeModeCard({
 							)}
 						</div>
 						{programError ? (
-							<p role="alert" className="break-words text-xs text-rose-600">
+							<p role="alert" className="text-xs break-words text-rose-600">
 								{programError}
 							</p>
 						) : program ? (
@@ -557,7 +558,8 @@ export function CodeModeCard({
 									tabIndex={0}
 									role="region"
 									aria-label="程序源码"
-									className="max-h-80 overflow-auto [--code-inset:0.25rem] px-[var(--code-inset)] font-mono text-xs"
+									className="max-h-80 overflow-auto px-[var(--code-inset)]
+										font-mono text-xs [--code-inset:0.25rem]"
 								>
 									<div className="@container [--line-bg:var(--code-bg)]">
 										<div className="min-w-max">
@@ -568,14 +570,14 @@ export function CodeModeCard({
 								<ScrollShadowsX scrollRef={source} />
 							</div>
 						) : (
-							<p className="text-xs text-text-secondary">
+							<p className="text-text-secondary text-xs">
 								{owner && display?.program
 									? '正在读取程序'
 									: '程序 artifact 不可用'}
 							</p>
 						)}
 						{program && (
-							<details className="mt-1 text-xs text-text-secondary">
+							<details className="text-text-secondary mt-1 text-xs">
 								<summary className="min-h-6 cursor-pointer">参数</summary>
 								<ArtifactText>
 									{JSON.stringify(program.params, null, 2)}
@@ -583,14 +585,14 @@ export function CodeModeCard({
 							</details>
 						)}
 					</section>
-					<section className="min-w-0 text-xs text-text-secondary">
+					<section className="text-text-secondary min-w-0 text-xs">
 						{responseError ? (
 							<p role="alert" className="break-words text-rose-600">
 								{responseError}
 							</p>
 						) : response ? (
 							<>
-								<h4 className="mb-1 font-medium text-text-primary">Console</h4>
+								<h4 className="text-text-primary mb-1 font-medium">Console</h4>
 								{response.console.length ? (
 									<ArtifactText>
 										{response.console
@@ -600,7 +602,7 @@ export function CodeModeCard({
 								) : (
 									<p>没有 Console 输出</p>
 								)}
-								<h4 className="mb-1 mt-2 font-medium text-text-primary">
+								<h4 className="text-text-primary mt-2 mb-1 font-medium">
 									返回值
 								</h4>
 								<ArtifactText>
@@ -621,8 +623,8 @@ export function CodeModeCard({
 						<button
 							type="button"
 							aria-expanded={detailsOpen}
-							className="inline-flex min-h-6 items-center gap-1.5 text-xs
-								font-medium text-text-primary"
+							className="text-text-primary inline-flex min-h-6 items-center
+								gap-1.5 text-xs font-medium"
 							onClick={() => setDetailsOpen((value) => !value)}
 						>
 							<span>执行详情</span>
@@ -648,7 +650,7 @@ export function CodeModeCard({
 									)
 								)}
 								{tools}
-								<ol className="text-xs text-text-secondary">
+								<ol className="text-text-secondary text-xs">
 									{current.stages.map((step, index) => (
 										<li
 											key={`${step.stage}-${index}`}

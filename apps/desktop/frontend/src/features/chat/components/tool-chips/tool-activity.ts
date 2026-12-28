@@ -43,7 +43,11 @@ import {
 	Users,
 	Wrench,
 } from '@keyline-icons/react';
-import { displayToolLabel } from './display-label';
+import {
+	activity as actions,
+	displayToolLabel,
+	toolPresentation,
+} from './display-label';
 import { DESKTOP_ACTION_VERBS, parseComputerBatch } from './desktop-batch';
 import { parseTodos } from '@/features/chat/components/todo-view/index';
 import type { OperationDisplay } from '@/lib/agent-ipc/code-mode';
@@ -57,106 +61,63 @@ type ToolActivityIcon = ComponentType<{
 }>;
 
 type Action = [icon: ToolActivityIcon, running: string, done: string];
-const read: Action = [FileText, '正在读取', '已读取'];
-const search: Action = [Search, '正在搜索', '已搜索'];
-const run: Action = [SquareTerminal, '正在运行', '已运行'];
-const edit: Action = [FilePenLine, '正在编辑', '已编辑'];
-const access: Action = [Globe, '正在访问', '已访问'];
-const ask: Action = [CircleHelp, '正在询问', '已询问'];
-/** Every installed tool has a row verb here, so no row falls back to the
- *  Title-Cased id with a wrench beside it. */
-const actions: Record<string, Action> = {
-	// Workspace.
-	smart_read: read,
-	read_file: read,
-	fs_read: read,
-	read,
-	list_dir: [FolderOpen, '正在查看目录', '已查看目录'],
-	smart_grep: search,
-	grep: search,
-	glob: search,
-	search,
-	web_search: search,
-	image_search: [Image, '正在搜索图片', '已搜索图片'],
-	// Shell.
-	bash: run,
-	shell: run,
-	exec_command: run,
-	run_command: run,
-	pty: run,
-	smart_test_runner: [FlaskConical, '正在运行测试', '已运行测试'],
-	bg_run: [Play, '正在启动后台任务', '已启动后台任务'],
-	service: [Server, '正在管理服务', '已管理服务'],
-	// Writes.
-	apply_patch: edit,
-	edit_file: edit,
-	write_file: edit,
-	fs_write: edit,
-	fuzzy_patch: [FilePenLine, '正在局部修改', '已局部修改'],
-	// Web and desktop.
-	web_fetch: access,
-	web_download: [Download, '正在下载', '已下载'],
-	view_image: [Eye, '正在查看图片', '已查看图片'],
-	screenshot: [Camera, '正在截图', '已截图'],
-	ui_snapshot: [Eye, '正在读取界面', '已读取界面'],
-	computer: [CursorSparkles, '正在操作桌面', '已操作桌面'],
-	browser_open: access,
-	browser_tabs: access,
-	browser_navigate: access,
-	browser_snapshot: [Eye, '正在读取页面', '已读取页面'],
-	browser_find: search,
-	browser_act: [Globe, '正在操作网页', '已操作网页'],
-	browser_wait: [Hourglass, '正在等待网页', '已等待网页'],
-	browser_extract: read,
-	browser_screenshot: [Camera, '正在截取网页', '已截取网页'],
-	// Kernel session tools.
-	ask_question: ask,
-	ask_parent: [MessageCircleQuestion, '正在向父代理提问', '已向父代理提问'],
-	answer_child: [MessageSquareReply, '正在回答子代理', '已回答子代理'],
-	link_workspace: [FolderSymlink, '正在关联工作区', '已关联工作区'],
-	batch_execute: [Blocks, '正在执行批量任务', '批量结果'],
-	delegate: [Users, '正在委派子代理', '已委派子代理'],
-	wait_child: [Hourglass, '正在等待子代理', '收到子代理结果'],
-	// Coding tools.
-	submit_plan: [ClipboardList, '正在提交计划', '已提交计划'],
-	remember: [BookmarkPlus, '正在记住', '已记住'],
-	memory_search: [Search, '正在检索记忆', '已检索记忆'],
-	goal_complete: [Target, '正在结束目标', '目标完成'],
-	goal_blocked: [OctagonAlert, '正在报告阻塞', '目标受阻'],
-	serena: [Network, '正在调用 Serena', '已调用 Serena'],
-	// Office documents.
-	office_create: [FilePlus2, '正在新建文档', '已新建文档'],
-	office_open: [FolderOpen, '正在打开文档', '已打开文档'],
-	office_close: [FileX, '正在关闭文档', '已关闭文档'],
-	office_save: [Save, '正在保存文档', '已保存文档'],
-	office_get: read,
-	office_query: search,
-	office_set: edit,
-	office_add: [FilePlus2, '正在添加内容', '已添加内容'],
-	office_remove: [Minus, '正在删除内容', '已删除内容'],
-	office_move: [Move, '正在移动内容', '已移动内容'],
-	office_batch: [Blocks, '正在批量修改文档', '已批量修改文档'],
-	office_merge: [Blocks, '正在合并文档', '已合并文档'],
-	office_import: [Import, '正在导入文档', '已导入文档'],
-	office_view: [Eye, '正在预览文档', '已预览文档'],
-	office_validate: [CircleCheck, '正在校验文档', '已校验文档'],
-	office_help: ask,
-	office_skill: [Sparkles, '正在加载文档技能', '已加载文档技能'],
-	office_raw: edit,
-	office_exec: run,
+// Only component references live here. The catalog assigns icons to tools.
+const icons: Record<string, ToolActivityIcon> = {
+	ArrowUpDown,
+	Clock,
+	Cursor,
+	TextCursor,
+	Keyboard,
+	Blocks,
+	BookmarkPlus,
+	Camera,
+	CircleCheck,
+	CircleHelp,
+	ClipboardList,
+	CursorSparkles,
+	Download,
+	Eye,
+	FilePenLine,
+	FilePlus2,
+	FileText,
+	FileX,
+	FlaskConical,
+	FolderOpen,
+	FolderSymlink,
+	Globe,
+	Hourglass,
+	Image,
+	Import,
+	ListChecks,
+	MessageCircleQuestion,
+	MessageSquareReply,
+	Minus,
+	Move,
+	Network,
+	OctagonAlert,
+	Play,
+	Save,
+	Search,
+	Server,
+	Sparkles,
+	SquareTerminal,
+	Target,
+	Users,
 };
-
-/** What a `todo` call did, in the reader's words — `add`/`start`/`done` are
- *  the tool's own vocabulary, not the chat's. */
-const TODO_WORDS: Record<string, [running: string, done: string]> = {
-	add: ['正在添加任务', '已添加任务'],
-	start: ['正在开始任务', '已开始任务'],
-	done: ['正在结束任务', '已完成任务'],
-	undone: ['正在重开任务', '已重开任务'],
-	remove: ['正在移除任务', '已移除任务'],
-	list: ['正在查看任务', '已查看任务'],
-	clear: ['正在清空任务', '已清空任务'],
-};
+function presentation(name: string) {
+	return (
+		toolPresentation(name) ??
+		(Object.hasOwn(actions.retired, name) ? actions.retired[name] : undefined)
+	);
+}
+export function toolIconFor(name: string): ToolActivityIcon {
+	const text = presentation(name);
+	return text && Object.hasOwn(icons, text.icon) ? icons[text.icon] : Wrench;
+}
+function catalogAction(name: string): Action | undefined {
+	const text = presentation(name);
+	if (text) return [toolIconFor(name), text.running, text.done];
+}
 
 /** The call's own args, as far as the row can read them. */
 function todoArgs(row: ToolChipRow): {
@@ -203,40 +164,11 @@ function todoCounts(row: ToolChipRow): string {
 	return totalCount > 0 ? `${doneCount}/${totalCount}` : '';
 }
 
-function computerStepIcon(action: string): ToolActivityIcon {
-	if (
-		action === 'type' ||
-		action === 'fill' ||
-		action === 'set_value' ||
-		action === 'select_text'
-	)
-		return TextCursor;
-	if (action === 'key' || action === 'hold_key' || action === 'press')
-		return Keyboard;
-	if (action === 'scroll') return ArrowUpDown;
-	if (action === 'wait' || action === 'wait_for' || action === 'wait_for_load')
-		return Clock;
-	if (
-		action === 'left_click_drag' ||
-		action === 'drag' ||
-		action === 'mouse_move'
-	)
-		return Move;
-	if (action === 'launch' || action === 'invoke' || action === 'submit')
-		return Play;
-	if (action === 'select') return ListChecks;
-	if (action === 'assert_text') return CircleCheck;
-	if (
-		action === 'click' ||
-		action === 'left_click' ||
-		action === 'right_click' ||
-		action === 'middle_click' ||
-		action === 'double_click' ||
-		action === 'hover' ||
-		action === 'cursor_position'
-	)
-		return Cursor;
-	return Wrench;
+export function computerStepIcon(action: string): ToolActivityIcon {
+	const icon = Object.hasOwn(actions.icons, action)
+		? actions.icons[action]
+		: '';
+	return Object.hasOwn(icons, icon) ? icons[icon] : Wrench;
 }
 
 function skillObject(text: string): Record<string, unknown> | undefined {
@@ -271,17 +203,24 @@ function skillAction(row: ToolChipRow) {
 		action = displayToolLabel('skill');
 		detail = loaded[1];
 	} else if (listed || args?.list === true) {
-		action = '查询技能';
+		action = actions.skill_query;
 		if (typeof args?.query === 'string') detail = args.query.trim();
 	} else if (typeof args?.name === 'string' && args.name.trim()) {
 		if (!done) action = displayToolLabel('skill');
 		detail = args.name.trim();
 	}
 	const prefix = done ? '已' : running ? '正在' : '';
+	const text = toolPresentation('skill')!;
+	const activity =
+		action === displayToolLabel('skill') && (done || running)
+			? done
+				? text.done
+				: text.running
+			: undefined;
 	return {
-		Icon: Sparkles,
-		name: action ?? '技能',
-		label: action ? prefix + action : '技能',
+		Icon: toolIconFor('skill'),
+		name: action ?? actions.skill_generic,
+		label: activity ?? (action ? prefix + action : actions.skill_generic),
 		detail,
 		localized: running || done,
 	};
@@ -302,13 +241,13 @@ export function toolAction(row: ToolChipRow) {
 	// reader nothing about what the agent is doing.
 	if (row.label === 'todo') {
 		const { action } = todoArgs(row);
-		const [running, done] = TODO_WORDS[action] ?? [
-			'正在更新任务',
-			'已更新任务',
-		];
+		const fallback = toolPresentation('todo')!;
+		const { running, done } = Object.hasOwn(actions.todo, action)
+			? actions.todo[action]
+			: fallback;
 		const name = displayToolLabel('todo');
 		return {
-			Icon: ListChecks,
+			Icon: toolIconFor('todo'),
 			name,
 			label:
 				row.status === 'done'
@@ -323,9 +262,7 @@ export function toolAction(row: ToolChipRow) {
 			localized: row.status === 'done' || row.status === 'running',
 		};
 	}
-	const action = Object.hasOwn(actions, row.label)
-		? actions[row.label]
-		: undefined;
+	const action = catalogAction(row.label);
 	const name = displayToolLabel(row.label);
 	const [Icon, running, done] = action ?? [Wrench, name, name];
 	const complete = row.status === 'done';
@@ -339,7 +276,7 @@ export function toolAction(row: ToolChipRow) {
 		name,
 		label,
 		detail: formatChipArgs(row),
-		localized: !!action && (active || complete),
+		localized: !!action && (active || complete) && label !== name,
 	};
 }
 
@@ -451,7 +388,9 @@ export function summarizeActivity(
 			mode: 'tools',
 			label: generic ? '正在调用' : label,
 			detail: [
-				active.label === 'codemode' && child ? 'Code Mode' : '',
+				active.label === 'codemode' && child
+					? displayToolLabel(active.label)
+					: '',
 				generic ? label : '',
 				detail,
 				running.length > 1 ? `${running.length} 项并行` : '',

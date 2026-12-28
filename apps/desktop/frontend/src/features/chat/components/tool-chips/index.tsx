@@ -299,7 +299,9 @@ export function toolActivityPreview(rows: ToolChipRow[]): string {
 	if (row) {
 		if (row.children?.some((item) => item.status === 'running')) {
 			const active = toolActivityPreview(row.children);
-			return row.label === 'codemode' ? `Code Mode 调用 ${active}` : active;
+			return row.label === 'codemode'
+				? `${displayToolLabel(row.label)} 调用 ${active}`
+				: active;
 		}
 		return preview(row);
 	}
@@ -500,7 +502,8 @@ export function ToolChips({
 						trace={
 							row.codeMode ?? {
 								executionId: '',
-								summary: row.chip || '执行 Code Mode 程序',
+								summary:
+									row.chip || `执行 ${displayToolLabel('codemode')} 程序`,
 								expectedEffect: '',
 								stage:
 									row.status === 'queued'

@@ -1,3 +1,4 @@
+import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
 import type {
 	CodeModeEventPayload,
 	CodeModeIdentity,
@@ -121,7 +122,10 @@ export function reduceCodeMode(
 		identity,
 		display,
 		operations,
-		summary: display.summary || current?.summary || '执行 Code Mode 程序',
+		summary:
+			display.summary ||
+			current?.summary ||
+			`执行 ${displayToolLabel('codemode')} 程序`,
 		expectedEffect: display.expected_effect || current?.expectedEffect || '',
 		stage: display.stage,
 		elapsedMs: display.elapsed_ms,

@@ -1,3 +1,4 @@
+import { activity } from './display-label';
 import { parseControlReceipt } from './control-receipt';
 import type { ToolChipRow } from './index';
 
@@ -24,32 +25,9 @@ export interface ComputerBatchReport {
 	observationError?: string;
 }
 
-export const DESKTOP_ACTION_VERBS: Record<string, string> = {
-	left_click: '左键单击',
-	right_click: '右键单击',
-	middle_click: '中键单击',
-	double_click: '双击',
-	mouse_move: '移动光标',
-	hover: '悬停',
-	left_click_drag: '拖拽',
-	type: '输入文字',
-	key: '按键',
-	hold_key: '长按按键',
-	scroll: '滚动',
-	wait: '等待',
-	cursor_position: '查看光标位置',
-	launch: '启动应用',
-	set_value: '设置控件值',
-	select_text: '选择文本',
-	invoke: '执行控件操作',
-};
+export const DESKTOP_ACTION_VERBS = activity.verbs;
 
-const SCROLL_DIRS: Record<string, string> = {
-	up: '向上',
-	down: '向下',
-	left: '向左',
-	right: '向右',
-};
+const SCROLL_DIRS = activity.directions;
 
 const BATCH_DONE_RE =
 	/^Completed (\d+) action\(s\)(?: in "((?:[^"\\]|\\.)*)")?\./;
