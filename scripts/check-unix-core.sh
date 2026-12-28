@@ -52,7 +52,7 @@ if [[ $mode == default ]]; then
   exit 0
 fi
 
-check_sandbox() {
+check_sandbox() (
   if [[ "$(uname -s)" == Linux ]]; then
     : "${HUSK_CODE_MODE_CGROUP:?requires a delegated cgroup v2 domain}"
     nice -n 10 cargo build --locked -p agent-sandbox --bin agent-sandbox-launcher "$@"
@@ -63,6 +63,19 @@ check_sandbox() {
   fi
   nice -n 10 cargo test --locked -p husk-worker --test worker_transport "$@" -- --format pretty --color never |
     require_tests isolated_worker_round_trip
+  # Cargo can hard-link binaries to its build directory. Exercise the installed
+  # layout without relaxing the runtime's single-link and permission checks.
+  package=$(mktemp -d)
+  trap 'rm -rf -- "$package"' EXIT
+  siblings=(husk-core husk-acp husk-code-mode-worker)
+  if [[ $(uname -s) == Linux ]]; then
+    siblings+=(agent-sandbox-launcher)
+  fi
+  for sibling in "${siblings[@]}"; do
+    test -x "$bin/$sibling"
+    install -m 755 "$bin/$sibling" "$package/$sibling"
+  done
+  bin=$package
   nice -n 10 python3 -B apps/core/tests/windows_ui.py "$bin/husk-core" --worker |
     require_line 'Installed Worker returned the computed result once alongside direct tools'
   nice -n 10 python3 -B apps/core/tests/windows_ui.py "$bin/husk-core" --worker --editor-first |
@@ -70,7 +83,7 @@ check_sandbox() {
       'ACP-started Core released both tickets and its profile after the desktop drain'
   acp --mcp
   acp --core --mcp
-}
+)
 
 # The Linux CI service uses the binaries built by the unprivileged lean job.
 if [[ $mode == delegated ]]; then
