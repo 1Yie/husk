@@ -1,35 +1,30 @@
-// Notification center — module-level pub/sub store feeding the sidebar bell,
-// plus the rule that decides what deserves a row. Producers hand it a kernel
-// event (`notifyForEvent`); the popover renders newest-first with an unread
-// badge on the trigger. One row per session: it carries that session's latest
-// state worth telling, not a log of every one. In-memory only — notifications
-// are session-scoped signals, not history.
-
-import { useSyncExternalStore } from 'react';
+// Session-scoped inbox. Pending prompts, turn failures and background
+// failures have independent lifetimes. Only the inbox holds private details.
+import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { toast } from '@/lib/toast';
 import type { AgentEventEnvelope, AgentState, UiEvent } from '@/types';
-import { isAppInFront, sendDesktopNotification } from '@/lib/desktop-notify';
+import {
+	isAppInFront,
+	onAppFront,
+	sendDesktopNotification,
+} from '@/lib/desktop-notify';
 import { playCue } from '@/lib/notification-sound';
 import { jobTone } from '@/lib/bg-jobs';
 import type { BgJob } from '@/features/chat/hooks/stream-view';
 
 /** `turn` — a turn ended on its own. `attention` — the agent is blocked on
- *  the user. `error` — it gave up. Drives the row's dot colour. */
+ *  the user. `error` — it gave up. Drives the status icon and colour. */
 export type NotificationKind = 'turn' | 'attention' | 'error';
 
-export interface AppNotification {
+export interface AppNotification extends NotificationInput {
 	id: number;
 	ts: number;
-	kind: NotificationKind;
-	title: string;
-	body?: string;
-	/** Session navigation target — clicking jumps to that conversation. */
-	root?: string;
-	session?: number;
 	read: boolean;
+	sessionTitle?: string;
 }
 
 export interface NotificationInput {
+	background?: boolean;
 	kind: NotificationKind;
 	title: string;
 	body?: string;
@@ -41,9 +36,7 @@ const MAX_ITEMS = 50;
 
 let items: AppNotification[] = [];
 let nextId = 1;
-/** `root:id` → sidebar title. The store only carries root+id; the app shell
- *  feeds the names (`setSessionTitles`) so the bell row and the desktop toast
- *  read the same label. */
+/** Sidebar title lookup for in-app rows and transient feedback only. */
 let titles: ReadonlyMap<string, string> = new Map();
 const listeners = new Set<() => void>();
 
@@ -57,34 +50,66 @@ function target(n: { root?: string; session?: number }) {
 	return `${n.root ?? ''}:${n.session ?? 0}`;
 }
 
+const dismissals = new Map<number, () => void>();
+
+function replaceItems(next: AppNotification[]) {
+	const live = new Set(next.filter((n) => !n.read).map((n) => n.id));
+	for (const [id, dismiss] of dismissals) {
+		if (live.has(id)) continue;
+		dismissals.delete(id);
+		dismiss();
+	}
+	items = next;
+	emit();
+}
+
+export function removeNotification(id: number) {
+	replaceItems(items.filter((n) => n.id !== id));
+}
+
 export function notify(input: NotificationInput): AppNotification {
+	const key = target(input);
 	const n: AppNotification = {
 		id: nextId++,
 		ts: Date.now(),
 		read: false,
+		sessionTitle: titles.get(key),
 		...input,
 	};
-	// The session's previous row is superseded, not stacked: a finish after a
-	// confirmation prompt makes that prompt stale, and a session that keeps
-	// failing must not bury every other conversation in the list.
-	items = [n, ...items.filter((old) => target(old) !== target(n))].slice(
-		0,
-		MAX_ITEMS
-	);
-	emit();
+	const next = [
+		n,
+		...items.filter((old) => {
+			if (target(old) !== key) return true;
+			if (old.kind === 'turn') return false;
+			if (old.kind === 'attention') return input.kind !== 'attention';
+			return input.kind !== 'error' || old.background !== input.background;
+		}),
+	];
+	// Keep outstanding requests and unread errors ahead of routine completions.
+	if (next.length > MAX_ITEMS) {
+		const priority = (row: AppNotification): number =>
+			row.kind === 'attention'
+				? 3
+				: row.read
+					? 0
+					: row.kind === 'error'
+						? 2
+						: 1;
+		const priorities = next.map(priority);
+		next.splice(priorities.lastIndexOf(Math.min(...priorities)), 1);
+	}
+	replaceItems(next);
 	return n;
 }
 
 export function markRead(id: number) {
 	if (!items.some((n) => n.id === id && !n.read)) return;
-	items = items.map((n) => (n.id === id ? { ...n, read: true } : n));
-	emit();
+	replaceItems(items.map((n) => (n.id === id ? { ...n, read: true } : n)));
 }
 
 export function markAllRead() {
 	if (!items.some((n) => !n.read)) return;
-	items = items.map((n) => ({ ...n, read: true }));
-	emit();
+	replaceItems(items.map((n) => ({ ...n, read: true })));
 }
 
 /** Opening a conversation reads everything it raised — the badge counts what
@@ -92,10 +117,9 @@ export function markAllRead() {
 export function markSessionRead(root: string, session: number) {
 	const key = target({ root, session });
 	if (!items.some((n) => !n.read && target(n) === key)) return;
-	items = items.map((n) =>
-		!n.read && target(n) === key ? { ...n, read: true } : n
+	replaceItems(
+		items.map((n) => (!n.read && target(n) === key ? { ...n, read: true } : n))
 	);
-	emit();
 }
 
 /** The session moved on from what it was blocked on — its prompt row asks
@@ -103,14 +127,14 @@ export function markSessionRead(root: string, session: number) {
 function dismissAttention(root: string, session: number) {
 	const key = target({ root, session });
 	if (!items.some((n) => n.kind === 'attention' && target(n) === key)) return;
-	items = items.filter((n) => !(n.kind === 'attention' && target(n) === key));
-	emit();
+	replaceItems(
+		items.filter((n) => !(n.kind === 'attention' && target(n) === key))
+	);
 }
 
 export function clearAll() {
 	if (items.length === 0) return;
-	items = [];
-	emit();
+	replaceItems([]);
 }
 
 function subscribe(fn: () => void) {
@@ -158,6 +182,12 @@ export function setSessionTitles(
 	)
 		return;
 	titles = next;
+	// Fill a late title once. A rename should not rewrite previous notifications.
+	items = items.map((n) =>
+		!n.sessionTitle && titles.get(target(n))
+			? { ...n, sessionTitle: titles.get(target(n)) }
+			: n
+	);
 	emit();
 }
 
@@ -169,9 +199,7 @@ export function useSessionTitles() {
 	);
 }
 
-/** What happened, and to which conversation — the bell row's title and the
- *  desktop toast's. A session the index does not know (yet) falls back to
- *  its number. */
+/** In-app feedback for a background conversation. */
 export function notificationHeadline(
 	n: { title: string; root?: string; session?: number },
 	index: ReadonlyMap<string, string> = titles
@@ -203,7 +231,7 @@ export function notificationFor(ev: UiEvent): NotificationInput | null {
 }
 
 function forState(st: AgentState): NotificationInput | null {
-	if (st === 'Finished') return { kind: 'turn', title: '会话已完成' };
+	if (st === 'Finished') return { kind: 'turn', title: '本轮已完成' };
 	if (typeof st !== 'object') return null;
 	if ('Failed' in st) {
 		return st.Failed === CANCEL_REASON
@@ -244,10 +272,16 @@ function forState(st: AgentState): NotificationInput | null {
  *  `bg_list` seed does not pass through here at all. */
 const toldFailures = new Map<string, Set<string>>();
 
-/** Forget a session's bookkeeping. Session ids are never reused, so nothing in
- *  the map can be read again — leaving the entry would only grow it. */
-export function forgetToldFailures(root: string, session: number) {
-	toldFailures.delete(target({ root, session }));
+/** Only confirmed deletion or removal is authoritative, never a partial page. */
+export function forgetSessionNotifications(root: string, session?: number) {
+	const matches = (key: string) =>
+		session === undefined
+			? key.slice(0, key.lastIndexOf(':')) === root
+			: key === target({ root, session });
+	for (const key of toldFailures.keys())
+		if (matches(key)) toldFailures.delete(key);
+	titles = new Map([...titles].filter(([key]) => !matches(key)));
+	replaceItems(items.filter((n) => !matches(target(n))));
 }
 
 /** A background job of this session failed since the last snapshot. */
@@ -276,6 +310,7 @@ function bgFailureFor(
 	for (const j of fresh) told.add(j.id);
 	return {
 		kind: 'error',
+		background: true,
 		title:
 			fresh.length === 1 ? '后台任务失败' : `${fresh.length} 个后台任务失败`,
 		body: fresh.map((j) => j.command).join('\n'),
@@ -329,20 +364,54 @@ export function notifyForEvent(
 	if (resolvesAttention(env.event)) dismissAttention(root, env.session);
 	const input =
 		notificationFor(env.event) ?? bgFailureFor(root, env.session, env.event);
-	if (input) playCue(input.kind);
+	if (input && env.native_feedback !== false) playCue(input.kind);
 	if (
 		root === foreground.root &&
 		env.session === foreground.id &&
+		!covered &&
 		isAppInFront()
 	) {
 		return null;
 	}
 	if (!input) return null;
 	const n = notify({ ...input, root, session: env.session });
-	sendDesktopNotification({
-		title: notificationHeadline(n),
-		body: n.body,
+	if (env.native_feedback === false) return n;
+	// Only fixed event labels and numeric ids may reach lock-screen previews.
+	const dismiss = sendDesktopNotification({
+		title: n.title,
+		body: '会话 #' + env.session,
 		target: { root, session: env.session },
 	});
+	if (dismiss) {
+		if (items.includes(n)) dismissals.set(n.id, dismiss);
+		else dismiss();
+	}
 	return n;
+}
+
+// A focused window may still show settings, onboarding or a loading skeleton.
+let covered = false;
+export function useNotificationVisibility(
+	root: string,
+	session: number,
+	obscured: boolean
+) {
+	useLayoutEffect(() => {
+		covered = obscured;
+		let timer: number | undefined;
+		const sync = () => {
+			window.clearTimeout(timer);
+			if (obscured || !root || !session || !isAppInFront()) return;
+			timer = window.setTimeout(() => {
+				if (isAppInFront()) markSessionRead(root, session);
+			}, 600);
+		};
+		sync();
+		const stop = onAppFront(sync);
+		return () => {
+			covered = false;
+			window.clearTimeout(timer);
+			stop();
+		};
+	}, [root, session, obscured]);
 }

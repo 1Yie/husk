@@ -22,14 +22,13 @@ import {
  *  rule uses, so a producer maps nothing. */
 export type Cue = 'turn' | 'attention' | 'error';
 
-/** Mirrors the `notification_sound` pref — on until a stored row says
- *  otherwise, the same rule as the desktop switch. */
-let enabled = true;
+// Remain silent until the stored preference is known.
+let enabled = false;
 
 /** Two cues inside this window are one event (a failed turn reports both the
  *  failure and the settle, and every session ends its turn). */
 const MIN_GAP_MS = 600;
-let lastPlayed = 0;
+let lastPlayed = -Infinity;
 
 /** Play one cue. Silent when switched off, or when the previous cue just
  *  played; a shell with no audio player is not an error the UI should show. */
@@ -44,13 +43,20 @@ export function playCue(cue: Cue) {
 /** Read the stored switch and follow later saves — the settings pane
  *  broadcasts `CONFIG_CHANGED_EVENT`. Called once at boot. */
 export function initNotificationSound(): () => void {
-	const read = () =>
+	let revision = 0;
+	const read = () => {
+		const current = ++revision;
+		enabled = false;
 		void getDefaultPrefs()
 			.then((p) => {
-				enabled = p.notification_sound !== false;
+				if (revision === current) enabled = p.notification_sound !== false;
 			})
 			.catch(() => {});
+	};
 	read();
 	window.addEventListener(CONFIG_CHANGED_EVENT, read);
-	return () => window.removeEventListener(CONFIG_CHANGED_EVENT, read);
+	return () => {
+		revision++;
+		window.removeEventListener(CONFIG_CHANGED_EVENT, read);
+	};
 }

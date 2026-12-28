@@ -1,3 +1,4 @@
+import { preferences } from '@/lib/desktop-preferences';
 import { create } from 'zustand';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -98,7 +99,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
 				} else {
 					set({ state: { status: 'available', info } });
 					const skipped =
-						localStorage.getItem(IGNORED_KEY) === info.latest ||
+						preferences.getItem(IGNORED_KEY) === info.latest ||
 						get().snoozed === info.latest;
 					if (!silent || !skipped) set({ open: true });
 				}
@@ -195,7 +196,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
 			!state.info.latest
 		)
 			return;
-		localStorage.setItem(IGNORED_KEY, state.info.latest);
+		preferences.setItem(IGNORED_KEY, state.info.latest);
 		set({ open: false });
 	},
 }));

@@ -5,9 +5,12 @@ import { mockCommand, tauri } from '@/test/tauri';
 /** The module throttles on `performance.now` and keeps that clock across the
  *  whole file, so every test picks its own moment. */
 let clock = 0;
-beforeEach(() => {
+beforeEach(async () => {
 	clock = 0;
 	vi.spyOn(performance, 'now').mockImplementation(() => clock);
+	const stop = initNotificationSound();
+	await settle();
+	return stop;
 });
 
 const cueCalls = () =>
@@ -24,7 +27,7 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 
 describe('cue playback', () => {
 	test('hands the tone to the shell', () => {
-		clock = 10_000;
+		clock = 10;
 		playCue('turn');
 		expect(cueCalls()).toHaveLength(1);
 		expect(cueCalls()[0][1]).toEqual({

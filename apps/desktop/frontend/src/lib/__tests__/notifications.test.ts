@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { toast } from '@/lib/toast';
 import {
 	clearAll,
+	forgetSessionNotifications,
+	removeNotification,
 	markAllRead,
 	markSessionRead,
 	notificationFor,
@@ -37,7 +39,11 @@ const foreground = { root: '/project', id: 1 };
 /** The pref read is a promise chain — one macrotask turn settles it. */
 const settle = () => new Promise((r) => setTimeout(r, 0));
 
-beforeEach(() => {
+beforeEach(async () => {
+	const stop = initDesktopNotify();
+	await settle();
+	stop();
+	vi.mocked(tauri.invoke).mockClear();
 	clearAll();
 	setSessionTitles([]);
 });
@@ -69,7 +75,7 @@ describe('notification rules', () => {
 	test('a finished turn is a turn notice', () => {
 		expect(notificationFor({ StateChanged: 'Finished' })).toEqual({
 			kind: 'turn',
-			title: '会话已完成',
+			title: '本轮已完成',
 		});
 	});
 
@@ -168,6 +174,20 @@ describe('cue sound', () => {
 });
 
 describe('delivery', () => {
+	test('a second subscribed window only updates its own notification list', async () => {
+		const result = notifyForEvent(
+			{
+				...env({ StateChanged: 'Finished' }, '/other', 2),
+				native_feedback: false,
+			},
+			foreground
+		);
+		expect(result).toMatchObject({ kind: 'turn', session: 2 });
+		expect(notificationsNow()).toHaveLength(1);
+		await Promise.resolve();
+		expect(playCue).not.toHaveBeenCalled();
+		expect(tauri.invoke).not.toHaveBeenCalled();
+	});
 	test('the foreground session in a focused window stays silent', () => {
 		expect(
 			notifyForEvent(env({ StateChanged: 'Finished' }), foreground)
@@ -175,7 +195,7 @@ describe('delivery', () => {
 		expect(notificationsNow()).toHaveLength(0);
 	});
 
-	test('a background session notifies and reaches the shell under its name', async () => {
+	test('a background notification keeps the session name out of OS previews', async () => {
 		setSessionTitles([
 			{ root: '/project', sessions: [{ id: 2, title: '重构解析器' }] },
 		]);
@@ -183,13 +203,13 @@ describe('delivery', () => {
 			env({ StateChanged: 'Finished' }, '/project', 2),
 			foreground
 		);
-		expect(n).toMatchObject({ kind: 'turn', title: '会话已完成', session: 2 });
+		expect(n).toMatchObject({ kind: 'turn', title: '本轮已完成', session: 2 });
 		await Promise.resolve();
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
 			op: 'notify',
 			payload: {
-				title: '会话已完成 — 重构解析器',
-				body: undefined,
+				title: '本轮已完成',
+				body: '会话 #2',
 				attention: false,
 				// Echoed back on a click — the toast's way into this conversation.
 				target: { root: '/project', session: 2 },
@@ -206,8 +226,8 @@ describe('delivery', () => {
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
 			op: 'notify',
 			payload: {
-				title: '会话已完成 — 会话 #9',
-				body: undefined,
+				title: '本轮已完成',
+				body: '会话 #9',
 				attention: false,
 				target: { root: '/project', session: 9 },
 			},
@@ -406,7 +426,8 @@ describe('background job failures', () => {
 			expect.objectContaining({
 				op: 'notify',
 				payload: expect.objectContaining({
-					title: '后台任务失败 — 构建',
+					title: '后台任务失败',
+					body: '会话 #21',
 					target: { root: '/project', session: 21 },
 				}),
 			})
@@ -475,10 +496,10 @@ describe('background job failures', () => {
 });
 
 describe('store', () => {
-	test('one row per session, carrying its latest state', () => {
-		notify({ kind: 'turn', title: '会话已完成', root: '/a', session: 1 });
+	test('new issues supersede routine completions and replace stale prompts', () => {
+		notify({ kind: 'turn', title: '本轮已完成', root: '/a', session: 1 });
 		notify({ kind: 'error', title: '会话出错', root: '/a', session: 1 });
-		notify({ kind: 'turn', title: '会话已完成', root: '/a', session: 2 });
+		notify({ kind: 'turn', title: '本轮已完成', root: '/a', session: 2 });
 		notify({
 			kind: 'attention',
 			title: '等待你的确认',
@@ -494,16 +515,16 @@ describe('store', () => {
 		expect(notificationsNow().map((n) => [n.kind, n.title, n.session])).toEqual(
 			[
 				['attention', '等待你的回答', 1],
-				['turn', '会话已完成', 2],
+				['turn', '本轮已完成', 2],
 				['error', '会话出错', 1],
 			]
 		);
 	});
 
 	test('reading a conversation reads everything it raised', () => {
-		notify({ kind: 'turn', title: '会话已完成', root: '/a', session: 2 });
+		notify({ kind: 'turn', title: '本轮已完成', root: '/a', session: 2 });
 		notify({ kind: 'error', title: '会话出错', root: '/a', session: 1 });
-		notify({ kind: 'turn', title: '会话已完成', root: '/b', session: 1 });
+		notify({ kind: 'turn', title: '本轮已完成', root: '/b', session: 1 });
 		markSessionRead('/a', 1);
 		expect(notificationsNow().map((n) => [n.root, n.session, n.read])).toEqual([
 			['/b', 1, false],
@@ -515,4 +536,83 @@ describe('store', () => {
 		clearAll();
 		expect(notificationsNow()).toHaveLength(0);
 	});
+});
+
+test('completion cannot overwrite a background or turn failure', () => {
+	const address = { root: '/a', session: 1 };
+	notify({
+		...address,
+		kind: 'error',
+		title: '后台任务失败',
+		background: true,
+	});
+	notify({ ...address, kind: 'error', title: '会话出错' });
+	notify({ ...address, kind: 'turn', title: '本轮已完成' });
+	expect(notificationsNow().map((n) => n.title)).toEqual([
+		'本轮已完成',
+		'会话出错',
+		'后台任务失败',
+	]);
+	for (let i = 2; i < 65; i++)
+		notify({ root: '/a', session: i, kind: 'turn', title: '本轮已完成' });
+	expect(notificationsNow()).toHaveLength(50);
+	expect(notificationsNow().filter((n) => n.kind === 'error')).toHaveLength(2);
+});
+
+test('a deleted session removes just its own notifications and cached title', () => {
+	setSessionTitles([{ root: '/a', sessions: [{ id: 1, title: '原始标题' }] }]);
+	const input = {
+		root: '/a',
+		session: 1,
+		kind: 'turn' as const,
+		title: '本轮已完成',
+	};
+	notify(input);
+	setSessionTitles([{ root: '/a', sessions: [{ id: 1, title: '新标题' }] }]);
+	expect(notificationsNow()[0].sessionTitle).toBe('原始标题');
+	notify({ ...input, root: '/a:sub' });
+	forgetSessionNotifications('/a', 1);
+	expect(notificationsNow().map((n) => n.root)).toEqual(['/a:sub']);
+	expect(notify(input).sessionTitle).toBeUndefined();
+	forgetSessionNotifications('/a');
+	expect(notificationsNow().map((n) => n.root)).toEqual(['/a:sub']);
+});
+
+test('a dismissed request withdraws its native notification even if the IPC reply is late', async () => {
+	mockCommand(
+		'agent_session',
+		() => ({ key: 'husk.test', success: true }),
+		'notify'
+	);
+	mockCommand('agent_session', () => null, 'dismiss_notification');
+	const row = notifyForEvent(
+		env({ StateChanged: { Failed: 'sensitive text' } }, '/project', 4),
+		foreground
+	)!;
+	removeNotification(row.id);
+	await settle();
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'notify',
+		payload: {
+			title: '会话出错',
+			body: '会话 #4',
+			attention: false,
+			target: { root: '/project', session: 4 },
+		},
+	});
+	expect(tauri.invoke).toHaveBeenCalledWith('agent_session', {
+		op: 'dismiss_notification',
+		payload: { key: 'husk.test' },
+	});
+});
+
+test('while stored preferences are loading no system notification escapes', async () => {
+	const stop = initDesktopNotify();
+	notifyForEvent(env({ StateChanged: 'Finished' }, '/other', 3), foreground);
+	expect(tauri.invoke).not.toHaveBeenCalledWith(
+		'agent_session',
+		expect.objectContaining({ op: 'notify' })
+	);
+	await settle();
+	stop();
 });

@@ -11,13 +11,13 @@ import {
 	CONFIG_CHANGED_EVENT,
 	getDefaultPrefs,
 	notifyDesktop,
+	dismissDesktopNotification,
 	type NotificationTarget,
 } from '@/lib/agent-ipc/sessions';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
-/** Mirrors the `desktop_notifications` pref — on until a stored row says
- *  otherwise (an untouched install has no row at all). */
-let enabled = true;
+// Remain silent until the stored preference is known.
+let enabled = false;
 
 /** The shell's own word on window focus. WebKitGTK keeps `document.hidden`
  *  false and `hasFocus()` true for a minimized window, so the DOM alone
@@ -40,10 +40,12 @@ export function isAppInFront(): boolean {
 export function onAppFront(fn: () => void): () => void {
 	frontListeners.add(fn);
 	window.addEventListener('focus', fn);
+	window.addEventListener('blur', fn);
 	document.addEventListener('visibilitychange', fn);
 	return () => {
 		frontListeners.delete(fn);
 		window.removeEventListener('focus', fn);
+		window.removeEventListener('blur', fn);
 		document.removeEventListener('visibilitychange', fn);
 	};
 }
@@ -57,21 +59,32 @@ export function sendDesktopNotification(n: {
 	// A hidden window (close-to-tray, minimized) has no surface at all, so the
 	// shell is also asked to draw attention to it. A merely unfocused one is
 	// still on screen and gets the toast only.
-	void notifyDesktop(n.title, n.body, document.hidden, n.target).catch(
-		() => {}
+	const sent = notifyDesktop(n.title, n.body, document.hidden, n.target).catch(
+		() => null
 	);
+	// A row can be read before the shell returns its request identifier.
+	return () => {
+		void sent.then((result) => {
+			if (result?.key)
+				void dismissDesktopNotification(result.key).catch(() => {});
+		});
+	};
 }
 
 /** Read the stored switch and follow later saves — the settings pane
  *  broadcasts `CONFIG_CHANGED_EVENT` — and track the window's native focus.
  *  Called once at boot. */
 export function initDesktopNotify(): () => void {
-	const read = () =>
+	let revision = 0;
+	const read = () => {
+		const current = ++revision;
+		enabled = false;
 		void getDefaultPrefs()
 			.then((p) => {
-				enabled = p.desktop_notifications !== false;
+				if (revision === current) enabled = p.desktop_notifications !== false;
 			})
 			.catch(() => {});
+	};
 	read();
 	window.addEventListener(CONFIG_CHANGED_EVENT, read);
 	let disposed = false;
@@ -80,7 +93,7 @@ export function initDesktopNotify(): () => void {
 		.then(() =>
 			getCurrentWindow().onFocusChanged(({ payload: focused }) => {
 				nativeFocus = focused;
-				if (focused) for (const fn of frontListeners) fn();
+				for (const fn of frontListeners) fn();
 			})
 		)
 		.then((stop) => {
@@ -90,6 +103,7 @@ export function initDesktopNotify(): () => void {
 		.catch(() => {});
 	return () => {
 		disposed = true;
+		revision++;
 		unlistenFocus?.();
 		nativeFocus = null;
 		window.removeEventListener(CONFIG_CHANGED_EVENT, read);
