@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -41,27 +41,53 @@ jobs:
         id: ort-cache
         uses: actions/cache/restore@v6
         with:
-          path: crates/app-tauri/onnxruntime
+          path: apps/desktop/onnxruntime
           key: onnxruntime-${{ env.ORT_VERSION }}-x86_64-apple-darwin-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('scripts/build-onnxruntime-macos-x86_64.sh') }}
       - name: Build ONNX Runtime on cache miss
         if: steps.ort-cache.outputs.cache-hit != 'true'
-        run: nice -n 10 bash scripts/build-onnxruntime-macos-x86_64.sh crates/app-tauri/onnxruntime
+        run: nice -n 10 bash scripts/build-onnxruntime-macos-x86_64.sh apps/desktop/onnxruntime
       - name: Save ONNX Runtime
         if: steps.ort-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: crates/app-tauri/onnxruntime
+          path: apps/desktop/onnxruntime
           key: ${{ steps.ort-cache.outputs.cache-primary-key }}
 
   changelog:
     name: Generate changelog
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      new_tag: ${{ steps.source.outputs.new_tag }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event.inputs.tag || github.sha }}
+          ref: ${{ github.sha }}
+
+      - name: Pin one commit for checks, packages and release notes
+        id: source
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            tag_sha=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              [[ "$tag_sha" == "$(git rev-parse HEAD)" ]]
+            fi
+            git checkout --detach "$tag_sha"
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            # Give git-cliff a local tag. Publishing creates the remote tag.
+            git tag -- "$RELEASE_TAG" HEAD
+            echo "new_tag=true" >> "$GITHUB_OUTPUT"
+          fi
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          [[ "$RELEASE_TAG" == "v$version" ]] || { echo "Expected v$version, got $RELEASE_TAG"; exit 1; }
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Install git-cliff
         run: |
@@ -84,9 +110,25 @@ jobs:
           path: changelog.md
           if-no-files-found: error
 
+  ci:
+    needs: changelog
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      source_sha: ${{ needs.changelog.outputs.source_sha }}
+
+  native:
+    needs: changelog
+    uses: ./.github/workflows/native.yml
+    permissions:
+      contents: read
+    with:
+      source_sha: ${{ needs.changelog.outputs.source_sha }}
+
   build:
     name: Build (${{ matrix.label }})
-    needs: changelog
+    needs: [changelog, ci, native]
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -122,16 +164,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.inputs.tag || github.sha }}
+          ref: ${{ needs.changelog.outputs.source_sha }}
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: crates/app-tauri/frontend/package-lock.json
+          cache-dependency-path: apps/desktop/frontend/package-lock.json
 
       - name: Install frontend dependencies
-        run: npm ci --prefix crates/app-tauri/frontend
+        run: npm ci --prefix apps/desktop/frontend
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -158,12 +200,12 @@ jobs:
         id: ort-cache
         uses: actions/cache/restore@v6
         with:
-          path: crates/app-tauri/onnxruntime
+          path: apps/desktop/onnxruntime
           key: onnxruntime-${{ env.ORT_VERSION }}-x86_64-apple-darwin-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('scripts/build-onnxruntime-macos-x86_64.sh') }}
 
       - name: Build ONNX Runtime from source (macOS Intel)
         if: matrix.target == 'x86_64-apple-darwin' && steps.ort-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build-onnxruntime-macos-x86_64.sh crates/app-tauri/onnxruntime
+        run: bash scripts/build-onnxruntime-macos-x86_64.sh apps/desktop/onnxruntime
 
       # Saved right away rather than in a post step, which only runs when the
       # whole job succeeds — a failed bundle must not cost another full build.
@@ -171,7 +213,7 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin' && steps.ort-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: crates/app-tauri/onnxruntime
+          path: apps/desktop/onnxruntime
           key: ${{ steps.ort-cache.outputs.cache-primary-key }}
 
       # An absolute ORT_LIB_LOCATION makes ort-sys skip its prebuilt download —
@@ -179,7 +221,7 @@ jobs:
       - name: Point ort-sys at the local ONNX Runtime (macOS Intel)
         if: matrix.target == 'x86_64-apple-darwin'
         run: |
-          echo "ORT_LIB_LOCATION=$GITHUB_WORKSPACE/crates/app-tauri/onnxruntime" >> "$GITHUB_ENV"
+          echo "ORT_LIB_LOCATION=$GITHUB_WORKSPACE/apps/desktop/onnxruntime" >> "$GITHUB_ENV"
           echo "ORT_PREFER_DYNAMIC_LINK=1" >> "$GITHUB_ENV"
 
       - name: Install Linux system dependencies
@@ -219,31 +261,72 @@ jobs:
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: bash "$RUNNER_TEMP/signing.sh" prepare
 
-      - name: Build and attach artifacts to the draft release
+      - name: Verify native Windows Core before packaging
+        if: runner.os == 'Windows'
+        timeout-minutes: 45
+        shell: pwsh
+        env:
+          HUSK_DISPOSABLE_WINDOWS_RUNNER: "yes"
+        run: ./scripts/check-windows-core.ps1 -Target '${{ matrix.target }}'
+
+      - name: Build local packages without publishing
         uses: tauri-apps/tauri-action@v0
         env:
           # Unpack the AppImage tooling instead of mounting it — the runner
           # then needs no FUSE runtime for the bundle step.
           APPIMAGE_EXTRACT_AND_RUN: "1"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HUSK_BUNDLE_TARGET: ${{ matrix.target }}
         with:
-          projectPath: crates/app-tauri
-          tagName: ${{ env.RELEASE_TAG }}
-          releaseName: "Husk ${{ env.RELEASE_TAG }}"
-          releaseDraft: true
-          prerelease: false
+          projectPath: apps/desktop
           args: --target ${{ matrix.target }} ${{ matrix.tauri_args }}
 
-      - name: Verify OfficeCLI sidecar
+      - name: Verify Core, ACP, Worker and OfficeCLI sidecars
         if: runner.os != 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           cli="target/${{ matrix.target }}/release/husk-officecli"
-          if [[ "$RUNNER_OS" == Windows ]]; then cli="$cli.exe"; fi
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=".exe"; cli="$cli.exe"; fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            test -x "$(dirname "$cli")/agent-sandbox-launcher"
+            test -x "apps/desktop/binaries/agent-sandbox-launcher-${{ matrix.target }}"
+            # Check the shipped layout and the CA roots required even for
+            # loopback models. The build directory can mask missing helpers.
+            bundle="$(dirname "$cli")/bundle"
+            deb=("$bundle"/deb/*.deb)
+            rpm_pkg=("$bundle"/rpm/*.rpm)
+            [[ ${#deb[@]} == 1 && ${#rpm_pkg[@]} == 1 ]]
+            depends=$(dpkg-deb -f "${deb[0]}" Depends)
+            requires=$(rpm -qp --requires "${rpm_pkg[0]}")
+            grep -Eq '(^|, *)ca-certificates(,|$)' <<< "$depends"
+            grep -Fxq 'ca-certificates' <<< "$requires"
+            grep -Eq '(^|, *)libgtk-layer-shell0(,|$)' <<< "$depends"
+            grep -Fxq 'gtk-layer-shell' <<< "$requires"
+            unpack=$(mktemp -d)
+            trap 'rm -rf "$unpack"' EXIT
+            dpkg-deb -x "${deb[0]}" "$unpack"
+            ldd "$unpack/usr/bin/husk" > "$unpack/libraries"
+            if grep 'not found' "$unpack/libraries"; then exit 1; fi
+            members=$(rpm -qpl "${rpm_pkg[0]}")
+            for exe in husk-core husk-acp husk-officecli husk-code-mode-worker agent-sandbox-launcher; do
+              test -x "$unpack/usr/bin/$exe"
+              grep -Fxq "/usr/bin/$exe" <<< "$members"
+            done
+            nice -n 10 python3 -B apps/core/tests/windows_ui.py "$unpack/usr/bin/husk-core" --large-history
+            nice -n 10 python3 -B apps/core/tests/windows_ui.py "$unpack/usr/bin/husk-core" --large-tools
+            nice -n 10 python3 -B apps/core/tests/windows_ui.py "$unpack/usr/bin/husk-core" --write-failure
+          fi
+          for sibling in husk-core husk-acp husk-code-mode-worker; do
+            test -s "$(dirname "$cli")/$sibling$suffix"
+          done
+          # Exercise the actual dynamic loader and check sibling versions.
+          core=$("$(dirname "$cli")/husk-core$suffix" --version)
+          acp=$("$(dirname "$cli")/husk-acp$suffix" --version)
+          [[ $core == "husk-core ${RELEASE_TAG#v}" && $acp == "husk-acp ${RELEASE_TAG#v}" ]]
           OFFICECLI_SKIP_UPDATE=1 OFFICECLI_NO_AUTO_RESIDENT=1 "$cli" --version
 
-      - name: Verify packaged macOS SDK and OfficeCLI
+      - name: Verify packaged macOS Core, sandbox, SDK and OfficeCLI
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -255,9 +338,14 @@ jobs:
           trap 'hdiutil detach "$mnt"' EXIT
           app="$mnt/Husk.app"
           test -x "$app/Contents/MacOS/husk-code-mode-worker"
+          test -x "$app/Contents/MacOS/husk-core"
+          test -x "$app/Contents/MacOS/husk-acp"
+          core=$("$app/Contents/MacOS/husk-core" --version)
+          acp=$("$app/Contents/MacOS/husk-acp" --version)
+          [[ $core == "husk-core ${RELEASE_TAG#v}" && $acp == "husk-acp ${RELEASE_TAG#v}" ]]
           # Preserve the upstream CoreCLR JIT entitlement through signing.
           cli="$app/Contents/MacOS/husk-officecli"
-          cmp "$cli" crates/app-tauri/binaries/husk-officecli
+          cmp "$cli" apps/desktop/binaries/husk-officecli
           OFFICECLI_SKIP_UPDATE=1 OFFICECLI_NO_AUTO_RESIDENT=1 "$cli" --version
           for notice in LICENSE NOTICE THIRD-PARTY-NOTICES.txt; do
             test -s "$app/Contents/Resources/third-party/officecli/$notice"
@@ -269,11 +357,42 @@ jobs:
           [[ $sdk_major =~ ^[0-9]+$ ]]
           [[ $sdk_major -ge ${{ matrix.minimum_sdk }} ]]
           bash "$RUNNER_TEMP/signing.sh" verify "$app"
+          # Run the signed sidecar from the mounted DMG. Standalone cargo
+          # binaries do not exercise the hardened runtime's executable pages.
+          nice -n 10 python3 -B apps/core/tests/windows_ui.py "$app/Contents/MacOS/husk-core" --sandbox-plugins --require-wasm
+          nice -n 10 python3 -B apps/core/tests/windows_ui.py "$app/Contents/MacOS/husk-core" --worker
+          nice -n 10 python3 -B apps/core/tests/windows_ui.py "$app/Contents/MacOS/husk-core" --worker --editor-first
+          nice -n 10 python3 -B apps/core/tests/windows_ui.py "$app/Contents/MacOS/husk-core" --write-failure
 
-      # tauri-action has already attached the bundle to the draft release, so a
-      # failure here flags a bad Intel build rather than preventing the upload:
-      # delete the draft, fix, and re-tag. The bundler removes Husk.app once the
-      # DMG is built (only `dmg` is a bundle target), so check the shipped DMG.
+      - name: Check Windows installer layouts on the disposable runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = "target/${{ matrix.target }}/release/bundle"
+          $msi = @(Get-ChildItem "$bundle/msi/*.msi")
+          $nsis = @(Get-ChildItem "$bundle/nsis/*-setup.exe")
+          if ($msi.Count -ne 1 -or $nsis.Count -ne 1) { throw "Missing or ambiguous Windows installers" }
+          $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path "$root/msi", "$root/nsis" | Out-Null
+          $extract = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/a `"$($msi[0].FullName)`" /qn TARGETDIR=`"$root\msi`""
+          if ($extract.ExitCode -ne 0) { throw "MSI administrative installation failed" }
+          $install = Start-Process $nsis[0].FullName -Wait -PassThru -ArgumentList "/S /D=$root\nsis"
+          if ($install.ExitCode -ne 0) { throw "NSIS installation failed" }
+          foreach ($kind in 'msi', 'nsis') {
+            $main = @(Get-ChildItem "$root/$kind" -File -Recurse -Filter husk.exe)
+            if ($main.Count -ne 1) { throw "Missing or ambiguous Husk executable in $kind" }
+            $dir = $main[0].DirectoryName
+            foreach ($sidecar in 'husk-core', 'husk-acp', 'husk-code-mode-worker', 'husk-officecli') {
+              if (!(Test-Path "$dir/$sidecar.exe" -PathType Leaf)) { throw "Missing $sidecar in $kind" }
+            }
+            foreach ($cli in 'husk-core', 'husk-acp') {
+              $version = & "$dir/$cli.exe" --version
+              if ($LASTEXITCODE -ne 0 -or $version -ne "$cli $($env:RELEASE_TAG.Substring(1))") { throw "$kind $cli version mismatch" }
+            }
+          }
+
       - name: Verify the bundled ONNX Runtime (macOS Intel)
         if: matrix.target == 'x86_64-apple-darwin'
         run: |
@@ -284,17 +403,50 @@ jobs:
           trap 'hdiutil detach "$mnt" -force' EXIT
           app="$mnt/Husk.app"
           test -x "$app/Contents/MacOS/husk-code-mode-worker"
+          test -x "$app/Contents/MacOS/husk-core"
+          test -x "$app/Contents/MacOS/husk-acp"
           bin="$app/Contents/MacOS/husk"
           test -f "$app/Contents/Frameworks/libonnxruntime.1.dylib"
           # grep reads captured output: piping `otool -l` straight into `grep -q`
           # SIGPIPEs otool and trips pipefail on a match.
-          deps=$(otool -L "$bin")
-          grep -q '@rpath/libonnxruntime.1.dylib' <<<"$deps"
-          load=$(otool -l "$bin")
-          grep -q '@executable_path/../Frameworks' <<<"$load"
+          for exe in "$bin" "$app/Contents/MacOS/husk-core"; do
+            deps=$(otool -L "$exe")
+            if [[ $exe == */husk-core ]] || grep -q 'libonnxruntime' <<<"$deps"; then
+              grep -q '@rpath/libonnxruntime.1.dylib' <<<"$deps"
+              load=$(otool -l "$exe")
+              grep -q '@executable_path/../Frameworks' <<<"$load"
+            fi
+            archs=$(lipo -archs "$exe")
+            [[ $archs == x86_64 ]]
+          done
           codesign --verify --deep --strict "$app"
-          archs=$(lipo -archs "$bin")
-          [[ $archs == x86_64 ]]
+
+      - name: Collect only the expected installers for this platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd "target/${{ matrix.target }}/release/bundle"
+          case "$RUNNER_OS" in
+            macOS)   patterns=('dmg/*.dmg') ;;
+            Linux)   patterns=('deb/*.deb' 'rpm/*.rpm') ;;
+            Windows) patterns=('msi/*.msi' 'nsis/*-setup.exe') ;;
+            *) exit 1 ;;
+          esac
+          mkdir verified
+          for pattern in "${patterns[@]}"; do
+            matches=($pattern)
+            [[ ${#matches[@]} == 1 && -s "${matches[0]}" ]]
+            cp "${matches[0]}" verified/
+          done
+
+      - name: Stage verified installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.target }}
+          if-no-files-found: error
+          compression-level: 0
+          path: target/${{ matrix.target }}/release/bundle/verified/
 
       - name: Remove macOS signing keychain and trust
         if: always() && runner.os == 'macOS' && steps.signing.outcome != 'skipped'
@@ -306,16 +458,51 @@ jobs:
 
   release:
     name: Publish release
-    needs: [changelog, build]
+    permissions:
+      contents: write
+    concurrency: release-${{ github.event.inputs.tag || github.ref_name }}
+    needs: [changelog, ci, native, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.changelog.outputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: changelog
 
-      - name: Fill release notes and publish
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: packages
+
+      - name: Publish the verified packages once
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ env.RELEASE_TAG }}
-        # --repo because this job never checks out — gh can't infer it from .git
-        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file changelog.md --draft=false --latest
+          NEW_TAG: ${{ needs.changelog.outputs.new_tag }}
+          SOURCE_SHA: ${{ needs.changelog.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SOURCE_SHA" ]]
+          else
+            [[ "$NEW_TAG" == true ]]
+          fi
+          # Never edit an existing release or replace an existing attachment.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            exit 1
+          fi
+          shopt -s nullglob
+          files=()
+          for pattern in '*.dmg' '*.deb' '*.rpm' '*.msi' '*-setup.exe'; do
+            matches=(packages/*/$pattern)
+            [[ ${#matches[@]} == 2 ]] || { echo "Expected two installers for $pattern"; exit 1; }
+            files+=("${matches[@]}")
+          done
+          [[ $(printf '%s\n' "${files[@]##*/}" | sort -u | wc -l) == ${#files[@]} ]]
+          gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
+            --title "Husk $TAG" --notes-file changelog.md --latest

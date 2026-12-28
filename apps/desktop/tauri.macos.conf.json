@@ -1,6 +1,6 @@
 {
   "bundle": {
-    "externalBin": [],
+    "externalBin": ["binaries/husk-core", "binaries/husk-acp", "binaries/husk-code-mode-worker"],
     "macOS": {
       "files": {
         "MacOS/husk-officecli": "binaries/husk-officecli"

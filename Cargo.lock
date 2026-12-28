@@ -3902,7 +3902,7 @@ checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "husk-acp"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "husk-ipc",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "husk-acp-server"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "agent-client-protocol",
  "agent-ipc",
@@ -3986,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "husk-core"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "agent-kernel",
  "agent-paths",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "husk-desktop"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "agent-ipc",
  "agent-llm-core",
@@ -4151,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "husk-ipc"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "husk-worker"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "agent-capabilities",
  "agent-code-mode",

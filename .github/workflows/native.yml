@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +29,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -39,11 +46,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libdbus-1-dev libssl-dev libgtk-layer-shell-dev
+            librsvg2-dev libdbus-1-dev libssl-dev libgtk-layer-shell-dev \
+            bubblewrap socat
+      - name: Test Core client isolation, restart and upgrade fencing
+        timeout-minutes: 55
+        shell: bash
+        run: |
+          ./scripts/check-unix-core.sh "${{ matrix.target }}"
+      - name: Test isolated processes, Worker and ACP MCP with cgroup v2 delegation
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          # Only the service manager runs as root. The test process must own
+          # and run inside this temporary domain, with no host policy changes.
+          sudo systemd-run --quiet --pipe --wait --collect \
+            --uid="$(id -un)" --gid="$(id -gn)" --property=Delegate=yes \
+            --working-directory="$PWD" --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
+            --setenv="CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            --setenv="CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}" \
+            --setenv="RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            --setenv="RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}" \
+            "$PWD/scripts/check-unix-core.sh" --delegated "${{ matrix.target }}"
       - name: Check desktop app and shared dependencies
-        run: nice -n 10 cargo check --locked -p husk --all-targets --target ${{ matrix.target }}
+        run: nice -n 10 cargo check --locked -p husk-desktop --all-targets --target ${{ matrix.target }}
       - name: Test desktop and browser control
-        run: nice -n 10 cargo test --locked -p agent-computer -p agent-tools-computer -p agent-browser --lib --target ${{ matrix.target }}
+        run: nice -n 10 cargo test --locked -p agent-computer -p agent-tools-computer -p husk-browser -p husk-device --lib --target ${{ matrix.target }}
 
   platform-check:
     name: Check (${{ matrix.target }})
@@ -62,6 +89,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -74,7 +103,22 @@ jobs:
       - run: cargo check --locked -p husk-terminal --no-default-features --all-targets --target ${{ matrix.target }}
       - name: Check Windows desktop app and native test harnesses
         if: runner.os == 'Windows'
-        run: cargo check --locked -p husk --all-targets --target ${{ matrix.target }}
+        run: cargo check --locked -p husk-desktop --all-targets --target ${{ matrix.target }}
       - name: Test Windows desktop and browser control
         if: runner.os == 'Windows'
-        run: cargo test --locked -p agent-computer -p agent-tools-computer -p agent-browser --lib --target ${{ matrix.target }}
+        run: cargo test --locked -p agent-computer -p agent-tools-computer -p husk-browser -p husk-device --lib --target ${{ matrix.target }}
+      - name: Test Core client isolation, restart and upgrade fencing
+        if: runner.os == 'macOS'
+        timeout-minutes: 55
+        shell: bash
+        env:
+          TMPDIR: /private/tmp
+        run: |
+          ./scripts/check-unix-core.sh "${{ matrix.target }}"
+      - name: Test Windows named pipes, ACP EOF, installer handoff, ACLs and AppContainer worker
+        if: runner.os == 'Windows'
+        timeout-minutes: 45
+        shell: pwsh
+        env:
+          HUSK_DISPOSABLE_WINDOWS_RUNNER: "yes"
+        run: ./scripts/check-windows-core.ps1 -Target '${{ matrix.target }}'

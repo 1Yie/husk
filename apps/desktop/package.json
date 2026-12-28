@@ -6,6 +6,8 @@
     "dev": "npm --prefix frontend run dev",
     "dev:macos": "npm run bundle:macos && open ../../target/debug/bundle/macos/Husk.app",
     "bundle:macos": "nice -n 10 cargo tauri build --debug --bundles app -c tauri.dev.conf.json5",
+    "desktop:dev": "node ../../scripts/prepare-core-bundle.mjs --dev && npm run dev",
+    "desktop:build": "node ../../scripts/prepare-core-bundle.mjs && npm run build",
     "build": "npm --prefix frontend run build"
   }
 }

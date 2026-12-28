@@ -22,6 +22,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 python3 - "$root" "$work" "$korei" "$extensions" <<'PY'
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,7 +30,7 @@ import sys
 
 root, work = map(Path, sys.argv[1:3])
 files = subprocess.check_output([
-    'git', '-C', str(root), 'ls-files', '--cached', '--others', '--exclude-standard', '-z',
+    'git', '-C', str(root), 'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '.', ':(exclude).scratch/**',
 ]).split(b'\0')
 for name in files:
     if not name:
@@ -43,6 +44,14 @@ for name in files:
         destination.symlink_to(source.readlink())
     elif source.is_file():
         shutil.copy2(source, destination)
+
+# Do not resolve the same package twice from two different path sources.
+# Keep vendored extensions when checking just the kernel.
+manifest = work / 'Cargo.toml'
+manifest.write_text(manifest.read_text().replace(', "vendor/korei/kernel"', ''))
+if sys.argv[4]:
+    text = re.sub(r',\s*"vendor/korei-ext/[^"]+"', '', manifest.read_text())
+    manifest.write_text(text)
 
 # Use the temporary workspace's auto-discovered config, not just a --config
 # argument: tests spawn cargo metadata subprocesses, which must see it too.
@@ -70,7 +79,7 @@ config.write_text(original + '\n' + '\n'.join(patches) + '\n')
 PY
 
 if [ "$#" -eq 0 ]; then
-    set -- test --offline -p agent-llm -p husk-host
+    set -- test --offline -p husk-llm -p husk-host
 fi
 printf 'Validating temporary Husk workspace against %s%s\n' "$korei" "${extensions:+ and $extensions}" >&2
 cd "$work"

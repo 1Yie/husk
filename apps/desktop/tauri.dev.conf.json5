@@ -14,9 +14,8 @@
 // plain `tauri build` ships correctly with no flag. Forgetting `-c` here only
 // costs a dev build its separate identity, whereas the reverse arrangement (a
 // release built on `dev.husk.app`) would be a shipped mistake — and on Linux
-// the identifier is inert at runtime (`enableGTKAppId` is off, and the app's
-// data dirs are hardcoded under `~/.local/share/husk`), so this default costs
-// nothing day to day.
+// the identifier is inert at runtime (`enableGTKAppId` is off). Both app
+// identifiers use the same Core process and the same ~/.husk directory.
 //
 // This file is JSON5 purely so these comments can live next to the value; the
 // CLI parses `-c` files as JSON5 regardless of the extension. Its name is

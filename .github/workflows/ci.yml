@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,21 +19,24 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: crates/app-tauri/frontend
+        working-directory: apps/desktop/frontend
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: crates/app-tauri/frontend/package-lock.json
+          cache-dependency-path: apps/desktop/frontend/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm run test:ci
-      - name: Install browser for bundled terminal CSP regression
-        run: npx playwright install --with-deps chromium
-      - name: Check bundled terminal under native CSP
-        run: npm run test:terminal:production -- --csp
+      - name: Install Chromium and WebKit for desktop regressions
+        run: npx playwright install --with-deps chromium webkit
+      - name: Check sessions, browser pages, scrolling, terminal CSP and resources
+        timeout-minutes: 30
+        run: bash ../../../scripts/check-frontend-e2e.sh
       - run: npm run build
       - name: Upload test and coverage reports
         if: always()
@@ -36,8 +44,8 @@ jobs:
         with:
           name: frontend-test-reports
           path: |
-            crates/app-tauri/frontend/coverage/
-            crates/app-tauri/frontend/test-results/
+            apps/desktop/frontend/coverage/
+            apps/desktop/frontend/test-results/
           if-no-files-found: ignore
           retention-days: 7
 
@@ -46,13 +54,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo metadata --locked --format-version 1 > /dev/null
       - run: ./scripts/check-deps.sh
 
   rust-core:
     runs-on: macos-latest
+    env:
+      TMPDIR: /private/tmp
+      # The main-window harness builds in its own target directory. Keep line
+      # numbers for backtraces without storing two full sets of debug symbols.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
-      - run: TMPDIR=/private/tmp nice -n 10 cargo test --locked -p agent-browser -p husk-terminal -p agent-coding -p agent-context -p agent-llm -p agent-store -p husk-host --no-fail-fast
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/frontend/package-lock.json
+      - run: npm ci --prefix apps/desktop/frontend
+      - run: nice -n 10 cargo test --locked -p husk-browser -p husk-terminal -p husk-coding -p husk-context -p husk-llm -p husk-store -p husk-device -p husk-host -p husk-worker --no-fail-fast
+      - run: nice -n 10 cargo test --locked -p husk-desktop --bin husk
+      - name: Test default Core with semantic loading and WASM
+        run: ./scripts/check-unix-core.sh --default
+      - name: Test Tauri browser and desktop windows with a temporary home
+        run: python3 -B scripts/check-macos-devices.py
+      - name: Test the macOS main window against the default Core
+        timeout-minutes: 60
+        run: nice -n 10 python3 -B scripts/check-desktop-flow.py target/debug

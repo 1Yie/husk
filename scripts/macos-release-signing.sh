@@ -24,7 +24,7 @@ fi
 }
 dir=${RUNNER_TEMP:?}/husk-signing
 kc=$dir/release.keychain-db
-config=crates/app-tauri/tauri.release-signing.json
+config=apps/desktop/tauri.release-signing.json
 system=/Library/Keychains/System.keychain
 
 case ${1:-} in

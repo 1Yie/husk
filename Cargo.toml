@@ -10,7 +10,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.5.5"
+version = "0.6.0"
 
 [workspace.dependencies]
 husk-acp-server = { path = "crates/acp" }

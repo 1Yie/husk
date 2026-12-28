@@ -1,4 +1,11 @@
 {
+  "bundle": {
+    "externalBin": ["binaries/husk-officecli", "binaries/husk-core", "binaries/husk-acp", "binaries/husk-code-mode-worker", "binaries/agent-sandbox-launcher"],
+    "linux": {
+      "deb": { "depends": ["ca-certificates", "libgtk-layer-shell0"], "recommends": ["bubblewrap"] },
+      "rpm": { "depends": ["ca-certificates", "gtk-layer-shell"], "recommends": ["bubblewrap"] }
+    }
+  },
   "app": {
     "windows": [
       {

@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Husk",
+  "mainBinaryName": "husk",
   "identifier": "husk.ingstar.im",
   "build": {
     "frontendDist": "./frontend/dist",
     "devUrl": "http://localhost:1420",
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "beforeDevCommand": "npm run desktop:dev",
+    "beforeBuildCommand": "npm run desktop:build"
   },
   "app": {
     "withGlobalTauri": true,
@@ -31,7 +32,7 @@
   },
   "bundle": {
     "active": true,
-    "externalBin": ["binaries/husk-officecli"],
+    "externalBin": ["binaries/husk-officecli", "binaries/husk-core", "binaries/husk-acp", "binaries/husk-code-mode-worker"],
     "resources": ["third-party/officecli/"],
     "targets": [
       "deb",
