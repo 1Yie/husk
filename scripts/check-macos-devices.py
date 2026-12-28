@@ -30,6 +30,11 @@ def build():
     for name in CASES:
         command.extend(["--test", name])
     command.extend(["--no-run", "--message-format=json-render-diagnostics"])
+    return artifacts(command, "test", CASES)
+
+
+def artifacts(command, kind, names):
+    # Test harnesses and ordinary binaries can live in unrelated Cargo directories.
     output = subprocess.check_output(command, cwd=ROOT, text=True)
     binaries = {}
     for line in output.splitlines():
@@ -38,12 +43,12 @@ def build():
             continue
         target = event["target"]
         name = target["name"]
-        if "test" in target["kind"] and name in CASES:
+        if kind in target["kind"] and name in names:
             if name in binaries:
-                raise RuntimeError(f"Ambiguous test artifact for {name}")
+                raise RuntimeError(f"Ambiguous Cargo artifact for {name}")
             binaries[name] = Path(event["executable"]).resolve(strict=True)
-    if binaries.keys() != CASES.keys():
-        raise RuntimeError(f"Missing test binaries: {CASES.keys() - binaries.keys()}")
+    if binaries.keys() != set(names):
+        raise RuntimeError(f"Missing Cargo binaries: {set(names) - binaries.keys()}")
     return binaries
 
 
@@ -108,8 +113,10 @@ if __name__ == "__main__":
         )
     # The standalone stop test bypasses the Core device channel. Exercise
     # that channel with a real minimized Tauri window and no renderer timers.
-    subprocess.run(["nice", "-n", "10", "cargo", "build", "--locked", "-p", "husk-core"],
-                   cwd=ROOT, check=True)
-    core = desktop.parent.parent / "husk-core"
+    core = artifacts(
+        ["nice", "-n", "10", "cargo", "build", "--locked", "-p", "husk-core",
+         "--bin", "husk-core", "--message-format=json-render-diagnostics"],
+        "bin", {"husk-core"},
+    )["husk-core"]
     subprocess.run(["nice", "-n", "10", sys.executable, "-B", "apps/core/tests/windows_ui.py",
                     core, "--native-wait", desktop], cwd=ROOT, check=True)

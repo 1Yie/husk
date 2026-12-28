@@ -308,6 +308,28 @@ fn native_update_barrier() {
     });
     let accepted = client.call(intent.clone()).unwrap();
     assert_eq!(accepted["state"], "accepted");
+    // Admission does not imply the undo has committed or released its actor.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let receipt = client
+            .call(serde_json::json!({
+                "op":"receipt", "id":id, "path":root, "request_id":"pre-update-undo"
+            }))
+            .unwrap();
+        assert_eq!(receipt["turn"], accepted["turn"]);
+        if receipt["state"] == "completed" {
+            let status = client
+                .session("stream_status", Some(id), root.to_str(), None)
+                .unwrap();
+            if status["stream"]["running"] == false {
+                break;
+            }
+        } else {
+            assert_eq!(receipt["state"], "accepted", "{receipt}");
+        }
+        assert!(Instant::now() < deadline, "undo did not settle: {receipt}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let guard = client.prepare_update().unwrap();
     wait(&mut old);
     let mut announced = false;

@@ -99,14 +99,20 @@ def check_tool(rows, name, expected, failed):
     assert result["content"] == expected, (name, result["content"][:120])
 
 
+def change_mode(window, target, command, mode):
+    window.call("command", **target, payload={command: {"mode": mode}})
+    info = window.call("model_info", **target, payload={"after_changes": True})
+    field = "active_agent_mode" if command == "SetAgentMode" else "active_permission_mode"
+    assert info[field] == mode, (field, mode, info[field])
+
+
 def exercise(stack,Window,connect,root,native):
     owner=Window(root=str(root),new_window=True)
     sel=owner.session["selection"]
     sid=sel["active"]
     target=dict(path=str(root),id=sid)
     peer=Window(root=str(root),id=sid)
-    owner.call("command",**target,payload={"SetPermissionMode":{"mode":"bypassPermissions"}})
-    time.sleep(.1)
+    change_mode(owner, target, "SetPermissionMode", "bypassPermissions")
     def start(index,mode="computer",error=False,**extra):
         params=dict(window=owner.id,id=sid,root=str(root),instance=sel["instance"],
             revision=sel["revision"],request_id="device-"+str(index),text=f"/{mode} pixel-proof-{index}")
@@ -212,8 +218,7 @@ def exercise(stack,Window,connect,root,native):
     peer.call("command",**target,payload={"SetPermissionMode":{"mode":"readOnly"}})
     send(conn,"device_poll",claim=token,error=True)
     complete(3)
-    peer.call("command",**target,payload={"SetPermissionMode":{"mode":"bypassPermissions"}})
-    time.sleep(.12)
+    change_mode(peer, target, "SetPermissionMode", "bypassPermissions")
     conn,_=start(5,"browser")
     token=pending(conn)
     send(conn,"device_poll",claim=token)
@@ -353,8 +358,7 @@ def exercise_auto(Window, connect, root):
         return send(conn, "attach_device", error=error, **dict(params, **extra))
 
     def permission(mode):
-        owner.call("command", **target, payload={"SetPermissionMode": {"mode": mode}})
-        time.sleep(.12)
+        change_mode(owner, target, "SetPermissionMode", mode)
 
     permission("bypassPermissions")
     submit("bad-revision", "auto-proof-text", error=True, offered=dict(native, revision=100))
@@ -392,8 +396,7 @@ def exercise_auto(Window, connect, root):
     complete("limited")
 
     for mode in ["plan", "build"]:
-        owner.call("command", **target, payload={"SetAgentMode": {"mode": mode}})
-        time.sleep(.12)
+        change_mode(owner, target, "SetAgentMode", mode)
         if mode == "plan":
             names = submit("planning", "auto-proof-screen")
             assert not names & (desktop | browser), names
