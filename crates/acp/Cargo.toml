@@ -1,0 +1,19 @@
+[package]
+name = "husk-acp-server"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Husk Agent Client Protocol v1 stdio server"
+
+[dependencies]
+agent-client-protocol = { version = "=5.10.0", features = ["stdio"] }
+agent-ipc.workspace = true
+agent-kernel.workspace = true
+getrandom = "0.4"
+husk-llm.workspace = true
+agent-paths.workspace = true
+husk-host.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["compat"] }

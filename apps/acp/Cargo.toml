@@ -1,0 +1,15 @@
+[package]
+name = "husk-acp"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Husk Agent Client Protocol v1 stdio server"
+
+[[bin]]
+name = "husk-acp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+
+husk-ipc.workspace = true
