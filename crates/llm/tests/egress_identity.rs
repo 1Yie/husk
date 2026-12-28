@@ -11,8 +11,8 @@ use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use agent_llm::types::ChatMessage;
-use agent_llm::{ModelParams, ProviderCompat, ProviderConfig, ProviderFactory, ProviderKind};
+use husk_llm::types::ChatMessage;
+use husk_llm::{ModelParams, ProviderCompat, ProviderConfig, ProviderFactory, ProviderKind};
 
 /// A throwaway HTTP server: every request head it sees is recorded, and each
 /// connection is answered with a 400 so the provider stops without waiting for
@@ -56,7 +56,7 @@ async fn capture_server() -> (String, Arc<Mutex<Vec<String>>>) {
 /// Run one request to completion (its failure is expected) and return the head
 /// the server saw.
 async fn request_head(
-    provider: Arc<dyn agent_llm::LlmProvider>,
+    provider: Arc<dyn husk_llm::LlmProvider>,
     seen: Arc<Mutex<Vec<String>>>,
 ) -> String {
     let mut stream = provider
@@ -94,7 +94,7 @@ fn config(base_url: String, affinity: Option<bool>) -> ProviderConfig {
 async fn a_request_names_the_client_and_its_conversation() {
     let (base, seen) = capture_server().await;
     let cfg = config(base, None);
-    agent_llm::factory::set_client_user_agent("husk/9.9.9");
+    husk_llm::factory::set_client_user_agent("husk/9.9.9");
     let provider =
         ProviderFactory::build_with_conversation(&cfg, None, Some("7:/workspace")).unwrap();
     let head = request_head(provider, seen).await;

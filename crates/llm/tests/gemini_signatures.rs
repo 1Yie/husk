@@ -3,12 +3,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_llm::sampler::{SampleRequest, Sampler};
-use agent_llm::types::ToolCallAssembler;
-use agent_llm::{
+use futures::StreamExt;
+use husk_llm::sampler::{SampleRequest, Sampler};
+use husk_llm::types::ToolCallAssembler;
+use husk_llm::{
     ChatMessage, ModelParams, ProviderConfig, ProviderFactory, ProviderKind, StreamChunk,
 };
-use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -433,7 +433,7 @@ async fn trace_hides_gemini_payloads_without_silencing_other_logs() {
     }))])
     .await;
     async {
-        tracing::trace!(target: "agent_llm::fixture", "husk-before-native-stream");
+        tracing::trace!(target: "husk_llm::fixture", "husk-before-native-stream");
         let cfg = gemini.config();
         let mut history = vec![ChatMessage::user("gemini-payload-marker")];
         let chunks = request(&cfg, "fixture-model", &history).await;
@@ -447,7 +447,7 @@ async fn trace_hides_gemini_payloads_without_silencing_other_logs() {
                 cached_tokens: Some(3),
             }
         )));
-        tracing::trace!(target: "agent_llm::fixture", "husk-after-native-stream");
+        tracing::trace!(target: "husk_llm::fixture", "husk-after-native-stream");
         let sampler = Sampler::new(ProviderFactory::build(&cfg).unwrap());
         let mut saw_error = false;
         let result = sampler
@@ -463,7 +463,7 @@ async fn trace_hides_gemini_payloads_without_silencing_other_logs() {
                 |chunk| {
                     if matches!(chunk, StreamChunk::Error(_)) {
                         saw_error = true;
-                        tracing::warn!(target: "agent_llm::fixture", "husk-provider-error");
+                        tracing::warn!(target: "husk_llm::fixture", "husk-provider-error");
                     }
                 },
                 |_| {},
@@ -472,7 +472,7 @@ async fn trace_hides_gemini_payloads_without_silencing_other_logs() {
             .await;
         assert!(result.is_err());
         assert!(saw_error);
-        tracing::error!(target: "agent_llm::fixture", "husk-sampler-error");
+        tracing::error!(target: "husk_llm::fixture", "husk-sampler-error");
 
         let mut other_cfg = other.config();
         other_cfg.kind = ProviderKind::OpenaiCompat;

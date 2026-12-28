@@ -1,4 +1,4 @@
-use agent_llm::{
+use husk_llm::{
     AppConfig, FastMode, FastModeConfig, ModelConfig, ModelOverride, ProviderConfig,
     ProviderFactory,
 };

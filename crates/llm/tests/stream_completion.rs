@@ -1,8 +1,8 @@
 //! Exercise the raw provider, bridge and sampler against offline SSE responses.
 use std::time::Duration;
 
-use agent_llm::sampler::{SampleRequest, Sampler, SamplerEvent};
-use agent_llm::{
+use husk_llm::sampler::{SampleRequest, Sampler, SamplerEvent};
+use husk_llm::{
     ChatMessage, ModelParams, ProviderConfig, ProviderFactory, ProviderKind, StreamChunk,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

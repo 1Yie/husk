@@ -10,9 +10,9 @@ use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use agent_llm::provider::LlmProvider;
-use agent_llm::types::{ChatMessage, StreamChunk};
-use agent_llm::{ModelParams, ProviderConfig, ProviderKind, RigProvider};
+use husk_llm::provider::LlmProvider;
+use husk_llm::types::{ChatMessage, StreamChunk};
+use husk_llm::{ModelParams, ProviderConfig, ProviderKind, RigProvider};
 
 const ANSWER: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"sequence_number\":1,\"delta\":\"hi\"}\n\n";
 const ANTHROPIC_ANSWER: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
@@ -77,7 +77,7 @@ async fn server(
     format!("http://{addr}/v1")
 }
 
-async fn stream(kind: ProviderKind, base: String) -> agent_llm::provider::BoxStream<StreamChunk> {
+async fn stream(kind: ProviderKind, base: String) -> husk_llm::provider::BoxStream<StreamChunk> {
     let cfg = ProviderConfig {
         kind,
         base_url: base,
@@ -101,7 +101,7 @@ async fn stream(kind: ProviderKind, base: String) -> agent_llm::provider::BoxStr
 
 /// Everything the provider hands up until `stop` says to quit.
 async fn collect(
-    mut s: agent_llm::provider::BoxStream<StreamChunk>,
+    mut s: husk_llm::provider::BoxStream<StreamChunk>,
     stop: impl Fn(&[StreamChunk]) -> bool,
 ) -> Vec<StreamChunk> {
     let mut out = Vec::new();

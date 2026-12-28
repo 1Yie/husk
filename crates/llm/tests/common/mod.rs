@@ -15,8 +15,8 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::StreamExt;
 
-use agent_llm::provider::{BoxStream, LlmProvider};
-use agent_llm::types::{ChatMessage, StreamChunk};
+use husk_llm::provider::{BoxStream, LlmProvider};
+use husk_llm::types::{ChatMessage, StreamChunk};
 
 pub struct ScriptedProvider {
     scripts: Mutex<VecDeque<Vec<StreamChunk>>>,
@@ -84,7 +84,7 @@ impl LlmProvider for ScriptedProvider {
         tools: Option<serde_json::Value>,
         _temperature: f32,
         _reasoning_effort: Option<&str>,
-        _params: &agent_llm::ModelParams,
+        _params: &husk_llm::ModelParams,
     ) -> anyhow::Result<BoxStream<StreamChunk>> {
         self.calls
             .lock()

@@ -5,11 +5,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use agent_llm::{
+use futures::StreamExt;
+use husk_llm::{
     ChatMessage, ModelParams, ProviderCompat, ProviderConfig, ProviderFactory, ProviderKind,
     StreamChunk,
 };
-use futures::StreamExt;
 use rig_core::providers::openai::responses_api::streaming::{
     classify_responses_payload, ResponsesEvent,
 };
@@ -240,7 +240,7 @@ async fn request_model(
 }
 
 fn stored_assistant(chunks: &[StreamChunk]) -> ChatMessage {
-    let mut calls = agent_llm::types::ToolCallAssembler::new();
+    let mut calls = husk_llm::types::ToolCallAssembler::new();
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut state = None;

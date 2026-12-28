@@ -45,13 +45,13 @@ static CLIENT_USER_AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new
 
 /// One `reqwest::Client` shared by every rig client — rustls-only TLS,
 /// generous total timeout for slow generations, short connect timeout.
-pub fn http_client() -> reqwest::Client {
+pub fn http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(client_user_agent())
         .timeout(Duration::from_secs(30 * 60))
         .connect_timeout(Duration::from_secs(15))
         .build()
-        .expect("reqwest client")
+        .map_err(anyhow::Error::from)
 }
 
 pub struct ProviderFactory;
@@ -116,7 +116,7 @@ impl ProviderFactory {
                 "api_key is plaintext in config.toml — prefer env: or keyring: indirection"
             );
         }
-        RigProvider::new(cfg, key, http_client(), observer, conversation)
+        RigProvider::new(cfg, key, http_client()?, observer, conversation)
             .map(|p| p.with_fast_mode(fast_mode))
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
             .map_err(FactoryError::Build)

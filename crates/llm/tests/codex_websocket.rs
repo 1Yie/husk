@@ -4,12 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_llm::sampler::{SampleRequest, Sampler, SamplerEvent};
-use agent_llm::{
+use futures::{SinkExt, StreamExt};
+use husk_llm::sampler::{SampleRequest, Sampler, SamplerEvent};
+use husk_llm::{
     ChatMessage, FastTier, LlmProvider, ModelParams, ProviderConfig, ProviderFactory, ProviderKind,
     StreamChunk,
 };
-use futures::{SinkExt, StreamExt};
 use rig_core::http_client::HeaderMap;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -742,7 +742,7 @@ fn failure(chunks: &[StreamChunk]) -> &str {
 }
 
 fn assistant(chunks: &[StreamChunk]) -> ChatMessage {
-    let mut calls = agent_llm::types::ToolCallAssembler::new();
+    let mut calls = husk_llm::types::ToolCallAssembler::new();
     let mut text = String::new();
     let mut state = None;
     for chunk in chunks {
@@ -804,7 +804,7 @@ async fn fast_priority_and_custom_overlays_survive_responses_websocket_conversio
     ))]])
     .await;
     let mut cfg = server.config();
-    cfg.models = vec![serde_json::from_value::<agent_llm::ModelConfig>(json!({
+    cfg.models = vec![serde_json::from_value::<husk_llm::ModelConfig>(json!({
         "id":"fixture-gpt",
         "samplingParams":{"service_tier":"auto","top_p":0.8},
         "fastMode":{"mode":"priority","params":{"gateway_fast":{"enabled":true}},
@@ -840,7 +840,7 @@ async fn ultra_fast_service_tier_survives_responses_websocket_conversion() {
     ))]])
     .await;
     let mut cfg = server.config();
-    cfg.models = vec![serde_json::from_value::<agent_llm::ModelConfig>(json!({
+    cfg.models = vec![serde_json::from_value::<husk_llm::ModelConfig>(json!({
         "id":"fixture-gpt",
         "samplingParams":{"service_tier":"auto"},
         "ultraFastMode":{"mode":"ultrafast"}
@@ -890,7 +890,7 @@ async fn assert_fast_replay_isolation(profile: Value, fast_model: &str) {
     ])
     .await;
     let mut cfg = server.config();
-    cfg.models = vec![serde_json::from_value::<agent_llm::ModelConfig>(json!({
+    cfg.models = vec![serde_json::from_value::<husk_llm::ModelConfig>(json!({
         "id":"fixture-gpt", "fastMode":profile
     }))
     .unwrap()
@@ -1822,7 +1822,7 @@ async fn idle_after_first_event(visible: bool) {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(result, Err(agent_llm::sampler::SampleError::IdleTimeout)),
+        matches!(result, Err(husk_llm::sampler::SampleError::IdleTimeout)),
         "{result:?}"
     );
     assert!(rx.try_recv().is_err());

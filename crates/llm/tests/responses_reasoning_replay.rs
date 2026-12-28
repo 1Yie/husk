@@ -19,8 +19,8 @@ use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use agent_llm::types::ChatMessage;
-use agent_llm::{ModelParams, ProviderCompat, ProviderConfig, ProviderFactory, ProviderKind};
+use husk_llm::types::ChatMessage;
+use husk_llm::{ModelParams, ProviderCompat, ProviderConfig, ProviderFactory, ProviderKind};
 
 /// A throwaway HTTP server: every request body it receives is recorded, and
 /// each connection is answered with a 400 so the provider stops without
@@ -102,14 +102,14 @@ async fn request_body(
 
     let mut first = ChatMessage::assistant("");
     first.reasoning = Some("check the suite".into());
-    first.tool_calls = Some(vec![agent_llm::types::ToolCall {
+    first.tool_calls = Some(vec![husk_llm::types::ToolCall {
         id: "c1".into(),
         name: "bash".into(),
         arguments: "{}".into(),
     }]);
     let mut second = ChatMessage::assistant("");
     second.reasoning = Some("read the failure".into());
-    second.tool_calls = Some(vec![agent_llm::types::ToolCall {
+    second.tool_calls = Some(vec![husk_llm::types::ToolCall {
         id: "c2".into(),
         name: "bash".into(),
         arguments: "{}".into(),
@@ -234,7 +234,7 @@ async fn compat_replays_reasoning_without_enabling_tools_or_exposing_it_as_text(
     let provider = ProviderFactory::build(&cfg).unwrap();
     let mut turn = ChatMessage::assistant("visible");
     turn.reasoning = Some("private reasoning".into());
-    turn.tool_calls = Some(vec![agent_llm::types::ToolCall {
+    turn.tool_calls = Some(vec![husk_llm::types::ToolCall {
         id: "call_1".into(),
         name: "read".into(),
         arguments: "{}".into(),

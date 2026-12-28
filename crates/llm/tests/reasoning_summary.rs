@@ -9,8 +9,8 @@ use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use agent_llm::types::{ChatMessage, StreamChunk};
-use agent_llm::{ModelParams, ProviderCompat, ProviderConfig, ProviderFactory, ProviderKind};
+use husk_llm::types::{ChatMessage, StreamChunk};
+use husk_llm::{ModelParams, ProviderCompat, ProviderConfig, ProviderFactory, ProviderKind};
 
 struct Reply {
     status: u16,

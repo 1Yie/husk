@@ -26,9 +26,8 @@
 //!   back to the API". [`REASONING_ID_PREFIX`] gives the item an id rig will
 //!   serialize; [`patch_responses_body`] strips it again and makes every step
 //!   that calls a tool or follows a tool result lead with reasoning.
-//! - **Stream-layer shims**: `HarmonyStripper` (harmony/gpt-oss control
-//!   tokens leaking into text/reasoning) and `CallStripper` (`[call: …]`
-//!   text-protocol escape hatch) run on rig's normalized deltas, unchanged.
+//! - Harmony control tokens are removed from text/reasoning. Only structured
+//!   provider events can create tool calls. Text and examples remain literal.
 use std::collections::{HashMap, HashSet};
 
 use std::sync::Arc;
@@ -2549,8 +2548,6 @@ struct MapState {
     usage_observer: Option<Arc<UsageObserver>>,
     text: HarmonyStripper,
     reasoning: HarmonyStripper,
-    /// `[call: …]` text-protocol recovery (OpenAI wires only).
-    call_stripper: Option<CallStripper>,
     /// internal_call_id → slot index, in first-seen order.
     slots: HashMap<Part, usize>,
     final_calls: std::collections::BTreeMap<usize, crate::types::ToolCall>,
@@ -2564,9 +2561,6 @@ struct MapState {
     has_reasoning: bool,
     gemini_calls: Vec<GeminiSignedCall>,
     done: bool,
-    /// Total streamed text chars — feeds CallStripper's detection heuristic
-    /// on OpenAI wires.
-    text_chars: usize,
     saw_text: bool,
     sensitive: HeaderMap,
 }
@@ -2583,8 +2577,6 @@ impl MapState {
             usage_observer,
             text: HarmonyStripper::new(),
             reasoning: HarmonyStripper::new(),
-            call_stripper: matches!(kind, WireKind::Compat | WireKind::Responses)
-                .then(CallStripper::new),
             slots: HashMap::new(),
             final_calls: Default::default(),
             next_slot: 0,
@@ -2595,7 +2587,6 @@ impl MapState {
             has_reasoning: false,
             gemini_calls: Vec::new(),
             done: false,
-            text_chars: 0,
             saw_text: false,
             sensitive: HeaderMap::new(),
         }
@@ -2620,27 +2611,7 @@ impl MapState {
                 if delta.is_empty() {
                     return out;
                 }
-                if let Some(stripper) = self.call_stripper.as_mut() {
-                    // Text-protocol echo — holds possible `[call:` fragments,
-                    // recovers completed calls into real ToolCalls.
-                    if let Some(safe) = stripper.feed(&delta) {
-                        if let Some(clean) = self.text.feed(&safe) {
-                            self.text_chars += clean.chars().count();
-                            out.push(StreamChunk::ContentDelta(clean));
-                        }
-                    }
-                    for c in stripper.take_recovered() {
-                        let slot = self.next_slot;
-                        self.next_slot += 1;
-                        out.push(StreamChunk::ToolCallDelta {
-                            slot,
-                            id: Some(c.id),
-                            name: Some(c.name),
-                            args_delta: c.arguments,
-                        });
-                    }
-                } else if let Some(clean) = self.text.feed(&delta) {
-                    self.text_chars += clean.chars().count();
+                if let Some(clean) = self.text.feed(&delta) {
                     out.push(StreamChunk::ContentDelta(clean));
                 }
             }
@@ -2718,11 +2689,6 @@ impl MapState {
                             arguments,
                         },
                     );
-                }
-                // A structured call means any held `[call:` fragment was the
-                // echo of this call — flush the stripper.
-                if let Some(stripper) = self.call_stripper.as_mut() {
-                    stripper.flush_call_line();
                 }
             }
             Ok(BridgeEvent::Final(f)) => {
@@ -2926,33 +2892,6 @@ impl MapState {
 
     fn drain(&mut self) -> Vec<StreamChunk> {
         let mut out = Vec::new();
-        if let Some(stripper) = self.call_stripper.as_mut() {
-            if stripper.in_call {
-                // Mid-`[call:` truncation — the held tail is call echo: try
-                // to recover a call, then drop the residue.
-                stripper.flush_call_line();
-            } else if !stripper.hold.is_empty() {
-                // Held tail is only a `[call:`-prefix candidate ("[", "[cal"
-                // — e.g. the model ends on "参见下方 [附录]"): ordinary text
-                // that must surface, not be dropped.
-                let tail = std::mem::take(&mut stripper.hold);
-                if let Some(clean) = self.text.feed(&tail) {
-                    if !clean.is_empty() {
-                        out.push(StreamChunk::ContentDelta(clean));
-                    }
-                }
-            }
-            for c in stripper.take_recovered() {
-                let slot = self.next_slot;
-                self.next_slot += 1;
-                out.push(StreamChunk::ToolCallDelta {
-                    slot,
-                    id: Some(c.id),
-                    name: Some(c.name),
-                    args_delta: c.arguments,
-                });
-            }
-        }
         if let Some(t) = self.text.flush() {
             out.push(StreamChunk::ContentDelta(t));
         }
@@ -3201,181 +3140,6 @@ fn map_rig_stream(
             }
         }
     }))
-}
-
-// ================================================================
-// CallStripper — `[call: name({json})]` text-protocol recovery
-// ================================================================
-
-/// Text-protocol escape hatch: some OpenAI-compatible backends echo tool
-/// invocations as literal `[call: name({json})]` lines in the text stream.
-/// Ported verbatim from the retired responses adapter.
-struct CallStripper {
-    /// Text held back because it might be a partial `[call:` prefix or
-    /// inside an unterminated `[call: …` line.
-    hold: String,
-    /// True once we've entered a `[call:` line (until `]` or newline).
-    in_call: bool,
-    /// The accumulating `[call: …` payload — parsed into a ToolCall on `]`.
-    call_buf: String,
-    /// Tool calls recovered from `[call: name({json})]` text lines.
-    recovered: Vec<crate::types::ToolCall>,
-}
-
-impl CallStripper {
-    fn new() -> Self {
-        Self {
-            hold: String::new(),
-            in_call: false,
-            call_buf: String::new(),
-            recovered: Vec::new(),
-        }
-    }
-
-    /// Feed a delta; returns the safe-to-emit text (None = fully held).
-    /// Byte-index scan over `hold` with two hold-back rules:
-    ///   * `[` near the end that could still become `[call:` → hold it (a
-    ///     `[` split across deltas used to leak the `call:` tail as text).
-    ///   * inside a call, `]` only terminates when followed by `\n` or held
-    ///     at buffer end — `]` inside JSON args (`result[j]`) must NOT end it.
-    fn feed(&mut self, delta: &str) -> Option<String> {
-        self.hold.push_str(delta);
-        let mut out = String::new();
-        let mut i = 0usize; // byte cursor into self.hold
-        let bytes = self.hold.as_bytes();
-        while i < bytes.len() {
-            if self.in_call {
-                match bytes[i] {
-                    b']' => match bytes.get(i + 1) {
-                        Some(b'\n') | Some(b'\r') => {
-                            // `]` + newline → call line ends. Parse + drop.
-                            if let Some(mut c) = parse_call_line(&self.call_buf) {
-                                c.id = recovered_call_id(&c.name);
-                                self.recovered.push(c);
-                            }
-                            self.call_buf.clear();
-                            self.in_call = false;
-                            i += 2; // skip `]` and the newline
-                            continue;
-                        }
-                        None => break, // `]` at buffer end — wait for next byte
-                        _ => {
-                            // `]` inside args (JSON index/array) — keep going.
-                            self.call_buf.push(']');
-                            i += 1;
-                            continue;
-                        }
-                    },
-                    _ => {
-                        let l = utf8_len(bytes[i]);
-                        self.call_buf.push_str(&self.hold[i..i + l]);
-                        i += l;
-                        continue;
-                    }
-                }
-            }
-            if bytes[i] == b'[' {
-                let rest = &self.hold[i..];
-                if rest.starts_with("[call:") {
-                    self.in_call = true;
-                    self.call_buf.clear();
-                    i += "[call:".len();
-                    // The echo usually follows a newline we already emitted —
-                    // pop it so no blank line remains.
-                    if out.ends_with('\n') {
-                        out.pop();
-                    }
-                    continue;
-                }
-                if "[call:".starts_with(rest) {
-                    break; // `[` / `[ca` / `[call` at buffer end — hold it
-                }
-                out.push('[');
-                i += 1;
-                continue;
-            }
-            let l = utf8_len(bytes[i]);
-            out.push_str(&self.hold[i..i + l]);
-            i += l;
-        }
-        self.hold = self.hold[i..].to_string();
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
-    }
-
-    /// Flush on a structured tool-call item or stream end — drops held text,
-    /// and if we were mid-call, tries to parse whatever accumulated.
-    fn flush_call_line(&mut self) -> Option<()> {
-        if self.in_call && !self.call_buf.is_empty() {
-            if let Some(mut c) = parse_call_line(&self.call_buf) {
-                c.id = recovered_call_id(&c.name);
-                self.recovered.push(c);
-            }
-        }
-        self.hold.clear();
-        self.call_buf.clear();
-        self.in_call = false;
-        Some(())
-    }
-
-    /// Drain any `[call: name({json})]` lines recovered into real ToolCalls.
-    fn take_recovered(&mut self) -> Vec<crate::types::ToolCall> {
-        std::mem::take(&mut self.recovered)
-    }
-}
-
-/// UTF-8 length of the char starting at byte `b`.
-fn utf8_len(b: u8) -> usize {
-    if b < 0x80 {
-        1
-    } else if b < 0xE0 {
-        2
-    } else if b < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
-fn recovered_call_id(name: &str) -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    format!(
-        "textcall-{name}-{}",
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
-}
-
-/// Parse a `[call: name({json})]` body (the text inside the brackets, after
-/// `call:`) into a `ToolCall` — `smart_read({"path":"x"})` →
-/// `{id:"textcall-N", name:"smart_read", arguments:{…}}`. `[call: ()]` is
-/// a no-op (returns None). Returns None for a non-call or malformed body.
-fn parse_call_line(body: &str) -> Option<crate::types::ToolCall> {
-    let body = body.trim();
-    if body.is_empty() || body == "()" {
-        return None;
-    }
-    // `name(args)` — split at the first `(`.
-    let open = body.find('(')?;
-    let name = body[..open].trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let mut args = body[open..].trim().to_string();
-    // Strip the outer parens → just the JSON object.
-    if args.starts_with('(') && args.ends_with(')') {
-        args = args[1..args.len() - 1].trim().to_string();
-    }
-    if args.is_empty() || args == "()" {
-        args = "{}".into();
-    }
-    Some(crate::types::ToolCall {
-        id: format!("textcall-{}", name),
-        name,
-        arguments: args,
-    })
 }
 
 // ================================================================
@@ -4047,49 +3811,34 @@ mod tests {
         assert_eq!(msgs[1]["name"], "bash");
     }
 
-    /// Stream end with held `[call`-prefix text: the tail is ordinary model
-    /// text — drain must emit it, not drop it (regression: flush used to
-    /// clear `hold` unconditionally).
     #[test]
-    fn drain_emits_held_call_prefix_as_text() {
-        let mut m = MapState::new(WireKind::Compat);
-        // Feed text that ends exactly on a `[call:`-prefix fragment.
-        let mut seen = m.map_one(Ok(BridgeEvent::Part(StreamEvent::Text {
-            part: Part::new(0),
-            text: "answer ends with [ca".to_string(),
-        })));
-        seen.extend(m.drain());
-        assert!(
-            seen.iter()
-                .any(|c| matches!(c, StreamChunk::ContentDelta(t) if t.contains("[ca"))),
-            "held prefix text must surface on drain: {seen:?}"
-        );
-    }
-
-    /// A structured ToolCall still drops held echo text — the structured
-    /// event already carries the call; the `[call:` residue is the shim's
-    /// textual echo of it.
-    #[test]
-    fn structured_call_drops_held_echo() {
-        let mut m = MapState::new(WireKind::Compat);
-        let mut seen = m.map_one(Ok(BridgeEvent::Part(StreamEvent::Text {
-            part: Part::new(0),
-            text: r#"calling [call: bash({"cmd":"ls"})]"#.to_string(),
-        })));
-        seen.extend(m.drain());
-        // The `[call: bash(...)]` echo recovers as a real call — NOT text.
-        assert!(
-            seen.iter().any(
-                |c| matches!(c, StreamChunk::ToolCallDelta { name: Some(n), .. } if n == "bash")
-            ),
-            "{seen:?}"
-        );
-        assert!(
-            !seen
-                .iter()
-                .any(|c| matches!(c, StreamChunk::ContentDelta(t) if t.contains("[call:"))),
-            "call echo must not leak as text: {seen:?}"
-        );
+    fn assistant_text_never_creates_a_call_even_split_or_inside_a_code_block() {
+        for kind in [WireKind::Compat, WireKind::Responses] {
+            for example in [
+                r#"calling [call: demo_read({"path":"example.txt"})]"#,
+                "示例：\n~~~text\n[call: demo_read({})]\n~~~",
+                "[call: unfinished(",
+                "answer ends with [ca",
+            ] {
+                let mut state = MapState::new(kind);
+                let mut seen = Vec::new();
+                for ch in example.chars() {
+                    seen.extend(state.map_one(Ok(BridgeEvent::Part(StreamEvent::Text {
+                        part: Part::new(0),
+                        text: ch.to_string(),
+                    }))));
+                }
+                seen.extend(state.drain());
+                let mut result = String::new();
+                for item in seen {
+                    match item {
+                        StreamChunk::ContentDelta(text) => result.push_str(&text),
+                        other => panic!("unexpected event from plain text: {other:?}"),
+                    }
+                }
+                assert_eq!(result, example);
+            }
+        }
     }
 
     #[test]

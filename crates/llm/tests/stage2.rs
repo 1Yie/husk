@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod common;
-use agent_llm::config::{AppConfig, ProviderConfig, ProviderKind, SecretResolution};
-use agent_llm::factory::ProviderFactory;
-use agent_llm::sampler::{SampleRequest, Sampler};
-use agent_llm::types::{ChatMessage, StreamChunk, ToolCallAssembler};
 use common::ScriptedProvider;
+use husk_llm::config::{AppConfig, ProviderConfig, ProviderKind, SecretResolution};
+use husk_llm::factory::ProviderFactory;
+use husk_llm::sampler::{SampleRequest, Sampler};
+use husk_llm::types::{ChatMessage, StreamChunk, ToolCallAssembler};
 
 // ---------- ToolCallAssembler ----------
 
@@ -148,7 +148,7 @@ async fn sampler_requires_done_before_success() {
                 temperature: 0.0,
                 tools: None,
                 reasoning_effort: None,
-                params: &agent_llm::ModelParams::EMPTY,
+                params: &husk_llm::ModelParams::EMPTY,
             },
             &[ChatMessage::user("x")],
             |c| chunks.push(c.clone()),
@@ -188,7 +188,7 @@ async fn sampler_retries_retryable_then_fails() {
                 temperature: 0.0,
                 tools: None,
                 reasoning_effort: None,
-                params: &agent_llm::ModelParams::EMPTY,
+                params: &husk_llm::ModelParams::EMPTY,
             },
             &[],
             |_| {},
@@ -219,7 +219,7 @@ async fn sampler_detects_doom_loop() {
                 temperature: 0.0,
                 tools: None,
                 reasoning_effort: None,
-                params: &agent_llm::ModelParams::EMPTY,
+                params: &husk_llm::ModelParams::EMPTY,
             },
             &[],
             |_| {},
@@ -251,5 +251,5 @@ async fn sampler_idle_timeout() {
     // We can't wait 300 s in a test — just verify the constant exists and
     // the timeout path is wired (verified structurally by code review).
     let _sampler = Sampler::new(Arc::new(stub));
-    assert_eq!(agent_llm::sampler::IDLE_TIMEOUT, Duration::from_secs(300));
+    assert_eq!(husk_llm::sampler::IDLE_TIMEOUT, Duration::from_secs(300));
 }

@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use agent_llm::{
+use futures::StreamExt;
+use husk_llm::{
     ChatMessage, FastTier, ModelConfig, ModelParams, ProviderConfig, ProviderFactory, ProviderKind,
 };
-use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

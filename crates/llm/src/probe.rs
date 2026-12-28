@@ -28,14 +28,14 @@ pub struct ProbeResult {
     pub error: Option<String>,
 }
 
-fn probe_http_client(timeout: Duration) -> reqwest::Client {
+fn probe_http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
     let connect = timeout.min(Duration::from_secs(8));
     reqwest::Client::builder()
         .user_agent(client_user_agent())
         .timeout(timeout)
         .connect_timeout(connect)
         .build()
-        .expect("probe reqwest client")
+        .map_err(anyhow::Error::from)
 }
 
 /// Remove resolved secret material (raw and percent-encoded) from diagnostic
@@ -102,7 +102,8 @@ pub async fn probe_provider(
         SecretResolution::Empty => String::new(),
     };
 
-    let provider = match RigProvider::new(cfg, key.clone(), probe_http_client(timeout), None, None)
+    let provider = match probe_http_client(timeout)
+        .and_then(|client| RigProvider::new(cfg, key.clone(), client, None, None))
     {
         Ok(p) => p.with_fast_mode(FastTier::Off),
         Err(err) => {
@@ -242,9 +243,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             read_http_request(&mut socket).await;
-            let body = format!(
-                "{{\"error\":{{\"message\":\"invalid api key {secret_copy}\"}}}}"
-            );
+            let body = format!("{{\"error\":{{\"message\":\"invalid api key {secret_copy}\"}}}}");
             let reply = format!(
                 "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -264,7 +263,10 @@ mod tests {
         assert!(!res.ok);
         let msg = res.error.unwrap_or_default();
         assert!(!msg.contains(secret), "secret leaked in error: {msg}");
-        assert!(msg.contains("<REDACTED>"), "expected redaction marker: {msg}");
+        assert!(
+            msg.contains("<REDACTED>"),
+            "expected redaction marker: {msg}"
+        );
     }
 
     #[tokio::test]

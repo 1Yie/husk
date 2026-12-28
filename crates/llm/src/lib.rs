@@ -1,4 +1,4 @@
-//! agent-llm — pluggable LLM provider layer.
+//! husk-llm — pluggable LLM provider layer.
 //!
 //! The kernel and UI never see vendor JSON: everything behind `Arc<dyn LlmProvider>`
 //! speaks the normalized `StreamChunk` protocol, so adding a provider means adding
@@ -15,7 +15,7 @@ mod rig_bridge;
 pub mod usage;
 
 // The contract lives in `agent-llm-core`; re-exported so the module paths
-// (`agent_llm::types`, `agent_llm::provider`, …) keep resolving.
+// (`husk_llm::types`, `husk_llm::provider`, …) keep resolving.
 pub use agent_llm_core::{compat, masking, provider, sampler, types};
 
 pub use agent_llm_core::{
