@@ -11,6 +11,7 @@ import {
 	useRef,
 	useState,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { streams } from '@/stores/session-stream';
 import {
 	acknowledgeQueue,
@@ -1466,11 +1467,15 @@ export function App() {
 				return;
 			}
 			if (nav.seq !== seq || navigation.current !== nav) return;
-			setDraftSession(true);
-			setViewLoading(false);
-			setSwitchVeil(false);
-			setActiveId(0);
-			setFailedOpen(false);
+			// The external store notifies synchronously. Publish its zero ID
+			// together with the draft handler so controls never send to ID 0.
+			flushSync(() => {
+				setDraftSession(true);
+				setViewLoading(false);
+				setSwitchVeil(false);
+				setActiveId(0);
+				setFailedOpen(false);
+			});
 		};
 		nav.tail = nav.tail.then(run, run);
 		return nav.tail;

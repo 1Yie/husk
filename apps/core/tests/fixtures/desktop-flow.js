@@ -59,8 +59,8 @@
 			(await button('新建会话')).click();
 			// Make an explicit selection so the request goes through the
 			// first-send confirmation path across the native bridge.
-			await new Promise((resolve) =>
-				requestAnimationFrame(() => requestAnimationFrame(resolve))
+			await wait('draft ready', () =>
+				visible('[data-draft-session="true"] textarea[data-composer]')[0]
 			);
 			const modes = await wait(
 				'permission picker',

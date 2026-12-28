@@ -1859,6 +1859,7 @@ function ComposerBarContent({
 			{/* pl-11 mirrors the stream's rail lane once the rail exists;
           an empty session keeps symmetric padding. */}
 			<div
+				data-draft-session={draftMode || undefined}
 				className={cn(
 					'pointer-events-none w-full pr-4 pb-6 select-none',
 					view.items.length > 0 || view.streaming ? 'pl-11' : 'pl-4'
