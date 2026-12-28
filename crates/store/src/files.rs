@@ -5,15 +5,17 @@ use super::*;
 use fs2::FileExt;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 pub mod execution_views;
 pub mod executions;
+pub mod requests;
 pub mod script_replay;
 
 pub struct SessionDatabase {
     pub(super) root: PathBuf,
     _temporary: Option<tempfile::TempDir>,
+    active_requests: requests::ActiveRequests,
 }
 
 impl SessionDatabase {
@@ -22,6 +24,7 @@ impl SessionDatabase {
         Ok(Arc::new(Self {
             root: path.to_path_buf(),
             _temporary: None,
+            active_requests: Default::default(),
         }))
     }
     pub(super) fn memory() -> std::io::Result<Arc<Self>> {
@@ -29,8 +32,37 @@ impl SessionDatabase {
         Ok(Arc::new(Self {
             root: dir.path().to_path_buf(),
             _temporary: Some(dir),
+            active_requests: Default::default(),
         }))
     }
+}
+
+// serde_json does not buffer File. Always flush before sync/rename and
+// before asking the journal for the byte offset of the next record.
+fn write_json(file: &mut File, value: &impl Serialize) -> std::io::Result<()> {
+    let mut out = BufWriter::new(file);
+    serde_json::to_writer(&mut out, value)?;
+    out.flush()
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(file: File) -> std::io::Result<T> {
+    // Fast slice parsing for ordinary indexes. Bound the extra allocation
+    // for large recovery drafts, including files growing during the read.
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let size = file.metadata()?.len();
+    if size > LIMIT {
+        return serde_json::from_reader(BufReader::new(file)).map_err(io_err);
+    }
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    let mut reader = file.take(LIMIT + 1);
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return serde_json::from_reader(
+            bytes.as_slice().chain(BufReader::new(reader.into_inner())),
+        )
+        .map_err(io_err);
+    }
+    serde_json::from_slice(&bytes).map_err(io_err)
 }
 
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
@@ -39,7 +71,7 @@ pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> std::io::Resul
         .ok_or_else(|| io_err("missing parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(tmp.as_file_mut(), value)?;
+    write_json(tmp.as_file_mut(), value)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     #[cfg(unix)]
@@ -57,13 +89,35 @@ fn atomic_json_checkpoint(path: &Path, value: &impl Serialize) -> std::io::Resul
         .ok_or_else(|| io_err("missing parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(tmp.as_file_mut(), value)?;
-    tmp.as_file_mut().flush()?;
+    write_json(tmp.as_file_mut(), value)?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
 pub(super) fn locked<T>(path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    locked_with_timeout(path, std::time::Duration::from_secs(5), f)
+}
+
+// Windows LockFileEx returns ERROR_LOCK_VIOLATION, which does not
+// consistently map to WouldBlock. Do not mistake an active lease for I/O loss.
+fn lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+fn locked_with_timeout<T>(
+    path: &Path,
+    timeout: std::time::Duration,
+    f: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let file = acquire_lock(path, timeout)?;
+    let result = f();
+    FileExt::unlock(&file)?;
+    result
+}
+
+/// The file holds the exclusive lock until explicitly unlocked or dropped.
+fn acquire_lock(path: &Path, timeout: std::time::Duration) -> std::io::Result<File> {
     std::fs::create_dir_all(path.parent().ok_or_else(|| io_err("missing lock parent"))?)?;
     let file = OpenOptions::new()
         .create(true)
@@ -76,25 +130,29 @@ pub(super) fn locked<T>(path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> 
     let start = std::time::Instant::now();
     loop {
         match file.try_lock_exclusive() {
-            Ok(()) => break,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    && start.elapsed() < std::time::Duration::from_secs(5) =>
-            {
+            Ok(()) => return Ok(file),
+            Err(e) if lock_contended(&e) && start.elapsed() < timeout => {
                 std::thread::sleep(std::time::Duration::from_millis(5))
             }
             Err(e) => return Err(e),
         }
     }
-    let result = f();
-    FileExt::unlock(&file)?;
-    result
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
     match File::open(path) {
-        Ok(file) => serde_json::from_reader(file).map(Some).map_err(io_err),
+        Ok(file) => parse_json(file).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A dangling link is still an entry. Never follow it or mistake it for
+/// evidence that there is no persistent state to retain.
+fn entry_present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -155,6 +213,8 @@ fn locate(message: &ChatMessage, offset: u64, before: &[Location]) -> std::io::R
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct JournalIndex {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    requests: HashMap<String, Receipt>,
     bytes: u64,
     messages: Vec<Location>,
     meta: Option<SessionMeta>,
@@ -175,8 +235,9 @@ struct JournalIndex {
     history_generation: u64,
 }
 
-/// Rebuild caches missing the child notice flag from the journal.
-const TURN_RULE: u32 = 5;
+/// Also invalidate caches produced by readers that ignore request receipts.
+/// Replaying the journal must restore the idempotency index before admission.
+const TURN_RULE: u32 = 7;
 
 /// A running turn's newest history, stored outside the journal so frequent
 /// checkpoints replace one small file instead of appending full drafts.
@@ -237,6 +298,8 @@ enum Record {
     },
     Deleted,
     Commit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<Receipt>,
         has_history: bool,
         #[serde(default)]
         history_generation: u64,
@@ -264,6 +327,15 @@ pub struct ToolRow {
     pub index: usize,
 }
 
+/// A stable slice in the same visible coordinates as chat history. One
+/// source message can produce multiple changes from a code-mode replay.
+#[derive(Debug, Default)]
+pub struct ToolFeedPage {
+    pub rows: Vec<ToolRow>,
+    pub revision: u64,
+    pub next: Option<usize>,
+}
+
 // Synthetic feed rows are opt-in. Ordinary tool feeds never expose notices.
 const SUBAGENT_NOTICE: &str = "subagent_notice";
 
@@ -288,22 +360,23 @@ fn notice_row(m: &ChatMessage, index: usize) -> ToolRow {
 /// yields the rows a page shows, in page order, and its enumeration *is* the
 /// page index — a recovery snapshot hides its synthetic rows, so counting the
 /// visible sequence is what keeps `index` in the caller's coordinate system.
-/// Calls are collected from the whole history, since an issuer row is never
-/// filtered out by anything but the page window.
+/// Issuers before the page still apply. Resolve each result as we walk
+/// forward so a later turn cannot replace its arguments by reusing an id.
 fn tool_rows_in<'a>(
-    history: &'a [ChatMessage],
     visible: impl Iterator<Item = &'a ChatMessage>,
     tools: &[&str],
+    from: usize,
 ) -> Vec<ToolRow> {
     let mut calls: HashMap<&str, (&str, &str)> = HashMap::new();
-    for m in history {
-        for c in m.tool_calls.iter().flatten() {
-            calls.insert(c.id.as_str(), (c.name.as_str(), c.arguments.as_str()));
-        }
-    }
     visible
         .enumerate()
         .filter_map(|(index, m)| {
+            for c in m.tool_calls.iter().flatten() {
+                calls.insert(c.id.as_str(), (c.name.as_str(), c.arguments.as_str()));
+            }
+            if index < from {
+                return None;
+            }
             if tools.contains(&SUBAGENT_NOTICE) && is_subagent_notice(m) {
                 return Some(notice_row(m, index));
             }
@@ -352,14 +425,18 @@ fn check_anchor(
     Ok(())
 }
 fn journal_index(journal: &Path, index: &Path) -> std::io::Result<JournalIndex> {
-    journal_index_rebuilt(journal, index).map(|(index, _)| index)
+    journal_index_rebuilt(journal, index, None).map(|(index, _)| index)
 }
 
 /// [`journal_index`], plus whether committed records had to be replayed past
 /// the cached index — `true` means the cache on disk is behind and worth
 /// rewriting.
-fn journal_index_rebuilt(journal: &Path, index: &Path) -> std::io::Result<(JournalIndex, bool)> {
-    let file = match File::open(journal) {
+fn journal_index_rebuilt(
+    journal: &Path,
+    index: &Path,
+    cache_lock: Option<&Path>,
+) -> std::io::Result<(JournalIndex, bool)> {
+    let mut file = match File::open(journal) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((JournalIndex::default(), false))
@@ -375,10 +452,44 @@ fn journal_index_rebuilt(journal: &Path, index: &Path) -> std::io::Result<(Journ
         .unwrap_or_default();
     committed.turn_rule = TURN_RULE;
     let cached_bytes = committed.bytes;
-    let mut pending = committed.clone();
-    let mut reader = BufReader::new(file);
-    reader.seek(SeekFrom::Start(committed.bytes))?;
-    let mut offset = committed.bytes;
+    if cached_bytes == length {
+        return Ok((committed, false));
+    }
+
+    // Only readers with a stale cache attempt to publish a replacement.
+    // Reopen under the lock *before* the expensive replay so we never cache
+    // a suffix raced by a writer, or parse a large journal twice. On a busy
+    // or read-only store, proceed with a bounded, read-only replay below.
+    if let Some(lock) = cache_lock {
+        if let Ok(_guard) = acquire_lock(lock, std::time::Duration::ZERO) {
+            let (current, advanced) = journal_index_rebuilt(journal, index, None)?;
+            if advanced {
+                let _ = atomic_json(index, &current);
+            }
+            return Ok((current, advanced));
+        }
+    }
+
+    file.seek(SeekFrom::Start(cached_bytes))?;
+    replay(file.take(length - cached_bytes), journal, &mut committed)?;
+    let advanced = committed.bytes > cached_bytes;
+    Ok((committed, advanced))
+}
+
+/// Replay a bounded suffix once. Keep only the locations displaced since
+/// the last commit. Appends need just a length, and neither the receipt map
+/// nor the committed prefix needs to be copied or read a second time.
+fn replay(reader: impl Read, journal: &Path, pending: &mut JournalIndex) -> std::io::Result<()> {
+    enum Undo {
+        Truncate(usize, Vec<Location>),
+        Replace(usize, Location),
+    }
+    let mut undo = Vec::new();
+    let mut committed_len = pending.messages.len();
+    let mut meta_update = None;
+    let mut deleted = false;
+    let mut offset = pending.bytes;
+    let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -393,7 +504,9 @@ fn journal_index_rebuilt(journal: &Path, index: &Path) -> std::io::Result<(Journ
                 if from > pending.messages.len() {
                     return Err(io_err("history journal has invalid sequence"));
                 }
-                pending.messages.truncate(from);
+                if from < pending.messages.len() {
+                    undo.push(Undo::Truncate(from, pending.messages.split_off(from)));
+                }
             }
             Record::Message { message } => {
                 let location = locate(&message, offset, &pending.messages)?;
@@ -403,31 +516,58 @@ fn journal_index_rebuilt(journal: &Path, index: &Path) -> std::io::Result<(Journ
                 if index >= pending.messages.len() {
                     return Err(io_err("replace journal has an invalid index"));
                 }
-                pending.messages[index] = locate(&message, offset, &pending.messages[..index])?;
+                let new = locate(&message, offset, &pending.messages[..index])?;
+                let old = std::mem::replace(&mut pending.messages[index], new);
+                undo.push(Undo::Replace(index, old));
             }
-            Record::Metadata { meta } => pending.meta = Some(meta),
+            Record::Metadata { meta } => meta_update = Some(meta),
             Record::Deleted => {
-                pending.deleted = true;
-                pending.messages.clear();
-                pending.meta = None;
+                deleted = true;
+                meta_update = None;
+                undo.push(Undo::Truncate(0, std::mem::take(&mut pending.messages)));
             }
             Record::Commit {
                 has_history,
                 history_generation,
+                receipt,
             } => {
+                undo.clear();
+                committed_len = pending.messages.len();
+                if deleted {
+                    pending.deleted = true;
+                    pending.meta = None;
+                    deleted = false;
+                }
+                if let Some(meta) = meta_update.take() {
+                    pending.meta = Some(meta);
+                }
+                if let Some(r) = receipt {
+                    pending.requests.insert(r.key(), r);
+                }
                 pending.bytes = offset + len as u64;
                 pending.has_history = has_history;
                 pending.history_generation = history_generation;
-                committed = pending.clone();
             }
         }
         offset += len as u64;
     }
-    let rebuilt = committed.bytes > cached_bytes;
-    Ok((committed, rebuilt))
+    // An unfinished edit can itself have overwritten earlier uncommitted
+    // edits. Restore displaced rows in reverse before dropping any appends.
+    for change in undo.into_iter().rev() {
+        match change {
+            Undo::Truncate(from, rows) => {
+                pending.messages.truncate(from);
+                pending.messages.extend(rows);
+            }
+            Undo::Replace(index, old) => pending.messages[index] = old,
+        }
+    }
+    pending.messages.truncate(committed_len);
+    Ok(())
 }
 
 struct JournalWriter {
+    receipt: Option<Receipt>,
     file: File,
     index: JournalIndex,
     index_path: PathBuf,
@@ -444,7 +584,7 @@ impl JournalWriter {
             let location = locate(message, offset, &self.index.messages)?;
             self.index.messages.push(location);
         }
-        serde_json::to_writer(&mut self.file, &record)?;
+        write_json(&mut self.file, &record)?;
         self.file.write_all(b"\n")?;
         Ok(())
     }
@@ -527,13 +667,19 @@ impl JournalWriter {
         Ok(())
     }
     fn commit(mut self) -> std::io::Result<()> {
+        let receipt = self.receipt.take();
         self.record(Record::Commit {
+            receipt,
             has_history: self.index.has_history,
             history_generation: self.index.history_generation,
         })?;
-        self.file.sync_all()?;
         self.index.bytes = self.file.stream_position()?;
-        atomic_json(&self.index_path, &self.index)?;
+        self.file.sync_all()?;
+        // The commit and its receipt are now authoritative. Reporting a
+        // cache failure as an admission failure would strand an Accepted
+        // request forever, or encourage the caller to repeat a side effect.
+        // An older or missing index replays the committed suffix on read.
+        let _ = atomic_json(&self.index_path, &self.index);
         // Recovery lives outside the journal. Once an authoritative history
         // write lands it must not outlive it; the index is written first, so a
         // crash (or a failed unlink) before this removal leaves a snapshot
@@ -592,7 +738,7 @@ impl SessionStore {
     /// cache, the journal is the source of truth.
     fn read_recovery(&self, id: i64) -> std::io::Result<Option<RecoverySnapshot>> {
         match File::open(self.recovery_path(id)) {
-            Ok(file) => match serde_json::from_reader(file) {
+            Ok(file) => match parse_json(file) {
                 Ok(snapshot) => Ok(Some(snapshot)),
                 Err(_) => Ok(None),
             },
@@ -669,29 +815,8 @@ impl SessionStore {
         journal_index(&self.journal(id), &self.index(id))
     }
     fn read_index(&self, id: i64) -> std::io::Result<JournalIndex> {
-        let (index, rebuilt) = journal_index_rebuilt(&self.journal(id), &self.index(id))?;
-        if rebuilt {
-            self.store_index(id, &index);
-        }
-        Ok(index)
-    }
-    /// Cache an index a read rebuilt from the journal. Without this an index
-    /// the current rule rejects (one written before `turn_rule` existed, or a
-    /// lost cache) is re-derived from the whole journal on every read — and
-    /// `list()` reads every session, so the sidebar and each session open paid
-    /// for every journal on disk, tens of megabytes, every time.
-    ///
-    /// Best effort and lock-guarded: the index is re-read under the session
-    /// lock and written only if no writer committed meanwhile, so a cache
-    /// write never races a journal append.
-    fn store_index(&self, id: i64, rebuilt: &JournalIndex) {
-        let _ = locked(&self.lock(id), || {
-            let (current, still_stale) = journal_index_rebuilt(&self.journal(id), &self.index(id))?;
-            if still_stale && current.bytes == rebuilt.bytes {
-                atomic_json(&self.index(id), &current)?;
-            }
-            Ok(())
-        });
+        journal_index_rebuilt(&self.journal(id), &self.index(id), Some(&self.lock(id)))
+            .map(|(index, _)| index)
     }
     /// Metadata-only transactions keep any live recovery draft; history
     /// transactions clear it after their commit (see `JournalWriter::commit`).
@@ -708,27 +833,43 @@ impl SessionStore {
         clear_recovery: bool,
         f: impl FnOnce(&mut JournalWriter) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
-        self.transaction(id, |index| {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(self.journal(id))?;
-            file.set_len(index.bytes)?;
-            file.seek(SeekFrom::Start(index.bytes))?;
-            let mut writer = JournalWriter {
-                file,
-                index,
-                index_path: self.index(id),
-                recovery_path: self.recovery_path(id),
-                recovery_meta_path: self.recovery_meta_path(id),
-                clear_recovery,
-            };
-            let result = f(&mut writer)?;
-            writer.commit()?;
-            Ok(result)
-        })
+        self.transaction(id, |index| self.commit_locked(id, index, clear_recovery, f))
+    }
+
+    /// Called only under the session lock, after the last conditional check.
+    fn commit_locked<T>(
+        &self,
+        id: i64,
+        index: JournalIndex,
+        clear_recovery: bool,
+        f: impl FnOnce(&mut JournalWriter) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.journal(id))?;
+        // Publish the new journal's directory entry independently of its
+        // disposable index. Fail before recording any user work.
+        #[cfg(unix)]
+        if index.bytes == 0 {
+            File::open(self.directory())?.sync_all()?;
+        }
+        file.set_len(index.bytes)?;
+        file.seek(SeekFrom::Start(index.bytes))?;
+        let mut writer = JournalWriter {
+            receipt: None,
+            file,
+            index,
+            index_path: self.index(id),
+            recovery_path: self.recovery_path(id),
+            recovery_meta_path: self.recovery_meta_path(id),
+            clear_recovery,
+        };
+        let result = f(&mut writer)?;
+        writer.commit()?;
+        Ok(result)
     }
     fn transaction<T>(
         &self,
@@ -827,6 +968,14 @@ impl SessionStore {
             .and_then(|r| r.root)
             .map(PathBuf::from)
     }
+    /// Repair a named workspace after moving its profile. A regular workspace
+    /// is keyed by its absolute path and cannot be rebound to a different path.
+    pub fn rebind_root(&self, root: &Path) -> std::io::Result<()> {
+        if self.ws != workspace_key(root) {
+            return Err(std::io::Error::other("Workspace key mismatch"));
+        }
+        self.workspace_update(|row| row.root = Some(root.to_string_lossy().into_owned()))
+    }
     pub fn record_root(&self, root: &Path) {
         let _ = self.workspace_update(|row| {
             if row.root.is_none() {
@@ -850,6 +999,11 @@ impl SessionStore {
             }
         }
         None
+    }
+    /// A cleanup hint for the final owner only. Live execution decisions
+    /// always require the locked, validated view control.
+    pub fn has_session_state_dir(&self, id: i64) -> std::io::Result<bool> {
+        entry_present(&self.directory().join(format!("{id}.state")))
     }
     fn state_path(&self, id: i64, name: &str) -> PathBuf {
         let name = name
@@ -1063,6 +1217,37 @@ impl SessionStore {
         self.messages(id, &index.messages).map(Some)
     }
 
+    /// Match the rewind rule without reading a long transcript into memory.
+    pub fn last_prompt(&self, id: i64) -> std::io::Result<Option<String>> {
+        let (snapshot, index) = self.recovery_and_index(id)?;
+        if index.deleted {
+            return Ok(None);
+        }
+        if let Some(snapshot) = snapshot {
+            return Ok(snapshot
+                .history
+                .into_iter()
+                .rev()
+                .find(is_turn)
+                .and_then(|m| m.content));
+        }
+        let Some(row) = index.messages.iter().rev().find(|row| row.turn) else {
+            return Ok(None);
+        };
+        Ok(self
+            .messages(id, std::slice::from_ref(row))?
+            .pop()
+            .and_then(|m| m.content))
+    }
+
+    /// First admission can predate the first message. Keep receipts even
+    /// after an undo or an early cancellation leaves no visible history.
+    pub fn has_session_work(&self, id: i64) -> std::io::Result<bool> {
+        let (snapshot, index) = self.recovery_and_index(id)?;
+        Ok(!index.deleted
+            && (snapshot.is_some() || index.has_history || !index.requests.is_empty()))
+    }
+
     pub fn has_history(&self, id: i64) -> std::io::Result<bool> {
         let (snapshot, index) = self.recovery_and_index(id)?;
         if index.deleted {
@@ -1118,67 +1303,15 @@ impl SessionStore {
             });
         }
         if let Some(snapshot) = snapshot {
-            // The recovery draft carries synthetic rows (the interrupted
-            // notice and unknown-outcome tool results) that only the resumed
-            // engine should see. A live trace must not claim the running turn
-            // was interrupted, so slice the *visible* history instead. The
-            // revision still describes the full draft, matching the checkpoint
-            // revision the writer validates against.
-            let revision = Self::history_revision_of(&snapshot.history);
-            let visible: Vec<_> = snapshot
-                .history
-                .iter()
-                .enumerate()
-                .filter(|(at, message)| {
-                    snapshot.recovery_rows.binary_search(at).is_err()
-                        && (include_summaries || !is_summary(message))
-                })
-                .map(|(_, message)| message)
-                .collect();
-            let total = visible.len();
-            let hashes = visible
-                .iter()
-                .map(|message| message_hash(message))
-                .collect::<std::io::Result<Vec<u64>>>()?;
-            let prefix = |len: usize| revision_of_hashes(hashes[..len].iter().copied());
-            check_anchor(expected_anchor, total, prefix)?;
-            let end = before.unwrap_or(total).min(total);
-            let mut start = end.saturating_sub(count);
-            if keep_calls {
-                if let Some(id) = visible[start..end]
-                    .iter()
-                    .take_while(|m| !is_turn(m) && m.tool_calls.is_none())
-                    .find_map(|m| m.tool_call_id.as_ref())
-                {
-                    if let Some(issuer) = (0..start)
-                        .rev()
-                        .take_while(|&i| !is_turn(visible[i]))
-                        .find(|&i| {
-                            visible[i]
-                                .tool_calls
-                                .iter()
-                                .flatten()
-                                .any(|call| &call.id == id)
-                        })
-                    {
-                        start = issuer;
-                    }
-                }
-            }
-            let turns = visible.iter().filter(|m| is_turn(m)).count();
-            let turn_offset = visible[..start].iter().filter(|m| is_turn(m)).count();
-            return Ok(HistoryPageSnapshot {
-                history: visible[start..end]
-                    .iter()
-                    .map(|message| (*message).clone())
-                    .collect(),
-                total,
-                turns,
-                turn_offset,
-                revision: format!("{revision:016x}"),
-                anchor_len: end.saturating_sub(1),
-                anchor: format!("{:016x}", prefix(end.saturating_sub(1))),
-            });
+            return Self::history_slice(
+                &snapshot.history,
+                &snapshot.recovery_rows,
+                before,
+                count,
+                expected_anchor,
+                include_summaries,
+                keep_calls,
+            );
         }
         // Inserting a summary before a mounted chat page must not shift its
         // cursor. Raw trace anchors still address the complete transcript.
@@ -1223,6 +1356,7 @@ impl SessionStore {
             self.messages(id, &index.messages[start..end])?
         };
         Ok(HistoryPageSnapshot {
+            recovery_unknown_tools: None,
             history: page,
             total,
             turns,
@@ -1234,6 +1368,95 @@ impl SessionStore {
     }
     /// Chat pages may extend backwards to include the issuer of a tool
     /// result. Raw/history inspection keeps its exact row limit.
+    /// Apply the same visibility, tool grouping and revision rules to unsaved
+    /// actor history that are used for the latest recovery draft.
+    pub fn display_local(
+        history: &[ChatMessage],
+        before: Option<usize>,
+        count: usize,
+    ) -> std::io::Result<HistoryPageSnapshot> {
+        Self::history_slice(history, &[], before, count, None, false, true)
+    }
+
+    fn history_slice(
+        history: &[ChatMessage],
+        recovery_rows: &[usize],
+        before: Option<usize>,
+        count: usize,
+        expected_anchor: Option<(usize, &str)>,
+        include_summaries: bool,
+        keep_calls: bool,
+    ) -> std::io::Result<HistoryPageSnapshot> {
+        // The recovery draft carries synthetic rows (the interrupted
+        // notice and unknown-outcome tool results) that only the resumed
+        // engine should see. A live trace must not claim the running turn
+        // was interrupted, so slice the *visible* history instead. The
+        // revision still describes the full draft, matching the checkpoint
+        // revision the writer validates against.
+        let revision = Self::history_revision_of(history);
+        let visible: Vec<_> = history
+            .iter()
+            .enumerate()
+            .filter(|(at, message)| {
+                recovery_rows.binary_search(at).is_err()
+                    && (include_summaries || !is_summary(message))
+            })
+            .map(|(_, message)| message)
+            .collect();
+        let total = visible.len();
+        let hashes = visible
+            .iter()
+            .map(|message| message_hash(message))
+            .collect::<std::io::Result<Vec<u64>>>()?;
+        let prefix = |len: usize| revision_of_hashes(hashes[..len].iter().copied());
+        check_anchor(expected_anchor, total, prefix)?;
+        let end = before.unwrap_or(total).min(total);
+        let mut start = end.saturating_sub(count);
+        if keep_calls {
+            if let Some(id) = visible[start..end]
+                .iter()
+                .take_while(|m| !is_turn(m) && m.tool_calls.is_none())
+                .find_map(|m| m.tool_call_id.as_ref())
+            {
+                if let Some(issuer) =
+                    (0..start)
+                        .rev()
+                        .take_while(|&i| !is_turn(visible[i]))
+                        .find(|&i| {
+                            visible[i]
+                                .tool_calls
+                                .iter()
+                                .flatten()
+                                .any(|call| &call.id == id)
+                        })
+                {
+                    start = issuer;
+                }
+            }
+        }
+        let turns = visible.iter().filter(|m| is_turn(m)).count();
+        let turn_offset = visible[..start].iter().filter(|m| is_turn(m)).count();
+        return Ok(HistoryPageSnapshot {
+            recovery_unknown_tools: (!recovery_rows.is_empty()).then(|| {
+                recovery_rows
+                    .iter()
+                    .filter_map(|&i| history.get(i))
+                    .filter(|row| row.tool_call_id.is_some())
+                    .count()
+            }),
+            history: visible[start..end]
+                .iter()
+                .map(|message| (*message).clone())
+                .collect(),
+            total,
+            turns,
+            turn_offset,
+            revision: format!("{revision:016x}"),
+            anchor_len: end.saturating_sub(1),
+            anchor: format!("{:016x}", prefix(end.saturating_sub(1))),
+        });
+    }
+
     pub fn display_snapshot(
         &self,
         id: i64,
@@ -1270,19 +1493,29 @@ impl SessionStore {
     /// the number of results, not the length of the session. A live turn's
     /// recovery draft is already in memory and is filtered directly.
     pub fn tool_rows(&self, id: i64, tools: &[&str]) -> std::io::Result<Vec<ToolRow>> {
-        self.collect_tool_rows(id, tools, false)
+        Ok(self.tool_feed_page(id, tools, false, 0, usize::MAX)?.rows)
     }
 
-    fn collect_tool_rows(
+    /// Read at most `limit` matching source messages starting at `from`.
+    /// The caller can resume earlier at a returned row's index if the
+    /// transport's byte budget is reached before the source-row limit.
+    pub fn tool_feed_page(
         &self,
         id: i64,
         tools: &[&str],
         include_scripts: bool,
-    ) -> std::io::Result<Vec<ToolRow>> {
+        from: usize,
+        limit: usize,
+    ) -> std::io::Result<ToolFeedPage> {
         let (snapshot, index) = self.recovery_and_index(id)?;
         if index.deleted {
-            return Ok(Vec::new());
+            return Ok(ToolFeedPage::default());
         }
+        let limit = limit.max(1);
+        let mut page = ToolFeedPage {
+            revision: Self::effective_revision(snapshot.as_ref(), &index),
+            ..Default::default()
+        };
         if let Some(snapshot) = snapshot {
             // A live draft hides its recovery rows from `history_page`, so a
             // reader must not see them either — and must not count them.
@@ -1293,26 +1526,48 @@ impl SessionStore {
                 .enumerate()
                 .filter(|(at, message)| hidden.binary_search(at).is_err() && !is_summary(message))
                 .map(|(_, message)| message);
-            let mut rows = tool_rows_in(&snapshot.history, visible.clone(), tools);
+            let mut rows = tool_rows_in(visible.clone(), tools, from);
             if include_scripts {
-                for (index, message) in visible.enumerate() {
+                for (index, message) in visible.enumerate().skip(from) {
                     if let Ok(Some(replay)) = self.script_replay(id, message) {
                         replay.append_rows(&mut rows, index, tools);
                     }
                 }
                 rows.sort_by_key(|row| row.index);
             }
-            return Ok(rows);
+            if let Some(group) = rows.chunk_by(|a, b| a.index == b.index).nth(limit) {
+                let next = group[0].index;
+                rows.retain(|row| row.index < next);
+                page.next = Some(next);
+            }
+            page.rows = rows;
+            return Ok(page);
         }
         // Issuers and results use physical offsets. The feed exposes the
         // same visible coordinate as the chat page.
         let mut nested = Vec::new();
+        let mut remaining = limit;
         let wanted: Vec<_> = index
             .messages
             .iter()
             .enumerate()
             .filter(|(_, location)| !location.summary)
             .enumerate()
+            .skip(from)
+            .filter(|(_, (_, l))| {
+                (l.subagent_notice && tools.contains(&SUBAGENT_NOTICE))
+                    || l.tool.as_ref().is_some_and(|(name, _)| {
+                        (include_scripts && name == "codemode") || tools.contains(&name.as_str())
+                    })
+            })
+            .take_while(|(visible, _)| {
+                if remaining == 0 {
+                    page.next = Some(*visible);
+                    return false;
+                }
+                remaining -= 1;
+                true
+            })
             .filter_map(|(visible, (at, l))| {
                 if l.subagent_notice && tools.contains(&SUBAGENT_NOTICE) {
                     return Some((at, SUBAGENT_NOTICE, at, visible));
@@ -1332,7 +1587,8 @@ impl SessionStore {
             })
             .collect();
         if wanted.is_empty() {
-            return Ok(nested);
+            page.rows = nested;
+            return Ok(page);
         }
         let mut rows: Vec<usize> = wanted
             .iter()
@@ -1386,7 +1642,8 @@ impl SessionStore {
             rows.extend(nested);
             rows.sort_by_key(|row| row.index);
         }
-        Ok(rows)
+        page.rows = rows;
+        Ok(page)
     }
     /// Every successful result of a tool named in `tools`, oldest first:
     /// `(tool, args, content)` — the changes panel's view of [`Self::tool_rows`].
@@ -1396,7 +1653,8 @@ impl SessionStore {
         tools: &[&str],
     ) -> std::io::Result<Vec<(String, String, String)>> {
         Ok(self
-            .collect_tool_rows(id, tools, true)?
+            .tool_feed_page(id, tools, true, 0, usize::MAX)?
+            .rows
             .into_iter()
             .filter(|row| !row.is_error)
             .map(|row| (row.tool, row.args, row.content))
@@ -1579,11 +1837,22 @@ impl SessionStore {
     pub fn commit_turn_checked_with_title(
         &self,
         history: &[ChatMessage],
+        meta: SessionMeta,
+        expected: u64,
+    ) -> std::io::Result<(u64, Option<TitleSource>)> {
+        self.commit_turn_with_request(history, meta, expected, None)
+    }
+
+    pub fn commit_turn_with_request(
+        &self,
+        history: &[ChatMessage],
         mut meta: SessionMeta,
         expected: u64,
+        receipt: Option<Receipt>,
     ) -> std::io::Result<(u64, Option<TitleSource>)> {
         let id = meta.id;
         self.write_with(id, true, |w| {
+            w.transition(receipt)?;
             // Lock held: read the draft and validate it against the index we
             // are about to write from. A checkpoint may have advanced the
             // effective history past the last canonical commit; validate
@@ -1697,6 +1966,31 @@ impl SessionStore {
             Ok(revision)
         })
     }
+    /// A side effect requires more than a buffered stream draft. Lock against
+    /// concurrent replacement and check that the exact pending call is still
+    /// in the checkpoint whose revision the actor observed.
+    pub fn sync_checkpoint(&self, id: i64, expected: u64) -> std::io::Result<()> {
+        locked(&self.lock(id), || {
+            let index = self.read_index_locked(id)?;
+            let snapshot = self.read_recovery(id)?;
+            if !snapshot.is_some_and(|s| {
+                Self::recovery_matches(&s, &index)
+                    && Self::history_revision_of(&s.history) == expected
+            }) {
+                return Err(std::io::Error::other(StaleRevision));
+            }
+            let path = self.recovery_path(id);
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)?
+                .sync_all()?;
+            #[cfg(unix)]
+            File::open(self.directory())?.sync_all()?;
+            Ok(())
+        })
+    }
+
     pub fn update_settings(&self, meta: SessionMeta) -> std::io::Result<()> {
         self.write(meta.id, |w| {
             let mut current = w.index.meta.clone().unwrap_or_else(|| meta.clone());
@@ -1723,6 +2017,27 @@ impl SessionStore {
 
     /// Compare, append or claim against the canonical queue, never the actor's cache.
     pub fn edit_queue(&self, id: i64, edit: QueueEdit) -> std::io::Result<QueueResult> {
+        self.edit_queue_checked(id, edit, |_| Ok(()))
+    }
+
+    /// Check the proposed queue under the same journal lock as the append.
+    /// Claims must still drain queues created by older clients.
+    pub fn edit_queue_checked(
+        &self,
+        id: i64,
+        edit: QueueEdit,
+        validate: impl FnOnce(&[String]) -> std::io::Result<()>,
+    ) -> std::io::Result<QueueResult> {
+        self.edit_queue_with_request(id, edit, None, validate)
+    }
+
+    pub fn edit_queue_with_request(
+        &self,
+        id: i64,
+        edit: QueueEdit,
+        receipt: Option<Receipt>,
+        validate: impl FnOnce(&[String]) -> std::io::Result<()>,
+    ) -> std::io::Result<QueueResult> {
         self.write(id, |w| {
             let mut meta = match w.index.meta.clone() {
                 Some(meta) => meta,
@@ -1774,6 +2089,10 @@ impl SessionStore {
                 }
             };
             if changed {
+                if lease.is_none() {
+                    validate(&meta.queued_prompts)?;
+                }
+                w.transition(receipt)?;
                 meta.queue_revision += 1;
                 w.meta(meta.clone())?;
             }
@@ -1795,7 +2114,7 @@ impl SessionStore {
                 .meta_checked(id)?
                 .and_then(|m| m.queue_claim)
                 .filter(|current| *current == claim)),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) if lock_contended(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -1850,29 +2169,80 @@ impl SessionStore {
             Ok(row.next_id)
         })?
     }
+    /// Caller holds the session lock. Even without a live handle a closed
+    /// workspace may have parked work or an admission awaiting reconciliation.
+    fn tombstone_locked(&self, id: i64, index: JournalIndex) -> std::io::Result<()> {
+        self.check_execution_view_deletion(id)?;
+        let pending =
+            |meta: &SessionMeta| meta.queue_claim.is_some() || !meta.queued_prompts.is_empty();
+        if index.meta.as_ref().is_some_and(pending)
+            || (index.meta.is_none()
+                && self
+                    .read_recovery(id)?
+                    .as_ref()
+                    .is_some_and(|s| pending(&s.meta)))
+            || index
+                .requests
+                .values()
+                .any(|r| r.state == RequestState::Accepted)
+        {
+            return Err(std::io::Error::other("请先处理排队任务和待核对的请求"));
+        }
+        self.commit_locked(id, index, true, |w| {
+            w.record(Record::Deleted)?;
+            w.index.deleted = true;
+            w.index.messages.clear();
+            w.index.meta = None;
+            w.index.has_history = false;
+            Ok(())
+        })
+    }
+
+    /// Retirement is opportunistic. Never wait behind a writer, touch a
+    /// historic session, or infer that an unreadable side file means empty.
+    pub fn discard_reservation(&self, id: i64) -> std::io::Result<()> {
+        use std::time::Duration;
+        locked_with_timeout(&self.lock(id), Duration::ZERO, || {
+            let index = self.read_index_locked(id)?;
+            if index.deleted
+                || !index
+                    .meta
+                    .as_ref()
+                    .is_some_and(SessionMeta::is_unused_reservation)
+                || index.has_history
+                || !index.requests.is_empty()
+                || entry_present(&self.recovery_path(id))?
+                || entry_present(&self.recovery_meta_path(id))?
+                || self.has_session_state_dir(id)?
+                || entry_present(&self.session_links(id))?
+                || entry_present(&self.bg_jobs(id))?
+            {
+                return Ok(());
+            }
+            let dir = self.directory();
+            locked_with_timeout(&dir.join("workspace.lock"), Duration::ZERO, || {
+                let mut row = self.workspace_row()?.unwrap_or_default();
+                self.tombstone_locked(id, index)?;
+                if row.last_active == Some(id) {
+                    row.last_active = None;
+                    atomic_json(&dir.join("workspace.json"), &row)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
     pub fn remove(&self, id: i64) -> std::io::Result<()> {
         self.check_execution_view_deletion(id)?;
         if !self.is_deleted_checked(id)? {
-            self.write_with(id, true, |w| {
-                self.check_execution_view_deletion(id)?;
-                w.record(Record::Deleted)?;
-                w.index.deleted = true;
-                w.index.messages.clear();
-                w.index.meta = None;
-                w.index.has_history = false;
-                Ok(())
-            })?;
+            self.transaction(id, |index| self.tombstone_locked(id, index))?;
         } else {
             // An earlier delete may have crashed after the tombstone but
             // before dropping the draft; a tombstone always invalidates a
             // snapshot, so drop it under the same lock.
             self.clear_recovery(id)?;
         }
-        self.workspace_update(|r| {
-            if r.last_active == Some(id) {
-                r.last_active = None
-            }
-        })?;
+        self.clear_last_active(id)?;
         let state = self.directory().join(format!("{id}.state"));
         if state.try_exists()? {
             std::fs::remove_dir_all(state)?;
@@ -2123,7 +2493,8 @@ mod tests {
         assert_eq!(cached.turn_rule, TURN_RULE);
         assert_eq!(cached.bytes, rebuilt.bytes);
         // The next read starts at the cached end: nothing left to replay.
-        let (_, replayed) = journal_index_rebuilt(&store.journal(1), &store.index(1)).unwrap();
+        let (_, replayed) =
+            journal_index_rebuilt(&store.journal(1), &store.index(1), None).unwrap();
         assert!(!replayed);
     }
 
@@ -2164,6 +2535,134 @@ mod tests {
         let bytes = std::fs::read(store.journal(1)).unwrap();
         assert!(bytes.starts_with(&committed));
         assert_eq!(store.load_history(1).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn journal_rebuild_exposes_only_the_last_commit_at_every_edit_boundary() {
+        let (_dir, store) = store();
+        let journal = store.journal(1);
+        let cache = store.index(1);
+        store
+            .commit_turn(
+                &[ChatMessage::user("kept"), ChatMessage::assistant("answer")],
+                empty_meta(1),
+            )
+            .unwrap();
+        let stale = std::fs::read(&cache).unwrap();
+        let mut file = OpenOptions::new().append(true).open(&journal).unwrap();
+        let mut expected = journal_index(&journal, &cache).unwrap();
+        let replacement = ChatMessage::user("new");
+        let replacement_hash = message_hash(&replacement).unwrap();
+        let rename = |title: &str| Record::Metadata {
+            meta: SessionMeta {
+                title: title.into(),
+                ..empty_meta(1)
+            },
+        };
+        for change in [
+            Record::Replace {
+                index: 0,
+                message: replacement,
+            },
+            rename("renamed"),
+            Record::Commit {
+                receipt: None,
+                has_history: true,
+                history_generation: 2,
+            },
+            Record::Message {
+                message: ChatMessage::user("tail"),
+            },
+            Record::Replace {
+                index: 0,
+                message: ChatMessage::user("overwrite"),
+            },
+            Record::History { from: 1 },
+            Record::Message {
+                message: ChatMessage::assistant("pending"),
+            },
+            Record::Replace {
+                index: 1,
+                message: ChatMessage::assistant("again"),
+            },
+            Record::History { from: 0 },
+            Record::Message {
+                message: ChatMessage::user("discard me"),
+            },
+            rename("uncommitted"),
+            Record::Deleted,
+            Record::Commit {
+                receipt: None,
+                has_history: false,
+                history_generation: 3,
+            },
+        ] {
+            serde_json::to_writer(&mut file, &change).unwrap();
+            // A complete JSON value without its newline is still a torn append.
+            let before = journal_index(&journal, &cache).unwrap();
+            assert_eq!(
+                serde_json::to_value(before).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+            file.write_all(b"\n").unwrap();
+            if let Record::Commit {
+                history_generation, ..
+            } = change
+            {
+                expected = journal_index(&journal, &cache).unwrap();
+                assert_eq!(expected.history_generation, history_generation);
+                assert_eq!(expected.deleted, history_generation == 3);
+                assert_eq!(
+                    expected.meta.as_ref().map(|m| m.title.as_str()),
+                    (history_generation == 2).then_some("renamed")
+                );
+                assert_eq!(
+                    expected.messages.len(),
+                    if history_generation == 2 { 2 } else { 0 }
+                );
+                if !expected.deleted {
+                    assert_eq!(expected.messages[0].hash, replacement_hash);
+                }
+            }
+            for cached in [true, false] {
+                if !cached {
+                    std::fs::remove_file(&cache).unwrap();
+                }
+                let restored = journal_index(&journal, &cache).unwrap();
+                assert_eq!(
+                    serde_json::to_value(restored).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+            }
+            std::fs::write(&cache, &stale).unwrap();
+        }
+    }
+
+    #[test]
+    fn busy_writer_keeps_a_cold_index_rebuild_read_only() {
+        let (_dir, store) = store();
+        let history = vec![ChatMessage::user("committed")];
+        store.snapshot(1, &history).unwrap();
+        std::fs::remove_file(store.index(1)).unwrap();
+        let committed = std::fs::metadata(store.journal(1)).unwrap().len();
+        let writer = OpenOptions::new().write(true).open(store.lock(1)).unwrap();
+        writer.try_lock_exclusive().unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(store.journal(1))
+            .unwrap()
+            .write_all(b"{\"type\":")
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        assert_eq!(store.load_history_checked(1).unwrap().unwrap(), history);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!store.index(1).exists());
+        drop(writer);
+
+        assert_eq!(store.load_history_checked(1).unwrap().unwrap(), history);
+        let cached: JournalIndex = read_json(&store.index(1)).unwrap().unwrap();
+        assert_eq!(cached.bytes, committed);
     }
 
     #[test]
@@ -2238,11 +2737,83 @@ mod tests {
         let current = &other.list()[0];
         assert!(current.pinned);
         assert_eq!(current.queued_prompts, ["queue"]);
+        assert!(other.remove(1).is_err());
+        assert_eq!(store.meta(1).unwrap().queued_prompts, ["queue"]);
+        store.update_queue(1, Vec::new()).unwrap();
         other.remove(1).unwrap();
         assert!(store.snapshot(1, &[]).is_err());
         assert!(store.update_settings(meta).is_err());
         assert!(store.write_state(1, "todo", b"late").is_err());
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn only_untouched_reservations_are_retired_and_skipped_journals_do_not_change() {
+        let (_dir, store) = store();
+        for id in 1..=10 {
+            let mut meta = empty_meta(id);
+            match id {
+                2 => meta.thinking_level = Some("high".to_owned()),
+                3 => meta.agent_mode = Some("plan".to_owned()),
+                4 => meta.model = Some("chosen".to_owned()),
+                5 => meta.execution_strategy = Some("sandbox".to_owned()),
+                6 => meta.pinned_global = true,
+                7 => meta.archived = true,
+                _ => {}
+            }
+            store.upsert_meta(meta).unwrap();
+        }
+        store.write_state(8, "extra", b"keep").unwrap();
+        store.update_queue(9, vec!["keep".into()]).unwrap();
+        store.snapshot(10, &[ChatMessage::user("keep")]).unwrap();
+        for id in 1..=10 {
+            let before = std::fs::read(store.journal(id)).unwrap();
+            store.discard_reservation(id).unwrap();
+            assert_eq!(store.is_deleted_checked(id).unwrap(), id == 1, "id {id}");
+            if id != 1 {
+                assert_eq!(std::fs::read(store.journal(id)).unwrap(), before);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_preserves_unreadable_side_entries_without_following_links() {
+        let (_dir, store) = store();
+        for (id, path) in [
+            (1, store.session_links(1)),
+            (2, store.bg_jobs(2)),
+            (3, store.recovery_meta_path(3)),
+            (4, store.recovery_path(4)),
+            (5, store.directory().join("5.state")),
+        ] {
+            store.upsert_meta(empty_meta(id)).unwrap();
+            std::os::unix::fs::symlink("does-not-exist", &path).unwrap();
+            store.discard_reservation(id).unwrap();
+            assert!(path.is_symlink());
+            assert!(!store.is_deleted_checked(id).unwrap());
+        }
+        assert!(store.has_session_state_dir(5).unwrap());
+    }
+
+    #[test]
+    fn retirement_skips_contended_session_and_workspace_without_writing() {
+        let (_dir, store) = store();
+        store.upsert_meta(empty_meta(1)).unwrap();
+        store.set_last_active(1).unwrap();
+        let before = std::fs::read(store.journal(1)).unwrap();
+        for lock in [store.lock(1), store.directory().join("workspace.lock")] {
+            let writer = OpenOptions::new().write(true).open(lock).unwrap();
+            writer.try_lock_exclusive().unwrap();
+            let start = std::time::Instant::now();
+            assert!(lock_contended(&store.discard_reservation(1).unwrap_err()));
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            assert_eq!(store.last_active(), Some(1));
+            assert_eq!(std::fs::read(store.journal(1)).unwrap(), before);
+        }
+        store.discard_reservation(1).unwrap();
+        assert!(store.is_deleted_checked(1).unwrap());
+        assert_eq!(store.last_active(), None);
     }
 
     #[test]
@@ -2448,6 +3019,51 @@ mod tests {
     }
 
     #[test]
+    fn tool_pages_use_visible_positions_and_prior_issuers_in_draft_and_journal() {
+        let (_dir, store) = store();
+        let mut history = vec![ChatMessage::system("sys")];
+        for round in ["one", "two", "three"] {
+            let mut ask = ChatMessage::assistant("reading");
+            ask.tool_calls = Some(vec![agent_llm_core::types::ToolCall {
+                id: "reused".into(),
+                name: "smart_read".into(),
+                arguments: round.into(),
+            }]);
+            history.extend([
+                ChatMessage::user(round),
+                ChatMessage::compacted_memory("hidden"),
+                ask,
+                ChatMessage::tool_result("reused", round),
+            ]);
+        }
+        let check = || {
+            let mut cursor = Some(0);
+            let mut seen = Vec::new();
+            while let Some(from) = cursor {
+                let page = store
+                    .tool_feed_page(1, &["smart_read"], false, from, 1)
+                    .unwrap();
+                assert_eq!(page.revision, SessionStore::history_revision_of(&history));
+                assert_eq!(page.rows.len(), 1);
+                let row = &page.rows[0];
+                assert_eq!(row.args, row.content);
+                seen.push(row.index);
+                assert!(page.next.is_none_or(|next| next > row.index));
+                cursor = page.next;
+            }
+            assert_eq!(seen, [3, 6, 9]);
+        };
+        let draft = store
+            .checkpoint_turn_checked(&history, empty_meta(1), 0)
+            .unwrap();
+        check();
+        store
+            .commit_turn_checked(&history, empty_meta(1), draft)
+            .unwrap();
+        check();
+    }
+
+    #[test]
     fn compaction_keeps_the_chat_page_cursor_and_tool_indices_stable() {
         let (_dir, store) = store();
         let mut ask = ChatMessage::assistant("reading");
@@ -2508,6 +3124,13 @@ mod tests {
             .checkpoint_turn_checked_with_rows(&history, meta.clone(), 0, &[hidden])
             .unwrap();
 
+        assert_eq!(
+            store
+                .display_snapshot(1, None, 10)
+                .unwrap()
+                .recovery_unknown_tools,
+            Some(0)
+        );
         // Recovery readers keep the synthetic row for the resumed engine.
         assert_eq!(store.load_history(1).unwrap().len(), 3);
         // Display readers hide it and page within the visible history.
@@ -2525,6 +3148,13 @@ mod tests {
         store.commit_turn_checked(&history, meta, revision).unwrap();
         let (page, total, _, _) = store.load_history_page(1, None, 10).unwrap();
         assert_eq!(total, 3);
+        assert_eq!(
+            store
+                .display_snapshot(1, None, 10)
+                .unwrap()
+                .recovery_unknown_tools,
+            None
+        );
         assert!(page
             .iter()
             .any(|m| m.content.as_deref() == Some("interrupted")));
@@ -2625,6 +3255,26 @@ mod tests {
     }
 
     #[test]
+    fn delete_rechecks_unloaded_queue_and_interrupted_claim() {
+        let (dir, first) = store();
+        first.update_queue(1, vec!["later".into()]).unwrap();
+        let second = SessionStore::open_at(dir.path(), &first.db.root).unwrap();
+        assert!(second.remove(1).is_err());
+        assert_eq!(second.meta(1).unwrap().queued_prompts, ["later"]);
+        let claimed = first
+            .edit_queue(
+                1,
+                QueueEdit::Claim {
+                    history: SessionStore::history_revision_of(&[]),
+                },
+            )
+            .unwrap();
+        drop(claimed);
+        assert!(second.remove(1).is_err());
+        assert_eq!(second.interrupted_queue(1).unwrap().unwrap().text, "later");
+    }
+
+    #[test]
     fn a_deleted_session_cannot_be_resurrected_by_a_recovery_snapshot() {
         let (dir, store) = store();
         let meta = empty_meta(1);
@@ -2717,6 +3367,8 @@ mod tests {
         store.update_queue(1, vec!["queued".into()]).unwrap();
         let mut with_usage = store.list()[0].clone();
         with_usage.usage = Some(crate::SessionUsage {
+            compacted_prompt: Some(4),
+            session_cost: None,
             provider: Some("B".into()),
             model: Some("shared".into()),
             prompt: 5,
@@ -2742,6 +3394,7 @@ mod tests {
         assert_eq!(current.title, "我的标题");
         assert_eq!(current.queued_prompts, ["queued"]);
         assert_eq!(current.usage.as_ref().map(|u| u.prompt), Some(5));
+        assert_eq!(current.usage.as_ref().unwrap().compacted_prompt, Some(4));
         assert_eq!(
             current.usage.as_ref().unwrap().provider.as_deref(),
             Some("B")
@@ -2757,6 +3410,7 @@ mod tests {
         assert_eq!(current.title, "我的标题");
         assert_eq!(current.queued_prompts, ["queued"]);
         assert_eq!(current.usage.as_ref().map(|u| u.prompt), Some(5));
+        assert_eq!(current.usage.as_ref().unwrap().compacted_prompt, Some(4));
         let breakdown = current.usage.as_ref().and_then(|u| u.breakdown).unwrap();
         assert_eq!((breakdown.system, breakdown.tool_results), (7, 9));
     }

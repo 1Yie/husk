@@ -13,8 +13,9 @@ pub use files::executions::{
     ExecutionInfo, ExecutionLimits, ExecutionOutput, ExecutionOutputChunk, ExecutionScope,
     ExecutionStatus,
 };
+pub use files::requests::{Receipt, RequestLease, RequestState};
 pub use files::script_replay::{ScriptCall, ScriptReplay};
-pub use files::{SessionDatabase, ToolRow};
+pub use files::{SessionDatabase, ToolFeedPage, ToolRow};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -207,6 +208,31 @@ pub struct SessionMeta {
     pub distill: Option<DistillUsage>,
 }
 
+impl SessionMeta {
+    /// A session that has never been configured, named, queued or run.
+    /// The store also checks history, receipts and side files before retirement.
+    pub fn is_unused_reservation(&self) -> bool {
+        !self.pinned
+            && !self.pinned_global
+            && !self.archived
+            && !self.renamed
+            && self.preview.is_empty()
+            && self.usage.is_none()
+            && self.distill.is_none()
+            && self.model.is_none()
+            && self.provider.is_none()
+            && self.permission_mode.is_none()
+            && self.agent_mode.is_none()
+            && self.thinking_level.is_none()
+            && self.execution_strategy.is_none()
+            && self.queue_claim.is_none()
+            && self.queued_prompts.is_empty()
+            && self.queue_revision == 0
+            && self.runs.unwrap_or_default() == 0
+            && self.tasks.unwrap_or_default() == 0
+    }
+}
+
 /// What the background distiller has spent on this session, across resumes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistillUsage {
@@ -223,6 +249,9 @@ pub struct DistillUsage {
 /// the whole history.
 #[derive(Debug, Clone, Default)]
 pub struct HistoryPageSnapshot {
+    /// A recovery draft with synthetic rows. Count only missing tool results.
+    /// A live writer also creates drafts, so readers must check liveness first.
+    pub recovery_unknown_tools: Option<usize>,
     /// The requested slice, oldest `before`-bounded page of the snapshot.
     pub history: Vec<ChatMessage>,
     /// Number of messages in the whole snapshot the page came from.
@@ -240,9 +269,22 @@ pub struct HistoryPageSnapshot {
     pub anchor: String,
 }
 
-/// A session's last-known token usage, persisted inside `SessionMeta`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Sum of foreground and summary request charges, priced at the time of each request.
+/// None distinguishes unavailable pricing from a known zero charge.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SessionCost {
+    pub total: Option<f64>,
+    pub partial: bool,
+}
+
+/// Last-known token usage and the separate lifetime cost of this session.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SessionUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost: Option<SessionCost>,
+    /// Estimated active context after compaction, until the next measured request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_prompt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Model that produced the sample, independent of the current selection.

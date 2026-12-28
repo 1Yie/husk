@@ -1,8 +1,12 @@
-# agent-store
+# husk-store
 
 File-based session persistence, workspace preferences, migration, and bounded
-execution audit. The crate persists wire data; tool policy and execution belong
-to the host.
+execution audit. The crate persists wire data. The host controls tool policy
+and execution.
+
+Debug and release clients and the default ACP adapter share one Core process.
+Core stores session journals and workspace preferences in the same
+[profile data directory](../../apps/core/README.md#资料目录).
 
 ## Session identity and deletion
 
@@ -15,6 +19,36 @@ missing record from a read failure.
 Cleanup can fail after the tombstone is durable. `is_deleted_checked` lets
 the caller distinguish that case from a rejected deletion without treating
 an unreadable index as proof of deletion.
+
+## Request receipts
+
+[Receipts](src/files/requests.rs) are scoped to a workspace, session, client
+namespace and request ID. A retry with the same operation and input can read
+the recorded turn and state. A changed payload must be rejected by the host.
+Admission records retain the input for recovery. A queue edit and its
+`queued` receipt share a commit. A history update and its terminal receipt
+also share a commit. The index can be reconstructed from the journal.
+
+`admit_request` registers a `RequestLease` in the shared `SessionDatabase`
+before publishing `accepted`. The channel and actor keep it until settlement.
+If the executor disappears or a save fails, reads recheck the journal after
+the lease expires. An unresolved admission then appears as `interrupted`,
+even while the original Core process is still running. Its input stays
+available for review. Acknowledgement checks the exact turn under the write
+lock and rejects active, stale or previously acknowledged requests.
+
+Only cancellation before execution and delivery of a live steering instruction
+can be recorded separately. A `dispatched` receipt cannot confirm consumption
+by a later model round. Audit evidence for external actions has separate
+durability boundaries. A queued task holds a file lock while running. Its
+claim can only be acknowledged after the worker releases that lock.
+
+Index recovery reads to a fixed journal length. Each pass keeps the locations
+replaced or truncated since the last commit. A torn append restores those
+locations in reverse order and drops uncommitted messages. Metadata, deletion
+and receipts take effect only on a complete commit line. Cache repair
+rechecks under the session lock and skips a busy writer so inspection and
+cancellation can proceed while an admission waits on disk.
 
 ## Usage identity
 
@@ -195,8 +229,8 @@ Run focused execution tests and the complete crate suite with the repository's
 bounded Rust build configuration:
 
 ```sh
-nice -n 10 cargo test -p agent-store files::executions::tests
-nice -n 10 cargo test -p agent-store
+nice -n 10 cargo test -p husk-store files::executions::tests
+nice -n 10 cargo test -p husk-store
 ```
 
 The execution tests cover cold reads, status transitions, owner/session isolation,
