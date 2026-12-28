@@ -1132,9 +1132,27 @@ fn write_pending(root: &Path, meta: &PendingMeta) -> Result<(), String> {
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     #[cfg(windows)]
     husk_ipc::windows::protect_new(tmp.path()).map_err(|e| e.to_string())?;
-    tmp.persist(pending_meta_path(root))
-        .map_err(|e| format!("无法保存更新状态: {e}"))?;
-    Ok(())
+    // Close the writer before publishing. On Windows another process may
+    // still hold the old destination open without FILE_SHARE_DELETE. Retry
+    // only the atomic replace, never delete or truncate the previous record.
+    let mut staged = tmp.into_temp_path();
+    let destination = pending_meta_path(root);
+    let mut delays = [5, 10, 20, 40, 80, 160].into_iter();
+    loop {
+        match staged.persist(&destination) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if cfg!(windows) && matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) {
+                    if let Some(ms) = delays.next() {
+                        staged = error.path;
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return Err(format!("无法保存更新状态: {error}"));
+            }
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -2013,6 +2031,31 @@ mod tests {
         let saved = entry("0.5.4");
         write_pending(&root, &saved).unwrap();
         assert_eq!(read_pending(&second), Some(saved));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let hold = || {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1) // FILE_SHARE_READ, no delete sharing
+                    .open(pending_meta_path(&root))
+                    .unwrap()
+            };
+            let reader = hold();
+            let replacement = entry("0.5.5");
+            assert!(write_pending(&root, &replacement).is_err());
+            drop(reader);
+            assert_eq!(read_pending(&root), Some(entry("0.5.4")));
+            let reader = hold();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    drop(reader);
+                });
+                write_pending(&root, &replacement).unwrap();
+            });
+            assert_eq!(read_pending(&root), Some(replacement));
+        }
         let sentinel = root.join("pending.json.tmp");
         std::fs::write(&sentinel, b"unrelated").unwrap();
         let entries = [entry("0.5.5"), entry("0.5.6")];
