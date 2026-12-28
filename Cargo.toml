@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/*", "crates/*", "vendor/korei-ext/computer", "vendor/korei-ext/tools-computer"]
+members = ["apps/*", "crates/*", "vendor/korei/kernel", "vendor/korei-ext/computer", "vendor/korei-ext/tools-computer", "vendor/korei-ext/sandbox", "vendor/korei-ext/tools-fs", "vendor/korei-ext/tools-office"]
 # Local-only application clients stay outside the shared workspace.
 exclude = [
     "crates/app-desktop",
@@ -9,9 +9,25 @@ exclude = [
     "crates/app-cli",
 ]
 
+[workspace.package]
+version = "0.5.5"
+
 [workspace.dependencies]
+husk-acp-server = { path = "crates/acp" }
+husk-browser = { path = "crates/browser" }
+husk-coding = { path = "crates/coding" }
+husk-context = { path = "crates/context" }
+husk-device = { path = "crates/device" }
+husk-host = { path = "crates/host" }
+husk-ipc = { path = "crates/ipc" }
+husk-llm = { path = "crates/llm" }
+husk-private-fs = { path = "crates/private-fs" }
+husk-store = { path = "crates/store" }
+husk-terminal = { path = "crates/terminal" }
+
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+libc = "0.2.189"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,7 +41,7 @@ htmd = "0.8"
 eventsource-stream = "0.2"
 bytes = "1"
 
-# agent-context — pure Rust only, no C linkage (Operating Principle 1)
+# husk-context — pure Rust only, no C linkage (Operating Principle 1)
 ignore = "0.4"
 globset = "0.4"
 gix = { version = "0.91", default-features = false, features = ["status", "sha1"] }
@@ -33,7 +49,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 similar = "3"
 strsim = "0.11"
 
-# agent-llm
+# husk-llm
 toml = "1"
 dirs = "7"
 base64 = "0.23"
@@ -58,7 +74,7 @@ agent-capabilities = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f
 agent-sandbox = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
 agent-code-mode = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
 agent-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
-agent-plugin = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
+agent-plugin = { default-features = false, git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
 agent-paths = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
 agent-tools-computer = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
 agent-tools-fs = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0" }
@@ -70,6 +86,16 @@ agent-tools-web = { git = "https://github.com/1Yie/korei-ext.git", rev = "51f0e9
 
 [profile.dev]
 panic = "unwind"       # tests need unwinding; debug UX needs backtraces
+
+# Unoptimized QuickJS C frames can exhaust the fixed 512 KiB VM stack
+# while running Husk's script prelude on Linux ARM64. Keep the stack limit.
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
+
+# Each managed hook rechecks its executable and scripts within the same
+# deadline as the process itself. Keep full byte checks in development too.
+[profile.dev.package."sha2@0.11"]
+opt-level = 3
 
 # wasmtime/cranelift at opt-level 0 compile and run guests ~10x slower, which
 # is what made WASM plugins hang the dev app on load and reload.
@@ -92,8 +118,15 @@ panic = "abort"        # no unwinding → smaller, faster; crash = process death
 strip = true
 debug = "line-tables-only"   # keep symbols for crash reports without full debuginfo
 
-# Ship the two pending desktop fixes with independent checkouts. Remove these
+# Ship pending desktop, sandbox and tool fixes with clean checkouts. Remove these
 # workspace members and overrides together when the git revision includes them.
 [patch."https://github.com/1Yie/korei-ext.git"]
+agent-sandbox = { path = "vendor/korei-ext/sandbox" }
 agent-computer = { path = "vendor/korei-ext/computer" }
 agent-tools-computer = { path = "vendor/korei-ext/tools-computer" }
+agent-tools-fs = { path = "vendor/korei-ext/tools-fs" }
+agent-tools-office = { path = "vendor/korei-ext/tools-office" }
+
+# Keep the compaction API available until the next coordinated Korei pin.
+[patch."https://github.com/1Yie/korei.git"]
+agent-kernel = { path = "vendor/korei/kernel" }

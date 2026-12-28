@@ -1,6 +1,8 @@
 use super::*;
+mod verification;
 use computer_use::{AppInfo, CaptureOptions, Computer};
 use std::sync::atomic::{AtomicU64, Ordering};
+use verification::{BatchGuard, Probe};
 
 #[cfg(target_os = "macos")]
 type Platform = crate::appkit::GuiBackend;
@@ -17,17 +19,17 @@ pub(crate) fn computer() -> Result<Computer<Platform>> {
     Ok(Computer::new()?)
 }
 
-// FocusedBackground consults AXFocusedApplication for window clicks
-// as well as keyboard input. That can re-enter Husk's foreground WebView.
+// Only the host's own AX calls and menu shortcuts can re-enter AppKit.
+// Keep long text, pointer movement and observation off the main thread.
 #[cfg(target_os = "macos")]
 fn requires_appkit(pid: u32, action: &Action) -> bool {
-    (pid == std::process::id() && !matches!(action, Action::Drag(..)))
-        || matches!(
-            action,
-            Action::Type(_)
-                | Action::Key(_)
-                | Action::Click(Location::Pixel(_), crate::MouseButton::Left, _)
-        )
+    use computer_use::keys::{Key, KeyChord, Modifiers};
+    if pid == std::process::id() {
+        return !matches!(action, Action::Drag(..));
+    }
+    matches!(action, Action::Key(key) if key.parse::<KeyChord>().is_ok_and(|chord|
+        chord.modifiers.contains(Modifiers::META) && matches!(chord.key, Key::Char(_))
+    ))
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -60,7 +62,20 @@ pub(crate) async fn foreground_window() -> Result<(u32, u64)> {
         if !state.app.is_active || state.app.pid != Some(pid) {
             return Err(stale());
         }
-        Ok((pid, state.window.id.ok_or_else(stale)?))
+        let window = state.window.id.ok_or_else(stale)?;
+        // A backend may fall back to a main window when the focused one
+        // disappeared. Do not bind global input to that fallback.
+        #[cfg(target_os = "macos")]
+        anyhow::ensure!(
+            crate::appkit::focused_window_id(pid) == Some(window),
+            "cannot verify the foreground window"
+        );
+        #[cfg(windows)]
+        anyhow::ensure!(
+            crate::windows::is_foreground(Some(window)),
+            "cannot verify the foreground window"
+        );
+        Ok((pid, window))
     })
     .await?
 }
@@ -101,6 +116,7 @@ struct Binding {
 
 #[derive(Clone, PartialEq)]
 struct Identity {
+    primary: bool,
     role: String,
     identifier: Option<String>,
     title: Option<String>,
@@ -117,6 +133,7 @@ impl From<&Element> for Identity {
         };
         node.redact(&e.platform_role);
         Self {
+            primary: e.primary_action().is_some(),
             role: e.platform_role.clone(),
             identifier: e.identifier.clone(),
             title: node.name,
@@ -284,6 +301,31 @@ fn wayland_page_steps(
         .clamp(1., 500.) as i32)
 }
 
+// The upstream multi-page accessibility path loops internally. Dispatch the
+// requested number one at a time so stop/drop is observed between pages on
+// every platform. Fractional/page-wheel input stays a single wheel gesture.
+fn scroll_pages<B: computer_use::Backend>(
+    c: &mut Computer<B>,
+    app: &str,
+    target: ClickTarget,
+    direction: ScrollDirection,
+    pages: f64,
+    stopped: impl Fn() -> bool,
+) -> Result<&'static str> {
+    anyhow::ensure!(pages > 0. && pages <= 100., "invalid scroll distance");
+    if matches!(target, ClickTarget::Element(_)) && pages.fract() == 0. {
+        for delivered in 0..pages as u32 {
+            anyhow::ensure!(!stopped(), "scroll cancelled after {delivered} pages");
+            c.scroll_at(app, target, direction, 1.)?;
+        }
+        Ok("accessibility")
+    } else {
+        anyhow::ensure!(!stopped(), "scroll cancelled");
+        c.scroll_at(app, target, direction, pages)?;
+        Ok("wheel")
+    }
+}
+
 fn click_options(
     location: Location,
     button: crate::MouseButton,
@@ -311,14 +353,33 @@ fn capture(
 ) -> Result<Binding> {
     let pid = target(&computer.list_apps()?, name)?;
     let mut opts = options()
-        .include_tree(!image)
         .include_screenshot(image)
         // A square image must also fit the host's pixel budget.
         .max_screenshot_dimension(Some(crate::MAX_PIXELS.isqrt() as u32));
     if let Some(id) = id {
         opts = opts.window(WindowSelector::Id(id));
     }
-    let state = computer.get_app_state(&format!("pid:{pid}"), &opts)?;
+    // Resolve Chromium's AX content before either kind of binding. Enabling
+    // it on first click would change the tree under the captured coordinates.
+    #[cfg(target_os = "macos")]
+    let enabled = crate::appkit::is_chromium_browser(name)
+        && crate::appkit::ensure_chromium_accessibility(pid);
+    #[cfg(target_os = "macos")]
+    if enabled {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let app = format!("pid:{pid}");
+    computer.get_app_state(&app, &opts)?;
+    #[cfg(target_os = "macos")]
+    if enabled
+        && !computer
+            .state(&app)
+            .is_some_and(|s| s.elements.iter().any(|e| e.platform_role == "AXWebArea"))
+    {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        computer.get_app_state(&app, &opts)?;
+    }
+    let state = computer.state(&app).ok_or_else(stale)?;
     if state.app.name != name
         || state.app.pid != Some(pid)
         || (id.is_some() && state.window.id != id)
@@ -435,29 +496,7 @@ impl UiBackend for Native {
             let mut c = computer()?;
             #[cfg(target_os = "macos")]
             let browser = crate::appkit::is_chromium_browser(&name);
-            #[cfg(target_os = "macos")]
-            let flipped = if browser {
-                let pid = target(&c.list_apps()?, &name)?;
-                let changed = crate::appkit::ensure_chromium_accessibility(pid);
-                if changed {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                changed
-            } else {
-                false
-            };
-            #[cfg_attr(not(target_os="macos"),allow(unused_mut))]
-            let mut b = capture(&mut c, &name, window, false)?;
-            #[cfg(target_os = "macos")]
-            if browser
-                && flipped
-                && !c
-                    .state(&format!("pid:{}", b.pid))
-                    .is_some_and(|s| s.elements.iter().any(|e| e.platform_role == "AXWebArea"))
-            {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                b = capture(&mut c, &name, window, false)?;
-            }
+            let b = capture(&mut c, &name, window, false)?;
             let state = c.state(&format!("pid:{}", b.pid)).ok_or_else(stale)?;
             #[cfg_attr(not(target_os="macos"),allow(unused_mut))]
             let mut notes = Vec::new();
@@ -526,6 +565,9 @@ impl UiBackend for Native {
     fn screen_point(&self, app: &str, id: u64, at: Location) -> Option<ScreenPoint> {
         let slot = self.0.lock().ok()?;
         let binding = slot.as_ref().filter(|b| b.matches(app, id))?;
+        if binding.image.is_some() && matches!(at, Location::Element(_)) {
+            return None;
+        }
         let p = binding.point(at)?;
         let r = binding.window.frame;
         (p.x.is_finite() && p.y.is_finite()).then_some(ScreenPoint {
@@ -579,6 +621,7 @@ impl Native {
         let Some(first) = requests.first() else {
             return Ok(BatchResult {
                 completed: 0,
+                evidence: Vec::new(),
                 window_id: None,
                 error: None,
             });
@@ -598,11 +641,20 @@ impl Native {
             }
         }
         let b = Arc::new(self.take(&first.app, first.snapshot_id)?);
+        for (idx, request) in requests.iter().enumerate() {
+            b.preflight(&request.action).map_err(|err| {
+                let step = progress
+                    .as_ref()
+                    .map_or(idx, |p| p.ends.partition_point(|&end| end <= idx));
+                anyhow::anyhow!("step {}: {err}; no actions dispatched", step + 1)
+            })?;
+        }
         let window_id = b.window.id;
         let runtime = tokio::runtime::Handle::current();
         // Losing the caller while resolving the target must not deliver input.
         let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
         tokio::task::spawn_blocking(move || {
+            let lifetime = Arc::new(lifetime);
             #[cfg(target_os = "macos")]
             let mut c = {
                 let focus = progress
@@ -610,17 +662,25 @@ impl Native {
                     .and_then(|p| p.sink.background_focus())
                     .unwrap_or_default();
                 Some(
-                    Computer::with_backend(Platform::with_focus(focus))
-                        .delivery(computer_use::Delivery::FocusedBackground),
+                    Computer::with_backend(Platform::with_focus(
+                        focus,
+                        cancel.clone(),
+                        lifetime.clone(),
+                    ))
+                    .delivery(computer_use::Delivery::FocusedBackground),
                 )
             };
             #[cfg(not(target_os = "macos"))]
             let mut c = Some(computer()?);
             let app = format!("pid:{}", b.pid);
-            let lifetime = Arc::new(lifetime);
             let total = requests.len();
-            let mut completed = 0usize;
-            let mut mutated = false;
+            let mut report = BatchResult {
+                completed: 0,
+                evidence: Vec::with_capacity(total),
+                window_id,
+                error: None,
+            };
+            let mut guard = BatchGuard::new(&b);
             for (idx, request) in requests.into_iter().enumerate() {
                 let logical = progress
                     .as_ref()
@@ -632,11 +692,8 @@ impl Native {
                             bail!("desktop control stopped");
                         }
                         if let Err(e) = runtime.block_on(p.sink.before(logical)) {
-                            return Ok(BatchResult {
-                                completed,
-                                window_id,
-                                error: Some(e.to_string()),
-                            });
+                            report.error = Some(e.to_string());
+                            return Ok(report);
                         }
                     }
                 }
@@ -647,74 +704,52 @@ impl Native {
                         }
                     }
                 };
-                if let Action::Wait(ms) = request.action {
-                    if let Err(err) = sleep_blocking(ms, &lifetime, cancel.as_ref(), "wait") {
-                        finish(false);
-                        return Ok(BatchResult {
-                            completed,
-                            window_id,
-                            error: Some(err.to_string()),
-                        });
-                    }
-                    finish(true);
-                    completed += 1;
-                    continue;
-                }
-                let action = request.action;
-                let settle_after = match action {
-                    Action::Click(..) | Action::Drag(..) | Action::Invoke(..) | Action::Key(..) => {
-                        Some(120u64)
-                    }
-                    Action::Type(..) | Action::Scroll(..) | Action::SetValue(..) => Some(40u64),
-                    Action::Hover(..) | Action::SelectText(..) | Action::Wait(..) => None,
-                };
-                let (next_c, outcome) = match run_app_action(
-                    c.take().unwrap(),
-                    b.clone(),
-                    app.clone(),
-                    action,
-                    mutated,
-                    lifetime.clone(),
-                    cancel.clone(),
-                ) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        finish(false);
-                        return Ok(BatchResult {
-                            completed,
-                            window_id,
-                            error: Some(err.to_string()),
-                        });
-                    }
-                };
-                c = Some(next_c);
-                finish(outcome.is_ok());
-                if let Err(err) = outcome {
-                    return Ok(BatchResult {
-                        completed,
-                        window_id,
-                        error: Some(err.to_string()),
-                    });
-                }
-                mutated = true;
-                completed += 1;
-                if idx + 1 < total {
-                    if let Some(ms) = settle_after {
-                        if let Err(err) = sleep_blocking(ms, &lifetime, cancel.as_ref(), "settle") {
-                            return Ok(BatchResult {
-                                completed,
-                                window_id,
-                                error: Some(err.to_string()),
-                            });
+                let outcome = if let Action::Wait(ms) = request.action {
+                    sleep_blocking(ms, &lifetime, cancel.as_ref(), "wait").map(|()| {
+                        ActionEvidence {
+                            delivery: "wait",
+                            effect: Effect::Verified,
                         }
+                    })
+                } else {
+                    run_app_action(
+                        c.take().unwrap(),
+                        b.clone(),
+                        app.clone(),
+                        request.action,
+                        &mut guard,
+                        lifetime.clone(),
+                        cancel.clone(),
+                    )
+                    .map(|(mut worker, probe, delivery)| {
+                        // The backend has accepted the input. A late observation
+                        // failure cannot undo delivery or justify a second click.
+                        let effect = observe_effect(
+                            &mut worker,
+                            &b,
+                            &app,
+                            probe,
+                            idx + 1 < total,
+                            &lifetime,
+                            cancel.as_ref(),
+                        );
+                        c = Some(worker);
+                        ActionEvidence { delivery, effect }
+                    })
+                };
+                finish(outcome.is_ok());
+                match outcome {
+                    Ok(evidence) => {
+                        report.completed += 1;
+                        report.evidence.push(evidence);
+                    }
+                    Err(err) => {
+                        report.error = Some(err.to_string());
+                        return Ok(report);
                     }
                 }
             }
-            Ok(BatchResult {
-                completed,
-                window_id,
-                error: None,
-            })
+            Ok(report)
         })
         .await?
     }
@@ -811,82 +846,119 @@ fn app_pointer() -> Result<Box<dyn crate::pointer::Pointer>> {
     }
 }
 
+fn window_options(b: &Binding) -> CaptureOptions {
+    let mut opts = options();
+    if let Some(id) = b.window.id {
+        opts = opts.window(WindowSelector::Id(id));
+    }
+    opts
+}
+
+fn observe_effect(
+    c: &mut Computer<Platform>,
+    b: &Binding,
+    app: &str,
+    probe: Probe,
+    more: bool,
+    lifetime: &tokio::sync::oneshot::Sender<()>,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Effect {
+    if matches!(probe, Probe::Unknown) {
+        if more {
+            let _ = sleep_blocking(120, lifetime, cancel, "settle");
+        }
+        return Effect::Unverified;
+    }
+    let mut effect = Effect::Unverified;
+    let opts = window_options(b);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    for ms in [40, 80] {
+        if sleep_blocking(ms, lifetime, cancel, "observe").is_err()
+            || std::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        let Ok(live) = c.get_app_state(app, &opts) else {
+            continue;
+        };
+        if live.app.pid != Some(b.pid)
+            || live.app.name != b.name
+            || !same_window(&live.window, &b.window, true)
+        {
+            return Effect::Unverified;
+        }
+        effect = probe.effect(b, live);
+        if effect == Effect::Verified {
+            break;
+        }
+    }
+    effect
+}
+
 fn run_app_action(
     mut c: Computer<Platform>,
     b: Arc<Binding>,
     app: String,
     action: Action,
-    after_mutation: bool,
+    guard: &mut BatchGuard,
     lifetime: Arc<tokio::sync::oneshot::Sender<()>>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<(Computer<Platform>, Result<()>)> {
-    // Pixel scrolling also needs the tree: the wheel distance is based
-    // on the scroll area under the point, not just the window size.
-    let mut opts =
-        options().include_tree(b.image.is_none() || matches!(action, Action::Scroll(..)));
-    if let Some(id) = b.window.id {
-        opts = opts.window(WindowSelector::Id(id));
-    }
+) -> Result<(Computer<Platform>, Probe, &'static str)> {
     #[cfg(not(target_os = "macos"))]
     if matches!(
         action,
         Action::Type(..) | Action::Key(..) | Action::Hover(..) | Action::Drag(..)
     ) {
-        if let Err(err) = verify_active(&mut c, b.pid, &b.window) {
-            return Ok((c, Err(err)));
-        }
+        verify_active(&mut c, b.pid, &b.window)?;
     }
     #[cfg(target_os = "macos")]
     let focus = c.backend().focus.clone();
-    let state = match c.get_app_state(&app, &opts) {
-        Ok(state) => state,
-        Err(err) => return Ok((c, Err(err.into()))),
-    };
-    if state.app.name != b.name
-        || state.app.pid != Some(b.pid)
-        || !same_window(&state.window, &b.window, after_mutation)
-        || lifetime.is_closed()
-        || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-    {
-        return Ok((c, Err(stale())));
-    }
-    let check = |at| b.checked(state, at);
-    // Standalone Type/Key must match the captured focused element. Inside a
-    // batch after an earlier click/action, focus may legitimately have moved
-    // within the same validated window of the same PID.
-    if !after_mutation && matches!(action, Action::Type(_) | Action::Key(_)) {
-        if b.focused != state.focused {
-            return Ok((c, Err(stale())));
+    let opts = window_options(&b);
+    // Focus can move asynchronously after a click. Only re-read state, never
+    // re-issue the preceding action, and never wait through a window switch.
+    let mut delays = [40, 80].into_iter();
+    loop {
+        let state = c.get_app_state(&app, &opts)?;
+        if state.app.name != b.name
+            || state.app.pid != Some(b.pid)
+            || !same_window(&state.window, &b.window, guard.mutated)
+            || lifetime.is_closed()
+            || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+        {
+            return Err(stale());
         }
-        if let Some(i) = b.focused {
-            if let Err(err) = check(Location::Element(i)) {
-                return Ok((c, Err(err)));
+        match guard.check(&b, state, &action) {
+            Ok(()) => break,
+            Err(err) if guard.mutated && matches!(action, Action::Type(_) | Action::Key(_)) => {
+                let Some(delay) = delays.next() else {
+                    return Err(err);
+                };
+                sleep_blocking(delay, &lifetime, cancel.as_ref(), "focus")?;
             }
+            Err(err) => return Err(err),
         }
     }
+    guard.record(&b, &action);
+    let state = c.state(&app).ok_or_else(stale)?;
+    let probe = Probe::new(&b, state, &action);
+    let b_window = state.window.clone();
     #[cfg(target_os = "macos")]
-    let element_needs_pointer =
-        if let Action::Click(Location::Element(index), crate::MouseButton::Left, 1) = action {
-            let needs_pointer = match b.element_needs_pointer(state, index) {
-                Ok(v) => v,
-                Err(err) => return Ok((c, Err(err))),
-            };
-            if needs_pointer {
-                if let Err(err) = crate::macos::input_access() {
-                    return Ok((c, Err(err)));
-                }
-            }
-            needs_pointer
-        } else {
-            false
+    let element_needs_pointer = if let Action::Click(Location::Element(i), button, count) = action {
+        let needs = match (button, count) {
+            (crate::MouseButton::Left, 1) => b.element_needs_pointer(state, i)?,
+            (crate::MouseButton::Right, 1) => state.elements[i].action("Show Menu").is_none(),
+            _ => true,
         };
+        if needs {
+            b.visible_element_point(state, i)?;
+            crate::macos::input_access()?;
+        }
+        needs
+    } else {
+        false
+    };
     #[cfg(target_os = "macos")]
     {
-        if let Action::Invoke(i, _) = &action {
-            if let Err(err) = check(Location::Element(*i)) {
-                return Ok((c, Err(err)));
-            }
-        }
         // AX may report the synthetic activation. Only the actual front
         // process can take ownership away from a continuing control turn.
         focus.select(Some(b.pid));
@@ -895,55 +967,47 @@ fn run_app_action(
             Action::Click(Location::Element(_), crate::MouseButton::Left, 1) | Action::Invoke(..)
         ) && !element_needs_pointer
         {
-            if let Err(err) = focus.before_press(&state.app, &b.window) {
-                return Ok((c, Err(err.into())));
-            }
+            focus.before_press(&state.app, &b_window)?;
         }
     }
     // Resolve the click on the worker, before queuing any pointer event.
     // AXPress and a simulated click are mutually exclusive, even on error.
     #[cfg(target_os = "macos")]
     if let Action::Click(at @ Location::Pixel(_), crate::MouseButton::Left, 1) = action {
-        if !state.app.is_active && b.pid != std::process::id() {
+        if b.pid != std::process::id() {
             use computer_use::Backend;
             let info = state.app.clone();
-            let point = match b.point(at).ok_or_else(stale) {
-                Ok(p) => p,
-                Err(err) => return Ok((c, Err(err))),
-            };
-            match crate::appkit::resolve_press(c.backend(), &info, &b.window, point) {
-                Ok(Some(control)) => {
-                    if let Err(err) = focus.before_press(&info, &b.window) {
-                        return Ok((c, Err(err.into())));
-                    }
-                    if lifetime.is_closed()
-                        || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-                    {
-                        return Ok((c, Err(anyhow::anyhow!("desktop control stopped"))));
-                    }
-                    tracing::debug!(pid = b.pid, "background window click via AXPress");
-                    let res = c
-                        .backend()
-                        .perform_action(&control, "AXPress")
-                        .map_err(Into::into);
-                    return Ok((c, res));
+            let point = b.point(at).ok_or_else(stale)?;
+            if let Some(control) =
+                crate::appkit::resolve_press(c.backend(), &info, &b_window, point)?
+            {
+                focus.before_press(&info, &b_window)?;
+                if lifetime.is_closed()
+                    || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+                {
+                    bail!("desktop control stopped");
                 }
-                Ok(None) => {}
-                Err(err) => return Ok((c, Err(err))),
+                tracing::debug!(pid = b.pid, "window click via AXPress");
+                c.backend().perform_action(&control, "AXPress")?;
+                return Ok((c, probe, "accessibility"));
             }
-            if let Err(err) = crate::macos::input_access() {
-                return Ok((c, Err(err)));
-            }
-            tracing::debug!(pid = b.pid, "background window click via synthetic focus");
+            crate::macos::input_access()?;
+            tracing::debug!(pid = b.pid, "window click via synthetic focus");
         }
     }
     #[cfg(target_os = "macos")]
-    let main = requires_appkit(b.pid, &action) || element_needs_pointer;
+    let main = requires_appkit(b.pid, &action);
     #[cfg(not(target_os = "macos"))]
     let element_needs_pointer = false;
-    let b_window = b.window.clone();
-    let deliver = move || -> (Computer<Platform>, Result<()>) {
-        let outcome = (|| -> Result<()> {
+    let deliver = move || -> Result<(Computer<Platform>, Probe, &'static str)> {
+        let mut method = match action {
+            Action::Click(..) | Action::Hover(..) | Action::Drag(..) => "pointer",
+            Action::Scroll(..) => "wheel",
+            Action::SetValue(..) | Action::SelectText(..) | Action::Invoke(..) => "accessibility",
+            Action::Type(..) | Action::Key(..) => "keyboard",
+            Action::Wait(..) => unreachable!(),
+        };
+        (|| -> Result<()> {
             if lifetime.is_closed() || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
                 bail!("desktop control stopped");
             }
@@ -955,7 +1019,11 @@ fn run_app_action(
                     // Auto is selected only before any action is attempted.
                     // It never retries an AX action after an error.
                     let opts = click_options(at, button, count, element_needs_pointer);
-                    c.click(&app, target, opts)?;
+                    method = match c.click(&app, target, opts)? {
+                        computer_use::ClickOutcome::Action(_) => "accessibility",
+                        computer_use::ClickOutcome::Pointer(_) => "pointer",
+                        _ => "unknown",
+                    };
                 }
                 Action::Hover(at) => {
                     let point = resolve_point(&b, state, at)?;
@@ -977,6 +1045,10 @@ fn run_app_action(
                     }
                 }
                 Action::Scroll(at, dir, amount) => {
+                    let stopped = || {
+                        lifetime.is_closed()
+                            || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+                    };
                     let direction = match dir {
                         crate::ScrollDir::Up => ScrollDirection::Up,
                         crate::ScrollDir::Down => ScrollDirection::Down,
@@ -991,7 +1063,9 @@ fn run_app_action(
                             ScrollAmount::Pages(pages) => {
                                 let target = b.scroll_target(state, at, direction, pages)?;
                                 if matches!(target, ClickTarget::Element(_)) {
-                                    c.scroll_at(&app, target, direction, pages)?;
+                                    method = scroll_pages(
+                                        &mut c, &app, target, direction, pages, stopped,
+                                    )?;
                                     return Ok(());
                                 }
                                 wayland_page_steps(state, point, dir, pages)?
@@ -1012,7 +1086,7 @@ fn run_app_action(
                     match amount {
                         ScrollAmount::Pages(pages) => {
                             let target = b.scroll_target(state, at, direction, pages)?;
-                            c.scroll_at(&app, target, direction, pages)?;
+                            method = scroll_pages(&mut c, &app, target, direction, pages, stopped)?;
                         }
                         ScrollAmount::Steps(steps) => {
                             use computer_use::{Backend, Delivery, InputTarget};
@@ -1129,6 +1203,7 @@ fn run_app_action(
                             #[cfg(target_os = "linux")]
                             {
                                 if single && c.backend().insert_text(&info, &text)? {
+                                    method = "accessibility";
                                     return Ok(());
                                 }
                                 if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -1172,14 +1247,14 @@ fn run_app_action(
                 Action::Wait(_) => unreachable!("Wait handled before dispatch"),
             }
             Ok(())
-        })();
-        (c, outcome)
+        })()?;
+        Ok((c, probe, method))
     };
     #[cfg(target_os = "macos")]
     if main {
-        return crate::appkit::on_main(move || Ok(deliver()));
+        return crate::appkit::on_main(deliver);
     }
-    Ok(deliver())
+    deliver()
 }
 
 #[test]
@@ -1234,15 +1309,16 @@ fn capture_only_an_exact_running_target_without_launch_or_pixels() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn synthetic_focus_checks_are_routed_through_appkit() {
+fn only_reentrant_commands_are_routed_through_appkit() {
     use crate::MouseButton::Left;
     let other = std::process::id() + 1;
-    assert!(requires_appkit(
+    assert!(!requires_appkit(
         other,
         &Action::Click(Location::Pixel([5, 5]), Left, 2)
     ));
-    assert!(requires_appkit(other, &Action::Type("text".into())));
-    assert!(requires_appkit(other, &Action::Key("Return".into())));
+    assert!(!requires_appkit(other, &Action::Type("text".into())));
+    assert!(!requires_appkit(other, &Action::Key("Return".into())));
+    assert!(requires_appkit(other, &Action::Key("super+s".into())));
     assert!(!requires_appkit(
         other,
         &Action::Click(Location::Element(1), Left, 1)
@@ -1425,6 +1501,176 @@ mod targeting_tests {
         (computer, binding)
     }
 
+    #[tokio::test]
+    async fn mixed_or_out_of_bounds_batch_fails_before_dispatch() {
+        let (computer, mut b) = fixture(false, true);
+        let backend = Native::default();
+        let request = |action| Request {
+            app: "Editor".into(),
+            snapshot_id: 1,
+            action,
+        };
+        for action in [
+            Action::Click(Location::Pixel([10, 10]), crate::MouseButton::Left, 1),
+            Action::Drag(Location::Element(2), Location::Pixel([10, 10]), None),
+            Action::Invoke(99, "Press".into()),
+            Action::Key("control+not-a-real-key".into()),
+        ] {
+            backend.0.lock().unwrap().replace(b.clone());
+            let batch = vec![
+                request(Action::Click(
+                    Location::Element(2),
+                    crate::MouseButton::Left,
+                    1,
+                )),
+                request(Action::Wait(5)),
+                request(action),
+            ];
+            let error = backend.perform_batch(batch, None).await.err().unwrap();
+            assert!(error.to_string().contains("step 3"));
+        }
+        b.image = Some([400, 300]);
+        assert!(b
+            .preflight(&Action::Hover(Location::Pixel([400, 0])))
+            .is_err());
+        assert!(b.preflight(&Action::SetValue(2, "hello".into())).is_err());
+        assert!(b.preflight(&Action::Hover(Location::Pixel([0, 0]))).is_ok());
+        assert!(computer.backend().events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn changed_focus_after_click_does_not_authorize_typing_elsewhere() {
+        let (computer, b) = fixture(false, true);
+        let mut state = computer.state("Editor").unwrap().clone();
+        let click = Action::Click(Location::Element(2), crate::MouseButton::Left, 1);
+        let mut guard = BatchGuard::new(&b);
+        assert!(guard.check_focus(&b, &state).is_err());
+        guard.record(&b, &click);
+        state.focused = Some(1);
+        assert!(guard.check_focus(&b, &state).is_err());
+        state.focused = Some(2);
+        assert!(guard.check_focus(&b, &state).is_ok());
+        guard.record(&b, &Action::Type("hello".into()));
+        state.elements[2].identifier = Some("other".into());
+        assert!(guard.check_focus(&b, &state).is_err());
+        state.focused = None;
+        assert!(guard.check_focus(&b, &state).is_err());
+    }
+
+    #[test]
+    fn picker_can_focus_its_editor_but_not_a_sibling_or_replacement() {
+        let (computer, mut b) = fixture(false, false);
+        let mut state = computer.state("Editor").unwrap().clone();
+        state.elements[1].platform_role = "AXComboBox".into();
+        state.elements[1].role = "combo box".into();
+        state.elements[1].frame = state.elements[2].frame;
+        state.elements[1].identifier = Some("picker".into());
+        state.elements[1].title = Some("Old option".into());
+        state.elements[1]
+            .actions
+            .push(AxAction::new("AXPress", true));
+        state.elements[2].states.insert(ElementStates::EDITABLE);
+        b.elements = state.elements.iter().map(Identity::from).collect();
+        let mut guard = BatchGuard::new(&b);
+        let click = Action::Click(Location::Element(1), crate::MouseButton::Left, 1);
+        let probe = Probe::new(&b, &state, &click);
+        guard.record(&b, &click);
+        assert!(guard.check_focus(&b, &state).is_err());
+        state.focused = Some(2);
+        state.elements[1].title = Some("New option".into());
+        state.elements[1].states.insert(ElementStates::EXPANDED);
+        assert!(guard.check_focus(&b, &state).is_ok());
+        assert_eq!(probe.effect(&b, &state), Effect::Verified);
+        // A new explicit click still requires a fresh observation of the title.
+        assert!(b.checked(&state, Location::Element(1)).is_err());
+        state.elements[2].parent = Some(0);
+        assert!(guard.check_focus(&b, &state).is_err());
+        state.elements[2].parent = Some(1);
+        state.elements[1].identifier = Some("other".into());
+        assert!(guard.check_focus(&b, &state).is_err());
+        assert_eq!(probe.effect(&b, &state), Effect::Unverified);
+    }
+
+    #[test]
+    fn screenshot_rejects_replaced_controls_and_unbound_points_after_mutation() {
+        let (computer, mut b) = fixture(false, true);
+        b.image = Some([400, 300]);
+        let mut state = computer.state("Editor").unwrap().clone();
+        let button = Location::Pixel([30, 35]);
+        let blank = Location::Pixel([390, 285]);
+        assert!(b.check_pixel(&state, blank, false).is_ok());
+        assert!(b.check_pixel(&state, blank, true).is_err());
+        assert!(b.check_pixel(&state, button, true).is_ok());
+        state.elements[2].title = Some("different".into());
+        assert!(b.check_pixel(&state, button, true).is_err());
+        assert!(b.check_pixel(&state, button, false).is_err());
+    }
+
+    #[test]
+    fn click_requires_a_target_state_change_for_verified_effect() {
+        let (computer, b) = fixture(false, true);
+        let before = computer.state("Editor").unwrap();
+        let mut after = before.clone();
+        let click = Action::Click(Location::Element(2), crate::MouseButton::Left, 1);
+        let probe = Probe::new(&b, before, &click);
+        after.elements[1].states.insert(ElementStates::CHECKED);
+        after.focused = Some(2);
+        assert!(!matches!(probe.effect(&b, &after), Effect::Verified));
+        after.elements[2].states.insert(ElementStates::CHECKED);
+        assert!(matches!(probe.effect(&b, &after), Effect::Verified));
+        after.elements[2].identifier = Some("other".into());
+        assert!(matches!(probe.effect(&b, &after), Effect::Unverified));
+    }
+
+    #[test]
+    fn text_evidence_requires_a_matching_target_and_observed_value() {
+        let (computer, b) = fixture(false, false);
+        let mut before = computer.state("Editor").unwrap().clone();
+        before.focused = Some(2);
+        before.elements[2].value = Some("old".into());
+        let mut after = before.clone();
+        let typed = Probe::new(&b, &before, &Action::Type("new".into()));
+        let value = Probe::new(&b, &before, &Action::SetValue(2, "new".into()));
+        let selection = Probe::new(&b, &before, &Action::SelectText(2, "new".into()));
+        assert!(matches!(typed.effect(&b, &after), Effect::Unchanged));
+        after.elements[2].value = Some("oldnew".into());
+        assert!(matches!(typed.effect(&b, &after), Effect::Verified));
+        assert!(!matches!(value.effect(&b, &after), Effect::Verified));
+        after.elements[2].value = Some("different new document".into());
+        assert_eq!(typed.effect(&b, &after), Effect::Unverified);
+        before.elements[2].value = None;
+        let unreadable = Probe::new(&b, &before, &Action::Type("new".into()));
+        assert_eq!(unreadable.effect(&b, &after), Effect::Unverified);
+        after.elements[2].value = Some("new".into());
+        assert!(matches!(value.effect(&b, &after), Effect::Verified));
+        after.selected_text = Some("new".into());
+        assert!(matches!(selection.effect(&b, &after), Effect::Verified));
+        after.focused = Some(1);
+        assert!(matches!(selection.effect(&b, &after), Effect::Unverified));
+    }
+
+    #[test]
+    fn scroll_evidence_tracks_identified_content_inside_the_same_viewport() {
+        let (computer, mut b) = fixture(false, false);
+        let mut before = computer.state("Editor").unwrap().clone();
+        before.elements[2].identifier = Some("item".into());
+        b.elements[2] = Identity::from(&before.elements[2]);
+        let scroll = Action::Scroll(
+            Location::Element(2),
+            crate::ScrollDir::Down,
+            ScrollAmount::Steps(1),
+        );
+        let probe = Probe::new(&b, &before, &scroll);
+        assert!(matches!(probe.effect(&b, &before), Effect::Unchanged));
+        let mut after = before.clone();
+        after.elements[2].frame = Some(Rect::new(120., 270., 80., 20.));
+        assert!(!matches!(probe.effect(&b, &after), Effect::Verified));
+        after.elements[2].frame = Some(Rect::new(120., 250., 80., 20.));
+        assert!(matches!(probe.effect(&b, &after), Effect::Verified));
+        after.elements[2].identifier = Some("different".into());
+        assert!(matches!(probe.effect(&b, &after), Effect::Unverified));
+    }
+
     #[test]
     fn wayland_wheel_uses_visible_scroll_area_and_fractional_pages() {
         let (computer, _) = fixture(false, false);
@@ -1435,6 +1681,32 @@ mod targeting_tests {
         assert_eq!(steps(1.).unwrap(), 5);
         assert_eq!(steps(0.5).unwrap(), 3);
         assert!(steps(0.).is_err());
+    }
+
+    #[test]
+    fn dropped_request_cancels_between_page_actions() {
+        let (mut computer, _) = fixture(true, false);
+        let events = computer.backend().events.clone();
+        let (lifetime, guard) = tokio::sync::oneshot::channel::<()>();
+        let guard = Mutex::new(Some(guard));
+        let result = scroll_pages(
+            &mut computer,
+            "Editor",
+            ClickTarget::Element(1),
+            ScrollDirection::Down,
+            12.,
+            || {
+                if !events.lock().unwrap().is_empty() {
+                    guard.lock().unwrap().take();
+                }
+                lifetime.is_closed()
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Event::Action(1, "AXScrollDownByPage".into())]
+        );
     }
 
     #[test]

@@ -67,14 +67,12 @@ impl X11Backend {
         )
     }
 
-    /// Map a screenshot-space coordinate onto the display. Without a capture
-    /// the two spaces coincide (nothing has been scaled yet).
-    fn map(&self, at: [i32; 2]) -> [i32; 2] {
-        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        match *last {
-            Some(cap) => cap.map_to_display(at),
-            None => at,
-        }
+    fn map(&self, at: [i32; 2]) -> Result<[i32; 2]> {
+        let cap = self
+            .last_capture()
+            .ok_or_else(|| anyhow!("take a desktop screenshot before using coordinates"))?;
+        cap.validate(at)?;
+        Ok(cap.map_to_display(at))
     }
 
     /// The last capture's scale, for mapping display coordinates back.
@@ -94,6 +92,15 @@ impl DesktopBackend for X11Backend {
         "x11"
     }
 
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        self.map(point).map(|_| ())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn verify_focus_at(&self, window: (u32, u64), point: [i32; 2]) -> Result<()> {
+        crate::input::verify_focus_at(window, self.map(point)?).await
+    }
+
     fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
         self.last_capture()?.normalize(point)
     }
@@ -106,18 +113,18 @@ impl DesktopBackend for X11Backend {
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), button, 1).send().await
+        Input::Click(self.map(at)?, button, 1).send().await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), MouseButton::Left, 2)
+        Input::Click(self.map(at)?, MouseButton::Left, 2)
             .send()
             .await
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
         use crate::pointer::Pointer;
-        let at = self.map(at);
+        let at = self.map(at)?;
         tokio::task::spawn_blocking(move || XPointer::open()?.motion(at)).await?
     }
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
@@ -130,7 +137,7 @@ impl DesktopBackend for X11Backend {
         duration: Option<u64>,
     ) -> Result<()> {
         let pointer = tokio::task::spawn_blocking(XPointer::open).await??;
-        crate::pointer::drag(pointer, self.map(from), self.map(to), duration).await
+        crate::pointer::drag(pointer, self.map(from)?, self.map(to)?, duration).await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -162,8 +169,8 @@ impl DesktopBackend for X11Backend {
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
         let point = match at {
-            Some(point) => self.map(point),
-            None => self.map(self.cursor_position().await?),
+            Some(point) => self.map(point)?,
+            None => tokio::task::spawn_blocking(|| XPointer::open()?.position()).await??,
         };
         Input::Scroll(point, dir, amount).send().await
     }
@@ -456,12 +463,10 @@ mod tests {
         assert_eq!(ok.id(), "x11");
     }
 
-    /// Before any capture the two coordinate spaces coincide: a caller that
-    /// skipped the screenshot means display coordinates.
     #[test]
-    fn mapping_is_identity_until_a_capture_lands() {
+    fn coordinates_require_a_valid_capture() {
         let b = probe_inner(true, Some(CaptureTool::Scrot), false).unwrap();
-        assert_eq!(b.map([100, 200]), [100, 200]);
+        assert!(b.map([100, 200]).is_err());
         assert!(b.last_capture().is_none());
         assert_eq!(b.normalize([100, 200]), None);
 
@@ -469,7 +474,8 @@ mod tests {
             display: [3840, 2160],
             image: [1568, 882],
         });
-        assert_eq!(b.map([784, 441]), [1920, 1080]);
+        assert!(b.map([1568, 0]).is_err());
+        assert_eq!(b.map([784, 441]).unwrap(), [1920, 1080]);
         assert_eq!(b.normalize([784, 441]), Some([0.5, 0.5]));
         assert_eq!(b.normalize([-50, 9999]), Some([0.0, 2159.0 / 2160.0]));
     }

@@ -1,12 +1,12 @@
 [package]
 name = "agent-tools-computer"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
 agent-tool.workspace = true
 agent-capabilities = { workspace = true, features = ["desktop"] }
-agent-computer = { path = "../computer" }
+agent-computer.workspace = true
 agent-paths.workspace = true
 agent-llm-core.workspace = true
 futures.workspace = true

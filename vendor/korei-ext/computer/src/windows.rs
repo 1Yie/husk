@@ -58,8 +58,9 @@ impl WindowsBackend {
 
     fn map(&self, at: [i32; 2]) -> Result<[i32; 2]> {
         let Some(([x, y], cap)) = self.last_capture()? else {
-            return Ok(at);
+            anyhow::bail!("take a desktop screenshot before using coordinates")
         };
+        cap.validate(at)?;
         let [dx, dy] = cap.map_to_display(at);
         let pos = [x + dx, y + dy];
         check_monitor(pos)?;
@@ -76,6 +77,15 @@ impl DesktopBackend for WindowsBackend {
 
     fn id(&self) -> &'static str {
         "windows"
+    }
+
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        self.map(point).map(|_| ())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn verify_focus_at(&self, window: (u32, u64), point: [i32; 2]) -> Result<()> {
+        crate::input::verify_focus_at(window, self.map(point)?).await
     }
 
     fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {

@@ -374,11 +374,18 @@ impl LibeiBackend {
         }
     }
 
+    fn capture(&self) -> Result<Capture> {
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| anyhow!("take a desktop screenshot before using coordinates"))
+    }
+
     /// Screenshot-space point → logical pixels of the pointer region. Uses the
-    /// last capture's scale; with no capture yet, the point is taken as-is.
+    /// last capture's scale.
     async fn logical(&self, at: [i32; 2]) -> Result<(Arc<Connection>, [f32; 2])> {
         let conn = connection().await?;
-        let cap = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = Some(self.capture()?);
         let t = target(&conn.regions, cap, at)?.map(|v| v as f32);
         Ok((conn, t))
     }
@@ -393,6 +400,23 @@ impl DesktopBackend for LibeiBackend {
 
     fn id(&self) -> &'static str {
         "wayland"
+    }
+
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        let cap = self.capture()?;
+        cap.validate(point)?;
+        if let Ok(cache) = CONNECTION.try_lock() {
+            if let Some(conn) = cache.as_ref() {
+                target(&conn.regions, Some(cap), point)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_focus_at(&self, window: (u32, u64), point: [i32; 2]) -> Result<()> {
+        let conn = connection().await?;
+        let point = target(&conn.regions, Some(self.capture()?), point)?;
+        crate::input::verify_focus_at(window, point).await
     }
 
     fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
@@ -475,7 +499,7 @@ impl DesktopBackend for LibeiBackend {
         duration: Option<u64>,
     ) -> Result<()> {
         let conn = connection().await?;
-        let cap = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = Some(self.capture()?);
         let start = target(&conn.regions, cap, from)?;
         let end = target(&conn.regions, cap, to)?;
         crate::pointer::drag(conn, start, end, duration).await

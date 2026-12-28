@@ -68,6 +68,7 @@ pub trait UiBackend: Send + Sync {
             if let Err(err) = self.perform(req, cancel.clone()).await {
                 return Ok(BatchResult {
                     completed,
+                    evidence: Vec::new(),
                     window_id: None,
                     error: Some(err.to_string()),
                 });
@@ -76,6 +77,7 @@ pub trait UiBackend: Send + Sync {
         }
         Ok(BatchResult {
             completed,
+            evidence: Vec::new(),
             window_id: None,
             error: None,
         })
@@ -129,7 +131,23 @@ pub enum Location {
     Pixel([i32; 2]),
 }
 
+/// Whether the target's postcondition could be observed after dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Verified,
+    Unverified,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionEvidence {
+    pub delivery: &'static str,
+    pub effect: Effect,
+}
+
 pub struct BatchResult {
+    /// One entry per completed native request. Absent evidence means unverified.
+    pub evidence: Vec<ActionEvidence>,
     pub completed: usize,
     pub window_id: Option<u64>,
     pub error: Option<String>,
