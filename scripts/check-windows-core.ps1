@@ -25,9 +25,11 @@ $env:HUSK_TEST_ACP_BIN = (Resolve-Path "target/$Target/debug/husk-acp.exe").Path
 # Cargo returns success if a renamed test no longer matches its filter.
 # Check each required test in the group, even when its siblings passed.
 function Invoke-RequiredTest([string[]]$Names, [string[]]$CargoArgs) {
-    $output = cargo test --locked --target $Target @CargoArgs '--' '--format=pretty' '--color=never' |
+    # Stream the transcript before checking Cargo's status. PowerShell 7.4
+    # otherwise throws on exit 101 before the captured assertions are printed.
+    $PSNativeCommandUseErrorActionPreference = $false
+    cargo test --locked --target $Target @CargoArgs '--' '--format=pretty' '--color=never' |
         Tee-Object -Variable transcript
-    $output | Write-Output
     if ($LASTEXITCODE -ne 0) {
         throw "Windows test command failed with exit code $LASTEXITCODE"
     }
