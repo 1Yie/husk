@@ -87,8 +87,12 @@ export function MentionPopup({
 		if (!list || !row) return;
 		const viewport = list.getBoundingClientRect();
 		const bounds = row.getBoundingClientRect();
-		const gutter = parseFloat(getComputedStyle(list).paddingTop);
-		if (active === 0) list.scrollTop = 0;
+		const gutter = Math.min(
+			parseFloat(getComputedStyle(list).paddingTop),
+			Math.max(0, (viewport.height - bounds.height) / 2)
+		);
+		if (active === 0 && row.offsetTop + row.offsetHeight <= list.clientHeight)
+			list.scrollTop = 0;
 		else if (bounds.top < viewport.top + gutter) {
 			list.scrollTop -= Math.ceil(viewport.top + gutter - bounds.top);
 		} else if (bounds.bottom > viewport.bottom - gutter) {
@@ -128,11 +132,16 @@ export function MentionPopup({
 		);
 	}
 	return (
-		<div className={panel} role="listbox" id={id} aria-label="输入建议">
+		<div
+			className={cn(panel, 'mention-popup flex flex-col')}
+			role="listbox"
+			id={id}
+			aria-label="输入建议"
+		>
 			<div
 				ref={listRef}
-				className="no-scrollbar max-h-[min(20rem,48vh)] overflow-y-auto
-					overscroll-contain p-1.5"
+				className="no-scrollbar relative max-h-[min(20rem,48vh)] min-h-10
+					overflow-y-auto overscroll-contain p-1.5"
 			>
 				{rows.map((r, i) => (
 					<Fragment key={r.key}>
@@ -230,8 +239,8 @@ export function MentionPopup({
 			</div>
 			<div
 				className={cn(
-					`bg-card text-text-muted hidden items-center gap-1 border-t px-4 py-2
-					text-[11px] @[16rem]:flex`,
+					`bg-card text-text-muted hidden h-8 min-h-[22px] items-center gap-1
+					border-t px-4 text-[11px] @[16rem]:flex`,
 					BORDER_OVERLAY_DIVIDER
 				)}
 			>

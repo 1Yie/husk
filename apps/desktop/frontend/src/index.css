@@ -522,15 +522,9 @@ section[data-resizing] > .layout-resize-grip::after {
 	--activity-width: clamp(16rem, 25cqi, 23rem);
 }
 
-.chat-workspace-card--inset
-	[data-terminal-composer]
-	[role='listbox']
-	> div:first-child {
-	/* Keep an inline command menu inside the card above the floating composer. */
-	max-height: min(
-		18rem,
-		max(36px, calc(100cqh - var(--chat-composer-height) - 36px))
-	);
+.chat-workspace-card--inset [data-terminal-composer] .mention-popup {
+	/* Bound the entire popup, including the shortcut bar, to the free space. */
+	max-height: max(64px, calc(100cqh - var(--chat-composer-height) - 12px));
 }
 
 @layer components {
