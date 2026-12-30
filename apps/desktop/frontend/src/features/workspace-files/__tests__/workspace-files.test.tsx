@@ -141,6 +141,10 @@ describe('workspace files', () => {
 		expect(screen.getByRole('status', { name: '文件定位' })).toHaveTextContent(
 			'第 2 行，第 3 列'
 		);
+		expect(screen.getByRole('status', { name: '文件定位' })).toHaveClass(
+			'border-b',
+			'border-hairline'
+		);
 		rerender(
 			<WorkspaceFiles
 				root="/fixture"

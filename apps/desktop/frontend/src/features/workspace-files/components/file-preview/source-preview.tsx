@@ -135,7 +135,11 @@ export function SourcePreview({
 				</p>
 			)}
 			{line !== undefined && (
-				<p className="workspace-files-note" role="status" aria-label="文件定位">
+				<p
+					className="workspace-files-note border-hairline border-b"
+					role="status"
+					aria-label="文件定位"
+				>
 					{notice}
 				</p>
 			)}
