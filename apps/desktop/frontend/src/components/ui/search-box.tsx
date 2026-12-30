@@ -10,6 +10,8 @@ export function SearchBox({
 	placeholder = '搜索名称或描述',
 	className,
 	compact = false,
+	integrated = false,
+	inputProps,
 	inputRef,
 	onKeyDown,
 	onCompositionStart,
@@ -21,6 +23,12 @@ export function SearchBox({
 	placeholder?: string;
 	className?: string;
 	compact?: boolean;
+	/** A search header inside an existing surface, without a nested field frame. */
+	integrated?: boolean;
+	inputProps?: React.AriaAttributes & {
+		role?: React.AriaRole;
+		autoComplete?: string;
+	};
 	inputRef?: React.Ref<HTMLInputElement>;
 	onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
 	onCompositionStart?: React.CompositionEventHandler<HTMLInputElement>;
@@ -34,11 +42,16 @@ export function SearchBox({
 				className={cn(
 					`pointer-events-none absolute top-1/2 -translate-y-1/2
 					text-neutral-400`,
-					compact ? 'left-2 size-3' : 'left-2.5 size-3.5'
+					integrated
+						? 'text-text-muted left-4 size-[18px]'
+						: compact
+							? 'left-2 size-3'
+							: 'left-2.5 size-3.5'
 				)}
 			/>
 			<Input
 				aria-label={placeholder}
+				{...inputProps}
 				ref={inputRef}
 				onKeyDown={onKeyDown}
 				onCompositionStart={onCompositionStart}
@@ -48,26 +61,32 @@ export function SearchBox({
 				onChange={(e) => onChange(e.target.value)}
 				placeholder={placeholder}
 				className={
-					compact
-						? `h-5 rounded-lg py-0 pr-5 pl-6 text-[11px] leading-4
-							focus-visible:ring-2`
-						: 'h-7 rounded-lg pr-7 pl-8 text-xs'
+					integrated
+						? `h-[52px] rounded-none border-0 bg-transparent pr-12 pl-11
+							text-base shadow-none focus-visible:ring-0 dark:bg-transparent`
+						: compact
+							? `h-5 rounded-lg py-0 pr-5 pl-6 text-[11px] leading-4
+								focus-visible:ring-2`
+							: 'h-7 rounded-lg pr-7 pl-8 text-xs'
 				}
 			/>
 			{value && (
 				<button
 					type="button"
 					aria-label="清除搜索"
+					onMouseDown={
+						integrated ? (event) => event.preventDefault() : undefined
+					}
 					onClick={() => onChange('')}
 					className={cn(
 						`absolute top-1/2 right-0.5 flex -translate-y-1/2 cursor-pointer
 						items-center justify-center rounded-md text-neutral-400
 						transition-colors hover:text-neutral-700`,
-						compact ? 'size-4' : 'size-6',
+						integrated ? 'right-3 size-7' : compact ? 'size-4' : 'size-6',
 						FOCUS_RING
 					)}
 				>
-					<X className="h-3 w-3" aria-hidden="true" />
+					<X className={integrated ? 'size-4' : 'size-3'} aria-hidden="true" />
 				</button>
 			)}
 		</div>

@@ -11,6 +11,10 @@ export type ShortcutAction =
 	| 'session-sidebar'
 	| 'tools-sidebar'
 	| 'settings'
+	| 'automations'
+	| 'plugins'
+	| 'global-search'
+	| 'open-folder'
 	| 'new-session'
 	| 'workspace-file'
 	| 'mode-build'
@@ -67,6 +71,38 @@ export const SHORTCUTS: ShortcutDefinition[] = [
 		defaultBinding: `${mod}+,`,
 	},
 	{
+		action: 'automations',
+		label: '打开自动任务',
+		description: '管理定时任务与运行记录',
+		group: '面板',
+		scope: 'toggle',
+		defaultBinding: `${mod}+shift+a`,
+	},
+	{
+		action: 'plugins',
+		label: '打开插件',
+		description: '打开插件管理页',
+		group: '面板',
+		scope: 'toggle',
+		defaultBinding: `${mod}+shift+p`,
+	},
+	{
+		action: 'global-search',
+		label: '全局搜索',
+		description: '搜索聊天、操作、文件和文本',
+		group: '面板',
+		scope: 'toggle',
+		defaultBinding: 'mod+k',
+	},
+	{
+		action: 'open-folder',
+		label: '打开文件夹',
+		description: '选择本地文件夹作为工作区',
+		group: '工作区',
+		scope: 'workspace',
+		defaultBinding: 'mod+o',
+	},
+	{
 		action: 'new-session',
 		label: '新建会话',
 		description: '在当前工作区开始下一次会话',
@@ -93,7 +129,7 @@ export const SHORTCUTS: ShortcutDefinition[] = [
 	{
 		action: 'mode-office',
 		label: '切换到工作模式',
-		description: '打开内置的 Word / Excel / PPT 工作区',
+		description: '打开内置办公工作区',
 		group: '工作区',
 		scope: 'workspace',
 		defaultBinding: `${mod}+2`,

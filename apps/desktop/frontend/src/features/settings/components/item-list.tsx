@@ -239,6 +239,7 @@ export interface ItemRowProps extends Omit<
 	wrapTitle?: boolean;
 	/** Tags right after the title. */
 	tags?: ReactNode;
+	wrapTags?: boolean;
 	description?: ReactNode;
 	/** Placeholder shown when `description` is empty; omit to hide the line. */
 	emptyDescription?: string;
@@ -259,6 +260,7 @@ export const ItemRow = React.forwardRef<HTMLDivElement, ItemRowProps>(
 			title,
 			monoTitle = false,
 			wrapTitle = false,
+			wrapTags = false,
 			tags,
 			description,
 			emptyDescription,
@@ -305,6 +307,7 @@ export const ItemRow = React.forwardRef<HTMLDivElement, ItemRowProps>(
 					<span
 						className={cn(
 							'flex min-w-0 gap-1.5',
+							wrapTags && 'flex-wrap',
 							wrapTitle ? 'items-start' : 'items-center'
 						)}
 					>
