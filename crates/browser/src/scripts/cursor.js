@@ -308,6 +308,7 @@ function createHuskCursor(host) {
     frame,
     last,
     started,
+    duration = 425,
     done;
 
   function draw(finish = 0) {
@@ -330,7 +331,7 @@ function createHuskCursor(host) {
   }
   function tick(now) {
     // Bound the integration step even when WebKit skips frames.
-    if (now - started >= 425 || reduced.matches) return settle();
+    if (now - started >= duration || reduced.matches) return settle();
     let delta = Math.max(0, now - last) / 1000;
     last = now;
     while (delta > 0) {
@@ -342,7 +343,7 @@ function createHuskCursor(host) {
       delta -= dt;
     }
     // Ease out the residual spring distance before the real click.
-    const t = Math.max(0, (now - started - 250) / 175);
+    const t = Math.max(0, ((now - started) * 425 / duration - 250) / 175);
     draw(t * t * (3 - 2 * t));
     frame = requestAnimationFrame(tick);
   }
@@ -369,6 +370,13 @@ function createHuskCursor(host) {
       }
       // Continue from the rendered tip if a drag interrupts a move.
       ({ x, y } = pointer.getBoundingClientRect());
+      // Only acknowledged desktop moves block the next input.
+      const distance = Math.hypot(a * innerWidth - x, b * innerHeight - y);
+      if (onDone && distance <= 2) {
+        settle();
+        return false;
+      }
+      duration = onDone ? Math.min(425, 70 + distance * 0.9) : 425;
       last = started = performance.now();
       frame = requestAnimationFrame(tick);
       return true;
