@@ -49,6 +49,7 @@ pub(super) fn defaults() -> Reply {
     let saved = husk_host::prefs::checked_defaults().map_err(|e| e.to_string())?;
     let lim = husk_host::sandbox_prefs::stored_limits(&saved);
     Ok(serde_json::json!({
+        "script_tool_enabled": saved.script_tool_enabled,
         "permission_mode": saved.permission_mode,
         "permission_modes": husk_host::prefs::permission_modes(),
         "thinking_level": saved.thinking_level,

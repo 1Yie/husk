@@ -26,11 +26,46 @@ struct Binding {
 }
 
 impl Binding {
+    // Choose the wire spelling before dispatch so a mixed-build window never
+    // needs to retry a write. The old strategy toggles the same script tool.
+    fn bind_script_tool(&self, request: &mut Value) -> Result<()> {
+        let default = match request["op"].as_str() {
+            Some("script_tool") => false,
+            Some("script_tool_default") => true,
+            _ => return Ok(()),
+        };
+        if self.features.iter().any(|f| f == "script_tool") {
+            return Ok(());
+        }
+        let enabled = if default {
+            request["payload"].as_bool()
+        } else {
+            request["payload"]["enabled"].as_bool()
+        }
+        .context("Missing script tool preference")?;
+        let strategy = execution::ExecutionStrategy::from_script_tool(enabled);
+        if default {
+            request["op"] = json!("execution_default");
+            request["payload"] = json!(strategy);
+        } else {
+            request["op"] = json!("strategy");
+            request["payload"] = json!({"strategy":strategy});
+        }
+        Ok(())
+    }
+
+    fn supports_device_delivery(&self) -> bool {
+        self.features.iter().any(|f| f == "device_delivery")
+    }
+
     fn bind_native_offer(&self, request: &mut Value) {
         // Older owners reject unknown fields. They continue to accept ordinary
         // prompts and explicit commands without an Auto channel during upgrade.
         if request["native"].is_object() && self.features.iter().any(|f| f == "device_auto") {
             request["native"]["revision"] = json!(self.selection.revision);
+            if !self.supports_device_delivery() {
+                request["native"]["computer"] = json!(false);
+            }
         } else if let Some(fields) = request.as_object_mut() {
             fields.remove("native");
         }
@@ -281,6 +316,14 @@ impl Window {
         Ok(current.root)
     }
 
+    /// Older owners cannot verify a specific claim or stage a visual reply.
+    /// Keep browser and ordinary chat available during a mixed-build upgrade.
+    pub fn supports_device_delivery(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|binding| binding.supports_device_delivery())
+    }
+
     /// One socket per device turn. A fresh owner, a stale navigation revision
     /// or a lost event connection must disarm it, never redirect it.
     pub fn device(
@@ -382,6 +425,7 @@ impl Window {
         let interactions = request["op"] == "active_children";
         let (window, generation) = {
             let state = self.0.lock().unwrap();
+            state.bind_script_tool(&mut request)?;
             if matches!(
                 request["op"].as_str(),
                 Some(
@@ -468,6 +512,36 @@ mod tests {
     }
 
     #[test]
+    fn script_tool_writes_use_the_current_owners_wire_format() {
+        let mut binding: Binding = serde_json::from_value(json!({
+            "window":"w", "generation":"old",
+            "selection":{"root":"root","active":1,"editor_active":false,"instance":7}
+        }))
+        .unwrap();
+        for (enabled, strategy) in [(true, "code_mode"), (false, "react")] {
+            for (current, legacy) in [
+                (
+                    json!({"op":"script_tool","id":1,"path":"root","payload":{"enabled":enabled}}),
+                    json!({"op":"strategy","id":1,"path":"root","payload":{"strategy":strategy}}),
+                ),
+                (
+                    json!({"op":"script_tool_default","payload":enabled}),
+                    json!({"op":"execution_default","payload":strategy}),
+                ),
+            ] {
+                binding.features.clear();
+                let mut request = current.clone();
+                binding.bind_script_tool(&mut request).unwrap();
+                assert_eq!(request, legacy);
+                binding.features = protocol::FEATURES.iter().map(|s| s.to_string()).collect();
+                let mut request = current.clone();
+                binding.bind_script_tool(&mut request).unwrap();
+                assert_eq!(request, current);
+            }
+        }
+    }
+
+    #[test]
     fn only_a_supporting_owner_receives_the_window_offer() {
         let mut binding: Binding = serde_json::from_value(json!({
             "window":"w", "generation":"old",
@@ -479,6 +553,14 @@ mod tests {
         binding.bind_native_offer(&mut request);
         assert_eq!(request, json!({"op":"command"}));
         binding.features.push("device_auto".into());
+        let mut both = json!({"op":"command","native":{"browser":true,"computer":true}});
+        binding.bind_native_offer(&mut both);
+        assert_eq!(both["native"]["computer"], false);
+        assert_eq!(both["native"]["browser"], true);
+        binding.features.push("device_delivery".into());
+        both["native"]["computer"] = json!(true);
+        binding.bind_native_offer(&mut both);
+        assert_eq!(both["native"]["computer"], true);
         let mut request = command;
         binding.bind_native_offer(&mut request);
         assert_eq!(

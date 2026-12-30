@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
@@ -47,6 +47,7 @@ struct Device {
     browser: bool,
     native: husk_device::NativeTurn,
     client: Mutex<Desktop>,
+    executing: AtomicBool,
     heartbeat: Mutex<Instant>,
 }
 impl Device {
@@ -71,7 +72,17 @@ impl Device {
             return Err("设备任务已停止".into());
         }
         if self.native_desktop() {
-            return self.dispatch_chat(None);
+            if !self.executing.load(Ordering::Acquire) {
+                return self.dispatch_chat(None);
+            }
+            // While the serial driver owns a claim, poll only for
+            // revocation. Never hold the client lock in a long poll here.
+            self.client
+                .lock()
+                .map_err(|e| e.to_string())?
+                .device_poll(None)
+                .map_err(|e| e.to_string())?;
+            return Ok(());
         }
         if self.heartbeat.lock().map_err(|e| e.to_string())?.elapsed() > Duration::from_secs(4) {
             return Err("设备窗口心跳超时".into());
@@ -87,23 +98,32 @@ impl Device {
     fn dispatch_chat(self: &Arc<Self>, window: Option<Webview>) -> Result<(), String> {
         let claimed = {
             let mut client = self.client.lock().map_err(|e| e.to_string())?;
-            claim_chat_call(|id| client.device_poll(id).map_err(|e| e.to_string()))?
+            claim_chat_call(|id| {
+                if id.is_none() && self.native_desktop() {
+                    client.device_wait()
+                } else {
+                    client.device_poll(id)
+                }
+                .map_err(|e| e.to_string())
+            })?
         };
         if let Some((request, call)) = claimed {
             // Core hands out each call once. Keep polling for revocation and
             // liveness even while the native action is waiting or transferring.
+            self.executing.store(true, Ordering::Release);
             let device = self.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if device.execute(window.as_ref(), request, call).is_err() {
                     device.native.stop();
                 }
+                device.executing.store(false, Ordering::Release);
             });
         }
         Ok(())
     }
 
     fn execute(
-        &self,
+        self: &Arc<Self>,
         window: Option<&Webview>,
         request: u64,
         call: Value,
@@ -113,29 +133,84 @@ impl Device {
             && (self.native_desktop()
                 || window.is_some_and(|w| w.window().is_visible().unwrap_or(false)))
         {
-            tauri::async_runtime::block_on(self.native.execute(
-                call["name"].as_str().ok_or("缺少操作")?,
+            let name = call["name"].as_str().ok_or("缺少操作")?;
+            let check = (self.native_desktop() && name == "computer").then(|| {
+                let owner = Arc::downgrade(self);
+                Box::new(move || {
+                    owner.upgrade().is_some_and(|device| {
+                        device.available()
+                            && device.client.lock().is_ok_and(|mut client| {
+                                client.device_check(request).unwrap_or(false)
+                            })
+                    })
+                }) as Box<dyn Fn() -> bool + Send + Sync>
+            });
+            tauri::async_runtime::block_on(self.native.prepare_checked_claim(
+                name,
                 call["args"].clone(),
+                self.native_desktop() && call["autoObserve"] == true,
+                call["forceKeyframe"] == true,
+                check,
             ))
         } else {
             Err("任务已停止".into())
         };
         let mut digest = None;
-        let text = result.and_then(|out| {
+        let mut delivery = None;
+        let mut discarded = false;
+        let text = result.and_then(|(out, guard)| {
+            delivery = Some(guard);
             digest = out.transfer(|offset, bytes| {
                 if !self.available() {
                     return Err("任务已停止".into());
                 }
-                client()?
+                let ack = client()?
                     .device_chunk(request, offset, bytes)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                if ack["discard"] == true && call["name"] == husk_device::WINDOW_UPDATE {
+                    discarded = true;
+                    return Err("观察已过期".into());
+                }
+                if ack != true {
+                    return Err("截图分块未确认".into());
+                }
+                Ok(())
             })?;
             Ok(out.text)
         });
-        client()?
+        // A stale refresh has no side effects. The serial native guard
+        // discards its tentative binding before another claim can start.
+        if discarded {
+            return Ok(json!({"discard":true}));
+        }
+        let mut image_valid = digest.is_some();
+        if self.native_desktop() {
+            if let Some(hash) = &digest {
+                let staged = client()?
+                    .device_stage(request, hash)
+                    .map_err(|e| e.to_string())?;
+                if staged["discard"] == true && call["name"] == husk_device::WINDOW_UPDATE {
+                    return Ok(staged);
+                }
+                // A rejected PNG still needs its final text receipt so Core
+                // can preserve completed steps. Never accept its binding.
+                if staged["rejected"] == true {
+                    image_valid = false;
+                } else if staged != true {
+                    return Err("截图校验未确认".into());
+                }
+            }
+        }
+        let sent_image = text.is_ok() && image_valid;
+        let reply = client()?
             .device_reply(request, text, digest)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if sent_image && reply == true {
+            if let Some(guard) = delivery {
+                guard.accept();
+            }
+        }
+        Ok(reply)
     }
 }
 impl Registry {
@@ -229,6 +304,13 @@ impl Connections {
     ) -> Result<Value, Value> {
         let key = NEXT.fetch_sub(1, Ordering::Relaxed);
         let browser = husk_device::target(text).ok_or("请明确选择一个设备")?;
+        if !browser
+            && owner
+                .as_ref()
+                .is_some_and(|w| !w.supports_device_delivery())
+        {
+            return Err("当前 Core 不支持电脑控制的派发校验，请完整重启 Husk。".into());
+        }
         let reservation = self.reserve(browser)?;
         // Only a fresh lease, never a receipt replay, may touch the real tab.
         let native = if owner.is_some() && browser {
@@ -273,6 +355,7 @@ impl Connections {
             browser,
             native,
             client: Mutex::new(client),
+            executing: AtomicBool::new(false),
             heartbeat: Mutex::new(Instant::now()),
         });
         // Admission already happened. Failure to finish a local handoff is
@@ -330,6 +413,7 @@ impl Connections {
                 browser,
                 native,
                 client: Mutex::new(client),
+                executing: AtomicBool::new(false),
                 heartbeat: Mutex::new(Instant::now()),
             }),
         )?
@@ -357,8 +441,12 @@ impl Connections {
         std::thread::Builder::new()
             .name("device-watch".into())
             .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(150));
                 let Some(d) = watch.upgrade() else { return };
+                if !d.native_desktop() {
+                    std::thread::sleep(Duration::from_millis(150));
+                } else if d.executing.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
                 if let Err(reason) = d.watch() {
                     tracing::debug!(%reason, "native device stopped");
                     d.native.stop();
@@ -420,6 +508,9 @@ fn claim_chat_call(
     }
     let id = pending["request"].as_u64().ok_or("缺少操作编号")?;
     let call = poll(Some(id))?;
+    if call["discard"] == true && pending["name"] == husk_device::WINDOW_UPDATE {
+        return Ok(None);
+    }
     if call["request"] != id {
         return Err("设备操作已过期".into());
     }
@@ -557,6 +648,23 @@ fn shutdown_prevents_late_auto_attachments_even_after_a_pending_start_drops() {
 #[test]
 fn chat_claims_only_core_authorized_calls_and_uses_the_claimed_payload() {
     assert!(claim_chat_call(|_| Ok(Value::Null)).unwrap().is_none());
+    for name in [husk_device::WINDOW_UPDATE, "computer"] {
+        let mut attempts = 0;
+        let result = claim_chat_call(|id| {
+            attempts += 1;
+            Ok(if id.is_some() {
+                json!({"discard":true})
+            } else {
+                json!({"request":17,"name":name})
+            })
+        });
+        if name == husk_device::WINDOW_UPDATE {
+            assert!(result.unwrap().is_none());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(attempts, 2);
+    }
     for name in ["ui_snapshot", "browser_open", "browser_tabs", "computer"] {
         let mut requests = Vec::new();
         let call = json!({"request":7,"name":name,"args":{}});

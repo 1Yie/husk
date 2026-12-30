@@ -909,6 +909,15 @@ enum Request {
     },
     DevicePoll {
         claim: Option<u64>,
+        #[serde(default)]
+        wait: bool,
+    },
+    DeviceCheck {
+        request: u64,
+    },
+    DeviceStage {
+        request: u64,
+        digest: String,
     },
     DeviceChunk {
         request: u64,
@@ -1037,6 +1046,8 @@ impl Request {
             | Answer { .. }
             | Decide { .. }
             | DevicePoll { .. }
+            | DeviceCheck { .. }
+            | DeviceStage { .. }
             | DeviceChunk { .. }
             | DeviceReply { .. }
             | Cancel
@@ -1381,7 +1392,8 @@ fn dispatch(
                     )?;
                     return Ok(if legacy { json!(true) } else { result });
                 }
-                DevicePoll { claim } => return view.device_poll(claim),
+                DevicePoll { claim, .. } => return view.device_poll(claim),
+                DeviceCheck { .. } | DeviceStage { .. } => return Err("需要专用设备连接".into()),
                 DeviceChunk {
                     request,
                     offset,

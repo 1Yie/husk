@@ -831,12 +831,19 @@ impl Window {
         match op.as_str() {
             "device_image" => {
                 let view = selected.check(path.as_deref(), id, instance)?;
-                let name = payload
-                    .as_ref()
-                    .and_then(|v| v["name"].as_str())
-                    .ok_or("缺少截图标识")?;
-                let data = view.device_preview(name)?;
-                Ok(json!({"kind":"image", "name":name, "mime":"image/png", "data":data}))
+                let args = payload.as_ref().ok_or("缺少截图标识")?;
+                let name = args["name"].as_str().ok_or("缺少截图标识")?;
+                let mut image = json!({"kind":"image", "name":name, "mime":"image/png"});
+                if args["check_only"] == true {
+                    Ok(if view.has_device_preview(name)? {
+                        image
+                    } else {
+                        Value::Null
+                    })
+                } else {
+                    image["data"] = Value::String(view.device_preview(name)?);
+                    Ok(image)
+                }
             }
             "receipt" | "ack_request" => {
                 let target = husk_host::command::SessionTarget::parse(path.as_deref(), id)?;
@@ -915,8 +922,7 @@ impl Window {
                     .map_err(|e| e.to_string())?
                     .script_tool_enabled()
                 };
-                husk_host::prefs::update_defaults(|d| d.script_tool_enabled = enabled)
-                    .map_err(|e| e.to_string())?;
+                core.update_defaults(&manager, json!({"script_tool_enabled":enabled}))?;
                 Ok(json!(husk_host::prefs::load_default_preferences()))
             }
             "switch_workspace" => {
@@ -1282,6 +1288,11 @@ impl Window {
         let stream = sel.stream(core)?;
         let local = sel.manager()?.conflict_history(sel.id);
         let mut view = sessions::session_view(&store, sel.id, local.as_deref())?;
+        if sel.view.is_some() {
+            if let Some(rows) = view["history"].as_array_mut() {
+                sel.manager()?.display_device_previews(sel.id, rows);
+            }
+        }
         view["stream"] = json!(stream);
         view["editor_active"] = json!(sel.view.is_none());
         if let Some(project) = &sel.project {
@@ -1347,7 +1358,6 @@ fn read_or_settle(op: &str, payload: Option<&Value>) -> bool {
                 | "active_children"
                 | "bg_list"
                 | "bg_logs"
-                | "code_mode_execution_read"
                 | "get_appearance"
                 | "get_default_prefs"
                 | "get_onboarding_state"

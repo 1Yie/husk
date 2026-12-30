@@ -14,7 +14,8 @@ pub enum UserPublicationDecision {
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStrategy {
     React,
-    #[serde(rename = "codemode", alias = "code_mode")]
+    // Older desktop clients validate the legacy IPC spelling exactly.
+    #[serde(alias = "codemode")]
     CodeMode,
 }
 
@@ -39,7 +40,7 @@ impl ExecutionStrategy {
         }
     }
 
-    /// Canonical value for persistence and IPC.
+    /// Canonical value for persisted session settings.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::React => "react",
@@ -54,6 +55,10 @@ fn old_and_current_settings_select_one_script_tool() {
         let strategy = ExecutionStrategy::parse(id).unwrap();
         assert!(strategy.script_tool_enabled());
         assert_eq!(strategy.as_str(), "codemode");
-        assert_eq!(serde_json::to_value(strategy).unwrap(), "codemode");
+        assert_eq!(
+            serde_json::from_value::<ExecutionStrategy>(id.into()).unwrap(),
+            strategy
+        );
+        assert_eq!(serde_json::to_value(strategy).unwrap(), "code_mode");
     }
 }

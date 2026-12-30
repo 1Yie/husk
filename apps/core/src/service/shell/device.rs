@@ -128,7 +128,16 @@ pub(super) async fn serve(
             return Ok(());
         };
         let result = match serde_json::from_slice::<Request>(&bytes) {
-            Ok(Request::DevicePoll { claim }) => lease.poll(claim),
+            Ok(Request::DevicePoll {
+                claim: None,
+                wait: true,
+            }) => lease.wait_for_request().await,
+            Ok(Request::DevicePoll { claim, .. }) => lease.poll(claim),
+            Ok(Request::DeviceCheck { request }) => lease.verify_input(request),
+            Ok(Request::DeviceStage { request, digest }) => {
+                let owner = lease.clone();
+                tokio::task::spawn_blocking(move || owner.stage_image(request, &digest)).await?
+            }
             Ok(Request::DeviceChunk {
                 request,
                 offset,

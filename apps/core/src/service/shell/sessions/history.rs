@@ -331,7 +331,7 @@ pub(super) fn session_operation(
                     .and_then(|p| p.get("before"))
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize);
-                let (history, total, turns, turn_from, _) = SessionManager::display_view(
+                let (mut history, total, turns, turn_from, _) = SessionManager::display_view(
                     &store,
                     id,
                     before,
@@ -339,6 +339,10 @@ pub(super) fn session_operation(
                     local.as_deref(),
                 )
                 .map_err(|e| e.to_string())?;
+                let mgr = state.lock().map_err(|e| e.to_string())?;
+                check_workspace(&mgr, &root)?;
+                mgr.display_device_previews(id, &mut history);
+                drop(mgr);
                 Ok(
                     serde_json::json!({ "history": history, "history_total": total, "turn_total": turns, "turn_offset": turn_from }),
                 )

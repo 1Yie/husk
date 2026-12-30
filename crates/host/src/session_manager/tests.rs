@@ -51,6 +51,8 @@ fn startup_runtime_reaches_first_actor_and_running_control_is_rejected() {
     let status = reply.blocking_recv().unwrap().unwrap();
     assert_eq!(status["runtime_available"], true);
     assert_eq!(status["script_tool_enabled"], true);
+    assert_eq!(status["execution_strategy"], "code_mode");
+    assert_eq!(status["requested_strategy"], "code_mode");
     assert!(mgr
         .begin_execution_request(root, id + 1, HostExecutionAction::Status)
         .is_err());
@@ -96,7 +98,7 @@ fn startup_runtime_reaches_first_actor_and_running_control_is_rejected() {
     assert_eq!(status["script_tool_requested"], true);
     assert_eq!(status["script_tool_enabled"], false);
     assert_eq!(status["execution_strategy"], "react");
-    assert_eq!(status["requested_strategy"], "codemode");
+    assert_eq!(status["requested_strategy"], "code_mode");
     assert_eq!(status["fallback_reason"], "runtime_path_conflict");
     while let Ok(event) = events.try_recv() {
         if let UiEvent::Error(message) = event.event {

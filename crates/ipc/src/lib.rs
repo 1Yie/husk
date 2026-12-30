@@ -400,6 +400,29 @@ impl Desktop {
     pub fn device_poll(&mut self, claim: Option<u64>) -> Result<Value> {
         self.request(&json!({"op":"device_poll","claim":claim}))
     }
+    /// Only the dedicated window driver waits, and only when no validated
+    /// action or reply can be contending for this connection.
+    pub fn device_wait(&mut self) -> Result<Value> {
+        self.request(&json!({"op":"device_poll","claim":null,"wait":true}))
+    }
+
+    pub fn device_check(&mut self, request: u64) -> Result<bool> {
+        Ok(self.request(&json!({"op":"device_check","request":request}))? == true)
+    }
+
+    /// Validate the PNG first. A slow decode must never publish a receipt
+    /// that the native side has already abandoned on its one-second timeout.
+    pub fn device_stage(&mut self, request: u64, digest: &str) -> Result<Value> {
+        self.stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(8)))?;
+        let result = self.request(&json!({"op":"device_stage","request":request,"digest":digest}));
+        self.stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(1)))?;
+        result
+    }
+
     pub fn device_chunk(&mut self, request: u64, offset: usize, data: String) -> Result<Value> {
         self.request(&json!({"op":"device_chunk","request":request,"offset":offset,"data":data}))
     }
@@ -416,8 +439,12 @@ impl Desktop {
         const PART: usize = 8 * 1024;
         while remaining.len() > PART {
             let (piece, tail) = remaining.split_at(remaining.floor_char_boundary(PART));
-            self.request(&json!({"op":"device_reply","request":request,
+            let ack = self.request(&json!({"op":"device_reply","request":request,
                 "result":{"Ok":piece},"offset":offset,"more":true}))?;
+            if ack["discard"] == true {
+                return Ok(ack);
+            }
+            ensure!(ack == true, "Invalid device chunk acknowledgement");
             offset += piece.len();
             remaining = tail;
         }
@@ -441,6 +468,60 @@ impl Desktop {
         );
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn delayed_png_validation_does_not_time_out_or_acknowledge_the_next_call() {
+    let (client, peer) = LocalStream::pair().unwrap();
+    for socket in [&client, &peer] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+    }
+    let mut desktop = Desktop {
+        stream: BufReader::new(client),
+        workspace: None,
+        stable: false,
+        disconnected: false,
+    };
+    let server = std::thread::spawn(move || {
+        let mut peer = BufReader::new(peer);
+        for (op, id, reply) in [
+            ("device_stage", 11, json!(true)),
+            ("device_reply", 11, json!({"discard":true})),
+            ("device_check", 12, json!(false)),
+            ("device_check", 13, json!(true)),
+        ] {
+            let mut line = String::new();
+            peer.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["op"], op);
+            assert_eq!(request["request"], id);
+            if op == "device_stage" {
+                std::thread::sleep(Duration::from_millis(1150));
+            }
+            if op == "device_reply" {
+                assert_eq!(request["more"], true);
+            }
+            writeln!(peer.get_mut(), "{}", json!({"result":reply})).unwrap();
+        }
+    });
+    assert_eq!(desktop.device_stage(11, "digest").unwrap(), true);
+    assert_eq!(
+        desktop.stream.get_ref().read_timeout().unwrap(),
+        Some(Duration::from_secs(1))
+    );
+    let ack = desktop
+        .device_reply(11, Ok("x".repeat(32768)), Some("digest".into()))
+        .unwrap();
+    assert_eq!(ack["discard"], true);
+    assert!(!desktop.device_check(12).unwrap());
+    assert!(desktop.device_check(13).unwrap());
+    server.join().unwrap();
 }
 
 #[cfg(all(test, unix))]

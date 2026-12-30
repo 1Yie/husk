@@ -23,6 +23,7 @@ pub const FEATURES: &[&str] = &[
     "window",
     "device_stream",
     "device_auto",
+    "device_delivery",
     "scoped_plugins",
     "settings_revision",
     "control_receipts",
@@ -36,6 +37,8 @@ pub const FEATURES: &[&str] = &[
     "device_preview",
     "queue_promote",
     "feed_pages",
+    "script_tool",
+    "automations",
 ];
 
 /// Actor counters restart with the process. A decision that replaces local

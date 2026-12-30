@@ -60,11 +60,14 @@ pub async fn workspace_preview_file(
     window: Webview,
     root: String,
     path: String,
+    check_only: Option<bool>,
 ) -> Result<FilePreview, String> {
     local_application(&window)?;
-    tauri::async_runtime::spawn_blocking(move || preview_file(Path::new(&root), &path))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        read_preview(Path::new(&root), &path, check_only.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn io_error(error: std::io::Error) -> String {
@@ -171,7 +174,7 @@ fn binary(bytes: &[u8]) -> bool {
         .any(|b| *b == 0 || (*b < 0x20 && !matches!(*b, b'\n' | b'\r' | b'\t' | 0x0c)))
 }
 
-fn preview_file(root: &Path, relative: &str) -> Result<FilePreview, String> {
+fn read_preview(root: &Path, relative: &str, check_only: bool) -> Result<FilePreview, String> {
     let (target, path) = resolve(root, relative)?;
     if !fs::metadata(&target).map_err(io_error)?.is_file() {
         return Err("only regular files can be previewed".into());
@@ -198,13 +201,17 @@ fn preview_file(root: &Path, relative: &str) -> Result<FilePreview, String> {
     let mut bytes = Vec::new();
     reader
         .by_ref()
-        .take(8192)
+        .take(if check_only { 12 } else { 8192 })
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
     if let Some(mime) = image_mime(&bytes) {
         result.mime = Some(mime);
         if result.size > IMAGE_LIMIT {
             result.kind = "too_large";
+            return Ok(result);
+        }
+        if check_only {
+            result.kind = "image";
             return Ok(result);
         }
         reader.read_to_end(&mut bytes).map_err(io_error)?;
@@ -216,7 +223,7 @@ fn preview_file(root: &Path, relative: &str) -> Result<FilePreview, String> {
         }
         return Ok(result);
     }
-    if binary(&bytes) {
+    if check_only || binary(&bytes) {
         return Ok(result);
     }
     if result.size > TEXT_LIMIT {
@@ -242,6 +249,28 @@ fn preview_file(root: &Path, relative: &str) -> Result<FilePreview, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview_file(root: &Path, relative: &str) -> Result<FilePreview, String> {
+        read_preview(root, relative, false)
+    }
+
+    #[test]
+    fn preview_check_only_reports_available_images_without_loading_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shot.png");
+        fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let info = read_preview(temp.path(), "shot.png", true).unwrap();
+        assert_eq!(info.kind, "image");
+        assert_eq!(info.mime, Some("image/png"));
+        assert!(info.data.is_none() && info.text.is_none());
+        fs::write(&path, b"not an image").unwrap();
+        let info = read_preview(temp.path(), "shot.png", true).unwrap();
+        assert_ne!(info.kind, "image");
+        assert!(info.data.is_none() && info.text.is_none());
+        fs::remove_file(path).unwrap();
+        assert!(read_preview(temp.path(), "shot.png", true).is_err());
+        assert!(read_preview(temp.path(), "../shot.png", true).is_err());
+    }
 
     #[test]
     fn sorted_shallow_listing_and_lazy_subdirectory() {

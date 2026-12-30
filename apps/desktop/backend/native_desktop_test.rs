@@ -43,10 +43,10 @@ fn exercise_window(app: tauri::AppHandle, root: std::path::PathBuf) {
     let (owner, mut events) = Window::connect_to(true, Some(&root), true).unwrap();
     let id = owner.selection().active;
     let driver = app.state::<managed::Connections>();
-    let until = |condition: &dyn Fn() -> bool| {
+    let until = |state: &str, condition: &dyn Fn() -> bool| {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !condition() {
-            assert!(Instant::now() < deadline, "native window state timed out");
+            assert!(Instant::now() < deadline, "timed out waiting for {state}");
             sleep(Duration::from_millis(25));
         }
     };
@@ -54,8 +54,22 @@ fn exercise_window(app: tauri::AppHandle, root: std::path::PathBuf) {
         .call(json!({"op":"command","path":root,"id":id,
         "payload":{"SetPermissionMode":{"mode":"bypassPermissions"}}}))
         .unwrap();
-    sleep(Duration::from_millis(150));
-    assert!(main.is_visible().unwrap());
+    // The command receipt confirms admission. Wait for the session actor
+    // to apply the mode before submitting the first device prompt.
+    let info = owner
+        .call(json!({"op":"model_info","path":root,"id":id,
+        "payload":{"after_changes":true}}))
+        .unwrap();
+    assert_eq!(info["active_permission_mode"], "bypassPermissions");
+    // AppKit can take longer than a fixed sleep to finish a transition.
+    // Distinguish a missed minimize from a later unwanted restore. Submit
+    // each state change once, then only read the window state.
+    let restored = || !main.is_minimized().unwrap() && main.is_visible().unwrap();
+    let minimize = || {
+        main.minimize().unwrap();
+        until("window minimization", &|| main.is_minimized().unwrap());
+    };
+    until("a restored window", &restored);
     owner
         .call_command(json!({"op":"command","path":root,"id":id,
         "payload":{"Prompt":{"text":"auto-proof-wait"}},"request_id":"wait-auto",
@@ -80,9 +94,7 @@ fn exercise_window(app: tauri::AppHandle, root: std::path::PathBuf) {
         let event = events.receive().unwrap();
         if event["control"] == "device_ready" {
             assert_eq!(event["browser"], false);
-            main.minimize().unwrap();
-            sleep(Duration::from_millis(900));
-            assert!(main.is_minimized().unwrap());
+            minimize();
             driver
                 .attach(&app, &owner, event["ticket"].as_str().unwrap(), false)
                 .unwrap();
@@ -90,12 +102,16 @@ fn exercise_window(app: tauri::AppHandle, root: std::path::PathBuf) {
         }
     }
     wait_for(&mut events, 20);
-    assert!(main.is_minimized().unwrap());
+    assert!(
+        main.is_minimized().unwrap(),
+        "auto wait restored the window"
+    );
     main.unminimize().unwrap();
-    sleep(Duration::from_millis(900));
-    assert!(main.is_visible().unwrap());
+    until("a restored window", &restored);
     let start = |text: &str, key: &str| {
-        until(&|| overlay::active(&app).is_none());
+        until("previous turn to finish", &|| {
+            overlay::active(&app).is_none()
+        });
         let receipt = driver
             .submit(
                 Some(owner.clone()),
@@ -111,18 +127,25 @@ fn exercise_window(app: tauri::AppHandle, root: std::path::PathBuf) {
             receipt.get("device").is_none(),
             "renderer should not own the desktop"
         );
-        until(&|| overlay::active(&app).is_some());
+        until("active turn", &|| overlay::active(&app).is_some());
     };
     start("/computer native-long-wait", "wait-explicit");
-    main.minimize().unwrap();
+    minimize();
     wait_for(&mut events, 5500);
+    assert!(
+        main.is_minimized().unwrap(),
+        "long wait restored the window"
+    );
     wait_for(&mut events, 25);
-    assert!(main.is_minimized().unwrap());
+    assert!(
+        main.is_minimized().unwrap(),
+        "next wait restored the window"
+    );
     main.unminimize().unwrap();
-    until(&|| !main.is_minimized().unwrap() && main.is_visible().unwrap());
+    until("a restored window", &restored);
     start("/computer native-stop-wait", "wait-stop");
     main.close().unwrap();
-    until(&|| !main.is_visible().unwrap());
+    until("window to be parked", &|| !main.is_visible().unwrap());
     sleep(Duration::from_millis(350));
     assert!(overlay::active(&app).is_some(), "parking stopped the turn");
     let stopped = Instant::now();
@@ -186,6 +209,10 @@ async fn exercise(app: tauri::AppHandle) {
         })
         .await
         .unwrap();
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("HUSK_TEST_CLICK_ORDER").is_some() {
+            exercise_click_order(&app).await;
+        }
         overlay::stop_computer_control(app.clone()).unwrap();
         assert!(device.stopped());
         assert!(tokio::time::timeout(Duration::from_secs(2), wait)
@@ -306,6 +333,133 @@ async fn exercise(app: tauri::AppHandle) {
     assert!(overlay::active(&app).is_none());
     assert!(app.get_webview_window("computer-glow").is_none());
     println!("Desktop control stopped without a status panel");
+}
+
+// A real second process raises its own window between the two feedback events.
+// No Accessibility permission, screen capture or global input is required.
+#[cfg(target_os = "macos")]
+async fn exercise_click_order(app: &tauri::AppHandle) {
+    use husk_device::desktop::OverlayEvent;
+    use objc2::{msg_send, runtime::AnyObject};
+    use std::{process::Stdio, time::Duration};
+    use tauri::Manager;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt},
+        sync::oneshot,
+    };
+
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .env("HUSK_CURSOR_TARGET", "1")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let target: u32 = output.next_line().await.unwrap().unwrap().parse().unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let chat = app.get_webview_window("main").unwrap();
+    chat.set_focus().unwrap();
+    let inspect = async || {
+        let chat = chat.clone();
+        let (tx, rx) = oneshot::channel();
+        app.run_on_main_thread(move || {
+            let ns = chat.ns_window().unwrap().cast::<AnyObject>();
+            // SAFETY: the test owns the live chat window on the main thread.
+            unsafe {
+                let id: isize = msg_send![ns, windowNumber];
+                let level: isize = msg_send![ns, level];
+                let key: bool = msg_send![ns, isKeyWindow];
+                tx.send((id as u32, level, key)).unwrap();
+            }
+        })
+        .unwrap();
+        rx.await.unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let initial = inspect().await;
+    let front = initial.0;
+    assert!(initial.2, "test requires the chat to start focused");
+    let above = |a, b| {
+        let list = overlay::visible_windows();
+        let index = |id| list.iter().position(|&n| n == id).unwrap();
+        index(a) < index(b)
+    };
+    let stop = overlay::active(app).unwrap();
+    let send = |event| {
+        let handle = app.clone();
+        app.run_on_main_thread(move || overlay::handle_event(&handle, event))
+            .unwrap();
+    };
+    assert!(above(front, target));
+    let move_to = async |x| {
+        let (tx, rx) = oneshot::channel();
+        let start = std::time::Instant::now();
+        send(OverlayEvent::Move(
+            stop.clone(),
+            husk_device::desktop::CursorPoint::Normalized([x, 0.5]),
+            Some(tx),
+        ));
+        tokio::time::timeout(Duration::from_millis(1500), rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        start.elapsed()
+    };
+    move_to(0.2).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let long = move_to(0.8).await;
+    let same = move_to(0.8).await;
+    let short = move_to(0.81).await;
+    println!("Cursor acknowledgements: long {long:?}, same {same:?}, short {short:?}");
+    assert_eq!(inspect().await, initial);
+    let begin = async || {
+        let (tx, rx) = oneshot::channel();
+        send(OverlayEvent::BeforeClick(stop.clone(), target, tx));
+        rx.await.unwrap().unwrap();
+        assert_eq!(inspect().await, (front, initial.1 + 1, true));
+    };
+    begin().await;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"raise\n")
+        .await
+        .unwrap();
+    assert_eq!(output.next_line().await.unwrap().as_deref(), Some("raised"));
+    // A post-click repair would pass a final-only assertion despite flashing.
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        assert!(
+            above(front, target),
+            "target flashed above chat during click"
+        );
+    }
+    send(OverlayEvent::AfterClick(stop.clone()));
+    for _ in 0..25 {
+        assert!(above(front, target), "target flashed on release");
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    assert_eq!(inspect().await, initial);
+    assert!(
+        above(front, target),
+        "background target covered chat after click"
+    );
+    // A cancelled operation may omit AfterClick. Its timeout must not affect
+    // a subsequent click, and loss of focus must immediately yield to the user.
+    begin().await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(inspect().await, initial);
+    begin().await;
+    let other = app.get_webview_window("behind").unwrap();
+    other.set_focus().unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(inspect().await, (front, initial.1, false));
+    send(OverlayEvent::AfterClick(stop.clone()));
+    assert!(other.is_focused().unwrap());
+    println!("Chat stayed above external target throughout click without changing focus");
 }
 
 async fn exercise_cursor(app: &tauri::AppHandle, fixture: tauri::WebviewWindow) {
@@ -614,11 +768,14 @@ fn main() {
                     tauri::WebviewUrl::External("about:blank".parse()?),
                 )
                 .title("Cursor target")
+                .focused(std::env::var_os("HUSK_TEST_CLICK_ORDER").is_none())
                 .decorations(false)
                 .position(100., 100.)
                 .inner_size(320., 160.)
                 .build()?;
-                win.set_focus()?;
+                if std::env::var_os("HUSK_TEST_CLICK_ORDER").is_none() {
+                    win.set_focus()?;
+                }
                 let ns = win.ns_window()?.cast::<AnyObject>();
                 // SAFETY: both NSWindow calls run on the main thread with a live webview.
                 let id: isize = unsafe { msg_send![ns, windowNumber] };
@@ -659,7 +816,11 @@ fn main() {
             // AXFocusedApplication can call back into the foreground WKWebView.
             tauri::WebviewWindowBuilder::new(
                 app,
-                if managed { "main" } else { "fixture" },
+                if managed || std::env::var_os("HUSK_TEST_CLICK_ORDER").is_some() {
+                    "main"
+                } else {
+                    "fixture"
+                },
                 if click {
                     tauri::WebviewUrl::CustomProtocol("click-fixture://localhost/".parse()?)
                 } else {

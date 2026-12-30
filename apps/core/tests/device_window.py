@@ -4,6 +4,7 @@ import hashlib
 import json
 import queue
 import random
+import re
 import struct
 import time
 import zlib
@@ -12,13 +13,14 @@ from core_wire import write_all
 
 calls=[]
 vision=[]
+projected=[]
 
-def pixel_fixture():
+def pixel_fixture(width=256):
     def chunk(kind,body):
         return struct.pack('>I',len(body))+kind+body+struct.pack('>I',zlib.crc32(kind+body))
     noise=random.Random(803)
-    raw=b''.join(b'\0'+noise.randbytes(256*3) for _ in range(128))
-    return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>2I5B',256,128,8,2,0,0,0))
+    raw=b''.join(b'\0'+noise.randbytes(width*3) for _ in range(128))
+    return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>2I5B',width,128,8,2,0,0,0))
         +chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b''))
 
 def provider(request):
@@ -26,6 +28,11 @@ def provider(request):
     message=str(request["messages"][-1])
     if "data:image/png;base64," in str(request["messages"]):
         vision.append(True)
+        if "snapshot_id=4902" in str(request["messages"]):
+            payload = str(request["messages"])
+            images = re.findall(r"data:image/png;base64,([A-Za-z0-9+/=]+)", payload)
+            sizes = [struct.unpack(">II", b64decode(png)[16:24]) for png in images]
+            projected.append(("snapshot_id=4901" in payload, "window_update" in payload, sizes))
     if not tools or request["messages"][-1]["role"]!="user":return
     if "auto-proof-" in message:
         hints = "\n".join(str(m["content"]) for m in request["messages"]
@@ -41,6 +48,10 @@ def provider(request):
             name, args = "browser_tabs", {"action": "list"}
         elif "auto-proof-screen" in message:
             name, args = "screenshot", {}
+        elif "auto-proof-revoke" in message:
+            name, args = "computer", {"actions": [{"action": "type", "text": "fixture"},
+                                                  {"action": "key", "text": "Return"}],
+                                      "observe": "none"}
         elif "auto-proof-wait" in message:
             name, args = "computer", {"action": "wait", "duration_ms": 20}
         else:
@@ -53,8 +64,9 @@ def provider(request):
         calls.append(tools)
         name="browser_screenshot" if "/browser" in message else "screenshot"
         if name not in tools:return
+        args = {"app": "Reader"} if "pixel-proof-49" in message else {}
         return {"tool_calls":[dict(index=0,id="capture_"+str(len(calls)),type="function",
-                     function={"name":name,"arguments":"{}"})]}
+                     function={"name":name,"arguments":json.dumps(args)})]}
 
 def send(s,op,error=False,**args):
     write_all(s, json.dumps(dict(op=op,**args)).encode()+b'\n')
@@ -67,9 +79,8 @@ def send(s,op,error=False,**args):
 
 def pending(conn):
     for _ in range(100):
-        value=send(conn,"device_poll")
+        value=send(conn,"device_poll",wait=True)
         if value:return value["request"]
-        time.sleep(.035)
     raise AssertionError("no device intent")
 
 
@@ -172,12 +183,20 @@ def exercise(stack,Window,connect,root,native):
     screenshot = next(i["path"] for r in history for i in r.get("images") or [])
     name = screenshot.rsplit("/", 1)[-1]
     assert name.startswith("husk-observation-")
+    probe = dict(name=name, check_only=True)
+    assert peer.call("device_image", **target, payload=probe) == {
+        "kind": "image", "name": name, "mime": "image/png"
+    }
     preview = peer.call("device_image", **target, payload=dict(name=name))
     assert preview["kind"] == "image" and preview["mime"] == "image/png"
     assert b64decode(preview["data"]).startswith(b"\x89PNG\r\n\x1a\n")
     for invalid in (screenshot, "../" + name, "husk-observation-unknown.png"):
+        assert peer.call("device_image", **target, payload=dict(name=invalid, check_only=True)) is None
         peer.call("device_image", **target, payload=dict(name=invalid), error=True)
     unrelated = Window(root=str(root),new_window=True)
+    unrelated.call("device_image", **target, payload=probe, error=True)
+    assert unrelated.call("device_image", path=str(root), id=unrelated.session["selection"]["active"],
+                          payload=probe) is None
     unrelated.call("device_image", **target, payload=dict(name=name), error=True)
     unrelated.call("device_image", path=str(root),id=unrelated.session["selection"]["active"],
                    payload=dict(name=name), error=True)
@@ -213,6 +232,43 @@ def exercise(stack,Window,connect,root,native):
     rows = complete(21, "browser", long_text, failed=False)
     assert not start(21, "browser", retry=True, text="/browser pixel-proof-2")[1]["attached"]
     assert [r["content"] for r in rows if r["role"] == "user"].count("/browser pixel-proof-2") == 1
+    # A late render replaces the projection only. The model must see its
+    # new grid and ID together without issuing a second screenshot tool.
+    conn, _ = start(49)
+    origin = pending(conn)
+    claim = send(conn, "device_poll", claim=origin)
+    assert claim["name"] == "screenshot" and claim["autoObserve"]
+    assert "window_update" not in calls[-1]
+    def deliver(request, snapshot, width):
+        image = pixel_fixture(width)
+        content = (f'[device screenshot]\nwindow_id="49". window of "Reader", image: {width}x128. '
+                   f'Use app="Reader" and snapshot_id={snapshot} with computer at window pixel coordinates.')
+        descriptor = dict(window_frame=1, app="Reader", window_id=49, view="full",
+                          snapshot_id=snapshot, grid=[width, 128])
+        content += "\n" + json.dumps(descriptor, separators=(",", ":"))
+        for offset in range(0, len(image), 32768):
+            send(conn, "device_chunk", request=request, offset=offset,
+                 data=b64encode(image[offset:offset+32768]).decode())
+        digest = hashlib.sha256(image).hexdigest()
+        assert send(conn, "device_stage", request=request, digest=digest) is True
+        assert not projected, "staging must not publish a replacement"
+        assert send(conn, "device_reply", request=request, result={"Ok":content}, digest=digest) is True
+        return content
+    original = deliver(origin, 4901, 240)
+    update = pending(conn)
+    claim = send(conn, "device_poll", claim=update)
+    assert claim["name"] == "window_update" and claim["autoObserve"]
+    assert claim["args"] == dict(app="Reader", origin=origin, repair=False, replace=True)
+    selected = deliver(update, 4902, 272)
+    rows = complete(49, result=selected, failed=False)
+    assert original != selected
+    path = rows[-2]["images"][0]["path"]
+    preview = peer.call("device_image", **target, payload=dict(name=path.rsplit("/", 1)[-1]))
+    assert struct.unpack(">II", b64decode(preview["data"])[16:24]) == (272, 128)
+    assert len(projected) == 1, projected
+    stale_id, leaked_request, sizes = projected[0]
+    assert not stale_id and not leaked_request and (272, 128) in sizes and (240, 128) not in sizes, projected
+    print("Latest screenshot and coordinate grid reached the provider and live tool preview")
     conn,res=start(3)
     token=pending(conn)
     peer.call("command",**target,payload={"SetPermissionMode":{"mode":"readOnly"}})
@@ -315,7 +371,7 @@ def exercise_auto(Window, connect, root):
     native = dict(browser=True, computer=True, revision=selection["revision"])
     desktop = {"ui_snapshot", "screenshot", "computer"}
     browser = {"browser_tabs", "browser_open", "browser_upload"}
-    assert "device_auto" in owner.session["features"]
+    assert {"device_auto", "device_delivery"} <= set(owner.session["features"])
 
     def settings(kind, **changes):
         current = owner.call("device_settings", payload=dict(kind=kind, action="get"))["config"]
@@ -453,6 +509,27 @@ def exercise_auto(Window, connect, root):
                 send(conn, "device_reply", request=token, result={"Ok": "[]"})
         outcome = {"desktop": "waited", "screen": "Desktop disconnected"}.get(key, "[]")
         check_tool(complete(key), expected, outcome, failed=key == "screen")
+
+    # Drive the real managed Core from a second client process. Count
+    # approvals at the native boundary without sending system input.
+    submit("revoke", "核对输入授权 auto-proof-revoke")
+    event = ready(owner, True)
+    with connect() as conn:
+        assert attach(conn, event)
+        token = pending(conn)
+        send(conn, "device_check", request=token, error=True)
+        claim = send(conn, "device_poll", claim=token)
+        assert [step["action"] for step in claim["args"]["actions"]] == ["type", "key"]
+        assert send(conn, "device_check", request=token) is True
+        send(conn, "device_check", request=token + 1, error=True)
+        start = time.monotonic()
+        peer.call("command", **target, payload="Cancel")
+        # No watchdog or intermediate poll after revocation. Enter must fail.
+        send(conn, "device_check", request=token, error=True)
+        elapsed = 1000 * (time.monotonic() - start)
+        send(conn, "device_reply", request=token, result={"Ok":"late"}, error=True)
+    settle(peer, target, "revoke", expected="cancelled")
+    print(f"Peer cancellation blocked the next key without a heartbeat ({elapsed:.1f} ms including cancel)")
 
     submit("stale", "auto-proof-tabs")
     stale = ready(owner, True)

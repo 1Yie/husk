@@ -2,6 +2,10 @@
 use husk_device::desktop::{settings, CursorPoint, OverlayEvent, ScrollDir, StopHandle};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(target_os = "macos")]
+#[path = "window_order.rs"]
+mod window_order;
+
 fn close_cursor(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("computer-glow") {
         if let Err(error) = window.destroy() {
@@ -145,7 +149,9 @@ struct Overlay {
     target: Option<u32>,
     #[cfg(target_os = "macos")]
     following: bool,
-    pending_move: Option<(CursorPoint, Ack)>,
+    #[cfg(target_os = "macos")]
+    click_order: Option<window_order::ClickOrder>,
+    pending_move: Option<(CursorPoint, Option<Ack>)>,
     pending_keys: Option<(Vec<String>, bool)>,
     moving: Option<(u32, Ack)>,
     hidden: Option<(u32, Ack)>,
@@ -505,7 +511,7 @@ pub fn computer_cursor_ready(window: tauri::WebviewWindow) {
     if let Some(overlay) = slot.as_mut().filter(|o| o.stop.active()) {
         overlay.cursor_ready = true;
         if let Some((point, tx)) = overlay.pending_move.take() {
-            move_cursor(app, overlay, point, Some(tx));
+            move_cursor(app, overlay, point, tx);
         }
         if let Some((caps, released)) = overlay.pending_keys.take() {
             show_keys(app, overlay, caps);
@@ -557,6 +563,8 @@ pub fn install(app: &AppHandle) {
         });
     }
     app.manage(OverlayState::default());
+    #[cfg(target_os = "macos")]
+    window_order::install(app);
     let app = app.clone();
     husk_device::desktop::install_overlay(move |event| {
         let handle = app.clone();
@@ -569,6 +577,39 @@ pub fn install(app: &AppHandle) {
 pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
     let state = app.state::<OverlayState>();
     match event {
+        #[cfg(target_os = "macos")]
+        OverlayEvent::BeforeClick(stop, target, ack) => {
+            let take = || {
+                let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                let o = slot.as_mut().filter(|o| o.stop.same(&stop))?;
+                Some(o.click_order.take())
+            };
+            let Some(previous) = take() else { return };
+            drop(previous);
+            if !stop.active() || ack.is_closed() {
+                return;
+            }
+            // AppKit can send focus notifications synchronously. Do not hold
+            // the overlay lock when changing the window level.
+            let order = window_order::ClickOrder::begin(app, target);
+            let mut slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(o) = slot.as_mut().filter(|o| o.stop.same(&stop)) {
+                if ack.send(Ok(())).is_ok() {
+                    o.click_order = order;
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        OverlayEvent::AfterClick(stop) => {
+            let order = state
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .filter(|o| o.stop.same(&stop))
+                .and_then(|o| o.click_order.take());
+            drop(order);
+        }
         OverlayEvent::Show(stop) => {
             if !stop.active() || !settings().enabled {
                 return;
@@ -584,6 +625,8 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
                 target: None,
                 #[cfg(target_os = "macos")]
                 following: false,
+                #[cfg(target_os = "macos")]
+                click_order: None,
                 pending_move: None,
                 pending_keys: None,
                 moving: None,
@@ -625,12 +668,10 @@ pub(super) fn handle_event(app: &AppHandle, event: OverlayEvent) {
             o.pending_keys = None;
             if o.cursor_ready {
                 move_cursor(app, o, point, ack);
+            } else if app.get_webview_window("computer-glow").is_some() {
+                o.pending_move = Some((point, ack));
             } else if let Some(tx) = ack {
-                if app.get_webview_window("computer-glow").is_some() {
-                    o.pending_move = Some((point, tx));
-                } else {
-                    let _ = tx.send(Err("cursor window unavailable".into()));
-                }
+                let _ = tx.send(Err("cursor window unavailable".into()));
             }
         }
         OverlayEvent::Hover(ref stop)
