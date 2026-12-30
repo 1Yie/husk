@@ -9,7 +9,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
 process.chdir(root);
 const server = await createServer({
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	cacheDir: 'node_modules/.vite-terminal-settings-performance',
 	logLevel: 'error',

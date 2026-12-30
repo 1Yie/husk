@@ -17,7 +17,7 @@ const output = '/tmp/husk-terminal-colors';
 const theme = process.argv.includes('--light') ? 'light' : 'dark';
 await fs.mkdir(output, { recursive: true });
 const server = await createServer({
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	cacheDir: 'node_modules/.vite-terminal-colors',
 	plugins: [

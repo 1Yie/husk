@@ -21,7 +21,7 @@ await mkdir(output, { recursive: true });
 process.env.TMPDIR = path.join(output, 'tmp');
 await mkdir(process.env.TMPDIR, { recursive: true });
 const config = {
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	logLevel: 'warn',
 	plugins: [react()],

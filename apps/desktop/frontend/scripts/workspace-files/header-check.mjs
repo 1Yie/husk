@@ -16,7 +16,7 @@ process.chdir(root);
 const output = '/tmp/husk-file-headers';
 await fs.mkdir(output, { recursive: true });
 const server = await createServer({
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	cacheDir: 'node_modules/.vite-file-header',
 	plugins: [

@@ -21,7 +21,7 @@ process.chdir(root);
 const output = process.env.FAST_MODE_ARTIFACTS || '/tmp/husk-fast-mode';
 await fs.mkdir(output, { recursive: true });
 const server = await createServer({
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	cacheDir: 'node_modules/.vite-fast-mode',
 	optimizeDeps: {

@@ -70,7 +70,7 @@ if (mode === 'native-webkit' && (values.webkit || !mac))
 if (!mac && standaloneChecks[mode] && mode !== 'settings-shell')
 	throw new Error(`--${mode} does not support --non-mac`);
 const server = await createServer({
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	cacheDir: 'node_modules/.vite-terminal-reveal',
 	logLevel: 'error',

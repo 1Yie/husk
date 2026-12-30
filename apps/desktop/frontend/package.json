@@ -4,7 +4,7 @@
 	"private": true,
 	"scripts": {
 		"build": "tsc && vite build",
-		"check": "npm run typecheck && npm run test:coverage && npm run build",
+		"check": "node scripts/openui-catalog.mjs --check && npm run typecheck && npm run test:coverage && npm run build",
 		"check:colors": "node scripts/check-theme-colors.mjs",
 		"dev": "vite",
 		"format": "prettier --config .prettierrc --ignore-path .prettierignore --write --ignore-unknown",
@@ -14,6 +14,8 @@
 		"test:ci": "vitest run --coverage --reporter=default --reporter=junit --outputFile.junit=test-results/junit.xml",
 		"test:coverage": "vitest run --coverage",
 		"test:session": "node scripts/session-open/check.mjs",
+		"test:openui": "node scripts/openui/check.mjs",
+		"eval:openui": "vitest run src/features/chat/components/openui/replay.test.tsx --reporter=verbose",
 		"test:scroll": "node scripts/chat-scroll/check.mjs",
 		"test:terminal": "node scripts/terminal-reveal/check.mjs",
 		"test:terminal:production": "node scripts/terminal-reveal/production-check.mjs",
@@ -25,7 +27,10 @@
 	"dependencies": {
 		"@fontsource-variable/inter": "^5.3.2",
 		"@keyline-icons/react": "^3.8.0",
-		"@openuidev/react-lang": "^1.3.0",
+		"@openuidev/lang-core": "^1.4.3",
+		"@openuidev/react-components": "^0.0.9",
+		"@openuidev/react-lang": "^1.4.3",
+		"@openuidev/react-ui": "^0.20.8",
 		"@radix-ui/react-avatar": "^1.3.4",
 		"@radix-ui/react-collapsible": "^1.2.4",
 		"@radix-ui/react-context-menu": "^2.4.4",
@@ -76,6 +81,7 @@
 		"motion": "^12.43.0",
 		"notch-toast": "^0.2.0",
 		"react": "^19.3.1",
+		"react-day-picker": "^9.14.0",
 		"react-dom": "^19.3.1",
 		"streamdown": "^2.8.3",
 		"tailwind-merge": "^3.7.3",
@@ -114,6 +120,15 @@
 	"overrides": {
 		"mermaid": {
 			"katex": "$katex"
+		},
+		"@openuidev/react-ui": {
+			"zustand": "$zustand"
+		},
+		"@openuidev/react-headless": {
+			"zustand": "$zustand"
+		},
+		"@openuidev/react-components": {
+			"zustand": "$zustand"
 		}
 	}
 }

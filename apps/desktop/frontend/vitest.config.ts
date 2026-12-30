@@ -4,8 +4,11 @@ import viteConfig from './vite.config.ts';
 export default mergeConfig(
 	viteConfig,
 	defineConfig({
+		cacheDir: 'node_modules/.vite-vitest',
 		test: {
 			environment: 'jsdom',
+			// The standalone OpenUI grid uses extensionless ESM imports.
+			server: { deps: { inline: [/@openuidev\/react-ui\/dist\/.*\.js$/] } },
 			environmentOptions: {
 				jsdom: { url: 'http://localhost:1420', pretendToBeVisual: true },
 			},

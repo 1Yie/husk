@@ -12,7 +12,7 @@ const root = path.resolve(
 );
 process.chdir(root);
 const server = await createServer({
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	cacheDir: 'node_modules/.vite-terminal-tab-strip',
 	plugins: [

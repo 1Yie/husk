@@ -3,7 +3,7 @@ import { parse } from 'smol-toml';
 
 // Project only presentation metadata into the desktop bundle. Prompt text
 // and parameter descriptions are supplied by the live request inspector.
-export function toolCatalogDefines() {
+function toolCatalogDefines() {
 	const path = new URL(
 		'../../../crates/host/assets/tools.toml',
 		import.meta.url
@@ -34,3 +34,6 @@ export function toolCatalogDefines() {
 		}),
 	};
 }
+
+// Shared by desktop builds and standalone fixtures with their own plugins and aliases.
+export default { define: toolCatalogDefines() };

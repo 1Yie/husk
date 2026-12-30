@@ -31,7 +31,7 @@ assert.ok(
 const outDir = await mkdtemp(path.join(tmpdir(), 'terminal-webkit-'));
 try {
 	await build({
-		configFile: false,
+		configFile: path.join(root, 'tool-catalog.ts'),
 		root,
 		logLevel: 'warn',
 		plugins: [react()],
