@@ -6,7 +6,10 @@ import subprocess
 import threading
 import time
 
-CONFIG = "context_window=20000\nmax_tokens=1200\nprompt_cache={short=13}"
+# Leave room for the projected host guidance and tool schemas. LONG must
+# exceed the retained quarter-window but stay below automatic pressure
+# until the provider reports a high prompt count in the tool and ACP cases.
+CONFIG = "context_window=24000\nmax_tokens=1200\nprompt_cache={short=13}"
 LONG = "early-answer-" + "".join(f"sample-{i:04}-record-{i*i:07} " for i in range(970))
 NOTE = "merged-note-OK"
 arrived = threading.Event()
@@ -36,13 +39,13 @@ def respond(request):
         assert release.wait(10)
         return None
     elif "early-original" in last:
-        answer, counts = {"content": LONG}, (17000, 200)
+        answer, counts = {"content": LONG}, (21000, 200)
     elif "long-history" in last:
         answer, counts = {"content": LONG}, (8200, 6000)
     elif "auto-tool" in last and messages[-1]["role"] == "user":
         call = dict(index=0, id="call_read", type="function",
                     function=dict(name="list_dir", arguments=json.dumps({"path": "."})))
-        answer, counts = {"tool_calls": [call]}, (17500, 30)
+        answer, counts = {"tool_calls": [call]}, (21500, 30)
     elif "auto-tool" in str(messages):
         after_tool.append(messages)
         return {"content": "after summary"}, "stop", None
@@ -81,7 +84,7 @@ def check_transcript(view, case):
         assert pairs[3][0] == "assistant" and "Cancelled" in pairs[3][1]
         assert pairs[4:] == [("user", "final-confirm"), ("assistant", "ok")]
         assert not view["usage"].get("compacted_prompt")
-        assert math.isclose(view["usage"]["session_cost"]["total"], 5.475)
+        assert math.isclose(view["usage"]["session_cost"]["total"], 5.975)
     if case != "editor":
         assert notices[0]["after_tokens"] == view["usage"]["compacted_prompt"]
 
@@ -109,6 +112,7 @@ def exercise(window, root, binary, env, line):
     settle("first")
     send("second", "followup")
     before = settle("second")
+    assert not summaries, "automatic compaction ran before the manual scenario"
     send("cancel", "/compact")
     assert arrived.wait(10)
     try:
@@ -154,9 +158,9 @@ def exercise(window, root, binary, env, line):
     assert tool["tool_call_id"] == "call_read" and "compaction-fixture.txt" in tool["content"]
     auto_usage = auto_view["usage"]
     assert auto_usage["session_cost"]["partial"]
-    assert auto_usage["prompt"] == 17500 and auto_usage["completion"] == 30
-    assert 0 < auto_usage["compacted_prompt"] < 17500
-    assert math.isclose(auto_usage["session_cost"]["total"], 5.495)
+    assert auto_usage["prompt"] == 21500 and auto_usage["completion"] == 30
+    assert 0 < auto_usage["compacted_prompt"] < 21500
+    assert math.isclose(auto_usage["session_cost"]["total"], 5.995)
 
     # The editor is still attached while the desktop follows its public history.
     arrived.clear()
