@@ -31,7 +31,9 @@ impl MenuState {
         let workspace = self.ready && !self.settings;
         match action {
             "show" => true,
-            "settings" | "shortcuts" | "docs" | "feedback" => self.ready,
+            "plugins" | "automations" | "settings" | "shortcuts" | "docs" | "feedback" => {
+                self.ready
+            }
             "update" => self.ready && !self.checking,
             "new-session" | "tools-sidebar" | "workspace-file" => workspace && self.workspace,
             "trace" => workspace && self.workspace && self.session,
@@ -97,6 +99,8 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&item(app, "new-session", "新建会话")?)
         .item(&item(app, "create-project", "创建项目…")?)
         .separator()
+        .item(&item(app, "plugins", "插件…")?)
+        .item(&item(app, "automations", "自动任务…")?)
         .item(&item(app, "workspace-file", "浏览工作区文件")?)
         .separator()
         .close_window_with_text("关闭窗口")

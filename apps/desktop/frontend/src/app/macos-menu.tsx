@@ -92,6 +92,9 @@ export const MacMenuBridge = memo(function MacMenuBridge(props: Props) {
 		switch (action) {
 			case 'settings':
 				return openSettings();
+			case 'plugins':
+			case 'automations':
+				return void runCommand(action);
 			case 'shortcuts':
 				return openSettings('shortcuts');
 			case 'update':

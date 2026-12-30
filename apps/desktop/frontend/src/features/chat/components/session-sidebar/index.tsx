@@ -1,10 +1,13 @@
 import { useSshProjects } from '@/features/terminal/stores/ssh-projects';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ShortcutHint, TerminalToggle } from '@/components/layout-controls';
+import { bindingLabel, type ShortcutAction } from '@/lib/shortcuts';
+import { useShortcutStore } from '@/lib/shortcuts-store';
 import iconUrl from '@/assets/husk-icon.png';
 import {
 	Plus,
 	Code,
+	CalendarClock,
 	ChevronRight,
 	ChevronDown,
 	Download,
@@ -13,6 +16,9 @@ import {
 	FolderOpen,
 	FolderPlus,
 	Folders,
+	MessageSquarePlus,
+	Search,
+	Plug,
 	Settings,
 	SquareArrowOutUpRight as ExternalLink,
 	Bell,
@@ -27,8 +33,15 @@ import {
 	Globe,
 	Terminal,
 } from '@keyline-icons/react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useRegisterCommand } from '@/lib/command-registry';
+import {
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	type ReactNode,
+} from 'react';
+import { runCommand, useRegisterCommand } from '@/lib/command-registry';
 import { previewOfficeFile } from '@/lib/workspace-navigation';
 import { toast } from '@/lib/toast';
 import type {
@@ -90,6 +103,7 @@ import {
 	PopoverContent,
 	PopoverTrigger,
 } from '@/components/ui/popover';
+import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible';
 import { framedShell, isMac } from '@/lib/platform';
 import {
 	LinkedRootsDialog,
@@ -98,7 +112,7 @@ import {
 } from '@/components/linked-roots';
 import { SidebarScroll } from '@/components/sidebar-scroll';
 import { cn } from '@/lib/utils';
-import { INK_OVERLAY_DESTRUCTIVE } from '@/lib/theme';
+import { FOCUS_RING, INK_OVERLAY_DESTRUCTIVE } from '@/lib/theme';
 import { useUnreadCount } from '@/lib/notifications';
 import { NotificationPanel } from './notification-panel';
 
@@ -200,6 +214,8 @@ interface Props {
 	 * stays in the sidebar and the chat pane. Null returns to the welcome page. */
 	onSwitchMode?: (path: string | null) => void;
 	onRemoveWorkspace?: (project: ProjectOverview) => void;
+	onOpenAutomations?: () => void;
+	onOpenPlugins?: () => void;
 	onOpenSettings?: () => void;
 	onToggleTerminal?: () => void;
 	terminalOpen?: boolean;
@@ -222,6 +238,179 @@ export interface SessionActions {
 	exportRecord?: (root: string, id: number) => void;
 	fork?: (root: string, row: SessionRow) => void;
 	delete?: (root: string, row: SessionRow) => void;
+}
+
+/** Height-capped collapsible strip for office sessions. Animates from the
+ *  actual rendered (capped) height so a long scrolled list never snaps past
+ *  `maxFraction` or jumps when closing starts. */
+function CappedCollapsible({
+	open,
+	maxFraction,
+	children,
+}: {
+	open: boolean;
+	maxFraction: number;
+	children: ReactNode;
+}) {
+	const ref = useRef<HTMLDivElement>(null);
+	const mounted = useRef(false);
+	const openRef = useRef(open);
+	openRef.current = open;
+
+	useLayoutEffect(() => {
+		const el = ref.current;
+		if (!el) return;
+		if (!mounted.current) {
+			mounted.current = true;
+			if (!open) el.style.height = '0px';
+			return;
+		}
+		const reduced =
+			typeof window.matchMedia === 'function' &&
+			window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (reduced) {
+			el.style.height = open ? '' : '0px';
+			return;
+		}
+		const current = el.getBoundingClientRect().height;
+		el.style.height = `${current}px`;
+		void el.offsetHeight;
+		if (open) {
+			// Measure the inner list directly: the flex-clipped scroller reports
+			// `el.scrollHeight === 0` whenever the container is collapsed to 0px.
+			const scroller = el.firstElementChild as HTMLElement | null;
+			const content = scroller?.firstElementChild as HTMLElement | null;
+			const contentHeight = Math.ceil(
+				content?.getBoundingClientRect().height || scroller?.scrollHeight || 0
+			);
+			const parentHeight = el.parentElement?.clientHeight ?? 0;
+			const cap =
+				parentHeight > 0
+					? Math.floor(parentHeight * maxFraction)
+					: contentHeight;
+			const target = Math.min(contentHeight, cap);
+			if (target <= 0 || target === Math.round(current)) {
+				el.style.height = '';
+			} else {
+				el.style.height = `${target}px`;
+			}
+		} else {
+			el.style.height = '0px';
+		}
+	}, [open, maxFraction]);
+
+	return (
+		<div
+			ref={ref}
+			aria-hidden={!open}
+			inert={!open}
+			data-state={open ? 'open' : 'closed'}
+			onTransitionEnd={(e) => {
+				if (e.target === e.currentTarget && e.propertyName === 'height') {
+					if (openRef.current) e.currentTarget.style.height = '';
+				}
+			}}
+			className={cn(
+				`flex max-h-[45%] min-h-0 flex-none flex-col overflow-hidden
+				transition-[height,opacity] duration-200
+				[transition-timing-function:cubic-bezier(0.16,1,0.3,1)]
+				motion-reduce:transition-none`,
+				open ? 'opacity-100' : 'opacity-0'
+			)}
+		>
+			{children}
+		</div>
+	);
+}
+
+/** Collapsible sidebar section header with a right-aligned rotating chevron. */
+function SectionToggle({
+	label,
+	open,
+	onToggle,
+}: {
+	label: string;
+	open: boolean;
+	onToggle: () => void;
+}) {
+	return (
+		<button
+			type="button"
+			data-nodrag
+			data-tauri-drag-region="false"
+			aria-expanded={open}
+			onClick={onToggle}
+			className={cn(
+				`group flex cursor-pointer items-center gap-1 rounded-md px-1 py-0.5
+				text-[13px] font-medium text-neutral-600 transition-colors
+				hover:text-neutral-900`,
+				FOCUS_RING
+			)}
+		>
+			<span>{label}</span>
+			<ChevronDown
+				aria-hidden="true"
+				className={cn(
+					`h-3 w-3 shrink-0 text-neutral-400 transition-transform duration-200
+					[transition-timing-function:cubic-bezier(0.16,1,0.3,1)]
+					group-hover:text-neutral-600 motion-reduce:transition-none`,
+					!open && '-rotate-90'
+				)}
+			/>
+		</button>
+	);
+}
+
+/** Top-of-sidebar primary navigation row with live shortcut hint. */
+function SidebarNavButton({
+	icon,
+	label,
+	action,
+	disabled,
+	onClick,
+}: {
+	icon: ReactNode;
+	label: string;
+	action: ShortcutAction;
+	disabled?: boolean;
+	onClick: () => void;
+}) {
+	const shortcut = bindingLabel(useShortcutStore((s) => s.bindings[action]));
+	return (
+		<TooltipSimple
+			side="right"
+			content={<ShortcutHint action={action}>{label}</ShortcutHint>}
+		>
+			<button
+				type="button"
+				data-nodrag
+				data-tauri-drag-region="false"
+				disabled={disabled}
+				onClick={onClick}
+				className={cn(
+					`group flex h-8 min-h-8 w-full flex-none shrink-0 cursor-pointer
+					items-center gap-2 rounded-md px-2 text-[13px] font-normal
+					text-neutral-700 transition-colors select-none
+					hover:bg-[color-mix(in_srgb,var(--husk-black)_4%,transparent)]
+					hover:text-neutral-900 disabled:cursor-default disabled:opacity-50`,
+					FOCUS_RING
+				)}
+			>
+				{icon}
+				<span className="min-w-0 flex-1 truncate text-left">{label}</span>
+				{shortcut ? (
+					<kbd
+						aria-hidden="true"
+						className="text-text-secondary shrink-0 [font-family:inherit]
+							text-[11px] opacity-0 transition-opacity group-hover:opacity-70
+							group-focus-visible:opacity-70"
+					>
+						{shortcut}
+					</kbd>
+				) : null}
+			</button>
+		</TooltipSimple>
+	);
 }
 
 /** Placeholder rows shaped like a session row — drawn while the project list
@@ -264,6 +453,8 @@ export function SessionSidebar({
 	onSwitchWorkspace,
 	onSwitchMode,
 	onRemoveWorkspace,
+	onOpenAutomations,
+	onOpenPlugins,
 	onOpenSettings,
 	onToggleTerminal,
 	terminalOpen,
@@ -272,6 +463,9 @@ export function SessionSidebar({
 	const sshProjects = useSshProjects((s) => s.projects);
 	const [linkTarget, setLinkTarget] = useState<LinkTarget | null>(null);
 	const [notifyOpen, setNotifyOpen] = useState(false);
+	const [recentsOpen, setRecentsOpen] = useState(true);
+	const [projectsOpen, setProjectsOpen] = useState(true);
+	const [artifactsOpen, setArtifactsOpen] = useState(true);
 
 	const initialBusyShown = useDelayedFlag(!projectsLoaded);
 	const unreadCount = useUnreadCount();
@@ -548,7 +742,7 @@ export function SessionSidebar({
 							<TooltipSimple
 								content={
 									<ShortcutHint action="mode-build">
-										编程 — 在项目中读写代码、运行命令
+										读写代码、运行命令
 									</ShortcutHint>
 								}
 								side="bottom"
@@ -579,9 +773,7 @@ export function SessionSidebar({
 							<TooltipSimple
 								content={
 									<ShortcutHint action="mode-office">
-										{officeProject
-											? '工作 — 创建与编辑 Word / Excel / PPT'
-											: '尚无工作目录'}
+										{officeProject ? '创建与编辑办公文档' : '尚无工作目录'}
 									</ShortcutHint>
 								}
 								side="bottom"
@@ -619,50 +811,108 @@ export function SessionSidebar({
 				</div>
 
 				<div className="flex min-h-0 flex-1 flex-col">
-					{/* The merged-recents 会话 block is build-mode only — office mode's
-              scroll area IS the office archive, so a cross-workspace top-6
-              would just duplicate it (and leak project rows into a mode
-              that hides them). */}
+					{/* Primary navigation — 新对话 is available in both build and office
+              modes; 自动任务 and 插件 stay build-mode only above the merged
+              recents 会话 block. */}
+					<nav
+						aria-label="主导航"
+						className="flex flex-none flex-col gap-0.5 px-2 pt-2.5 pb-1"
+					>
+						<SidebarNavButton
+							icon={
+								<MessageSquarePlus
+									className="h-4 w-4 shrink-0 text-neutral-500
+										group-hover:text-neutral-700"
+								/>
+							}
+							label="新对话"
+							action="new-session"
+							disabled={!hasWorkspace && !onPickWorkspace}
+							onClick={() => {
+								if (hasWorkspace) onNew();
+								else onPickWorkspace?.();
+							}}
+						/>
+						<SidebarNavButton
+							icon={<Search className="size-4 shrink-0 text-neutral-500 group-hover:text-neutral-700" />}
+							label="搜索"
+							action="global-search"
+							onClick={() => runCommand('global-search')}
+						/>
+						{!officeMode && onOpenAutomations && (
+							<SidebarNavButton
+								icon={
+									<CalendarClock
+										className="h-4 w-4 shrink-0 text-neutral-500
+											group-hover:text-neutral-700"
+									/>
+								}
+								label="自动任务"
+								action="automations"
+								onClick={onOpenAutomations}
+							/>
+						)}
+						{!officeMode && onOpenPlugins && (
+							<SidebarNavButton
+								icon={
+									<Plug
+										className="h-4 w-4 shrink-0 text-neutral-500
+											group-hover:text-neutral-700"
+									/>
+								}
+								label="插件"
+								action="plugins"
+								onClick={onOpenPlugins}
+							/>
+						)}
+					</nav>
 					{!officeMode && (
 						<>
-							<div
-								className="flex flex-none items-center justify-between px-4 pt-3
-									pb-1"
+							<div className="flex flex-none items-center px-3 pt-2 pb-1">
+								<SectionToggle
+									label="会话"
+									open={recentsOpen}
+									onToggle={() => setRecentsOpen((v) => !v)}
+								/>
+							</div>
+							<Collapsible
+								open={recentsOpen}
+								className="flex flex-none flex-col"
 							>
-								<span className="text-[13px] font-medium text-neutral-600">
-									会话
-								</span>
-							</div>
-							<div className="flex flex-none flex-col gap-0.5 px-2 pb-1">
-								{recents.length === 0 && !projectsLoaded ? (
-									initialBusyShown ? (
-										<SidebarRowSkeleton rows={3} />
-									) : null
-								) : recents.length === 0 ? (
-									<div
-										className="text-text-secondary flex h-8 flex-none shrink-0
-											items-center pl-7 text-[13px]"
-									>
-										暂无会话
+								<CollapsibleContent>
+									<div className="flex flex-none flex-col gap-0.5 px-2 pb-1">
+										{recents.length === 0 && !projectsLoaded ? (
+											initialBusyShown ? (
+												<SidebarRowSkeleton rows={3} />
+											) : null
+										) : recents.length === 0 ? (
+											<div
+												className="text-text-secondary flex h-8 flex-none
+													shrink-0 items-center pl-7 text-[13px]"
+											>
+												暂无会话
+											</div>
+										) : (
+											recents.map(({ root, project, current, row }) => (
+												<SessionItem
+													key={`${root}:${row.id}`}
+													row={row}
+													root={root}
+													hint={current ? undefined : project}
+													isActive={
+														current &&
+														(activeId ? row.id === activeId : row.active)
+													}
+													live={current}
+													pinMark="global"
+													onOpen={() => onOpenSession(root, row.id)}
+													actions={actions}
+												/>
+											))
+										)}
 									</div>
-								) : (
-									recents.map(({ root, project, current, row }) => (
-										<SessionItem
-											key={`${root}:${row.id}`}
-											row={row}
-											root={root}
-											hint={current ? undefined : project}
-											isActive={
-												current && (activeId ? row.id === activeId : row.active)
-											}
-											live={current}
-											pinMark="global"
-											onOpen={() => onOpenSession(root, row.id)}
-											actions={actions}
-										/>
-									))
-								)}
-							</div>
+								</CollapsibleContent>
+							</Collapsible>
 						</>
 					)}
 
@@ -672,14 +922,18 @@ export function SessionSidebar({
               active workspace either way; the folder picks a project dir
               and so only exists in build mode. */}
 					<div
-						className={cn(
-							'flex flex-none items-center justify-between px-4 pb-1',
-							officeMode ? 'pt-3' : 'pt-2'
-						)}
+						className="flex flex-none items-center justify-between pt-2 pr-4
+							pb-1 pl-3"
 					>
-						<span className="text-[13px] font-medium text-neutral-600">
-							{officeMode ? '会话' : '项目'}
-						</span>
+						<SectionToggle
+							label={officeMode ? '会话' : '项目'}
+							open={officeMode ? recentsOpen : projectsOpen}
+							onToggle={() =>
+								officeMode
+									? setRecentsOpen((v) => !v)
+									: setProjectsOpen((v) => !v)
+							}
+						/>
 						<div className="flex items-center gap-0.5">
 							{hasWorkspace && (
 								<Tooltip>
@@ -764,18 +1018,157 @@ export function SessionSidebar({
                tree owns the remaining scroller — the same "header then
                contents" split the 项目 tree gives build mode. */
 						<>
+							<CappedCollapsible open={recentsOpen} maxFraction={0.45}>
+								<SidebarScroll
+									data-tauri-drag-region="false"
+									className="min-h-0 flex-1 overflow-y-auto"
+									data-testid="sidebar-office-scroll"
+									role="region"
+									aria-label="工作会话列表"
+									tabIndex={recentsOpen ? 0 : -1}
+									onScroll={(event) => loadReachedPage(event, paging)}
+									onWheel={(event) => loadOnDownwardWheel(event, paging)}
+									onKeyDown={(event) => loadOnPageKey(event, paging)}
+								>
+									<div className="flex flex-col gap-0.5 px-2 pb-1">
+										{error && (
+											<button
+												type="button"
+												onClick={onRetry}
+												className="text-text-secondary pl-7 text-[12px]"
+											>
+												会话列表加载失败，重试
+											</button>
+										)}
+										{!projectsLoaded && !officeProject ? (
+											initialBusyShown ? (
+												<SidebarRowSkeleton rows={2} />
+											) : null
+										) : !paging &&
+										  officeProject &&
+										  officeProject.sessions.every((s) => s.archived) ? (
+											<div
+												className="text-text-secondary flex h-8 items-center
+													pl-7 text-[13px]"
+											>
+												暂无会话
+											</div>
+										) : (
+											<SessionList
+												sessions={officeProject?.sessions ?? []}
+												root={officeProject?.root ?? ''}
+												paging={paging}
+												total={officeProject?.total}
+												archivedTotal={officeProject?.archived_total}
+												activeId={activeId}
+												live
+												pinMark="single"
+												onOpenSession={onOpenSession}
+												actions={actions}
+											/>
+										)}
+									</div>
+								</SidebarScroll>
+							</CappedCollapsible>
+							<div
+								className="flex flex-none items-center justify-between gap-2
+									pt-2 pr-4 pb-1 pl-3"
+							>
+								<SectionToggle
+									label="产物"
+									open={artifactsOpen}
+									onToggle={() => setArtifactsOpen((v) => !v)}
+								/>
+							</div>
+							{/* Same scroller rules as the project list — `false` outer,
+                  `deep` inner so the empty tail still drags the window. */}
+							<div
+								aria-hidden={!artifactsOpen}
+								inert={!artifactsOpen}
+								className={cn(
+									`flex min-h-0 basis-0 flex-col overflow-hidden
+										transition-[flex-grow,opacity] duration-200
+										[transition-timing-function:cubic-bezier(0.16,1,0.3,1)]
+										motion-reduce:transition-none`,
+									artifactsOpen ? 'flex-1 opacity-100' : 'grow-0 opacity-0'
+								)}
+							>
+								<SidebarScroll
+									data-tauri-drag-region="false"
+									data-testid="sidebar-artifacts-scroll"
+									className="min-h-0 flex-1 transform-gpu overflow-y-auto"
+								>
+									<div
+										data-tauri-drag-region="deep"
+										className="flex min-h-full flex-col gap-0.5 px-2 pb-2"
+									>
+										{officeFilesError && officeFiles === null ? (
+											<button
+												type="button"
+												onClick={() => setOfficeFilesRetry((n) => n + 1)}
+												className="text-text-secondary flex h-8 items-center
+													pl-7 text-[12px] hover:text-neutral-700"
+											>
+												产物列表加载失败，重试
+											</button>
+										) : officeFiles === null ? (
+											officeFilesBusy ? (
+												<SidebarRowSkeleton rows={2} small />
+											) : null
+										) : artifactGroups.length === 0 ? (
+											<div
+												className="text-text-secondary flex h-8 items-center
+													pl-7 text-[13px]"
+											>
+												暂无产物
+											</div>
+										) : (
+											artifactGroups.map((g) => (
+												<OfficeFileGroup
+													key={g.key}
+													label={g.label}
+													types={g.types}
+													open={openArt.has(g.key)}
+													onToggle={() => toggleArtGroup(g.key)}
+												/>
+											))
+										)}
+									</div>
+								</SidebarScroll>
+							</div>
+						</>
+					) : (
+						/* Project list: the content area's only scroller. It must stay
+                `false` — the scrollbar's mousedown targets this element, and a
+                drag region here makes scrollbar drags move the window. The
+                inner wrapper re-enables `deep` so row gaps and the empty tail
+                still drag the window (rows opt out themselves). */
+						<div
+							aria-hidden={!projectsOpen}
+							inert={!projectsOpen}
+							className={cn(
+								`flex min-h-0 basis-0 flex-col overflow-hidden
+									transition-[flex-grow,opacity] duration-200
+									[transition-timing-function:cubic-bezier(0.16,1,0.3,1)]
+									motion-reduce:transition-none`,
+								projectsOpen ? 'flex-1 opacity-100' : 'grow-0 opacity-0'
+							)}
+						>
 							<SidebarScroll
 								data-tauri-drag-region="false"
-								className="max-h-[45%] flex-none overflow-y-auto"
-								data-testid="sidebar-office-scroll"
+								className="min-h-0 flex-1 transform-gpu overflow-y-auto"
+								data-testid="sidebar-project-scroll"
 								role="region"
-								aria-label="工作会话列表"
-								tabIndex={0}
+								aria-label="项目列表"
+								tabIndex={projectsOpen ? 0 : -1}
 								onScroll={(event) => loadReachedPage(event, paging)}
 								onWheel={(event) => loadOnDownwardWheel(event, paging)}
 								onKeyDown={(event) => loadOnPageKey(event, paging)}
 							>
-								<div className="flex flex-col gap-0.5 px-2 pb-1">
+								<div
+									data-tauri-drag-region="deep"
+									className="flex min-h-full flex-col gap-0.5 px-2 pb-2"
+								>
 									{error && (
 										<button
 											type="button"
@@ -785,186 +1178,76 @@ export function SessionSidebar({
 											会话列表加载失败，重试
 										</button>
 									)}
-									{!projectsLoaded && !officeProject ? (
+									{sshProjects.map((project) => (
+										<div
+											key={project.address}
+											className="group hover:bg-hover flex h-8 items-center
+												gap-1 rounded-lg px-2"
+											data-tauri-drag-region="false"
+										>
+											<button
+												type="button"
+												className="flex min-w-0 flex-1 items-center gap-2
+													text-[13px]"
+												title={project.address}
+												onClick={() => useSshProjects.getState().open(project)}
+											>
+												<Terminal className="size-4 shrink-0 text-neutral-500" />
+												<span className="truncate">{project.name}</span>
+												<span className="ml-auto text-xs text-neutral-500">
+													SSH
+												</span>
+											</button>
+											<button
+												type="button"
+												aria-label={'移除 SSH 项目 ' + project.name}
+												title="移除项目"
+												className="p-1 text-neutral-500 opacity-0
+													group-focus-within:opacity-100 group-hover:opacity-100
+													focus-visible:opacity-100
+													[@media(hover:none)]:opacity-100"
+												onClick={() =>
+													useSshProjects.getState().remove(project.address)
+												}
+											>
+												<X className="size-3.5" />
+											</button>
+										</div>
+									))}
+									{projectList.length === 0 && !projectsLoaded ? (
 										initialBusyShown ? (
-											<SidebarRowSkeleton rows={2} />
+											<SidebarRowSkeleton rows={3} />
 										) : null
-									) : !paging &&
-									  officeProject &&
-									  officeProject.sessions.every((s) => s.archived) ? (
+									) : projectList.length === 0 && !sshProjects.length ? (
+										// Same inset as 暂无会话 — the two empty states are the same kind
+										// of thing, so they read at the same level.
 										<div
 											className="text-text-secondary flex h-8 items-center pl-7
 												text-[13px]"
 										>
-											暂无会话
+											暂无项目
 										</div>
 									) : (
-										<SessionList
-											sessions={officeProject?.sessions ?? []}
-											root={officeProject?.root ?? ''}
-											paging={paging}
-											total={officeProject?.total}
-											archivedTotal={officeProject?.archived_total}
-											activeId={activeId}
-											live
-											pinMark="single"
-											onOpenSession={onOpenSession}
-											actions={actions}
-										/>
-									)}
-								</div>
-							</SidebarScroll>
-							<div
-								className="flex flex-none items-center justify-between gap-2
-									px-4 pt-2 pb-1"
-							>
-								<span className="text-[13px] font-medium text-neutral-600">
-									产物
-								</span>
-							</div>
-							{/* Same scroller rules as the project list — `false` outer,
-                  `deep` inner so the empty tail still drags the window. */}
-							<SidebarScroll
-								data-tauri-drag-region="false"
-								className="min-h-0 flex-1 transform-gpu overflow-y-auto"
-							>
-								<div
-									data-tauri-drag-region="deep"
-									className="flex min-h-full flex-col gap-0.5 px-2 pb-2"
-								>
-									{officeFilesError && officeFiles === null ? (
-										<button
-											type="button"
-											onClick={() => setOfficeFilesRetry((n) => n + 1)}
-											className="text-text-secondary flex h-8 items-center pl-7
-												text-[12px] hover:text-neutral-700"
-										>
-											产物列表加载失败，重试
-										</button>
-									) : officeFiles === null ? (
-										officeFilesBusy ? (
-											<SidebarRowSkeleton rows={2} small />
-										) : null
-									) : artifactGroups.length === 0 ? (
-										<div
-											className="text-text-secondary flex h-8 items-center pl-7
-												text-[13px]"
-										>
-											暂无产物
-										</div>
-									) : (
-										artifactGroups.map((g) => (
-											<OfficeFileGroup
-												key={g.key}
-												label={g.label}
-												types={g.types}
-												open={openArt.has(g.key)}
-												onToggle={() => toggleArtGroup(g.key)}
+										projectList.map((p) => (
+											<ProjectItem
+												key={p.root}
+												project={p}
+												onManageLinks={setLinkTarget}
+												paging={paging}
+												open={expanded.has(p.root)}
+												activeId={activeId}
+												projectsLoaded={projectsLoaded}
+												onToggle={() => toggleProject(p.root)}
+												onOpenSession={onOpenSession}
+												onSwitchWorkspace={onSwitchWorkspace}
+												onRemoveWorkspace={onRemoveWorkspace}
+												actions={actions}
 											/>
 										))
 									)}
 								</div>
 							</SidebarScroll>
-						</>
-					) : (
-						/* Project list: the content area's only scroller. It must stay
-                `false` — the scrollbar's mousedown targets this element, and a
-                drag region here makes scrollbar drags move the window. The
-                inner wrapper re-enables `deep` so row gaps and the empty tail
-                still drag the window (rows opt out themselves). */
-						<SidebarScroll
-							data-tauri-drag-region="false"
-							className="min-h-0 flex-1 transform-gpu overflow-y-auto"
-							data-testid="sidebar-project-scroll"
-							role="region"
-							aria-label="项目列表"
-							tabIndex={0}
-							onScroll={(event) => loadReachedPage(event, paging)}
-							onWheel={(event) => loadOnDownwardWheel(event, paging)}
-							onKeyDown={(event) => loadOnPageKey(event, paging)}
-						>
-							<div
-								data-tauri-drag-region="deep"
-								className="flex min-h-full flex-col gap-0.5 px-2 pb-2"
-							>
-								{error && (
-									<button
-										type="button"
-										onClick={onRetry}
-										className="text-text-secondary pl-7 text-[12px]"
-									>
-										会话列表加载失败，重试
-									</button>
-								)}
-								{sshProjects.map((project) => (
-									<div
-										key={project.address}
-										className="group hover:bg-hover flex h-8 items-center gap-1
-											rounded-lg px-2"
-										data-tauri-drag-region="false"
-									>
-										<button
-											type="button"
-											className="flex min-w-0 flex-1 items-center gap-2
-												text-[13px]"
-											title={project.address}
-											onClick={() => useSshProjects.getState().open(project)}
-										>
-											<Terminal className="size-4 shrink-0 text-neutral-500" />
-											<span className="truncate">{project.name}</span>
-											<span className="ml-auto text-xs text-neutral-500">
-												SSH
-											</span>
-										</button>
-										<button
-											type="button"
-											aria-label={'移除 SSH 项目 ' + project.name}
-											title="移除项目"
-											className="p-1 text-neutral-500 opacity-0
-												group-focus-within:opacity-100 group-hover:opacity-100
-												focus-visible:opacity-100
-												[@media(hover:none)]:opacity-100"
-											onClick={() =>
-												useSshProjects.getState().remove(project.address)
-											}
-										>
-											<X className="size-3.5" />
-										</button>
-									</div>
-								))}
-								{projectList.length === 0 && !projectsLoaded ? (
-									initialBusyShown ? (
-										<SidebarRowSkeleton rows={3} />
-									) : null
-								) : projectList.length === 0 && !sshProjects.length ? (
-									// Same inset as 暂无会话 — the two empty states are the same kind
-									// of thing, so they read at the same level.
-									<div
-										className="text-text-secondary flex h-8 items-center pl-7
-											text-[13px]"
-									>
-										暂无项目
-									</div>
-								) : (
-									projectList.map((p) => (
-										<ProjectItem
-											key={p.root}
-											project={p}
-											onManageLinks={setLinkTarget}
-											paging={paging}
-											open={expanded.has(p.root)}
-											activeId={activeId}
-											projectsLoaded={projectsLoaded}
-											onToggle={() => toggleProject(p.root)}
-											onOpenSession={onOpenSession}
-											onSwitchWorkspace={onSwitchWorkspace}
-											onRemoveWorkspace={onRemoveWorkspace}
-											actions={actions}
-										/>
-									))
-								)}
-							</div>
-						</SidebarScroll>
+						</div>
 					)}
 				</div>
 
@@ -1810,16 +2093,9 @@ function ProjectItem({
 									>
 										<span className="shrink-0 text-neutral-500">
 											{open ? (
-												<ChevronDown className="h-3.5 w-3.5" />
+												<FolderOpen className="h-4 w-4" aria-hidden="true" />
 											) : (
-												<ChevronRight className="h-3.5 w-3.5" />
-											)}
-										</span>
-										<span className="shrink-0 text-neutral-500">
-											{open ? (
-												<FolderOpen className="h-4 w-4" />
-											) : (
-												<Folder className="h-4 w-4" />
+												<Folder className="h-4 w-4" aria-hidden="true" />
 											)}
 										</span>
 										<span className="min-w-0 flex-1 truncate font-medium">

@@ -59,6 +59,7 @@ import {
 import { loadReset, loadStamp } from '@/lib/load-probe';
 import {
 	forgetSessionNotifications,
+	notify as pushNotification,
 	useNotificationVisibility,
 	setSessionTitles,
 } from '@/lib/notifications';
@@ -68,6 +69,7 @@ import {
 	type OnboardingStep,
 	type SettingsTarget,
 } from '@/lib/settings-bus';
+import { registerCommand, useRegisterCommand } from '@/lib/command-registry';
 import {
 	getOnboardingState,
 	getWorkspaceInfo,
@@ -105,6 +107,8 @@ import {
 import { MainLayout } from '@/app/layout/main-layout/index';
 import { ChatPage } from '@/features/chat/pages/chat/index';
 import { SettingsPage } from '@/features/settings/pages/index';
+import { PluginsPage } from '@/features/plugins';
+import { AutomationsPage } from '@/features/automations';
 import {
 	OnboardingOverlay,
 	type OnboardingFinishAction,
@@ -699,10 +703,18 @@ export function App() {
 	// Settings is an overlay layer, not a page swap — the workspace stays
 	// mounted underneath, so closing it costs nothing (the old takeover
 	// unmounted ChatPage and remounted the whole stream on return).
-	const [settingsOpen, setSettingsOpen] = useState(false);
-	// Which page the next open lands on — a `/skills` style command asks for a
-	// specific one; the sidebar gear always starts at 常规.
+	const [management, setManagement] = useState<
+		'settings' | 'automations' | 'plugins' | null
+	>(null);
+	const managementOpen = management !== null;
 	const [settingsPage, setSettingsPage] = useState<SettingsTarget>('general');
+	const openManagement = useCallback(
+		(page: 'automations' | 'plugins' | 'settings') => {
+			setOnboardingOpen(false);
+			setManagement(page);
+		},
+		[]
+	);
 	// Initial onboarding overlay — auto-opens once on genuinely fresh installs
 	// (no config, no workspaces, pending status), and can be re-opened manually
 	// from About settings or the unconfigured Welcome banner.
@@ -711,19 +723,29 @@ export function App() {
 	const [onboardingManual, setOnboardingManual] = useState(false);
 	const [onboardingShouldShow, setOnboardingShouldShow] = useState(false);
 	const onboardingAutoOpened = useRef(false);
+	useRegisterCommand('plugins', () => openManagement('plugins'));
 	useEffect(
 		() =>
-			onOpenSettings((page) => {
+			registerCommand('automations', () => {
 				setOnboardingOpen(false);
-				setSettingsPage(page);
-				setSettingsOpen(true);
+				setManagement((page) =>
+					page === 'automations' ? null : 'automations'
+				);
 			}),
 		[]
 	);
 	useEffect(
 		() =>
+			onOpenSettings((page) => {
+				setSettingsPage(page);
+				openManagement('settings');
+			}),
+		[openManagement]
+	);
+	useEffect(
+		() =>
 			onOpenOnboarding((step) => {
-				setSettingsOpen(false);
+				setManagement(null);
 				setOnboardingStep(step);
 				setOnboardingManual(true);
 				setOnboardingOpen(true);
@@ -777,14 +799,14 @@ export function App() {
 			!wsReady ||
 			!onboardingShouldShow ||
 			onboardingAutoOpened.current ||
-			settingsOpen
+			managementOpen
 		)
 			return;
 		onboardingAutoOpened.current = true;
 		setOnboardingManual(false);
 		setOnboardingStep(0);
 		setOnboardingOpen(true);
-	}, [wsReady, onboardingShouldShow, settingsOpen]);
+	}, [wsReady, onboardingShouldShow, managementOpen]);
 
 	// The manager has one active workspace. Order the mutating calls as well
 	// as their UI commits: dropping a late reply cannot undo a host switch.
@@ -812,7 +834,7 @@ export function App() {
 			!mounted ||
 			viewLoading ||
 			!wsReady ||
-			settingsOpen ||
+			managementOpen ||
 			onboardingOpen ||
 			!!workspaceSetup ||
 			switchVeil
@@ -1052,9 +1074,40 @@ export function App() {
 	useEffect(() => {
 		let stopped = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		const stop = onCoreChange(({ root, session, control }) => {
+		const stop = onCoreChange((change) => {
 			if (stopped) return;
+			const { root, session, control } = change;
 			if (control === 'plugins') return;
+			if (control === 'automations') {
+				if (change.notify) {
+					const status = change.status;
+					const kind =
+						status === 'waiting_approval'
+							? 'attention'
+							: status === 'succeeded'
+								? 'turn'
+								: 'error';
+					const label =
+						status === 'succeeded'
+							? '执行完成'
+							: status === 'waiting_approval'
+								? '等待确认'
+								: status === 'cancelled'
+									? '已停止'
+									: status === 'interrupted'
+										? '已中断'
+										: '执行失败';
+					const paused = change.auto_paused ? '（已连续失败自动暂停）' : '';
+					pushNotification({
+						kind,
+						title: `自动任务「${change.task_name ?? ''}」${label}${paused}`,
+						body: change.error || undefined,
+						root,
+						session,
+					});
+				}
+				return;
+			}
 			if (control === 'settings') {
 				notifyConfigChanged();
 				refreshAgentChips();
@@ -1438,7 +1491,7 @@ export function App() {
 			await bootSessionLoad.current;
 			if (controller.signal.aborted)
 				throw new Error('notification navigation cancelled');
-			setSettingsOpen(false);
+			setManagement(null);
 			await openSessionRef.current(root, session);
 		}, controller.signal).catch((e) => {
 			if (!controller.signal.aborted) toast.error(String(e));
@@ -1833,7 +1886,7 @@ export function App() {
 		}
 	};
 	const workspaceCovered =
-		settingsOpen || onboardingOpen || switchVeil || !wsReady;
+		managementOpen || onboardingOpen || switchVeil || !wsReady;
 	const deviceError = useCallback(
 		(message: string) => toast.error(message),
 		[]
@@ -1856,7 +1909,7 @@ export function App() {
 						!updateOpen &&
 						!rawOpen
 					}
-					settings={settingsOpen}
+					settings={managementOpen}
 					workspace={!!workspace.root}
 					session={!!activeId && !viewLoading && !failedOpen}
 					office={officeMode}
@@ -1886,9 +1939,11 @@ export function App() {
 						onSwitchWorkspace={(path) => void handleSwitchWorkspace(path)}
 						onSwitchMode={(path) => void handleSwitchMode(path)}
 						onRemoveWorkspace={requestRemoveWorkspace}
+						onOpenAutomations={() => openManagement('automations')}
+						onOpenPlugins={() => openManagement('plugins')}
 						onOpenSettings={() => {
 							setSettingsPage('general');
-							setSettingsOpen(true);
+							openManagement('settings');
 						}}
 						onToggleTerminal={useLayoutStore.getState().toggleTerminal}
 					/>
@@ -2015,11 +2070,29 @@ export function App() {
           z-40 on purpose: Radix dropdowns/popovers portal at z-50 and
           must render ABOVE the settings pane — a higher overlay hides
           every KV popup inside it. */}
-			{settingsOpen && (
+			{management === 'settings' && (
 				<div className="fixed inset-0 z-40">
 					<SettingsPage
 						initialTab={settingsPage}
-						onClose={() => setSettingsOpen(false)}
+						onClose={() => setManagement(null)}
+					/>
+				</div>
+			)}
+
+			{management === 'plugins' && (
+				<div className="fixed inset-0 z-40">
+					<PluginsPage onClose={() => setManagement(null)} />
+				</div>
+			)}
+			{management === 'automations' && (
+				<div className="fixed inset-0 z-40">
+					<AutomationsPage
+						workspaces={sidebarProjects
+							.filter((p) => !p.office)
+							.map((p) => ({ root: p.root, name: p.name }))}
+						defaultWorkspace={workspace.root || undefined}
+						onClose={() => setManagement(null)}
+						onOpenSession={handleOpenSession}
 					/>
 				</div>
 			)}
@@ -2044,7 +2117,7 @@ export function App() {
 					wsReady &&
 					!onboardingOpen &&
 					!onboardingShouldShow &&
-					!settingsOpen &&
+					!managementOpen &&
 					!updateOpen
 				}
 				onNewSession={workspace.root ? handleNewSession : undefined}

@@ -240,3 +240,12 @@ test('a late subscription cannot deliver actions or sync an unmounted window', a
 	expect(props.createProject).not.toHaveBeenCalled();
 	expect(snapshots).toHaveLength(0);
 });
+
+test('plugins opens the independent plugin center without navigating settings', async () => {
+	const openPlugins = vi.fn();
+	cleanup.push(registerCommand('plugins', openPlugins));
+	await mount();
+	send('plugins');
+	expect(openPlugins).toHaveBeenCalledOnce();
+	expect(settings).not.toHaveBeenCalled();
+});

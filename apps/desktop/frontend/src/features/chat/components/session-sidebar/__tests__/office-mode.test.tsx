@@ -46,15 +46,71 @@ test('office sidebar opens binary docs via open_path and exposes linked roots', 
 	);
 	mockCommand('agent_session', () => [], 'linked_roots');
 
+	const onNew = vi.fn();
 	renderWithProviders(
 		<SessionSidebar
 			projects={[officeProject]}
 			activeId={1}
-			onNew={vi.fn()}
+			onNew={onNew}
 			onOpenSession={vi.fn()}
 			onSwitchMode={vi.fn()}
+			onOpenAutomations={vi.fn()}
+			onOpenPlugins={vi.fn()}
 		/>
 	);
+
+	// Primary nav exposes 新对话 in office mode while hiding build-mode entries.
+	await user.click(screen.getByRole('button', { name: '新对话' }));
+	expect(onNew).toHaveBeenCalledOnce();
+	expect(
+		screen.queryByRole('button', { name: '自动任务' })
+	).not.toBeInTheDocument();
+	expect(
+		screen.queryByRole('button', { name: '插件' })
+	).not.toBeInTheDocument();
+
+	// Office 会话 keeps its 45% cap while animating closed so it never jumps,
+	// and reopens to its inner content height rather than the collapsed 0px.
+	const sessionsToggle = screen.getByRole('button', { name: '会话' });
+	const scroller = screen.getByTestId('sidebar-office-scroll');
+	const sessionsWrap = scroller.parentElement!;
+	const innerList = scroller.firstElementChild as HTMLElement;
+	Object.defineProperty(sessionsWrap, 'scrollHeight', {
+		configurable: true,
+		value: 0,
+	});
+	vi.spyOn(innerList, 'getBoundingClientRect').mockReturnValue({
+		height: 180,
+		width: 240,
+		top: 0,
+		left: 0,
+		bottom: 180,
+		right: 240,
+		x: 0,
+		y: 0,
+		toJSON: () => ({}),
+	});
+	expect(sessionsToggle).toHaveAttribute('aria-expanded', 'true');
+	expect(sessionsWrap).toHaveClass('max-h-[45%]');
+	await user.click(sessionsToggle);
+	expect(sessionsToggle).toHaveAttribute('aria-expanded', 'false');
+	expect(sessionsWrap).toHaveClass('max-h-[45%]');
+	expect(sessionsWrap).toHaveAttribute('aria-hidden', 'true');
+	expect(sessionsWrap.style.height).toBe('0px');
+	await user.click(sessionsToggle);
+	expect(sessionsToggle).toHaveAttribute('aria-expanded', 'true');
+	expect(sessionsWrap.style.height).toBe('180px');
+
+	// Artifacts section header collapses and re-expands smoothly.
+	const artifactsToggle = screen.getByRole('button', { name: '产物' });
+	expect(artifactsToggle).toHaveAttribute('aria-expanded', 'true');
+	await user.click(artifactsToggle);
+	expect(artifactsToggle).toHaveAttribute('aria-expanded', 'false');
+	expect(
+		screen.getByTestId('sidebar-artifacts-scroll').parentElement
+	).toHaveAttribute('aria-hidden', 'true');
+	await user.click(artifactsToggle);
+	expect(artifactsToggle).toHaveAttribute('aria-expanded', 'true');
 
 	// Linked workspace trigger is available in office mode.
 	await user.click(screen.getByRole('button', { name: '关联工作区' }));

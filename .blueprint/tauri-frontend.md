@@ -58,6 +58,8 @@ macOS 的 `MainLayout` 以 panel 外框包住透明的 `main-col` 排布层，�
 
 设置页以同一 WebView 中的覆盖页呈现，工作区保持挂载。macOS 的 `features/settings/pages/index.tsx` 复用 `main-workspace-frame` 作为整页外框，导航与标题条透明。固定外框绘制实色圆角卡片，内层 `[data-settings-content]` 滚动。卡片四边留白，间距和圆角由组件中的共享样式控制。绝对定位的窗口拖动层与 `WindowControls` 保留。原生材质激活且覆盖页存在时，`index.css` 仅关闭下层 MainLayout 的绘制和指针命中，根矩形、私有侧栏宽度与玻璃 owner 保持。关闭设置恢复工作区，其他平台保持平铺表面。设置导航、表单与共享控件沿用各自 owner，覆盖页和 portal 的层级保持 `App.tsx` 与共享菜单定义；真实组件 mock 验收入口见 `scripts/terminal-reveal/README.md`。
 
+侧栏顶部在「会话」之前提供 `新对话`（编程与工作模式共用），编程模式另提供 `自动任务` 与 `插件`，均带快捷键提示（`new-session`、`automations` `mod+shift+a`、`plugins` `mod+shift+p`）：`新对话` 无工作区时回退到创建/选择项目，`自动任务` 打开复用 `.settings-layout` 并计入 `workspaceCovered` 的 `features/automations/` 覆盖页（标题独立一行，「添加」位于工具栏右侧，任务与运行记录均复用可展开 `ItemRow` + `ItemDetail`），`插件` 打开独立的 `features/plugins/` 覆盖页，只包含「发现插件」和「已安装」。MCP 连接器由「设置 → 智能体 → 连接器」单独管理。插件和自动任务复用 `ManagementLayout`。下方保留全局置顶与跨项目非归档最近 6 条「会话」区，「会话」、「项目」与工作模式「产物」分组标题均在文字右侧带旋转箭头并支持平滑折叠（默认展开），编程项目行左侧仅显示随展开状态切换的文件夹/打开文件夹图标。
+
 初始引导覆盖页（`features/onboarding/`）在欢迎阶段以全屏 `GradientASCII` WebGL2 画布（随 `.dark` 切换 `lightMode` 并遵循减少动态效果）配合 `motion/react` 分段入场动效，仅呈现图标、`Husk`、`欢迎使用` 与开始按钮；点击「开始配置」后卸载 `GradientASCII` 与全屏欢迎层，切回与设置页一致的 `.settings-layout`、原生玻璃外框（`framedShell`）、240px 左侧步骤栏与固定底部导航栏，依次复用共享组件完成外观主题、配置模型与安全默认设置。`App` 在 `wsReady` 且宿主返回 `should_show` 时自动打开，打开期间计入 `workspaceCovered` 并推迟启动更新检查；跳过后永不自动重弹，由 `WorkspaceWelcome` 在 `!model_info.configured` 时直达模型配置步，并可在「设置 → 关于」随时从欢迎页重开而不覆盖已有配置。
 
 聊天和设置正文滚动时不显示边缘阴影。系统弹窗按上下两端分别显示阴影，内容全可见时两端都隐藏。表单弹窗的主滚动区延伸至左右内边框，滚动条贴右侧，阴影横跨正文宽度。表单字段保留内容留白，内嵌列表在自己的边界内滚动。会话与设置导航沿用边缘渐隐；模型选择器的模型列表也使用同一边缘渐隐，行从标题分隔线下淡出而不是被硬裁切。
