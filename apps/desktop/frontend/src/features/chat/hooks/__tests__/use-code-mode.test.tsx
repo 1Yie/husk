@@ -3,6 +3,7 @@ import { beforeEach, expect, test, vi } from 'vitest';
 import { LegacyChangeRecovery } from '@/features/chat/pages/chat/legacy-change-recovery';
 import { renderWithProviders } from '@/test/render';
 import { useCodeMode } from '../use-code-mode';
+import { emptyView } from '../stream-view';
 import {
 	setDefaultScriptToolEnabled,
 	type CodeModeState,
@@ -148,6 +149,41 @@ test('a response from the previous session cannot update the new session', async
 	await act(async () => read.resolve(state({ revision: 50 })));
 	expect(result.current.state?.session_id).toBe(2);
 });
+
+test.each([1, 2])(
+	'reconnecting to instance %s refreshes the script switch and ignores old writes',
+	async (instance) => {
+		const replaceActor = (instance: number) =>
+			useAgentStore
+				.getState()
+				.loadView('/project', 1, { ...emptyView(), instance }, undefined, true);
+		const write = deferred<CodeModeState>();
+		mockCommand('script_tool_set', () => write.promise);
+		replaceActor(1);
+		const { result } = renderHook(() => useCodeMode('/project', 1));
+		await waitFor(() => expect(result.current.state?.revision).toBe(0));
+		let pending!: Promise<void>;
+		act(() => {
+			pending = result.current.toggleScriptTool(true);
+		});
+		const read = vi.fn(() => state({ revision: 2 }));
+		mockCommand('code_mode_state', read);
+		act(() =>
+			useAgentStore.setState({
+				views: new Map([['/project:1', { ...emptyView(), provisional: true }]]),
+			})
+		);
+		expect(read).not.toHaveBeenCalled();
+		act(() => replaceActor(instance));
+		await waitFor(() => expect(result.current.state?.revision).toBe(2));
+		await act(async () => {
+			write.resolve(state({ revision: 3, script_tool_enabled: true }));
+			await pending;
+		});
+		expect(result.current.state?.revision).toBe(2);
+		expect(result.current.busy).toBe(false);
+	}
+);
 
 test('default strategy uses the dedicated command', async () => {
 	mockCommand('script_tool_default_set', () => undefined);
