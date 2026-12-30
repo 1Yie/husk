@@ -289,9 +289,17 @@ impl Pulse {
 }
 
 /// Counts every body chunk as it leaves the socket, before anything parses it.
-fn pulse_stream(inner: BoxedStream, pulse: Pulse) -> BoxedStream {
+fn pulse_stream(inner: BoxedStream, pulse: Pulse, started: tokio::time::Instant) -> BoxedStream {
+    // Body traffic includes pings and SSE comments. The host measures the
+    // first decoded output separately, so a keepalive cannot hide a stall.
+    let mut first = true;
     Box::pin(inner.map(move |item| {
         pulse.beat();
+        if first && item.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+            first = false;
+            tracing::info!(target: "husk::timing",
+                first_body_ms = started.elapsed().as_millis() as u64, "first response bytes");
+        }
         item.map_err(mark_body_interruption)
     }))
 }
@@ -479,6 +487,7 @@ impl HttpClientExt for SsePatchClient {
             .as_ref()
             .map(|context| context.exchange.clone());
         async move {
+            let started = tokio::time::Instant::now();
             let response = match websocket {
                 Some(websocket) => {
                     let exchange = exchange.as_ref().expect("Codex Responses exchange");
@@ -489,22 +498,23 @@ impl HttpClientExt for SsePatchClient {
                             req,
                             exchange.clone(),
                         )),
-                        Ok(None) => HttpClientExt::send_streaming(&inner, req).await,
+                        Ok(None) => send_http(&inner, req, "direct_sse").await,
                         Err(error) => {
                             exchange.forbid_replay();
                             if crate::codex_transport::can_fallback(&error) {
-                                HttpClientExt::send_streaming(&inner, req).await
+                                send_http(&inner, req, "upgrade_fallback").await
                             } else {
                                 Err(error)
                             }
                         }
                     }
                 }
-                None => HttpClientExt::send_streaming(&inner, req).await,
+                None => send_http(&inner, req, "direct_sse").await,
             };
             response.map(move |resp| {
                 let (parts, body) = resp.into_parts();
-                let resp = http_client::Response::from_parts(parts, pulse_stream(body, pulse));
+                let resp =
+                    http_client::Response::from_parts(parts, pulse_stream(body, pulse, started));
                 if repair_sse {
                     patch_streaming_response(resp, exchange)
                 } else {
@@ -513,6 +523,20 @@ impl HttpClientExt for SsePatchClient {
             })
         }
     }
+}
+
+async fn send_http(
+    client: &ReqwestClient,
+    request: http_client::Request<bytes::Bytes>,
+    route: &'static str,
+) -> http_client::Result<http_client::StreamingResponse> {
+    let started = tokio::time::Instant::now();
+    let bytes = request.body().len();
+    let result = HttpClientExt::send_streaming(client, request).await;
+    tracing::info!(target: "husk::timing",
+        route, bytes, headers_ms = started.elapsed().as_millis() as u64,
+        status = result.as_ref().ok().map(|r| r.status().as_u16()), "model HTTP request");
+    result
 }
 
 fn codex_fallback_response(
@@ -557,7 +581,7 @@ fn codex_fallback_response(
                     else {
                         return Err(error);
                     };
-                    let response = HttpClientExt::send_streaming(&state.client, request).await?;
+                    let response = send_http(&state.client, request, "stream_fallback").await?;
                     let (parts, mut body) = response.into_parts();
                     if !parts.status.is_success() {
                         let mut bytes = Vec::new();

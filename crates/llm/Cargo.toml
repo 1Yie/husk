@@ -1,6 +1,6 @@
 [package]
 name = "husk-llm"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Pluggable LLM provider layer: normalized StreamChunk over OpenAI-compat/Anthropic/mock adapters"
 license = "MIT"

@@ -25,6 +25,7 @@ use tokio_tungstenite::{
 
 #[derive(Clone)]
 enum Step {
+    HandshakeTimeout,
     Complete(Value),
     CompleteThenClose(Value, Arc<tokio::sync::Notify>),
     CompleteThenStall(Value, Arc<tokio::sync::Notify>),
@@ -90,6 +91,7 @@ impl Server {
         let captured_http = http.clone();
         let task = tokio::spawn(async move {
             let mut stalled_sockets = Vec::new();
+            let mut stalled_upgrades = Vec::new();
             let mut connections = connections.into_iter();
             let mut replies = replies.into_iter();
             let mut http_tasks = tokio::task::JoinSet::new();
@@ -119,6 +121,13 @@ impl Server {
                 let turns = connections
                     .next()
                     .unwrap_or(vec![Step::Reject("bad_request")]);
+                if matches!(turns.as_slice(), [Step::HandshakeTimeout]) {
+                    // The GET reached the listener. Hold the socket open while
+                    // the real transport's 30s handshake deadline expires.
+                    stalled_upgrades.push(socket);
+                    advance_time(31).await;
+                    continue;
+                }
                 let h = captured_headers.clone();
                 let mut ws = accept_hdr_async(socket, move |req: &Request, response: Response| {
                     assert_eq!(req.uri().path(), "/v1/responses");
@@ -156,6 +165,7 @@ impl Server {
                     };
                     let controls_after = matches!(&step, Step::CompleteThenControl(_));
                     match step {
+                        Step::HandshakeTimeout => unreachable!("must be the sole step"),
                         Step::Complete(response)
                         | Step::CompleteThenClose(response, _)
                         | Step::CompleteThenStall(response, _)
@@ -706,7 +716,15 @@ async fn run(
     history: &[ChatMessage],
     params: &ModelParams,
 ) -> anyhow::Result<Vec<StreamChunk>> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    run_with_timeout(provider, history, params, Duration::from_secs(5)).await
+}
+async fn run_with_timeout(
+    provider: &Arc<dyn LlmProvider>,
+    history: &[ChatMessage],
+    params: &ModelParams,
+    timeout: Duration,
+) -> anyhow::Result<Vec<StreamChunk>> {
+    tokio::time::timeout(timeout, async {
         let mut stream = provider
             .chat_stream("fixture-gpt", history, None, 0.0, Some("medium"), params)
             .await?;
@@ -1401,6 +1419,60 @@ async fn unsupported_handshake_falls_back_to_sse_stickily() {
 }
 
 #[tokio::test]
+async fn handshake_timeout_skips_repeated_upgrades_then_recovers() {
+    for recovery in [false, true] {
+        let mut connections = vec![];
+        if recovery {
+            connections.push(vec![Step::Reject("websocket_connection_limit_reached")]);
+        }
+        connections.push(vec![Step::HandshakeTimeout]);
+        connections.push(vec![Step::Complete(response(
+            "resp_ws",
+            output("restored"),
+        ))]);
+        let server = Server::with_http(
+            connections,
+            vec![
+                (200, sse_response("resp_fallback", "fallback")),
+                (200, sse_response("resp_cooldown", "cooldown")),
+            ],
+        )
+        .await;
+        let provider = server.provider();
+        let chunks = run_with_timeout(
+            &provider,
+            &history(),
+            &ModelParams::EMPTY,
+            Duration::from_secs(36),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assistant(&chunks).content.as_deref(), Some("fallback"));
+
+        // A request while cooling down must neither attempt another upgrade
+        // nor move the next probe forward.
+        advance_time(45).await;
+        let chunks = run(&provider, &history(), &ModelParams::EMPTY)
+            .await
+            .unwrap();
+        assert_eq!(assistant(&chunks).content.as_deref(), Some("cooldown"));
+        advance_time(16).await;
+        let chunks = run(&provider, &history(), &ModelParams::EMPTY)
+            .await
+            .unwrap();
+        assert_eq!(assistant(&chunks).content.as_deref(), Some("restored"));
+        assert_eq!(server.http.lock().unwrap().len(), 2);
+        assert_eq!(server.frames().len(), usize::from(recovery) + 1);
+    }
+}
+
+async fn advance_time(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
 async fn handshake_auth_failure_is_not_silently_retried_as_sse() {
     for status in [401, 403] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1415,8 +1487,10 @@ async fn handshake_auth_failure_is_not_silently_retried_as_sse() {
             let mut bytes = [0u8; 4096];
             let read = socket.read(&mut bytes).await.unwrap();
             assert!(read > 0);
+            // Even a truncated error body must preserve the rejection status.
+            let length = if status == 401 { 0 } else { 50 };
             socket
-            .write_all(format!("HTTP/1.1 {status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+            .write_all(format!("HTTP/1.1 {status} Rejected\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").as_bytes())
             .await
             .unwrap();
         });

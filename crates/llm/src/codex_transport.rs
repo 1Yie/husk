@@ -5,13 +5,14 @@
 //! the websocket. A provider belongs to one conversation, with one in-flight
 //! turn per connection. Dropping a partial stream drops its socket and chain.
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use rig_core::http_client::{self, HeaderMap, HeaderValue, Request, Response};
 use serde_json::Value;
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::{
     tungstenite::{
         handshake::{client::generate_key, derive_accept_key},
@@ -60,6 +61,9 @@ fn socket_error(
 type Socket = WebSocketStream<reqwest::Upgraded>;
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(55 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+// One failed upgrade should not cost a fresh 30s on every tool round. Do not
+// extend this deadline when serving a turn over HTTP.
+const HANDSHAKE_COOLDOWN: Duration = Duration::from_secs(60);
 const REUSE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const BETA: &str = "responses_websockets=2026-02-06";
 
@@ -128,6 +132,65 @@ impl std::fmt::Debug for CodexTransport {
 struct Slot {
     connection: Option<Connection>,
     sse_fallback: bool,
+    retry_at: Option<Instant>,
+}
+
+impl Slot {
+    async fn open(
+        &mut self,
+        client: &reqwest::Client,
+        handshake: &Handshake,
+        recovery: bool,
+    ) -> http_client::Result<Option<Connection>> {
+        let started = Instant::now();
+        let result = connect(client, handshake, started + CONNECT_TIMEOUT).await;
+        self.record_handshake(&result, started.elapsed(), recovery);
+        result
+    }
+
+    fn record_handshake(
+        &mut self,
+        result: &http_client::Result<Option<Connection>>,
+        elapsed: Duration,
+        recovery: bool,
+    ) {
+        let handshake_ms = elapsed.as_millis() as u64;
+        match result {
+            Ok(Some(_)) => {
+                self.retry_at = None;
+                tracing::info!(target: "husk::timing", handshake_ms, recovery, "Codex WebSocket connected");
+            }
+            Ok(None) => {
+                // A rejection during recovery remains a hard error for that turn.
+                if !recovery {
+                    self.sse_fallback = true;
+                }
+                tracing::warn!(target: "husk::timing", handshake_ms, recovery, "Codex endpoint rejected WebSocket support");
+            }
+            Err(failure) if can_fallback(failure) => {
+                self.retry_at = Some(Instant::now() + HANDSHAKE_COOLDOWN);
+                let reason = if elapsed >= CONNECT_TIMEOUT {
+                    "handshake_timeout"
+                } else {
+                    "transport_error"
+                };
+                tracing::warn!(
+                    target: "husk::timing",
+                    handshake_ms, recovery, reason,
+                    cooldown_ms = HANDSHAKE_COOLDOWN.as_millis() as u64,
+                    "Codex WebSocket unavailable, falling back to HTTP/SSE"
+                );
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    target: "husk::timing",
+                    handshake_ms, recovery,
+                    status = failure.non_success_status().map(|s| s.as_u16()),
+                    "Codex WebSocket handshake failed without fallback"
+                );
+            }
+        }
+    }
 }
 
 struct Connection {
@@ -142,6 +205,7 @@ impl Connection {
     /// the peer before submitting the next generation: a failed ping/pong is
     /// safe to abandon, unlike a failed response.create write.
     async fn ready_for_reuse(&mut self) -> bool {
+        let started = Instant::now();
         let nonce = generate_key().into_bytes();
         let probe = async {
             if self
@@ -173,9 +237,36 @@ impl Connection {
                 }
             }
         };
-        tokio::time::timeout(REUSE_PROBE_TIMEOUT, probe)
-            .await
-            .unwrap_or(false)
+        let result = tokio::time::timeout(REUSE_PROBE_TIMEOUT, probe).await;
+        tracing::info!(
+            target: "husk::timing",
+            probe_ms = started.elapsed().as_millis() as u64,
+            ready = matches!(result, Ok(true)),
+            timed_out = result.is_err(),
+            "Codex WebSocket reuse probe"
+        );
+        result.unwrap_or(false)
+    }
+
+    async fn send_create(
+        &mut self,
+        frame: &Value,
+        reused: bool,
+        recovery: bool,
+    ) -> http_client::Result<()> {
+        let payload = frame.to_string();
+        let bytes = payload.len();
+        let started = Instant::now();
+        let result = self.socket.send(Message::text(payload)).await;
+        tracing::info!(
+            target: "husk::timing",
+            send_ms = started.elapsed().as_millis() as u64,
+            bytes, reused, recovery,
+            continued = frame.get("previous_response_id").is_some(),
+            success = result.is_ok(),
+            "Codex WebSocket response.create"
+        );
+        result.map_err(|cause| socket_error(cause, true))
     }
 
     fn is_previous_response_event(&self, bytes: &[u8]) -> bool {
@@ -318,7 +409,7 @@ impl CodexTransport {
         })
     }
 
-    /// `None` means a handshake explicitly rejected websocket support.
+    /// `None` selects direct HTTP after an explicit rejection or while cooling down.
     /// Transport failures carry the event phase for the caller's bounded
     /// HTTP/SSE recovery; protocol and service failures keep their category.
     pub(crate) async fn send(
@@ -353,6 +444,16 @@ impl CodexTransport {
             Err(_) => Arc::new(Mutex::new(Slot::default())).lock_owned().await,
         };
         if guard.sse_fallback {
+            tracing::info!(target: "husk::timing", "Codex WebSocket unsupported, using HTTP/SSE");
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if let Some(retry_at) = guard.retry_at.filter(|&until| until > now) {
+            tracing::info!(
+                target: "husk::timing",
+                remaining_ms = (retry_at - now).as_millis() as u64,
+                "Codex WebSocket handshake cooling down, using HTTP/SSE"
+            );
             return Ok(None);
         }
         let mut connection = guard
@@ -368,30 +469,13 @@ impl CodexTransport {
         let reused = connection.is_some();
         let mut connection = match connection {
             Some(connection) => connection,
-            None => match tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.client, &handshake))
-                .await
-            {
-                Ok(Ok(Some(connection))) => connection,
-                Ok(Ok(None)) => {
-                    tracing::warn!("Codex endpoint rejected WebSocket support; using HTTP/SSE for this provider");
-                    guard.sse_fallback = true;
-                    return Ok(None);
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(transport(
-                        error("Codex WebSocket handshake timed out"),
-                        true,
-                    ))
-                }
+            None => match guard.open(&self.client, &handshake, false).await? {
+                Some(connection) => connection,
+                None => return Ok(None),
             },
         };
         let frame = continuation_frame(&full, connection.previous.as_ref());
-        connection
-            .socket
-            .send(Message::text(frame.to_string()))
-            .await
-            .map_err(|cause| socket_error(cause, true))?;
+        connection.send_create(&frame, reused, false).await?;
         let state = Reader {
             exchange,
             guard,
@@ -501,21 +585,14 @@ impl CodexTransport {
                         // Explicit pre-generation rejections are safe to retry
                         // once, on a fresh connection and with FULL history.
                         state.connection.take();
-                        let new = tokio::time::timeout(
-                            CONNECT_TIMEOUT,
-                            connect(&state.client, &state.handshake),
-                        )
-                        .await
-                        .map_err(|_| {
-                            transport(error("Codex WebSocket recovery handshake timed out"), true)
-                        })??;
+                        let new = state
+                            .guard
+                            .open(&state.client, &state.handshake, true)
+                            .await?;
                         let mut new = new.ok_or_else(|| {
                             error("Codex WebSocket support disappeared during recovery")
                         })?;
-                        new.socket
-                            .send(Message::text(state.full.to_string()))
-                            .await
-                            .map_err(|cause| socket_error(cause, true))?;
+                        new.send_create(&state.full, false, true).await?;
                         state.connection = Some(new);
                         state.recovered = true;
                         state.diagnostics = Diagnostics::default();
@@ -683,17 +760,20 @@ fn continuation_frame(full: &Value, previous: Option<&Continuation>) -> Value {
 async fn connect(
     client: &reqwest::Client,
     handshake: &Handshake,
+    deadline: Instant,
 ) -> http_client::Result<Option<Connection>> {
     let key = generate_key();
-    let response = client
+    let request = client
         .get(&handshake.url)
         .headers(handshake.headers.clone())
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")
         .header("sec-websocket-version", "13")
-        .header("sec-websocket-key", &key)
-        .send()
+        .header("sec-websocket-key", &key);
+    let timed_out = |_| transport(error("Codex WebSocket handshake timed out"), true);
+    let response = timeout_at(deadline, request.send())
         .await
+        .map_err(timed_out)?
         .map_err(|cause| {
             if cause.is_connect() || cause.is_timeout() || cause.is_body() {
                 transport(permanent(cause), true)
@@ -708,11 +788,11 @@ async fn connect(
     if status.as_u16() != 101 {
         let headers = response.headers().clone();
         // An unexpected 200 can itself be an unbounded streaming body.
-        // Keep diagnostics bounded while the outer handshake deadline applies.
+        // A stalled or truncated diagnostic body must not turn a known HTTP
+        // rejection (including 401/403) into a retryable handshake timeout.
         let mut chunks = response.bytes_stream();
         let mut bytes = Vec::new();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(|e| http_client::Error::Transient(Box::new(e)))?;
+        while let Ok(Some(Ok(chunk))) = timeout_at(deadline, chunks.next()).await {
             let remaining = 16_384_usize.saturating_sub(bytes.len());
             bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
             if bytes.len() == 16_384 {
@@ -744,9 +824,9 @@ async fn connect(
     {
         return Err(error("Invalid Codex WebSocket upgrade response"));
     }
-    let upgraded = response
-        .upgrade()
+    let upgraded = timeout_at(deadline, response.upgrade())
         .await
+        .map_err(timed_out)?
         .map_err(|cause| transport(permanent(cause), true))?;
     let socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await;
     Ok(Some(Connection {
@@ -755,4 +835,25 @@ async fn connect(
         opened: Instant::now(),
         previous: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn short_handshake_failure_only_cools_down_for_retryable_transport_errors() {
+        let mut slot = Slot::default();
+        let elapsed = Duration::from_millis(5);
+        let protocol = error("Invalid Codex WebSocket upgrade response");
+        slot.record_handshake(&Err(protocol), elapsed, false);
+        assert!(slot.retry_at.is_none());
+
+        // Inject a typed refusal. Connecting to a bound, non-listening port
+        // can instead stall until the OS TCP deadline on some platforms.
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        slot.record_handshake(&Err(transport(permanent(refused), true)), elapsed, false);
+        assert_eq!(slot.retry_at, Some(Instant::now() + HANDSHAKE_COOLDOWN));
+        assert!(!slot.sse_fallback);
+    }
 }
