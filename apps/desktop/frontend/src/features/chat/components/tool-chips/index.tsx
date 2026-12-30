@@ -1,11 +1,12 @@
 import { computerDetail, controlStatus } from './control-receipt';
 import { useWorkspaceNavigation, webAddress } from '@/lib/workspace-navigation';
 import { resolveWorkspaceLink } from '@/features/workspace-files/lib/file-reference';
-import { memo, useContext, useMemo, useRef, useState } from 'react';
+import { memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { StepHistory } from '../chat-stream/history-state';
 import { CursorText } from '@keyline-icons/react';
 import { formatChipArgs, partialFailures, toolAction } from './tool-activity';
 import {
+	captureDetails,
 	computerBatchChildren,
 	parseComputerBatch,
 	type ComputerBatchStepStatus,
@@ -13,13 +14,9 @@ import {
 import { browserBatchChildren, parseBrowserBatch } from './browser-batch';
 import { ActivityChevron } from '../activity-chevron';
 import { ToolImageLink } from '../image-lightbox';
+import { ComputerPreview } from './computer-preview';
 import { AgentCard } from '@/features/chat/components/tool-chips/agent-card';
-import { CodeModeCard } from '@/features/chat/components/tool-chips/code-mode-card';
-
-import {
-	displayToolLabel,
-	summarizeCodeModeResult,
-} from '@/features/chat/components/tool-chips/display-label';
+import { displayToolLabel } from '@/features/chat/components/tool-chips/display-label';
 import { DiffView } from '@/features/chat/components/diff-view/index';
 import { RowDetail } from '@/features/chat/components/tool-chips/row-detail';
 import type { ChildSegment } from '@/features/chat/hooks/stream-view';
@@ -114,19 +111,10 @@ function getToolLanguage(
 	return 'text';
 }
 
-/** Cap the mounted line count inside a capsule — the scroll box clips
- *  the visual height but not the DOM, and a multi-thousand-line tool
- *  output is tens of thousands of nodes (that single-handedly froze the
- *  whole webview). User expands explicitly — no scroll-time mounting. */
-const MAX_DETAIL_LINES = 150;
-/// Expanding reveals in steps, not all-at-once: a single "展开全部" click
-/// on a 10k-line output mounted ~10k nodes + ~10k highlight passes in one
-/// frame (the expand-time freeze). Stepped reveal bounds each click's mount
-/// cost; per-line memoization keeps already-rendered lines from re-highlighting.
-const EXPAND_STEP = 500;
+// Keep the entire output scrollable and selectable. Only tokenize blocks
+// as they come into view so a large command result doesn't freeze the chat.
+const HIGHLIGHT_BLOCK_LINES = 100;
 
-/** One rendered output line — memoized per (line, lang) so a reveal click
- *  only pays highlight cost for the newly mounted page, not the whole body. */
 const HighlightedLine = memo(function HighlightedLine({
 	line,
 	lang,
@@ -195,8 +183,7 @@ const HighlightedLine = memo(function HighlightedLine({
 	);
 });
 
-/** ANSI strip + newline normalization — the cleanup passes run once per
- *  text change (memoized on detailText), NOT once per reveal click. */
+/** Strip ANSI codes and normalize newlines once per result. */
 function normalizeDetailText(detailText: string): string {
 	// 1. Strip ANSI escape codes (terminal color/style sequences that cause garbled text)
 	let clean = detailText.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '');
@@ -260,8 +247,6 @@ export type ToolChipRow = {
 	 *  runs (by index into `children`) interleaved, like a turn's own steps. */
 	segments?: ChildSegment[];
 	chip: string;
-	codeMode?: import('@/features/chat/components/tool-chips/code-mode-trace').CodeModeTrace;
-	startedAt?: number;
 	detail?: string[];
 	id: string;
 	callId?: string;
@@ -311,25 +296,62 @@ export function toolActivityPreview(rows: ToolChipRow[]): string {
 	return last ? preview(last) : '';
 }
 
+function DetailBlock({
+	lines,
+	start,
+	lang,
+	source,
+}: {
+	lines: string[];
+	start: number;
+	lang: string;
+	source: boolean;
+}) {
+	const block = useRef<HTMLDivElement>(null);
+	const [highlight, setHighlight] = useState(
+		() => start === 0 || typeof IntersectionObserver === 'undefined'
+	);
+	useEffect(() => {
+		const node = block.current;
+		if (!node || highlight) return;
+		const observer = new IntersectionObserver(
+			([entry]) => {
+				if (entry.isIntersecting) setHighlight(true);
+			},
+			{ root: node.closest('[data-tool-output]'), rootMargin: '400px 0px' }
+		);
+		observer.observe(node);
+		return () => observer.disconnect();
+	}, [highlight]);
+
+	return (
+		<div ref={block} className="leading-5 whitespace-pre">
+			{highlight
+				? lines.map((line, index) => (
+						<div
+							key={index}
+							className="min-h-5"
+							data-code-line={source ? start + index + 1 : undefined}
+						>
+							<HighlightedLine line={line} lang={lang} />
+						</div>
+					))
+				: lines.join('\n') + '\n'}
+		</div>
+	);
+}
+
 function DetailLines({
 	detailText,
 	label,
 	chip,
 	source = false,
-	targetLine,
 }: {
 	detailText: string;
 	label: string;
 	chip: string;
 	source?: boolean;
-	targetLine?: number;
 }) {
-	// Progressive reveal: `revealed` is a COUNT, not an expand-all boolean —
-	// each click mounts at most EXPAND_STEP new lines, so a huge output
-	// never freezes on the "show everything" frame. Language + split memoize
-	// on the raw text; per-line memoization means re-renders only pay for
-	// the newly revealed lines.
-	const [revealed, setRevealed] = useState(MAX_DETAIL_LINES);
 	const clean = useMemo(
 		() =>
 			source || label === 'codemode'
@@ -339,47 +361,29 @@ function DetailLines({
 					),
 		[detailText, source, label]
 	);
-	const lines = useMemo(() => clean.split('\n'), [clean]);
+	const blocks = useMemo(() => {
+		const lines = clean.split('\n');
+		const blocks: string[][] = [];
+		for (const [index, line] of lines.entries()) {
+			if (index % HIGHLIGHT_BLOCK_LINES === 0) blocks.push([]);
+			blocks[blocks.length - 1].push(source ? `${index + 1} │ ${line}` : line);
+		}
+		return blocks;
+	}, [clean, source]);
 	const lang = useMemo(
 		() => (source ? 'javascript' : getToolLanguage(clean, label, chip)),
 		[clean, label, chip, source]
 	);
-	const lineCount = lines.length;
-	const shownLines = Math.min(Math.max(revealed, targetLine ?? 0), lineCount);
-	const hidden = lineCount - shownLines;
 	if (!clean) return null;
-	return (
-		<>
-			{lines.slice(0, shownLines).map((line, idx) => (
-				<div
-					key={idx}
-					data-code-line={source ? idx + 1 : undefined}
-					tabIndex={source ? -1 : undefined}
-					className={
-						source && targetLine === idx + 1
-							? '[--line-bg:color-mix(in_srgb,var(--color-rose-500)_10%,var(--code-bg,var(--husk-bg)))]'
-							: undefined
-					}
-				>
-					<HighlightedLine
-						line={source ? `${idx + 1} │ ${line}` : line}
-						lang={lang}
-					/>
-				</div>
-			))}
-			{hidden > 0 && (
-				<button
-					type="button"
-					onClick={() => setRevealed((r) => r + EXPAND_STEP)}
-					className="text-text-secondary hover:text-text-primary sticky left-0
-						mt-1 w-[100cqw] border-t border-neutral-200 pt-1.5 text-center
-						font-mono text-[11px] select-none"
-				>
-					… 还有 {hidden} 行，点击再展开 {Math.min(EXPAND_STEP, hidden)} 行
-				</button>
-			)}
-		</>
-	);
+	return blocks.map((lines, index) => (
+		<DetailBlock
+			key={index}
+			lines={lines}
+			start={index * HIGHLIGHT_BLOCK_LINES}
+			lang={lang}
+			source={source}
+		/>
+	));
 }
 
 /** Raw tool output: a fixed-height box that scrolls both ways. The vertical
@@ -396,14 +400,14 @@ const DetailScroll = memo(function DetailScroll({
 		<div className="relative">
 			<div
 				ref={ref}
+				data-tool-output=""
 				className="max-h-[400px] overflow-x-auto overflow-y-auto
 					px-[var(--code-inset)] py-1 font-mono text-[11.5px] leading-relaxed
 					text-neutral-700 select-text [--code-inset:0.75rem]"
 			>
-				{/* Measure the reveal button inside the scrollbar. All rows share
-				    the longest line's width so their sticky numbers travel together. */}
-				<div className="@container [--line-bg:var(--code-bg,var(--husk-bg))]">
-					<div className="min-w-max">{children}</div>
+				{/* Share the longest line's width across all blocks. */}
+				<div className="min-w-max [--line-bg:var(--code-bg,var(--husk-bg))]">
+					{children}
 				</div>
 			</div>
 			<ScrollShadowsX scrollRef={ref} />
@@ -492,75 +496,6 @@ export function ToolChips({
 
 		const partial = partialFailures(row);
 		const failedCount = partial?.failed;
-		if (row.label === 'code_mode') {
-			const approvals = row.children?.filter((child) => child.approval) ?? [];
-			return (
-				<div key={row.id} className="w-full">
-					<CodeModeCard
-						partialCount={failedCount}
-						key={`${workspaceRoot}:${row.codeMode?.identity?.session_id}:${row.codeMode?.executionId}`}
-						trace={
-							row.codeMode ?? {
-								executionId: '',
-								summary:
-									row.chip || `执行 ${displayToolLabel('codemode')} 程序`,
-								expectedEffect: '',
-								stage:
-									row.status === 'queued'
-										? 'queued'
-										: row.status === 'running'
-											? 'execution.started'
-											: 'unavailable',
-								elapsedMs: 0,
-								stages: [],
-							}
-						}
-						workspaceRoot={workspaceRoot}
-						sessionKey={sessionKey}
-						detail={row.detail?.join('\n')}
-						startedAt={row.startedAt}
-						running={row.status === 'running' || row.status === 'queued'}
-						failed={row.status === 'aborted' || row.status === 'rejected'}
-						approvals={
-							<>
-								{row.approval && (
-									<p
-										role="status"
-										className="px-2.5 pb-2 text-xs text-neutral-500"
-									>
-										{row.approval.timedOut
-											? '审批超时'
-											: row.approval.resolved
-												? row.approval.approved
-													? '已批准'
-													: '已拒绝'
-												: '待批准，请在输入区选择审批操作'}
-									</p>
-								)}
-								{approvals.map((child) => renderRow(child, depth + 1))}
-							</>
-						}
-						renderSource={(code, targetLine) => (
-							<DetailLines
-								detailText={code}
-								label="code_mode"
-								chip=""
-								source
-								targetLine={targetLine}
-							/>
-						)}
-						tools={
-							<>
-								{images && <ToolImageLink key={sessionKey} {...images} />}
-								{row.children
-									?.filter((child) => !child.approval)
-									.map((child) => renderRow(child, depth + 1))}
-							</>
-						}
-					/>
-				</div>
-			);
-		}
 
 		const delegates =
 			row.label === 'delegate' &&
@@ -574,7 +509,7 @@ export function ToolChips({
 			: null;
 		const detailText = script
 			? rawDetail.slice(header?.[0].length ?? 0)
-			: (summarizeCodeModeResult(rawDetail.trim()) ?? rawDetail.trim());
+			: rawDetail.trim();
 		// A timed-out card was closed by nobody's verdict — it must not read as a
 		// plain 已中断, so the timeout is checked before the resolved branches.
 		const issue = row.status === 'done' && controlStatus(row.label, detailText);
@@ -636,243 +571,273 @@ export function ToolChips({
 			: browserBatch
 				? browserBatchChildren(row, browserBatch)
 				: row.children;
-		const ownsObservationImage = Boolean(
-			(computerBatch &&
-				children?.some((child) => child.label === 'screenshot')) ||
-			(browserBatch &&
-				children?.some((child) => child.label === 'browser_screenshot'))
-		);
+		const capture = captureDetails(row, detailText, computerBatch);
+		const output = capture?.output ?? detailText;
+		const isCapture =
+			row.label === 'computer' ||
+			row.label === 'screenshot' ||
+			row.label === 'browser_screenshot';
+		const browserImage =
+			browserBatch &&
+			children?.some((child) => child.label === 'browser_screenshot');
 
-		const hasDetail = Boolean(source || diffContent || header || detailText);
-		const {
-			Icon: BaseIcon,
-			name,
-			label,
-			detail: fullChipText,
-			localized,
-		} = toolAction(row);
-		const Icon = computerBatch ? CursorText : BaseIcon;
-		const displayChipText = delegates
-			? ''
-			: script && partial
-				? `调用工具 ${partial.total} 次`
-				: fullChipText;
-		const url = webAddress(displayChipText);
-		const file =
-			navigation &&
-			/^(?:smart_read|read_file|fs_read|read|apply_patch|edit_file|write_file|fs_write|fuzzy_patch|web_download|view_image|office_(?:create|open|save))$/.test(
-				row.label
-			) &&
-			!/[,\n]|^\{/.test(displayChipText)
-				? resolveWorkspaceLink(
-						displayChipText,
-						navigation.root,
-						navigation.linked
-					)
-				: null;
-		const preview =
-			navigation && url
-				? () => navigation.openWeb(url)
-				: navigation && file
-					? () => navigation.openFile(file)
-					: undefined;
-		// A workspace path already opens the file in the dock. For captures
-		// and galleries use the filename itself as the lightbox trigger.
-		const imagePath =
-			row.label === 'web_download' || row.label === 'view_image';
-		const imageLink =
-			images && !ownsObservationImage && (!file || images.paths.length > 1) ? (
-				<ToolImageLink
-					key={sessionKey}
-					{...images}
-					label={imagePath && !url ? displayChipText : undefined}
-				/>
-			) : null;
-		const inlineImage = imageLink && (!displayChipText || (imagePath && !url));
-		const hasPreview = Boolean(preview || inlineImage);
-		const Summary = hasPreview ? 'div' : 'button';
-		const toggle = hasDetail ? () => toggleRow(row.id, rowOpen) : undefined;
-		const quiet =
-			!failedCount &&
-			!issue &&
-			!row.approval &&
-			(row.status === 'done' || (localized && row.status === 'running'));
-		const showParent =
-			!delegates ||
-			hasDetail ||
-			row.approval ||
-			(row.status !== 'done' && row.status !== 'running');
+		const hasOutput = Boolean(source || diffContent || header || output);
+		const renderContent = (
+			previewImage: React.ReactElement | null
+		): React.ReactElement => {
+			const hasDetail = hasOutput || Boolean(previewImage);
+			const {
+				Icon: BaseIcon,
+				name,
+				label,
+				detail: fullChipText,
+				localized,
+			} = toolAction(row);
+			const Icon = computerBatch ? CursorText : BaseIcon;
+			const displayChipText = delegates
+				? ''
+				: script && partial
+					? `调用工具 ${partial.total} 次`
+					: fullChipText;
+			const url = webAddress(displayChipText);
+			const file =
+				navigation &&
+				/^(?:smart_read|read_file|fs_read|read|apply_patch|edit_file|write_file|fs_write|fuzzy_patch|web_download|view_image|office_(?:create|open|save))$/.test(
+					row.label
+				) &&
+				!/[,\n]|^\{/.test(displayChipText)
+					? resolveWorkspaceLink(
+							displayChipText,
+							navigation.root,
+							navigation.linked
+						)
+					: null;
+			const preview =
+				navigation && url
+					? () => navigation.openWeb(url)
+					: navigation && file
+						? () => navigation.openFile(file)
+						: undefined;
+			// A workspace path already opens the file in the dock. For captures
+			// and galleries use the filename itself as the lightbox trigger.
+			const imagePath =
+				row.label === 'web_download' || row.label === 'view_image';
+			const imageLink =
+				images &&
+				!isCapture &&
+				!browserImage &&
+				(!file || images.paths.length > 1) ? (
+					<ToolImageLink
+						key={sessionKey}
+						{...images}
+						label={imagePath && !url ? displayChipText : undefined}
+					/>
+				) : null;
+			const inlineImage =
+				imageLink && (!displayChipText || (imagePath && !url));
+			const hasPreview = Boolean(preview || inlineImage);
+			const Summary = hasPreview ? 'div' : 'button';
+			const toggle = hasDetail ? () => toggleRow(row.id, rowOpen) : undefined;
+			const quiet =
+				!failedCount &&
+				!issue &&
+				!row.approval &&
+				(row.status === 'done' || (localized && row.status === 'running'));
+			const showParent =
+				!delegates ||
+				hasDetail ||
+				row.approval ||
+				(row.status !== 'done' && row.status !== 'running');
 
-		return (
-			<div key={row.id} className="w-full">
-				{delegates && (
-					<div className="flex min-w-0 flex-col gap-0.5">
-						{row.children?.map((c) => renderRow(c, depth + 1))}
-					</div>
-				)}
-				{showParent && (
-					<>
-						<Summary
-							aria-expanded={!hasPreview && hasDetail ? rowOpen : undefined}
-							className={cn(
-								`flex min-h-7 w-fit max-w-full items-center gap-2 rounded-md
-								px-1.5 text-left text-[13px] font-normal text-neutral-500
-								transition-colors select-none`,
-								hasDetail
-									? `cursor-pointer hover:text-neutral-800 focus-visible:ring-1
-										focus-visible:ring-neutral-400`
-									: 'cursor-default',
-								rowOpen && 'text-neutral-700'
-							)}
-							onClick={toggle}
-							type={hasPreview ? undefined : 'button'}
-						>
-							<Icon
-								size={15}
-								strokeWidth={1.7}
-								aria-hidden
-								className="shrink-0 opacity-80"
-							/>
-							<span className="shrink-0">{delegates ? '委派结果' : label}</span>
-							{localized && (row.label !== 'skill' || label !== name) && (
-								<span className="sr-only">{name}</span>
-							)}
-							{inlineImage ? (
-								imageLink
-							) : displayChipText ? (
-								<TooltipSimple
-									content={
-										<div
-											className="max-h-60 max-w-xl overflow-y-auto font-mono
-												text-xs leading-relaxed break-all whitespace-pre-wrap
-												select-text"
-										>
-											{script && row.children
-												? scriptToolBreakdown(row.children)
-												: fullChipText}
-										</div>
-									}
-									side="top"
-									sideOffset={6}
-									className="max-w-xl p-2.5 shadow-xl select-text"
-								>
-									<span
-										className={cn(
-											'min-w-0 truncate text-inherit',
-											preview && 'cursor-pointer'
-										)}
-										role={preview ? 'link' : undefined}
-										tabIndex={preview ? 0 : undefined}
-										title={preview && url ? '在侧栏打开网页' : undefined}
-										onClick={
-											preview &&
-											((event) => {
-												event.stopPropagation();
-												preview();
-											})
-										}
-										onKeyDown={
-											preview &&
-											((event) => {
-												if (event.key === 'Enter') {
-													event.preventDefault();
-													preview();
-												}
-											})
-										}
-									>
-										{displayChipText}
-									</span>
-								</TooltipSimple>
-							) : null}
-							<span
+			return (
+				<div key={row.id} className="w-full">
+					{delegates && (
+						<div className="flex min-w-0 flex-col gap-0.5">
+							{row.children?.map((c) => renderRow(c, depth + 1))}
+						</div>
+					)}
+					{showParent && (
+						<>
+							<Summary
+								aria-expanded={!hasPreview && hasDetail ? rowOpen : undefined}
 								className={cn(
-									quiet ? 'sr-only' : 'shrink-0 text-xs',
-									!quiet &&
-										row.status !== 'running' &&
-										row.status !== 'queued' &&
-										'text-amber-700 dark:text-amber-400'
+									`flex min-h-7 w-fit max-w-full items-center gap-2 rounded-md
+									px-1.5 text-left text-[13px] font-normal text-neutral-500
+									transition-colors select-none`,
+									hasDetail
+										? `cursor-pointer hover:text-neutral-800
+											focus-visible:ring-1 focus-visible:ring-neutral-400`
+										: 'cursor-default',
+									hasDetail && rowOpen && 'text-neutral-700'
 								)}
+								onClick={toggle}
+								type={hasPreview ? undefined : 'button'}
 							>
-								{statusText}
-							</span>
-							{hasDetail &&
-								(hasPreview ? (
-									<button
-										type="button"
-										className="-mx-1.5 inline-flex min-h-7 shrink-0
-											cursor-pointer items-center px-1.5 focus-visible:ring-1
-											focus-visible:ring-neutral-400"
-										aria-label={rowOpen ? '收起工具详情' : '展开工具详情'}
-										aria-expanded={rowOpen}
+								<Icon
+									size={15}
+									strokeWidth={1.7}
+									aria-hidden
+									className="shrink-0 opacity-80"
+								/>
+								<span className="shrink-0">
+									{delegates ? '委派结果' : label}
+								</span>
+								{localized && (row.label !== 'skill' || label !== name) && (
+									<span className="sr-only">{name}</span>
+								)}
+								{inlineImage ? (
+									imageLink
+								) : displayChipText ? (
+									<TooltipSimple
+										content={
+											<div
+												className="max-h-60 max-w-xl overflow-y-auto font-mono
+													text-xs leading-relaxed break-all whitespace-pre-wrap
+													select-text"
+											>
+												{script && row.children
+													? scriptToolBreakdown(row.children)
+													: fullChipText}
+											</div>
+										}
+										side="top"
+										sideOffset={6}
+										className="max-w-xl p-2.5 shadow-xl select-text"
 									>
+										<span
+											className={cn(
+												'min-w-0 truncate text-inherit',
+												preview && 'cursor-pointer'
+											)}
+											role={preview ? 'link' : undefined}
+											tabIndex={preview ? 0 : undefined}
+											title={preview && url ? '在侧栏打开网页' : undefined}
+											onClick={
+												preview &&
+												((event) => {
+													event.stopPropagation();
+													preview();
+												})
+											}
+											onKeyDown={
+												preview &&
+												((event) => {
+													if (event.key === 'Enter') {
+														event.preventDefault();
+														preview();
+													}
+												})
+											}
+										>
+											{displayChipText}
+										</span>
+									</TooltipSimple>
+								) : null}
+								<span
+									className={cn(
+										quiet ? 'sr-only' : 'shrink-0 text-xs',
+										!quiet &&
+											row.status !== 'running' &&
+											row.status !== 'queued' &&
+											'text-amber-700 dark:text-amber-400'
+									)}
+								>
+									{statusText}
+								</span>
+								{hasDetail &&
+									(hasPreview ? (
+										<button
+											type="button"
+											className="-mx-1.5 inline-flex min-h-7 shrink-0
+												cursor-pointer items-center px-1.5 focus-visible:ring-1
+												focus-visible:ring-neutral-400"
+											aria-label={rowOpen ? '收起工具详情' : '展开工具详情'}
+											aria-expanded={rowOpen}
+										>
+											<ActivityChevron open={rowOpen} />
+										</button>
+									) : (
 										<ActivityChevron open={rowOpen} />
-									</button>
-								) : (
-									<ActivityChevron open={rowOpen} />
-								))}
-						</Summary>
-						{!inlineImage && !hasDetail && imageLink}
-					</>
-				)}
+									))}
+							</Summary>
+							{!inlineImage && !hasDetail && imageLink}
+						</>
+					)}
 
-				{hasDetail ? (
-					<RowDetail open={rowOpen}>
-						{/* One guide rail for every kind of detail — a diff, the task
+					{hasDetail ? (
+						<RowDetail open={rowOpen}>
+							{/* One guide rail for every kind of detail — a diff, the task
                 board or raw output — so a tool row reads as one column instead
                 of a card floating on top of the stream. */}
-						<div
-							className="ml-[calc(0.375rem+7px)] overflow-hidden border-l
-								border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]"
-						>
-							{rowOpen && !inlineImage && imageLink}
-							{diffContent ? (
-								<DiffView diff={diffContent} maxHeight={600} variant="inline" />
-							) : isTodo ? (
-								<TodoDetail content={detailText} />
-							) : (
-								<DetailScroll>
-									{source && (
-										<DetailLines
-											label={row.label}
-											chip=""
-											detailText={source}
-											source
-										/>
-									)}
-									{script && (header || detailText) && (
-										<div
-											className={cn(
-												'mb-1 font-sans text-[11px] text-neutral-500',
-												source && 'mt-2 border-t border-neutral-200 pt-2'
-											)}
-										>
-											{detailText ? '输出' : '无输出'}
-											{header && ` ${header[2]}`}
-										</div>
-									)}
-									<DetailLines
-										detailText={detailText}
-										label={row.label}
-										chip={script ? '' : row.chip}
+							<div
+								className="ml-[calc(0.375rem+7px)] overflow-hidden border-l
+									border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]"
+							>
+								{rowOpen && previewImage}
+								{rowOpen && !inlineImage && imageLink}
+								{!hasOutput ? null : diffContent ? (
+									<DiffView
+										diff={diffContent}
+										maxHeight={600}
+										variant="inline"
 									/>
-								</DetailScroll>
-							)}
-						</div>
-					</RowDetail>
-				) : null}
+								) : isTodo ? (
+									<TodoDetail content={detailText} />
+								) : (
+									<DetailScroll>
+										{source && (
+											<DetailLines
+												label={row.label}
+												chip=""
+												detailText={source}
+												source
+											/>
+										)}
+										{script && (header || detailText) && (
+											<div
+												className={cn(
+													'mb-1 font-sans text-[11px] text-neutral-500',
+													source && 'mt-2 border-t border-neutral-200 pt-2'
+												)}
+											>
+												{detailText ? '输出' : '无输出'}
+												{header && ` ${header[2]}`}
+											</div>
+										)}
+										<DetailLines
+											detailText={output}
+											label={row.label}
+											chip={script ? '' : row.chip}
+										/>
+									</DetailScroll>
+								)}
+							</div>
+						</RowDetail>
+					) : null}
 
-				{/* Center the 1px guide on the 15px icon after the 0.375rem inset. */}
-				{!delegates && children && children.length > 0 ? (
-					<div
-						className="mt-1 ml-[calc(0.375rem+7px)] flex flex-col gap-1 border-l
-							border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]
-							pl-2.5"
-					>
-						{children.map((c) => renderRow(c, depth + 1))}
-					</div>
-				) : null}
-			</div>
+					{/* Center the 1px guide on the 15px icon after the 0.375rem inset. */}
+					{!delegates && children && children.length > 0 ? (
+						<div
+							className="mt-1 ml-[calc(0.375rem+7px)] flex flex-col gap-1
+								border-l
+								border-[color-mix(in_srgb,var(--husk-n200)_70%,transparent)]
+								pl-2.5"
+						>
+							{children.map((c) => renderRow(c, depth + 1))}
+						</div>
+					) : null}
+				</div>
+			);
+		};
+		if (!isCapture || !images || capture?.expired) return renderContent(null);
+		return (
+			<ComputerPreview
+				key={JSON.stringify([row.id, images])}
+				images={images}
+				dimensions={capture?.dimensions}
+			>
+				{renderContent}
+			</ComputerPreview>
 		);
 	};
 

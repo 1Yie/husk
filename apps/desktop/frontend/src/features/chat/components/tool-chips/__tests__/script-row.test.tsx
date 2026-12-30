@@ -9,6 +9,56 @@ import { ChatStream } from '@/features/chat/components/chat-stream';
 import { renderWithProviders } from '@/test/render';
 import type { UiEvent } from '@/types';
 
+test.each(['computer', 'screenshot'])(
+	'a late %s frame replaces only the matched desktop receipt and preview',
+	(name) => {
+		const tool = { name, call_id: 'click', parent: null, child_id: null };
+		const prefix =
+			name === 'computer'
+				? 'Computer action: effect=unverified\nClick\n\n'
+				: '';
+		const status = prefix
+			? prefix + '{"content_pending":true}'
+			: '[device screenshot]\nwindow of "Reader", image: 640x400.';
+		const delivered =
+			prefix +
+			'[device screenshot]\nwindow of "Reader", image: 720x400.\n{"window_frame":1,"view":"full"}';
+		const call = [
+			{ ToolCallStarted: { ...tool, args_preview: name } },
+			{
+				ToolCallFinished: {
+					...tool,
+					ok: true,
+					content: status,
+					ui_type: undefined,
+				},
+			},
+		];
+		const update = {
+			Custom: {
+				kind: 'tool.images',
+				payload: {
+					...tool,
+					images: [{ path: '/device-observations/husk-observation-last.png' }],
+					device_receipt: delivered,
+				},
+			},
+		};
+		const view = applyEvents(emptyView(), [
+			{ UserPrompt: 'first' },
+			...call,
+			{ UserPrompt: 'second' },
+			...call,
+			update,
+		]);
+		const rows = view.items.filter((item) => item.kind === 'tool');
+		expect(rows.map((row) => row.content)).toEqual([status, delivered]);
+		expect(rows[0].imagePaths).toBeUndefined();
+		expect(rows[1].imagePaths).toEqual([update.Custom.payload.images[0].path]);
+		expect(view.imageRevision).toBe(1);
+	}
+);
+
 test('tool images load on demand, stay on the latest call and leave details alone', async () => {
 	const tool = {
 		name: 'screenshot',
@@ -22,7 +72,7 @@ test('tool images load on demand, stay on the latest call and leave details alon
 			ToolCallFinished: {
 				...tool,
 				ok: true,
-				content: 'captured',
+				content: '[device screenshot]',
 				ui_type: undefined,
 			},
 		},
@@ -81,35 +131,41 @@ test('tool images load on demand, stay on the latest call and leave details alon
 		<ChatStream view={view} workspaceRoot="/project" sessionKey="/project:7" />
 	);
 	fireEvent.click(screen.getByRole('button', { name: '已截图' }));
-	expect(preview).not.toHaveBeenCalled();
-	fireEvent.click(screen.getByRole('button', { name: 'shot.png' }));
+	fireEvent.click(
+		await screen.findByRole('button', { name: /已截图.*完成/, expanded: false })
+	);
+	const open = await screen.findByRole('button', { name: '预览画面' });
+	expect(preview).toHaveBeenCalledExactlyOnceWith({
+		root: '/project',
+		path: '.husk/shot.png',
+		checkOnly: true,
+	});
+	expect(device).toHaveBeenCalledTimes(2);
+	expect(
+		device.mock.calls.every(
+			([args]) => (args?.payload as { check_only: boolean }).check_only
+		)
+	).toBe(true);
+	fireEvent.click(open);
 	expect(await screen.findByRole('img', { name: 'shot.png' })).toBeVisible();
-	expect(preview.mock.calls[0][0]).toMatchObject({
+	expect(preview.mock.calls[1][0]).toEqual({
 		root: '/project',
 		path: '.husk/shot.png',
 	});
+	// The external path and the expired device handle were filtered out.
 	fireEvent.click(screen.getByRole('button', { name: '下一张' }));
-	expect(await screen.findByRole('alert')).toHaveTextContent(
-		'图片不在已授权的工作区内'
-	);
-	expect(device).not.toHaveBeenCalled();
-	fireEvent.click(screen.getByRole('button', { name: '下一张' }));
-	expect(
-		await screen.findByRole('img', { name: 'husk-observation-aBc123.png' })
-	).toBeVisible();
-	expect(device.mock.calls[0][0]).toMatchObject({
+	expect(await screen.findByRole('img', { name: '截图 2' })).toBeVisible();
+	expect(device.mock.calls[2][0]).toMatchObject({
 		path: '/project',
 		id: 7,
 		payload: { name: 'husk-observation-aBc123.png' },
 	});
-	fireEvent.click(screen.getByRole('button', { name: '下一张' }));
-	expect(await screen.findByRole('alert')).toHaveTextContent(
-		'截图已过期或不属于当前会话'
-	);
-	expect(preview).toHaveBeenCalledTimes(1);
+	expect(screen.queryByRole('button', { name: '下一张' })).toBeNull();
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(preview).toHaveBeenCalledTimes(2);
 	fireEvent.click(screen.getByRole('button', { name: '关闭图片' }));
 	expect(screen.queryByRole('dialog')).toBeNull();
-	expect(screen.queryByText('captured')).toBeNull();
+	expect(open).toBeVisible();
 });
 
 test('scripts in one round show their own calls and output inline', () => {

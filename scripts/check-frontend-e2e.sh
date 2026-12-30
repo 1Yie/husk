@@ -11,8 +11,6 @@ if git grep -nE '/(Users|home)/[^/]+/\.(agents|codex)/' -- scripts; then
   exit 1
 fi
 out="$PWD/test-results/browser"
-# The scroll harness appends the name reported by Playwright itself.
-export CHAT_SCROLL_OUTPUT="$out/code-mode"
 failed=()
 
 check_engine() {
@@ -45,7 +43,6 @@ run_engine() {
   shift
   run_case session "$engine" npm run test:session -- "$@"
   run_case scroll "$engine" npm run test:scroll -- "$@"
-  run_case code-mode "$engine" npm run test:scroll -- --code-mode "$@"
   run_case csp "$engine" npm run test:terminal:production -- --csp "$@"
   for scenario in --panels --menu --markdown-resources --remote-badges --settings-shell; do
     run_case "${scenario#--}" "$engine" npm run test:terminal -- "$scenario" "$@"

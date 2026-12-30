@@ -121,7 +121,10 @@ export const ReasoningBody = function ReasoningBody({
 	const pages = useReasoningPages(deferred);
 	const [mounted, setMounted] = useState(INITIAL_PAGES);
 	const sentinelRef = useRef<HTMLDivElement | null>(null);
-	const shown = Math.min(mounted, pages.length);
+	const shown =
+		typeof IntersectionObserver === 'undefined'
+			? pages.length
+			: Math.min(mounted, pages.length);
 
 	useEffect(() => {
 		const el = sentinelRef.current;
@@ -153,15 +156,7 @@ export const ReasoningBody = function ReasoningBody({
 				/>
 			))}
 			{shown < pages.length && (
-				<div ref={sentinelRef} className="pt-1">
-					<button
-						type="button"
-						onClick={() => setMounted((m) => Math.min(m + 4, pages.length))}
-						className="text-xs text-neutral-400 hover:text-neutral-600"
-					>
-						加载更多思考…({pages.length - shown} 段)
-					</button>
-				</div>
+				<div ref={sentinelRef} aria-hidden="true" className="h-px" />
 			)}
 		</div>
 	);

@@ -17,10 +17,10 @@ const thought = (text: string, done = false) => ({
 	text,
 	done,
 });
-const turn = (items: StreamItem[]) => (
+const turn = (items: StreamItem[], streaming = true) => (
 	<ChatStream
 		sessionKey="activity:1"
-		view={{ ...emptyView(), items, streaming: true }}
+		view={{ ...emptyView(), items, streaming }}
 	/>
 );
 
@@ -48,22 +48,26 @@ test('a thinking delta skips completed phases and a tool update skips its siblin
 	expect(changed.parentElement).toHaveTextContent('new result');
 });
 
-test('earlier mixed records are reachable in order and retain open rows across updates and reopens', () => {
+test('one click reveals all mixed records in order and preserves open rows across updates and reopens', () => {
 	const rows = Array.from({ length: 38 }, (_, i) => [
 		thought(`trace ${i}`, true),
 		tool(i),
 	]).flat();
 	const { rerender } = renderWithProviders(turn(rows));
 	const summary = screen.getByRole('button', { expanded: false });
-	fireEvent.click(summary);
 	expect(screen.queryByText('file-0.ts')).toBeNull();
-	expect(screen.getByText('file-37.ts')).toBeInTheDocument();
-	fireEvent.click(screen.getByText('查看更早的记录（剩余 44 条）'));
-	const earlier = '查看更早的记录（剩余 12 条）';
-	expect(screen.getByText(earlier)).toBeInTheDocument();
+	fireEvent.click(summary);
+	expect(screen.queryByText(/查看更早/)).toBeNull();
+	expect(
+		screen
+			.getAllByText(/^(trace \d+|file-\d+\.ts)$/)
+			.map((el) => el.textContent)
+	).toEqual(rows.map((row) => (row.kind === 'thinking' ? row.text : row.args)));
 	const row = screen.getByText('file-6.ts').closest('button')!;
 	const trace = screen.getByText('trace 6').closest('button')!;
+	expect(row).toHaveAttribute('aria-expanded', 'false');
 	fireEvent.click(row);
+	expect(row.parentElement).toHaveTextContent('output 6');
 	fireEvent.click(trace);
 	rerender(turn([...rows, thought('latest')]));
 	expect(screen.getByText('file-6.ts').closest('button')).toBe(row);
@@ -78,14 +82,13 @@ test('earlier mixed records are reachable in order and retain open rows across u
 	expect(
 		screen.getByRole('button', { expanded: true, name: /思考过程/ })
 	).toBeInTheDocument();
-	fireEvent.click(screen.getByText(earlier));
 	expect(screen.queryByText(/查看更早/)).toBeNull();
 	expect(
 		screen.getAllByText(/^file-\d+\.ts$/).map((el) => el.textContent)
 	).toEqual(Array.from({ length: 38 }, (_, i) => tool(i).args));
 });
 
-test('a single long tools phase pages completed calls but retains pending nested approvals and active calls', () => {
+test('a long tools phase shows completed calls alongside pending nested approvals and active calls', () => {
 	const items: StreamItem[] = [
 		{ ...tool(101), name: 'batch_execute' },
 		{ ...tool(102), parent: 'call-101', approval: { requestId: 5 } },
@@ -99,8 +102,16 @@ test('a single long tools phase pages completed calls but retains pending nested
 	expect(screen.getByText('file-102.ts')).toBeInTheDocument();
 	expect(screen.getByText('file-103.ts')).toBeInTheDocument();
 	expect(screen.getByText('file-104.ts')).toBeInTheDocument();
-	expect(screen.queryByText('file-0.ts')).toBeNull();
-	fireEvent.click(screen.getByText('查看更早的记录（剩余 8 条）'));
+	expect(screen.queryByText(/查看更早/)).toBeNull();
 	expect(screen.getByText('file-0.ts')).toBeInTheDocument();
 	expect(screen.getAllByText('file-102.ts')).toHaveLength(1);
+});
+
+test('replayed tool lists show every call on first expansion', () => {
+	const rows = Array.from({ length: 65 }, (_, i) => tool(i));
+	renderWithProviders(turn(rows, false));
+	fireEvent.click(screen.getByRole('button', { expanded: false }));
+	expect(
+		screen.getAllByText(/^file-\d+\.ts$/).map((el) => el.textContent)
+	).toEqual(rows.map((row) => row.args));
 });

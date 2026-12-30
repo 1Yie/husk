@@ -19,7 +19,6 @@ import {
 } from '@/features/chat/hooks/apply-event';
 import type { ChangeFeedRow } from '@/lib/agent-ipc/sessions';
 import type { ChatMessage } from '@/types';
-import { codeModeTraceFromResult } from '@/features/chat/components/tool-chips/code-mode-trace';
 
 /** Turn-end markers the engine appends to salvaged assistant text
  * (`engine.rs` writes `*[cancelled by user]*`, `*[interrupted — transport
@@ -37,12 +36,19 @@ const SALVAGE_MARKERS: { re: RegExp; line: (m: RegExpMatchArray) => string }[] =
 		{ re: /\n?\n?\*\[error: ([\s\S]*?)\]\*\s*$/, line: (m) => `⚠ ${m[1]}` },
 	];
 
-function extractArgsPreview(rawArgs?: string): string {
+function extractArgsPreview(rawArgs?: string, tool?: string): string {
 	if (!rawArgs || !rawArgs.trim()) return '';
 	try {
 		const parsed = JSON.parse(rawArgs);
 		if (typeof parsed === 'string') return parsed;
 		if (typeof parsed === 'object' && parsed !== null) {
+			if (tool === 'screenshot')
+				return typeof parsed.app === 'string' ? parsed.app : '';
+			if (tool === 'computer') {
+				// Keep input text and batch arguments out of the activity preview.
+				const { app, action } = parsed;
+				return JSON.stringify({ app, action });
+			}
 			const candidate =
 				parsed.path ||
 				parsed.output ||
@@ -744,7 +750,7 @@ function indexToolCalls(idToTool: Map<string, ToolInfo>, m: ChatMessage) {
 					? batchCallCount(raw)
 					: c.function.name === 'delegate'
 						? delegateCallCount(raw)
-						: extractArgsPreview(raw),
+						: extractArgsPreview(raw, c.function.name),
 			raw,
 		});
 	}
@@ -888,14 +894,6 @@ function foldMessage(
 			name: toolInfo.name,
 			callId: m.tool_call_id ?? undefined,
 			imagePaths: m.images?.map((image) => image.path),
-			codeMode:
-				toolInfo.name === 'code_mode'
-					? codeModeTraceFromResult(
-							m.content ?? undefined,
-							undefined,
-							m.tool_call_id ?? undefined
-						)
-					: undefined,
 			args:
 				toolInfo.name === 'codemode'
 					? archivedSource

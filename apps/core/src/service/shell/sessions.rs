@@ -76,15 +76,8 @@ pub(super) fn dispatch(
     // These handlers take short snapshots as needed, leaving the manager
     // available to the event forwarder during disk I/O and background jobs.
     match op.as_str() {
-        "history_raw"
-        | "history_page"
-        | "pin"
-        | "pin_global"
-        | "archive"
-        | "rename"
-        | "changes_feed"
-        | "tool_rows_feed"
-        | "code_mode_execution_read" => {
+        "history_raw" | "history_page" | "pin" | "pin_global" | "archive" | "rename"
+        | "changes_feed" | "tool_rows_feed" => {
             return history::session_operation(&state, &op, id, path, payload)
         }
         "export" => return history::export(&state, path, id),
@@ -236,7 +229,6 @@ mod tests {
             "history_raw",
             "changes_feed",
             "tool_rows_feed",
-            "code_mode_execution_read",
             "subagent_transcript",
         ] {
             for (path, id) in [

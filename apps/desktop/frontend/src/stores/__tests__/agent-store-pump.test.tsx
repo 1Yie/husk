@@ -160,12 +160,6 @@ test('publication snapshots stay bound to the envelope, view and revision', asyn
 	emit(publication({ ...state, session_id: 2, revision: 20 }));
 	emit(publication({ ...state, revision: 3 }));
 	emit(publication({ ...state, view_id: 'stale-view' }));
-	emit({
-		Custom: {
-			kind: 'code_mode.finished',
-			payload: { publication: 'published' },
-		},
-	});
 	emit({ StateChanged: 'Finished' });
 	await flush();
 	expect(activeViewNow().codeMode).toEqual(state);

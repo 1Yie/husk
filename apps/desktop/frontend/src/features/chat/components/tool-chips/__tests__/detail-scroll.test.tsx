@@ -1,8 +1,38 @@
 import { act, fireEvent, screen } from '@testing-library/react';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { ToolChips } from '../index';
 import { renderWithProviders } from '@/test/render';
-import { TestResizeObserver } from '@/test/dom';
+import { TestIntersectionObserver, TestResizeObserver } from '@/test/dom';
+
+test('a long tool result includes the last line before offscreen highlighting begins', () => {
+	const observe = vi
+		.spyOn(TestIntersectionObserver.prototype, 'observe')
+		.mockImplementation(function (this: TestIntersectionObserver, el) {
+			this.targets.add(el);
+		});
+	const { container } = renderWithProviders(
+		<ToolChips
+			rows={[
+				{
+					id: 'long',
+					label: 'bash',
+					chip: 'example',
+					status: 'done',
+					detail: Array.from({ length: 701 }, (_, i) => `record_${i}`),
+				},
+			]}
+		/>
+	);
+	fireEvent.click(screen.getByRole('button', { name: /已运行/ }));
+	const output = container.querySelector('[data-tool-output]')!;
+	expect(output).toHaveTextContent('record_700');
+	expect(output.querySelector('button')).toBeNull();
+	const last = observe.mock.calls.find(([node]) =>
+		node.textContent?.includes('record_700')
+	)![0];
+	act(() => TestIntersectionObserver.intersect(last));
+	expect(last.querySelector('span')).toHaveTextContent('record_700');
+});
 
 /** jsdom computes no geometry, so the widths a real box would report are
  *  defined here and the observers are asked to deliver their callback. */

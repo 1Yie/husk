@@ -5,12 +5,6 @@
 import { pluginUserText } from '@/features/plugins/message';
 import type { AgentEventEnvelope } from '@/types';
 import { compactionStats, emptyView } from '@/features/chat/hooks/stream-view';
-import {
-	codeModeTerminal,
-	reduceCodeMode,
-	codeModeTraceFromResult,
-	type CodeModeEventPayload,
-} from '@/features/chat/components/tool-chips/code-mode-trace';
 import type {
 	Artifact,
 	BgJob,
@@ -229,8 +223,7 @@ function settleOpenRequests(
  * are skipped: the kernel closes each with its own finish event. */
 function settleOpenTurnItems(
 	items: StreamItem[],
-	state: SessionView['state'],
-	drainViewId?: string | null
+	state: SessionView['state']
 ): StreamItem[] {
 	// A child's own tool rows carry its `childId` too: while the child's card is
 	// open, those rows are still running, so they are skipped with it.
@@ -261,34 +254,12 @@ function settleOpenTurnItems(
 			return { ...it, streaming: false, ts: now };
 		}
 		if (it.kind !== 'tool' || it.content !== undefined) return it;
-		if (
-			it.name === 'code_mode' &&
-			it.codeMode &&
-			codeModeTerminal(it.codeMode.stage)
-		)
-			return it;
 		const inFlightChild =
 			it.childId != null &&
 			(it.parent === 'delegate' || openChildIds.has(it.childId));
-		if (
-			it.name === 'code_mode' &&
-			it.codeMode &&
-			(it.codeMode.stage.includes('drain_pending') ||
-				(drainViewId != null && it.codeMode.display?.view_id === drainViewId))
-		)
-			return it;
 		if (!inFlightChild) {
 			changed = true;
-			return {
-				...it,
-				content: '已中断',
-				ok: false,
-				ts: now,
-				codeMode:
-					it.codeMode && !codeModeTerminal(it.codeMode.stage)
-						? { ...it.codeMode, stage: 'execution.cancelled', ok: false }
-						: it.codeMode,
-			};
+			return { ...it, content: '已中断', ok: false, ts: now };
 		}
 		return it;
 	});
@@ -625,11 +596,7 @@ function applyEventInto(
 		// A settled turn is not waiting on anything — see `settleOpenRequests`
 		// and `settleOpenTurnItems`.
 		const settledItems = settled
-			? settleOpenTurnItems(
-					settleOpenRequests(items),
-					s,
-					v.codeMode?.drain_pending ? v.codeMode.view_id : undefined
-				)
+			? settleOpenTurnItems(settleOpenRequests(items), s)
 			: items;
 		// A turn that no user prompt opened — the host waking the model on a
 		// finished background job. It is still a turn: the clock starts here and
@@ -842,10 +809,7 @@ function applyEventInto(
 							(it.name === name &&
 								it.parent === parent &&
 								it.startedAt !== undefined &&
-								it.content === undefined) ||
-							(name === 'code_mode' &&
-								it.name === name &&
-								it.codeMode !== undefined))
+								it.content === undefined))
 				)
 			: -1;
 		const queued = queuedAt >= 0 ? items[queuedAt] : undefined;
@@ -891,6 +855,7 @@ function applyEventInto(
 			call_id: string;
 			name: string;
 			images: { path: string }[];
+			device_receipt?: string;
 		};
 		if (!data?.call_id || !Array.isArray(data.images)) return v;
 		const imagePaths = data.images
@@ -907,8 +872,13 @@ function applyEventInto(
 				item.callId === data.call_id &&
 				item.name === data.name
 			) {
-				items[i] = { ...item, imagePaths };
-				return { ...v, items };
+				const content =
+					(item.name === 'screenshot' || item.name === 'computer') &&
+					typeof data.device_receipt === 'string'
+						? data.device_receipt
+						: item.content;
+				items[i] = { ...item, imagePaths, content };
+				return { ...v, items, imageRevision: (v.imageRevision ?? 0) + 1 };
 			}
 		}
 		return v;
@@ -961,39 +931,9 @@ function applyEventInto(
 				it.parent === parent &&
 				it.childId === childId
 			) {
-				let codeMode =
-					t.name === 'code_mode'
-						? codeModeTraceFromResult(
-								t.content,
-								it.codeMode,
-								t.call_id ?? undefined
-							)
-						: it.codeMode;
-				if (
-					t.name === 'code_mode' &&
-					codeMode &&
-					!codeModeTerminal(codeMode.stage) &&
-					!codeMode.stage.includes('drain_pending') &&
-					!(
-						v.codeMode?.drain_pending &&
-						v.codeMode.view_id != null &&
-						v.codeMode.view_id === codeMode.display?.view_id
-					)
-				) {
-					codeMode = {
-						...codeMode,
-						stage: t.ok
-							? 'execution.completed'
-							: t.content === '已中断' || t.content === '已被用户中断'
-								? 'execution.cancelled'
-								: 'execution.failed',
-						ok: t.ok,
-					};
-				}
 				items[i] = {
 					...it,
 					content: t.content,
-					codeMode,
 					ok: t.ok,
 					queued: false,
 					uiType: t.ui_type,
@@ -1046,35 +986,13 @@ function applyEventInto(
 			const it = items[i];
 			if (
 				it.kind === 'tool' &&
-				it.name === 'code_mode' &&
-				it.codeMode?.requestId === a.request_id &&
+				(a.call_id ? it.callId === a.call_id : it.name === a.tool_name) &&
+				!it.queued &&
 				it.content === undefined &&
 				it.childId === childId
 			) {
 				targetIndex = i;
 				break;
-			}
-		}
-		if (targetIndex < 0) {
-			for (let i = items.length - 1; i >= 0; i--) {
-				const it = items[i];
-				if (
-					it.kind === 'tool' &&
-					(a.call_id ? it.callId === a.call_id : it.name === a.tool_name) &&
-					!it.queued &&
-					!items.some(
-						(candidate) =>
-							candidate.kind === 'tool' &&
-							candidate.codeMode?.operations?.some(
-								(op) => op.tool_call_id === it.callId
-							)
-					) &&
-					it.content === undefined &&
-					it.childId === childId
-				) {
-					targetIndex = i;
-					break;
-				}
 			}
 		}
 		const target = items[targetIndex];
@@ -1310,42 +1228,6 @@ function applyEventInto(
 			ts: Date.now(),
 		});
 		return { ...v, items, streaming: false };
-	}
-	if (
-		'Custom' in ev &&
-		(ev.Custom.kind === 'code_mode.started' ||
-			ev.Custom.kind === 'code_mode.progress' ||
-			ev.Custom.kind === 'code_mode.finished')
-	) {
-		const payload = ev.Custom.payload as CodeModeEventPayload;
-		const callId = payload.identity?.call_id;
-		if (!callId) return v;
-		const index = items.findIndex(
-			(item) =>
-				item.kind === 'tool' &&
-				item.name === 'code_mode' &&
-				item.callId === callId
-		);
-		if (index < 0) {
-			const next = reduceCodeMode(undefined, payload);
-			if (!next) return v;
-			items.push({
-				kind: 'tool',
-				name: 'code_mode',
-				callId,
-				codeMode: next,
-				args: '',
-				parent: payload.identity.parent_call_id ?? undefined,
-				startedAt: Date.now(),
-			});
-			return { ...v, items };
-		}
-		const item = items[index];
-		if (item.kind !== 'tool') return v;
-		const next = reduceCodeMode(item.codeMode, payload);
-		if (next === item.codeMode) return v;
-		items[index] = { ...item, codeMode: next };
-		return { ...v, items };
 	}
 	if ('Custom' in ev && ev.Custom.kind === 'husk:history_cleared') {
 		return {

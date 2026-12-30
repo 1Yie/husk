@@ -115,8 +115,6 @@ export type StreamItem =
 			imagePaths?: string[];
 			/** Announced for this round but not dispatched yet. */
 			queued?: boolean;
-			/** Live Code Mode stages for this call. Absent on replay. */
-			codeMode?: import('@/features/chat/components/tool-chips/code-mode-trace').CodeModeTrace;
 			hi?: number;
 			approval?: {
 				requestId: number;
@@ -325,6 +323,7 @@ export type BgEndReason =
 	'exited' | 'signaled' | 'killed' | 'timeout' | 'log_cap' | 'error';
 
 export interface SessionView {
+	imageRevision?: number;
 	attempt?: number;
 	/** Reject a late runtime snapshot when a newer interaction arrived during the read. */
 	interactionRevision?: number;

@@ -12,71 +12,6 @@ const HISTORY_PAGE: usize = 80;
 /// Trace rows can contain large tool results; use smaller pages than chat.
 const RAW_HISTORY_PAGE: usize = 40;
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CodeModeExecutionRead {
-    agent_id: String,
-    execution_id: String,
-    read: CodeModeRead,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum CodeModeRead {
-    Events { from_sequence: u64 },
-    Output { output_id: String, offset: u64 },
-}
-
-fn code_mode_execution_read(
-    store: &husk_store::SessionStore,
-    session_id: i64,
-    request: CodeModeExecutionRead,
-) -> Result<serde_json::Value, String> {
-    use husk_store::{ExecutionLimits, ExecutionScope};
-    if session_id <= 0 {
-        return Err("invalid session ID".into());
-    }
-    store
-        .meta(session_id)
-        .ok_or_else(|| "unknown session".to_string())?;
-    let scope = ExecutionScope {
-        session_id,
-        agent_id: &request.agent_id,
-        execution_id: &request.execution_id,
-    };
-    store
-        .execution_info(scope)
-        .map_err(|error| error.to_string())?;
-    let limits = ExecutionLimits::default();
-    match request.read {
-        CodeModeRead::Events { from_sequence } => {
-            if from_sequence > i64::MAX as u64 {
-                return Err("invalid execution sequence".into());
-            }
-            let page = store
-                .execution_events(scope, from_sequence, 64, limits.page_bytes)
-                .map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({
-                "kind": "events", "events": page.events,
-                "next_sequence": page.next_sequence, "complete": page.complete,
-                "status": serde_json::to_value(page.execution.status).map_err(|e| e.to_string())?
-            }))
-        }
-        CodeModeRead::Output { output_id, offset } => {
-            if offset > i64::MAX as u64 {
-                return Err("invalid output offset".into());
-            }
-            let chunk = store
-                .execution_output(scope, &output_id, offset, limits.page_bytes)
-                .map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({
-                "kind": "output", "output": chunk.output, "offset": chunk.offset,
-                "bytes": chunk.bytes, "next_offset": chunk.next_offset, "complete": chunk.complete
-            }))
-        }
-    }
-}
-
 /// Persisted meta fields that seed a rebuilt view — read once per response
 /// instead of one full workspace scan per field.
 struct PersistedSeed {
@@ -254,11 +189,7 @@ pub(super) fn session_operation(
     check_workspace(&mgr, &root)?;
     if matches!(
         op,
-        "history_raw"
-            | "history_page"
-            | "changes_feed"
-            | "tool_rows_feed"
-            | "code_mode_execution_read"
+        "history_raw" | "history_page" | "changes_feed" | "tool_rows_feed"
     ) {
         let store = mgr.active_store().ok_or("no active workspace")?;
         let local = mgr.conflict_history(id);
@@ -266,16 +197,7 @@ pub(super) fn session_operation(
         if store.meta_checked(id).map_err(|e| e.to_string())?.is_none() {
             return Err("session not found".into());
         }
-        if matches!(
-            op,
-            "changes_feed" | "tool_rows_feed" | "code_mode_execution_read"
-        ) {
-            if op == "code_mode_execution_read" {
-                let request =
-                    serde_json::from_value(payload.ok_or("missing execution read payload")?)
-                        .map_err(|e| e.to_string())?;
-                return code_mode_execution_read(&store, id, request);
-            }
+        if matches!(op, "changes_feed" | "tool_rows_feed") {
             let tools: Vec<&str> = payload
                 .as_ref()
                 .and_then(|p| p.get("tools"))

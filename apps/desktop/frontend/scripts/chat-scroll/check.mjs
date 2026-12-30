@@ -15,20 +15,12 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
-const { mode, engine } = checkOptions(['code', 'table', 'code-mode']);
-const codeMode = mode === 'code-mode';
+const { mode, engine } = checkOptions(['code', 'table']);
 const server = await createServer({
-	configFile: false,
+	configFile: path.join(root, 'tool-catalog.ts'),
 	root,
 	cacheDir: 'node_modules/.vite-chat-scroll',
 	logLevel: 'error',
-	...(codeMode
-		? {
-				optimizeDeps: {
-					entries: ['scripts/chat-scroll/code-mode-fixture.tsx'],
-				},
-			}
-		: {}),
 	plugins: [
 		react(),
 		{
@@ -40,7 +32,7 @@ const server = await createServer({
 					res.end(
 						await vite.transformIndexHtml(
 							req.url,
-							`<html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script type="module" src="/scripts/chat-scroll/${codeMode ? 'code-mode-fixture' : 'fixture'}.tsx"></script></body></html>`
+							`<html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script type="module" src="/scripts/chat-scroll/fixture.tsx"></script></body></html>`
 						)
 					);
 				});
@@ -51,10 +43,7 @@ const server = await createServer({
 		alias: [
 			{
 				find: /^@tauri-apps\/api\/(core|event|window)$/,
-				replacement: path.join(
-					here,
-					codeMode ? 'code-mode-tauri.ts' : 'tauri.ts'
-				),
+				replacement: path.join(here, 'tauri.ts'),
 			},
 			{ find: '@', replacement: path.join(root, 'src') },
 		],
@@ -70,24 +59,16 @@ try {
 		viewport: { width: 1100, height: 720 },
 	});
 	const pageErrors = [];
-	page.on('pageerror', (error) => {
-		pageErrors.push(error.message);
-		if (codeMode) console.error(error.stack);
-	});
+	page.on('pageerror', (error) => pageErrors.push(error.message));
 	const url = `${server.resolvedUrls.local[0]}chat-scroll.html`;
-	if (codeMode) {
-		const { checkCodeMode } = await import('./code-mode-check.mjs');
-		await checkCodeMode(page, url, pageErrors);
-	} else {
-		if (mode !== 'code') await checkTable(page, url);
-		if (mode !== 'table') await checkCode(page, url);
+	if (mode !== 'code') await checkTable(page, url);
+	if (mode !== 'table') await checkCode(page, url);
+	assert.deepEqual(pageErrors, []);
+	if (!mode) {
+		await checkStreamFade(page, url);
+		await checkDock(page, url);
 		assert.deepEqual(pageErrors, []);
-		if (!mode) {
-			await checkStreamFade(page, url);
-			await checkDock(page, url);
-			assert.deepEqual(pageErrors, []);
-			await checkScroll(page, url, pageErrors);
-		}
+		await checkScroll(page, url, pageErrors);
 	}
 } finally {
 	await browser?.close();

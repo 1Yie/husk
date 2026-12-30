@@ -1,9 +1,14 @@
 import { fireEvent, screen } from '@testing-library/react';
 import { expect, test } from 'vitest';
 import { renderWithProviders } from '@/test/render';
+import { mockCommand } from '@/test/tauri';
 import { ToolChips, type ToolChipRow } from '../index';
 
-test('browser_act 批量步骤以子项列表展示并折叠快照和截图', () => {
+test('browser_act 批量步骤以子项列表展示并折叠快照和截图', async () => {
+	mockCommand('workspace_preview_file', () => ({
+		kind: 'image',
+		mime: 'image/png',
+	}));
 	const row: ToolChipRow = {
 		id: 'browser-batch-1',
 		label: 'browser_act',
@@ -59,7 +64,12 @@ test('browser_act 批量步骤以子项列表展示并折叠快照和截图', ()
 	).toBeVisible();
 	expect(screen.getByRole('button', { name: /悬停.*@r4 250ms/ })).toBeVisible();
 	expect(screen.getByRole('button', { name: /已读取页面/ })).toBeVisible();
-	expect(screen.getByText('browser-1.png')).toBeVisible();
+	expect(screen.queryByText('browser-1.png')).toBeNull();
+	fireEvent.click(
+		await screen.findByRole('button', { name: /已截取网页/, expanded: false })
+	);
+	expect(await screen.findByRole('button', { name: '预览画面' })).toBeVisible();
+	expect(screen.queryByText(/browser-1.png|viewport/)).toBeNull();
 	fireEvent.click(fillStep);
 	expect(fillStep).toHaveAttribute('aria-expanded', 'true');
 	expect(screen.getByText(/- \[1\] ok: fill @r1 "rust"/)).toBeVisible();

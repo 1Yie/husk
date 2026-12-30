@@ -82,6 +82,37 @@ describe('persisted history replay', () => {
 		});
 	});
 
+	test('retired code_mode results replay as ordinary tool text', () => {
+		const content = JSON.stringify({
+			output: '已完成',
+			ui: {
+				identity: { execution_id: 'exec', call_id: 'old' },
+				display: { version: 1, stage: 'execution.completed' },
+			},
+		});
+		const view = viewFromHistory([
+			{
+				role: 'assistant',
+				content: '',
+				tool_calls: [
+					{
+						id: 'old',
+						type: 'function',
+						function: {
+							name: 'code_mode',
+							arguments: '{"summary":"检查文件"}',
+						},
+					},
+				],
+			},
+			{ role: 'tool', tool_call_id: 'old', content },
+		]);
+		expect(view.items).toMatchObject([
+			{ kind: 'tool', name: 'code_mode', args: '检查文件', content },
+		]);
+		expect(view.items[0]).not.toHaveProperty('codeMode');
+	});
+
 	test('replay uses one settled status for current and historical compactions', () => {
 		for (const payload of [
 			{ manual: true },

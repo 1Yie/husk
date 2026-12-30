@@ -22,18 +22,18 @@ test('a child id confines reused call ids to that card and its descendants', () 
 	tree.add(b, 2, tree.find('delegate'));
 	const batchA = row('batch_execute', 'shared');
 	const batchB = row('batch_execute', 'shared');
-	tree.add(batchA, 3, tree.find('worker', 'shared', 1));
-	tree.add(batchB, 4, tree.find('worker', 'shared', 2));
+	tree.add(batchA, 3, tree.find('worker', 1));
+	tree.add(batchB, 4, tree.find('worker', 2));
 	const call = row('read', 'a-only');
-	tree.add(call, 5, tree.find('shared', 'a-only', 1));
+	tree.add(call, 5, tree.find('shared', 1));
 	expect(batchA.children).toEqual([call]);
 	expect(batchB.children).toBeUndefined();
-	expect(tree.find('a-only', 'result', 2)?.row).toBe(b);
+	expect(tree.find('a-only', 2)?.row).toBe(b);
 	expect(tree.find('a-only')?.row).toBe(call);
 	// A reused id starts with a fresh scope, even in the same fold.
 	const replacement = row('worker', 'replacement', 1);
 	tree.add(replacement, 6, tree.find('delegate'));
-	expect(tree.find('shared', 'next', 1)?.row).toBe(replacement);
+	expect(tree.find('shared', 1)?.row).toBe(replacement);
 });
 
 test('label fallback visits newer siblings first and parents before children', () => {
@@ -49,36 +49,17 @@ test('label fallback visits newer siblings first and parents before children', (
 	expect(new TurnToolParents().find('batch_execute')).toBeUndefined();
 });
 
-test('Code Mode operation ids are indexed once, including for a long batch', () => {
+test('script children attach to the parent call id even after a second script starts', () => {
 	const tree = new TurnToolParents();
-	const program = row('code_mode', 'program');
-	let reads = 0;
-	const count = 1000;
-	program.codeMode = {
-		executionId: 'exec',
-		summary: '',
-		expectedEffect: '',
-		stage: 'execution.completed',
-		stages: [],
-		elapsedMs: 1,
-		operations: Array.from({ length: count }, (_, id) => ({
-			id,
-			name: 'read',
-			operation: 'call',
-			state: 'completed',
-			get tool_call_id() {
-				reads++;
-				return `read-${id}`;
-			},
-		})),
-	};
+	const program = row('codemode', 'program');
+	const other = row('codemode', 'other');
 	tree.add(program, 0);
+	tree.add(other, 1);
+	const count = 1000;
 	for (let i = 0; i < count; i++) {
-		const id = `read-${i}`;
-		tree.add(row('read', id), i + 1, tree.find('code_mode', id));
+		tree.add(row('read', `read-${i}`), i + 2, tree.find('program'));
 	}
 	expect(program.children).toHaveLength(count);
 	expect(program.children?.at(-1)?.callId).toBe('read-999');
-	expect(tree.find('code_mode', 'unrelated')).toBeUndefined();
-	expect(reads).toBe(count);
+	expect(other.children).toBeUndefined();
 });

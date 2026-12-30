@@ -43,14 +43,11 @@ import { TurnToolParents } from './tool-parents';
 import { createScrollCompensation } from './scroll-compensation';
 import { HistoryAnchor } from './history-anchor';
 import { createHistoryState, StepHistory } from './history-state';
+import { ImageRevision } from '../tool-chips/computer-preview';
 import { ActivityList, type ActivityPhase } from './activity-list';
 import { estimateAnswerHeight } from './markdown-layout';
-import {
-	ToolChips,
-	type ToolChipRow,
-} from '@/features/chat/components/tool-chips/index';
 import { summarizeActivity } from '../tool-chips/tool-activity';
-import { codeModeTerminal } from '@/features/chat/components/tool-chips/code-mode-trace';
+import type { ToolChipRow } from '../tool-chips';
 import {
 	Check,
 	ChevronUp,
@@ -575,6 +572,14 @@ interface TurnSpan {
 	span: StreamItem[];
 }
 
+function toolStatus(
+	item: Extract<StreamItem, { kind: 'tool' }>
+): ToolChipRow['status'] {
+	if (item.uiType === 'rejected') return 'rejected';
+	if (item.content === undefined) return item.queued ? 'queued' : 'running';
+	return item.ok === false ? 'aborted' : 'done';
+}
+
 /** Group after linking nested calls. A single step keeps one disclosure,
  * scroll anchor and rail mark as the model alternates thinking and tools. */
 function groupActivity(steps: AssistantStep[]): AssistantStep[] {
@@ -603,11 +608,7 @@ function groupActivity(steps: AssistantStep[]): AssistantStep[] {
 		phases = [];
 	};
 	for (const step of steps) {
-		if (
-			step.type === 'thinking' ||
-			(step.type === 'tools' &&
-				!step.rows.every((row) => row.label === 'code_mode'))
-		) {
+		if (step.type === 'thinking' || step.type === 'tools') {
 			phases.push(step);
 		} else {
 			flush();
@@ -786,7 +787,7 @@ function foldTurnSpans(
 			const tree = (parents ??= new TurnToolParents());
 			const parent =
 				item.kind === 'tool' && item.parent
-					? tree.find(item.parent, item.callId, item.childId)
+					? tree.find(item.parent, item.childId)
 					: undefined;
 			if (parent && item.kind === 'tool') {
 				const child: ToolChipRow = {
@@ -801,28 +802,13 @@ function foldTurnSpans(
 					childId: item.parent === 'delegate' ? item.childId : undefined,
 					segments: item.parent === 'delegate' ? item.segments : undefined,
 					label: item.name,
-					codeMode: item.codeMode,
-					startedAt: item.startedAt,
 					chip:
 						item.parent === 'delegate'
 							? (item.args ?? '')
 							: item.args && item.args !== item.name
 								? item.args
 								: '',
-					status:
-						item.codeMode && !codeModeTerminal(item.codeMode.stage)
-							? item.queued
-								? 'queued'
-								: 'running'
-							: item.uiType === 'rejected'
-								? 'rejected'
-								: item.content === undefined
-									? item.queued
-										? 'queued'
-										: 'running'
-									: item.ok === false
-										? 'aborted'
-										: 'done',
+					status: toolStatus(item),
 					// Finished → the report; still running → whatever answer text
 					// it streamed (its reasoning rides its own segments).
 					detail: item.content
@@ -858,31 +844,13 @@ function foldTurnSpans(
 							childId: item.childId,
 							segments: item.segments,
 							label: item.name,
-							codeMode: item.codeMode,
-							startedAt: item.startedAt,
 							chip: item.args && item.args !== item.name ? item.args : '',
-							status:
-								item.codeMode && !codeModeTerminal(item.codeMode.stage)
-									? item.queued
-										? 'queued'
-										: 'running'
-									: item.uiType === 'rejected'
-										? 'rejected'
-										: item.content === undefined
-											? item.queued
-												? 'queued'
-												: 'running'
-											: item.ok === false
-												? 'aborted'
-												: 'done',
-							detail:
-								item.codeMode && !codeModeTerminal(item.codeMode.stage)
-									? undefined
-									: item.content
-										? [item.content]
-										: item.approval?.diff
-											? [item.approval.diff]
-											: undefined,
+							status: toolStatus(item),
+							detail: item.content
+								? [item.content]
+								: item.approval?.diff
+									? [item.approval.diff]
+									: undefined,
 							waiting: item.waiting,
 							uiType: item.uiType,
 							approval: item.approval
@@ -1210,23 +1178,6 @@ const TurnStep = memo(
 		}
 
 		if (step.type === 'tools') {
-			// Older execution records still own their artifact viewer.
-			if (step.rows.every((row) => row.label === 'code_mode')) {
-				return (
-					<ToolChips
-						rows={step.rows}
-						sessionKey={scope}
-						workspaceRoot={workspaceRoot}
-						renderProse={(text) => (
-							<MemoStreamdown
-								surface="tool"
-								text={text}
-								animating={streaming && isLastStep}
-							/>
-						)}
-					/>
-				);
-			}
 			const tail = step.phases?.at(-1);
 			const summary = summarizeActivity(
 				step.rows,
@@ -3406,30 +3357,32 @@ export function ChatStream({
 										settle={virtualApi?.settle}
 									>
 										<VirtualStepContext.Provider value={virtualApi}>
-											{visibleTurns.map((turn, turnIdx) => {
-												const isLast = turnIdx === visibleTurns.length - 1;
-												return (
-													<ChatTurn
-														key={turn.id}
-														windowed={
-															visibleTurns.length > MAX_MOUNTED && !isLast
-														}
-														turn={turn}
-														retryable={turnIdx === lastAnswerIdx}
-														onSendBlocked={
-															turnIdx === lastAnswerIdx
-																? onSendBlocked
-																: undefined
-														}
-														streaming={view.streaming && isLast}
-														scope={sessionKey ?? ''}
-														openSteps={openSteps.get(turn.id)}
-														onStepOpenChange={onStepOpenChange}
-														workspaceRoot={workspaceRoot}
-														onOpenWorkspaceFile={onOpenWorkspaceFile}
-													/>
-												);
-											})}
+											<ImageRevision.Provider value={view.imageRevision ?? 0}>
+												{visibleTurns.map((turn, turnIdx) => {
+													const isLast = turnIdx === visibleTurns.length - 1;
+													return (
+														<ChatTurn
+															key={turn.id}
+															windowed={
+																visibleTurns.length > MAX_MOUNTED && !isLast
+															}
+															turn={turn}
+															retryable={turnIdx === lastAnswerIdx}
+															onSendBlocked={
+																turnIdx === lastAnswerIdx
+																	? onSendBlocked
+																	: undefined
+															}
+															streaming={view.streaming && isLast}
+															scope={sessionKey ?? ''}
+															openSteps={openSteps.get(turn.id)}
+															onStepOpenChange={onStepOpenChange}
+															workspaceRoot={workspaceRoot}
+															onOpenWorkspaceFile={onOpenWorkspaceFile}
+														/>
+													);
+												})}
+											</ImageRevision.Provider>
 										</VirtualStepContext.Provider>
 									</HistoryAnchor>
 

@@ -26,11 +26,9 @@ function first(a: Position | undefined, b: Position): Position {
 	return x.index > y.index ? a : b;
 }
 
-/** Index a turn or one child card. Code Mode uses the incoming call id
- * to identify an operation, while other tools can also use a label. */
+/** Index a turn or child card by call ID and, for older rows, by label. */
 class Scope {
 	private parents = new Map<string, Position>();
-	private operations = new Map<string | undefined, Position>();
 
 	constructor(readonly outer?: Scope) {}
 
@@ -39,19 +37,11 @@ class Scope {
 		const remember = (key: string) =>
 			this.parents.set(key, first(this.parents.get(key), entry));
 		if (row.callId) remember(row.callId);
-		if (row.label !== 'code_mode') remember(row.label);
-		else {
-			for (const op of row.codeMode?.operations ?? []) {
-				const key = op.tool_call_id;
-				this.operations.set(key, first(this.operations.get(key), entry));
-			}
-		}
+		remember(row.label);
 	}
 
-	find(parent: string, callId?: string) {
-		const row = this.parents.get(parent);
-		const operation = this.operations.get(callId);
-		return operation ? first(row, operation) : row;
+	find(parent: string) {
+		return this.parents.get(parent);
 	}
 }
 
@@ -61,13 +51,13 @@ export class TurnToolParents {
 	private turn = new Scope();
 	private agents = new Map<number, Position>();
 
-	find(parent: string, callId?: string, childId?: number) {
+	find(parent: string, childId?: number) {
 		const card =
 			parent !== 'delegate' && childId != null
 				? this.agents.get(childId)
 				: undefined;
-		if (card) return card.scope.find(parent, callId) ?? card;
-		return this.turn.find(parent, callId);
+		if (card) return card.scope.find(parent) ?? card;
+		return this.turn.find(parent);
 	}
 
 	add(row: ToolChipRow, index: number, parent?: Position) {
