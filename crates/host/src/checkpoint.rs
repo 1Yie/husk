@@ -19,9 +19,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tracing::Instrument;
 
 mod cost;
 mod scripts;
+mod timing;
 
 const BARRIER: &str = "husk:checkpoint_barrier";
 
@@ -1095,6 +1097,7 @@ impl LlmProvider for CheckpointProvider {
         reasoning_effort: Option<&str>,
         params: &ModelParams,
     ) -> anyhow::Result<BoxStream<StreamChunk>> {
+        let mut timing = timing::Request::new(self.checkpoint.local_session_id(), &self.purpose);
         let generation = match &self.purpose {
             Purpose::Routed(_) => Some(self.checkpoint.generation()),
             Purpose::Summary(observer) => {
@@ -1105,13 +1108,14 @@ impl LlmProvider for CheckpointProvider {
             Purpose::Foreground => {
                 self.checkpoint.drain().await;
                 let generation = self.checkpoint.request(messages, self.native_tool_calls());
-                self.checkpoint
-                    .require_saved()
-                    .await
-                    .map_err(anyhow::Error::msg)?;
+                self.checkpoint.require_saved().await.map_err(|message| {
+                    timing.finish("checkpoint_error");
+                    anyhow::Error::msg(message)
+                })?;
                 generation
             }
         };
+        timing.saved();
         let stream = self
             .provider
             .chat_stream(
@@ -1122,7 +1126,10 @@ impl LlmProvider for CheckpointProvider {
                 reasoning_effort,
                 params,
             )
-            .await?;
+            .instrument(timing.span.clone())
+            .await
+            .inspect_err(|_| timing.finish("open_error"))?;
+        let stream = timing.stream(stream);
         let Some(generation) = generation else {
             return Ok(stream);
         };

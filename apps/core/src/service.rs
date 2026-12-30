@@ -3,6 +3,7 @@
 mod device_settings;
 mod reply;
 mod shell;
+mod timing;
 mod upgrade;
 use anyhow::{ensure, Context, Result};
 use husk_context::memory::MemoryStore;
@@ -514,6 +515,7 @@ pub fn run() -> Result<()> {
         }
     }
     husk_host::device::clean_observations(&paths.data_dir)?;
+    timing::init(&paths.data_dir);
     let grants: Option<husk_acp_server::GrantReader> = if allow_mcp {
         let file = grant_file
             .get_or_insert_with(|| paths.config_dir.join("editor-mcp.json"))

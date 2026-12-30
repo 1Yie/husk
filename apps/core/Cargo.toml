@@ -20,6 +20,7 @@ toml.workspace = true
 reqwest.workspace = true
 xxhash-rust.workspace = true
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 husk-acp-server.workspace = true
 husk-context.workspace = true
 husk-store.workspace = true
