@@ -9,6 +9,7 @@ mod device;
 mod feeds;
 mod plugin_catalog;
 mod preferences;
+mod search;
 mod sessions;
 mod settings;
 mod sidebar;
@@ -62,6 +63,7 @@ impl Events {
 }
 
 pub(super) struct Windows {
+    search: search::Indexes,
     uploads: Semaphore,
     entries: Mutex<HashMap<String, Weak<Window>>>,
     pub(super) events: Events,
@@ -70,6 +72,7 @@ pub(super) struct Windows {
 impl Default for Windows {
     fn default() -> Self {
         Self {
+            search: Default::default(),
             uploads: Semaphore::new(4),
             entries: Default::default(),
             events: Events {
@@ -88,6 +91,7 @@ struct Window {
     selection: Mutex<Arc<Selection>>,
     navigation: Mutex<()>,
     removed: tokio::sync::Notify,
+    search: search::Requests,
     sidebar: Mutex<sidebar::SidebarCache>,
 }
 
@@ -258,6 +262,7 @@ pub(super) fn serve(
                 selection: Mutex::new(Arc::new(selection)),
                 navigation: Default::default(),
                 removed: Default::default(),
+                search: Default::default(),
                 sidebar: Default::default(),
             });
             core.windows
@@ -291,6 +296,7 @@ pub(super) fn serve(
                 }
                 Ok(())
             });
+            window.search.close();
             core.windows.events.leave(listener);
             core.windows.entries.lock().unwrap().remove(&key);
             window.revoke_device();
@@ -399,6 +405,7 @@ pub(super) fn serve(
                         "git_info"
                             | "workspace_changes"
                             | "list_files"
+                            | "global_search"
                             | "list_skills"
                             | "subagent_transcript"
                             | "device_image"
@@ -835,6 +842,16 @@ impl Window {
             return Err("正在退出，请稍后再试。".into());
         }
         match op.as_str() {
+            "global_search" | "cancel_search" => self
+                .search
+                .run(
+                    &core.windows.search,
+                    &core.discovery.with_file_name("native"),
+                    &selected,
+                    payload.unwrap_or_default(),
+                    op == "cancel_search",
+                )
+                .map_err(|e| e.to_string()),
             "device_image" => {
                 let view = selected.check(path.as_deref(), id, instance)?;
                 let args = payload.as_ref().ok_or("缺少截图标识")?;
@@ -1445,6 +1462,7 @@ fn read_or_settle(op: &str, payload: Option<&Value>) -> bool {
                 | "ui_stats"
                 | "window_focus"
                 | "semantic_cancel"
+                | "cancel_search"
                 | "semantic_progress"
                 | "receipt"
                 | "device_image"

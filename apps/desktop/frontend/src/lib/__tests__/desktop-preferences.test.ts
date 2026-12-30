@@ -357,3 +357,32 @@ test('an online SSH edit preserves a concurrent removal and another new address'
 	expect(useSshProjects.getState().projects).toEqual([local, remote]);
 	expect(useSshProjects.getState().pending).toEqual(local);
 });
+
+test('recent files survive a desktop reload, deduplicate and stay scoped to the workspace', async () => {
+	const saved: Record<string, string | null> = {};
+	core((payload) => {
+		if (payload.action === 'load') return saved;
+		saved[payload.key] = payload.value;
+		return null;
+	});
+	await (await import('@/lib/desktop-preferences')).loadDesktopPreferences();
+	const { rememberFile } =
+		await import('@/features/workspace-files/lib/recent-files');
+	rememberFile('/alpha', 'a.ts');
+	rememberFile('/beta', 'b.ts');
+	rememberFile('/alpha', 'c.ts');
+	rememberFile('/alpha', 'a.ts');
+	await vi.waitFor(() =>
+		expect(JSON.parse(saved['husk.recent-files.v1'] ?? '[]')).toEqual([
+			{ root: '/alpha', path: 'a.ts' },
+			{ root: '/alpha', path: 'c.ts' },
+			{ root: '/beta', path: 'b.ts' },
+		])
+	);
+	vi.resetModules();
+	await (await import('@/lib/desktop-preferences')).loadDesktopPreferences();
+	const { recentFiles } =
+		await import('@/features/workspace-files/lib/recent-files');
+	expect(recentFiles('/alpha')).toEqual(['a.ts', 'c.ts']);
+	expect(recentFiles('/beta')).toEqual(['b.ts']);
+});

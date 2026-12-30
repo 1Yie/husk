@@ -1868,6 +1868,62 @@ export interface SkillItem {
 	writable: boolean;
 }
 
+export interface WorkspaceTextHit {
+	path: string;
+	line: number;
+	excerpt: string;
+}
+
+export type SearchScope = 'chats' | 'files' | 'text';
+export interface SearchChat {
+	root: string;
+	project: string;
+	id: number;
+	title: string;
+	excerpt?: string | null;
+}
+export interface SearchPage {
+	sessions: SearchChat[];
+	files: string[];
+	hits: WorkspaceTextHit[];
+	more: boolean;
+	skipped: number;
+}
+
+let lastTicket = 0;
+// Reserve the odd successor for cancellation. Calls can arrive out of order.
+export function nextSearchTicket() {
+	lastTicket = Math.max(
+		lastTicket + 2,
+		Math.floor((performance.timeOrigin + performance.now()) * 1000) * 2
+	);
+	return lastTicket;
+}
+export async function globalSearch(payload: {
+	root: string;
+	query: string;
+	scope: SearchScope;
+	cycle: number;
+	ticket: number;
+	offset: number;
+}) {
+	// A long first build yields after committed batches. Reuse the same ticket
+	// so cancellation also invalidates a continuation en route to Core.
+	for (;;) {
+		const reply = await invoke<SearchPage | { indexing: true }>(
+			'agent_session',
+			{ op: 'global_search', payload }
+		);
+		if (!('indexing' in reply)) return reply;
+	}
+}
+export function cancelSearch(scope: SearchScope, ticket: number) {
+	return invoke<void>('agent_session', {
+		op: 'cancel_search',
+		payload: { scope, ticket },
+	});
+}
+
 /** Fuzzy file index for the `@` picker — `query` is a lowercase substring. */
 export function listFiles(query?: string) {
 	return invoke<FileItem[]>('agent_session', {

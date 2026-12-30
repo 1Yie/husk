@@ -15,6 +15,7 @@ import {
 	Maximize2,
 	RefreshCw,
 } from '@keyline-icons/react';
+import { rememberFile } from '../../lib/recent-files';
 import { WorkspaceFileIcon } from '../file-icon';
 import { CodeLoadingSkeleton, DirectoryLoadingSkeleton } from '../loading';
 import {
@@ -149,8 +150,10 @@ export function WorkspaceBrowser({
 				path: entry.path,
 			})
 				.then((file) => {
-					if (id === previewRequest.current && epoch === generation.current)
+					if (id === previewRequest.current && epoch === generation.current) {
+						rememberFile(root, entry.path);
 						setPreview({ path: entry.path, file, location });
+					}
 				})
 				.catch((error) => {
 					if (id === previewRequest.current && epoch === generation.current)

@@ -8,6 +8,7 @@ const KEYS: &[&str] = &[
     "husk.dock.v1",
     "husk.terminal.v1",
     "husk.shortcuts.v1",
+    "husk.recent-files.v1",
     "husk.ssh-projects.v1",
     "husk.update.ignored",
     "husk.whats_new.last_seen_version",

@@ -39,6 +39,8 @@ husk-private-fs.workspace = true
 keyring.workspace = true
 husk-ipc.workspace = true
 redb = "5.0.1"
+ignore.workspace = true
+rusqlite = { version = "0.32.1", features = ["bundled", "hooks"] }
 sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]

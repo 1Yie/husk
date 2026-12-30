@@ -340,7 +340,7 @@ fn computer_command(
 /// Strip expanded command/skill preambles, inlined file blocks, attachments,
 /// and raw leading command tokens so provisional titles and title requests
 /// reflect the user's actual request instead of internal command syntax.
-pub(crate) fn user_intent_text(raw: &str) -> String {
+pub fn user_intent_text(raw: &str) -> String {
     let raw = raw.strip_prefix(MANAGED_DESKTOP_PREFIX).unwrap_or(raw);
     let mut text = raw.trim();
     if let Some(rest) = text.strip_prefix(COMPUTER_PROMPT_PREFIX) {
