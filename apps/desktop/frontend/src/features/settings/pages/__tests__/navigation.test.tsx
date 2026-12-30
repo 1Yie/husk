@@ -41,7 +41,7 @@ test('device links target their section of a single control page', async () => {
 	act(() => openSettings('control'));
 	expect(agentPane.mock.calls.at(-1)?.[0]).toMatchObject({ tab: 'control' });
 	expect(Element.prototype.scrollTo).toHaveBeenLastCalledWith({ top: 0 });
-	await user.click(screen.getByRole('button', { name: '插件' }));
+	await user.click(screen.getByRole('button', { name: '技能' }));
 	await user.click(nav);
 	expect(nav).toHaveAttribute('aria-current', 'page');
 	expect(agentPane.mock.calls.at(-1)?.[0]).toMatchObject({ tab: 'control' });
@@ -68,7 +68,7 @@ test('a menu request navigates the current settings overlay after the user switc
 	const close = vi.fn();
 	renderWithProviders(<SettingsPage initialTab="mcp" onClose={close} />);
 	for (let i = 0; i < 2; i++) {
-		await user.click(screen.getByRole('button', { name: '插件' }));
+		await user.click(screen.getByRole('button', { name: '技能' }));
 		act(() => openSettings('shortcuts'));
 		expect(
 			screen.getByRole('heading', { level: 1, name: '快捷键' })
@@ -84,11 +84,12 @@ test('the connectors label keeps the MCP route for direct and sidebar navigation
 	expect(
 		screen.getByRole('heading', { level: 1, name: '连接器' })
 	).toBeInTheDocument();
+	expect(screen.queryByRole('button', { name: '插件' })).toBeNull();
 	expect(screen.queryByRole('button', { name: 'MCP' })).not.toBeInTheDocument();
 	expect(agentPane.mock.calls.at(-1)?.[0]).toMatchObject({ tab: 'mcp' });
 
-	await user.click(screen.getByRole('button', { name: '插件' }));
-	expect(agentPane.mock.calls.at(-1)?.[0]).toMatchObject({ tab: 'plugins' });
+	await user.click(screen.getByRole('button', { name: '技能' }));
+	expect(agentPane.mock.calls.at(-1)?.[0]).toMatchObject({ tab: 'skills' });
 	await user.click(screen.getByRole('button', { name: '连接器' }));
 	expect(
 		screen.getByRole('heading', { level: 1, name: '连接器' })

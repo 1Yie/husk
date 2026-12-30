@@ -1,24 +1,15 @@
-// Plugins pane — the kernel's hook layer. A manifest counts as a plugin when
-// it declares lifecycle hooks (`capabilities.hooks` — local commands the
-// kernel runs on intercepted events) or has no `entry` at all. MCP is just a
-// protocol bridge — a manifest's connection side lives on the connectors page
-// (transport, reconnect, tools), its hooks live here.
-
+import { PluginSettings } from '@/features/plugins/settings-dialog';
+import { listPlugins, uninstallPlugin } from '@/lib/agent-ipc/plugins';
 import { SkeletonKvRows } from '@/components/ui/skeleton';
 import { toast } from '@/lib/toast';
-import { Fragment, useState } from 'react';
-import { Plug, RefreshCw, Slash, Wrench, Zap } from '@keyline-icons/react';
+import { useState, type ReactNode } from 'react';
+import { Plug, RefreshCw, Terminal, Wrench, Zap } from '@keyline-icons/react';
 import { cn } from '@/lib/utils';
 import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
 import { KvList, KvListContent } from '@/components/ui/kv-list';
 import { DeleteButton } from '@/features/settings/components/delete-button';
-import {
-	reloadMcp,
-	removeMcp,
-	type AgentOverview,
-	type PluginItem,
-} from '@/lib/agent-ipc/sessions';
+import { type AgentOverview, type PluginItem } from '@/lib/agent-ipc/sessions';
 import {
 	PluginGrant,
 	pluginError,
@@ -47,20 +38,26 @@ type Scope = 'all' | 'global' | 'repo';
 export function PluginsPane({
 	ov,
 	onReload,
+	install,
+	initialSource,
 }: {
-	ov: AgentOverview | null;
+	ov: Pick<AgentOverview, 'plugins' | 'grantTarget'> | null;
+	install?: ReactNode;
+	initialSource?: string;
 	onReload: () => void;
 }) {
 	const [scope, setScope] = useState<Scope>('all');
 	const [query, setQuery] = useState('');
 	const { rows, refresh } = usePluginRows(ov?.plugins, onReload);
 	/** Which card is expanded — reveals the hooks the plugin would run. */
-	const [expanded, setExpanded] = useState<string | null>(null);
+	const [expanded, setExpanded] = useState<string | null>(
+		initialSource ?? null
+	);
 	const [reloading, setReloading] = useState(false);
 	const reload = async (notify = true) => {
 		setReloading(true);
 		try {
-			await reloadMcp();
+			await listPlugins();
 			if (notify) toast.success('已重新加载');
 			onReload();
 		} catch (e) {
@@ -72,7 +69,7 @@ export function PluginsPane({
 
 	const doDelete = async (plugin: PluginItem) => {
 		try {
-			await removeMcp(plugin);
+			await uninstallPlugin(plugin);
 			toast.success('已删除插件');
 			void reload(false);
 		} catch (e) {
@@ -80,18 +77,14 @@ export function PluginsPane({
 		}
 	};
 
-	/** Plugin = declares kernel hooks, or has no server entry at all. A bare
-	 *  `entry` is just a bridge — it stays on the connectors page. */
-	const isPlugin = (p: AgentOverview['plugins'][number]) => {
-		const e = p.entry;
-		const hasServer =
-			typeof e === 'object' &&
-			e !== null &&
-			(p.kind === 'mcp' || !!e.command || !!e.url);
-		return (p.hooks?.length ?? 0) > 0 || !hasServer;
-	};
-
-	const plugins = rows?.filter(isPlugin) ?? [];
+	// Older settings snapshots may have no package flag. Only their hook
+	// declarations belong here. MCP transports remain in the connectors pane.
+	const plugins =
+		rows?.filter(
+			(p) =>
+				p.package ??
+				(!!p.hooks?.length || !p.entry || typeof p.entry === 'string')
+		) ?? [];
 	const counts: Record<Scope, number> = {
 		all: plugins.length,
 		global: plugins.filter((p) => !p.repoLocal).length,
@@ -100,7 +93,15 @@ export function PluginsPane({
 	const filtered = plugins.filter(
 		(p) =>
 			(scope === 'all' || (scope === 'repo' ? p.repoLocal : !p.repoLocal)) &&
-			matchQuery(query, p.id, p.name, p.dir)
+			matchQuery(
+				query,
+				p.id,
+				p.name,
+				p.dir,
+				...p.tools,
+				...(p.providers ?? []),
+				...(p.commandList ?? []).map((c) => c.qualified)
+			)
 	);
 
 	return (
@@ -141,6 +142,7 @@ export function PluginsPane({
 					/>
 					重新加载
 				</Button>
+				{install}
 			</PaneToolbar>
 			<KvList>
 				<KvListContent>
@@ -178,6 +180,7 @@ export function PluginsPane({
 										tags={
 											<>
 												<Tag>{p.repoLocal ? '仓库内' : '全局'}</Tag>
+												{p.version && <Tag mono>v{p.version}</Tag>}
 												{p.kind && <Tag mono>{p.kind}</Tag>}
 												{p.sandboxed && <Tag>沙箱</Tag>}
 												{pending ? (
@@ -195,22 +198,59 @@ export function PluginsPane({
 										}
 										meta={p.dir}
 										actions={
-											<Fragment
+											<div
 												key={JSON.stringify([p.grantTarget, p.revision, p.id])}
+												className="mr-2 flex items-center gap-2.5"
 											>
-												<PluginGrant plugin={p} onReload={refresh} />
-												<DeleteButton
-													confirmationKey={p.epoch}
-													busy={p.inUseElsewhere || p.oneShotInFlight}
-													confirmTitle="删除插件"
-													confirmDescription={`确定要删除插件「${p.id}」吗？其钩子与配置将被移除，此操作无法撤销。`}
-													onConfirm={() => void doDelete(p)}
+												<div className="flex items-center gap-1.5">
+													{!!Object.keys(p.pluginSettings ?? {}).length && (
+														<PluginSettings plugin={p} onReload={onReload} />
+													)}
+													<DeleteButton
+														confirmationKey={p.epoch}
+														busy={p.inUseElsewhere || p.oneShotInFlight}
+														className="h-7 w-7 text-neutral-500
+															hover:text-red-600 dark:hover:text-red-400"
+														confirmTitle={
+															p.repoLocal ? '移除仓库插件' : '卸载插件'
+														}
+														confirmDescription={`将删除${p.repoLocal ? '仓库内' : '全局'}插件「${p.id}」的 manifest.json，并移除其命令和钩子。其他文件会保留。`}
+														onConfirm={() => void doDelete(p)}
+													/>
+												</div>
+												<span
+													aria-hidden="true"
+													className="h-4 w-px bg-[var(--husk-border)]"
 												/>
-											</Fragment>
+												<PluginGrant scoped plugin={p} onReload={refresh} />
+											</div>
 										}
 									/>
 									<CollapsibleContent>
 										<ItemDetail>
+											{!!p.pluginSkills?.length && (
+												<ChipGroup label="技能">
+													{p.pluginSkills.map((name) => (
+														<Chip key={name}>{name}</Chip>
+													))}
+												</ChipGroup>
+											)}
+											{!!p.pluginAgents?.length && (
+												<ChipGroup label="子代理">
+													{p.pluginAgents.map((name) => (
+														<Chip key={name}>{name}</Chip>
+													))}
+												</ChipGroup>
+											)}
+											{(p.contexts ?? 0) > 0 && (
+												<ChipGroup label="上下文">
+													{p.providers?.length ? (
+														p.providers.map((v, i) => <Chip key={i}>{v}</Chip>)
+													) : (
+														<Chip>{p.contexts} 项</Chip>
+													)}
+												</ChipGroup>
+											)}
 											{hooks.length > 0 && (
 												<ChipGroup label="钩子">
 													{hooks.map((h, i) => (
@@ -256,19 +296,23 @@ export function PluginsPane({
 															content={c.description || c.action}
 														>
 															<span className="inline-flex">
-																<Chip icon={<Slash className="h-3 w-3" />}>
-																	{c.name}
+																<Chip icon={<Terminal className="h-3 w-3" />}>
+																	/{c.qualified}
 																</Chip>
 															</span>
 														</TooltipSimple>
 													))}
 												</ChipGroup>
 											)}
-											{!hooks.length && !p.tools.length && !commands.length && (
-												<span className="text-[11px] text-neutral-500">
-													该插件未声明钩子、工具或命令
-												</span>
-											)}
+											{!p.entry &&
+												!p.contexts &&
+												!hooks.length &&
+												!p.tools.length &&
+												!commands.length && (
+													<span className="text-[11px] text-neutral-500">
+														该插件未声明钩子、工具或命令
+													</span>
+												)}
 										</ItemDetail>
 									</CollapsibleContent>
 								</Collapsible>
@@ -289,7 +333,9 @@ export function PluginsPane({
 							description={
 								query.trim() || scope !== 'all'
 									? '调整搜索词或切换范围查看'
-									: '将插件放入插件目录后，点击「重新加载」'
+									: install
+										? '从发现页安装插件，或导入本地清单'
+										: '将插件放入插件目录后，点击「重新加载」'
 							}
 						/>
 					)}

@@ -3,11 +3,39 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { TooltipSimple } from '@/components/ui/tooltip';
 import { toast } from '@/lib/toast';
-import { setPluginEnabled, type PluginItem } from '@/lib/agent-ipc/sessions';
+import { Select } from '@/components/ui/select';
+import {
+	setPluginEnabled,
+	type PluginScope,
+	type PluginItem,
+} from '@/lib/agent-ipc/sessions';
 
 // A connector can return arbitrary output, including credentials and paths.
 // Only fixed validation messages from the host may be shown verbatim.
 const safeMessages = new Set([
+	'无效的插件配置',
+	'插件配置仅支持文本',
+	'插件配置项不存在',
+	'插件命令名称重复',
+	'插件文件过多',
+	'插件包仅支持 skills/<id>/SKILL.md 和 agents/<id>.md',
+	'插件技能内容为空',
+	'插件子代理内容为空',
+	'请在设置的连接器页面添加 MCP 服务',
+	'插件已存在，请选择更新',
+	'清单过大',
+	'无效插件清单',
+	'插件 ID 或名称无效',
+	'无效的插件命令',
+	'无法创建私有插件目录',
+	'无法创建插件目录',
+	'无法写入插件清单',
+	'未找到可执行文件，请使用绝对路径',
+	'请先打开工作区',
+	'请在工作区会话空闲后启用或重连',
+	'无效授权范围',
+	'单次授权仅适用于工具调用',
+	'此构建未启用 WASM',
 	'插件状态或清单已更改，请刷新后重试',
 	'窗口或会话已切换，请刷新插件列表后重新授权',
 	'窗口、会话或插件已变化，请刷新后重新编辑',
@@ -38,6 +66,28 @@ export function pluginError(error: unknown, operation?: 'connect') {
 	return operation === 'connect'
 		? '无法连接，请检查服务是否已启动。'
 		: '请检查配置后重试。';
+}
+
+const scopes = {
+	workspace: '工作区',
+	client: '当前窗口',
+	session: '当前会话',
+	once: '单次调用',
+	process: '当前进程',
+};
+export function grantOptions(p: PluginItem): PluginScope[] {
+	const options: PluginScope[] = ['workspace', 'client'];
+	if (p.hasSession) {
+		options.push('session');
+		if (
+			p.entry &&
+			!p.hooks?.length &&
+			!p.contexts &&
+			(p.commandList ?? []).every((c) => c.action.startsWith('tool:'))
+		)
+			options.push('once');
+	}
+	return options;
 }
 
 export function pluginStatus(p: PluginItem) {
@@ -81,8 +131,10 @@ export function usePluginRows(
 export function PluginGrant({
 	plugin: p,
 	onReload,
+	scoped = false,
 }: {
 	plugin: PluginItem;
+	scoped?: boolean;
 	onReload: (updated?: PluginItem[]) => void;
 }) {
 	const [edit, setEdit] = useState<{
@@ -90,6 +142,11 @@ export function PluginGrant({
 		checked: boolean;
 	}>();
 	const { pending, enabled } = pluginStatus(p);
+	const [selection, setSelection] = useState<PluginScope>('workspace');
+	const options = grantOptions(p);
+	const scope = options.includes(selection) ? selection : 'workspace';
+	if (scoped && p.workspaceAvailable === false)
+		return <span className="text-xs text-neutral-500">待打开工作区</span>;
 	const locked = !!p.inUseElsewhere || (!enabled && p.supported === false);
 	// Explicit trust still waits for acknowledgement. A regular switch can
 	// reflect its request without losing focus or fading while the host saves.
@@ -104,7 +161,7 @@ export function PluginGrant({
 		try {
 			// Bind consent to the exact source, revision, epoch and selection
 			// the user saw. Reloading a list must never create a grant.
-			const { plugins } = await setPluginEnabled(p, checked, 'workspace');
+			const { plugins } = await setPluginEnabled(p, checked, scope);
 			const updated = plugins.find((x) => x.dir === p.dir && x.id === p.id);
 			if (checked && (!updated?.enabled || updated.revision !== p.revision))
 				throw new Error(updated?.error || '插件状态或清单已更改，请刷新后重试');
@@ -134,17 +191,36 @@ export function PluginGrant({
 					? trustHint
 					: enabled
 						? p.hooks?.length
-							? '禁用后该插件的钩子不再生效（持久化）'
-							: '禁用后该服务的工具不再提供给模型（持久化）'
-						: '启用并在此工作区记住当前版本';
-	return (
+							? '禁用后该插件的钩子不再生效'
+							: '禁用后该服务的工具不再提供给模型'
+						: '启用并授权至' + scopes[scope];
+	const controls = (
 		<>
+			{scoped && !enabled && !locked && (
+				<Select
+					ariaLabel={'授权范围 ' + p.id}
+					value={scope}
+					disabled={!!edit}
+					onChange={(v) => setSelection(v as PluginScope)}
+					options={options.map((value) => ({ value, label: scopes[value] }))}
+					triggerClassName="h-7 min-w-0 gap-1 px-2 text-xs"
+				/>
+			)}
+			{scoped && enabled && p.scope && (
+				<span
+					className="border-hairline inline-flex h-7 shrink-0 items-center
+						rounded-full border bg-[var(--husk-subtle-surface)] px-2.5 text-xs
+						leading-none whitespace-nowrap text-neutral-600"
+				>
+					{scopes[p.scope]}
+				</span>
+			)}
 			{pending && (
 				<TooltipSimple content={trustHint}>
 					<Button
 						variant="ghost"
 						size="sm"
-						className="h-6 px-2 text-[11px] text-amber-600"
+						className="h-7 px-2.5 text-xs text-amber-600"
 						disabled={!!edit}
 						onClick={() => void change(true)}
 					>
@@ -154,7 +230,13 @@ export function PluginGrant({
 			)}
 			{/* Keep the tooltip's data-state off the switch thumb. */}
 			<TooltipSimple content={tooltip}>
-				<span className="mx-1 inline-flex shrink-0">
+				<span
+					className={
+						scoped
+							? 'inline-flex h-7 shrink-0 items-center'
+							: 'mx-1 inline-flex shrink-0 items-center'
+					}
+				>
 					<Switch
 						checked={checked}
 						disabled={locked || pending}
@@ -166,5 +248,10 @@ export function PluginGrant({
 				</span>
 			</TooltipSimple>
 		</>
+	);
+	return scoped ? (
+		<div className="flex shrink-0 items-center gap-2.5">{controls}</div>
+	) : (
+		controls
 	);
 }

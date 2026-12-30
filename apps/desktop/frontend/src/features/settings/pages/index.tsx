@@ -15,7 +15,6 @@ import {
 	Info,
 	ListCheck,
 	Palette,
-	Plug,
 	SlidersHorizontal,
 	Sparkles,
 	Terminal,
@@ -108,11 +107,6 @@ const NAV_GROUPS: {
 				key: 'skills',
 				label: '技能',
 				icon: <Sparkles className="h-4 w-4 shrink-0" />,
-			},
-			{
-				key: 'plugins',
-				label: '插件',
-				icon: <Plug className="h-4 w-4 shrink-0" />,
 			},
 			{
 				key: 'control',

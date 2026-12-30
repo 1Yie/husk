@@ -7,7 +7,6 @@ import { RulesPane } from '@/features/settings/pages/agent/rules/index';
 import { ModelPane } from '@/features/settings/pages/agent/model/index';
 import { MemoryPane } from '@/features/settings/pages/agent/memory/index';
 import { SkillsPane } from '@/features/settings/pages/agent/skills/index';
-import { PluginsPane } from '@/features/settings/pages/agent/plugins/index';
 import { ControlPane } from './control';
 import { McpPane } from '@/features/settings/pages/agent/mcp/index';
 import { SubagentPane } from '@/features/settings/pages/agent/subagent/index';
@@ -18,7 +17,6 @@ export type AgentTab =
 	| 'model'
 	| 'memory'
 	| 'skills'
-	| 'plugins'
 	| 'control'
 	| 'mcp'
 	| 'subagent';
@@ -65,7 +63,6 @@ export function AgentSettings({
 			)}
 			{tab === 'memory' && <MemoryPane />}
 			{tab === 'skills' && <SkillsPane ov={ov} reload={reload} />}
-			{tab === 'plugins' && <PluginsPane ov={ov} onReload={reload} />}
 			{tab === 'control' && <ControlPane />}
 			{tab === 'mcp' && <McpPane ov={ov} onReload={reload} />}
 			{tab === 'subagent' && <SubagentPane ov={ov} reload={reload} />}
