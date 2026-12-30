@@ -199,11 +199,25 @@ function useAppChromeGuards() {
 				(e.ctrlKey && (k === 'u' || k === 'U'));
 			if (devtools && !devtoolsEnabled) e.preventDefault();
 		};
+		const onBeforeInput = (e: InputEvent) => {
+			// macOS WKWebView can emit ASCII arrow control bytes (FS/GS/RS/US:
+			// U+001C..U+001F) as text input for arrow/numpad keys; fonts render
+			// them as tofu boxes inside editable fields.
+			if (
+				e.inputType === 'insertText' &&
+				typeof e.data === 'string' &&
+				/^[\u001c-\u001f]+$/.test(e.data)
+			) {
+				e.preventDefault();
+			}
+		};
 		document.addEventListener('contextmenu', onContextMenu, true);
 		document.addEventListener('keydown', onKeyDown, true);
+		document.addEventListener('beforeinput', onBeforeInput, true);
 		return () => {
 			document.removeEventListener('contextmenu', onContextMenu, true);
 			document.removeEventListener('keydown', onKeyDown, true);
+			document.removeEventListener('beforeinput', onBeforeInput, true);
 		};
 	}, []);
 }
