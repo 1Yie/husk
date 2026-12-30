@@ -235,21 +235,23 @@ test('links open in the matching native tab and stopping is task scoped', async 
 		act(() =>
 			emitTauriEvent('browser-activity', { ...event, status: 'pageActive' })
 		);
-		const status = screen.getByText('智能体正在操作').closest('[role="status"]')!;
+		const status = screen.getByRole('button', { name: '停止智能体操作' });
+		expect(status.nextElementSibling).toBe(screen.getByLabelText('更多网页操作'));
+		expect(screen.queryByText('智能体正在操作')).toBeNull();
 		expect(status.querySelector('[data-variant="B4"]')).toBeInTheDocument();
 		act(() =>
 			emitTauriEvent('browser-activity', { ...event, status: 'pagePaused' })
 		);
-		expect(await screen.findByText('已暂停，等待你完成操作')).toBeVisible();
+		expect(status).toHaveAccessibleDescription('已暂停，等待你完成操作');
 		expect(status.querySelector('[data-variant="B4"]')).toBeNull();
 		act(() =>
 			emitTauriEvent('browser-activity', { ...event, status: 'pagePrivate' })
 		);
-		expect(screen.getByText('请完成敏感输入，离开输入框后自动继续')).toBeVisible();
+		expect(status).toHaveAccessibleDescription('请完成敏感输入，离开输入框后自动继续');
 		act(() =>
 			emitTauriEvent('browser-activity', { ...event, status: 'pageActive' })
 		);
-		fireEvent.click(await screen.findByText('停止'));
+		fireEvent.click(await screen.findByLabelText('停止智能体操作'));
 		expect(commands).toHaveBeenCalledWith(
 			expect.objectContaining({
 				action: 'pageStop',
@@ -259,7 +261,7 @@ test('links open in the matching native tab and stopping is task scoped', async 
 		act(() =>
 			emitTauriEvent('browser-activity', { ...event, status: 'pageIdle' })
 		);
-		expect(screen.queryByText('停止')).toBeNull();
+		expect(screen.queryByLabelText('停止智能体操作')).toBeNull();
 		fireEvent.click(screen.getByLabelText('新建标签页'));
 		await waitFor(() => expect(screen.getAllByRole('tab')).toHaveLength(2));
 		expect(screen.getByLabelText('网址')).toHaveFocus();
@@ -287,9 +289,9 @@ test('browser actions start directly and stop is scoped to the active task', asy
 			task: 60,
 		})
 	);
-	expect(await screen.findByText('智能体正在操作')).toBeVisible();
+	expect(await screen.findByLabelText('停止智能体操作')).toBeVisible();
 	expect(screen.queryByText(/始终允许|允许本次任务|仅本次允许/)).toBeNull();
-	fireEvent.click(await screen.findByText('停止'));
+	fireEvent.click(await screen.findByLabelText('停止智能体操作'));
 	expect(handle).toHaveBeenCalledWith(
 		expect.objectContaining({
 			action: 'pageStop',
@@ -338,7 +340,7 @@ test('localhost defaults to http, loading toggles stop button, and pageState res
 	mockCommand('browser_control', commands);
 	render(<BrowserPanel root="/tmp/project" id={12} />);
 	// Activity from pageState is restored immediately on mount.
-	expect(await screen.findByText('智能体正在操作')).toBeVisible();
+	expect(await screen.findByLabelText('停止智能体操作')).toBeVisible();
 
 	const address = screen.getByLabelText('网址');
 	fireEvent.change(address, { target: { value: 'localhost:3000/docs' } });
@@ -372,7 +374,7 @@ test('localhost defaults to http, loading toggles stop button, and pageState res
 			status: 'pageIdle',
 		})
 	);
-	expect(screen.queryByText('智能体正在操作')).toBeNull();
+	expect(screen.queryByLabelText('停止智能体操作')).toBeNull();
 });
 
 test('non-overlapping poppers on the left do not hide the native browser view', async () => {

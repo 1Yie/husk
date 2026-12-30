@@ -236,6 +236,12 @@ export default function BrowserPanel({
 
 	const tabs = pages.tabs;
 	const active = tabs.find((t) => t.key === pages.active) ?? blank;
+	const activityLabel =
+		activity?.status === 'pagePrivate'
+			? '请完成敏感输入，离开输入框后自动继续'
+			: activity?.status === 'pagePaused'
+				? '已暂停，等待你完成操作'
+				: '智能体正在操作';
 	const ready = !!active.url && !!enabled && valid;
 	const site = ready ? safeUrl(active.url) : undefined;
 	const zoom = active.zoom ?? 100;
@@ -825,6 +831,36 @@ export default function BrowserPanel({
 						</Button>
 					)}
 				</div>
+				{activity && (
+					<Button
+						variant="ghost"
+						size="icon-field"
+						className="group/stop shrink-0"
+						aria-label="停止智能体操作"
+						aria-description={activityLabel}
+						title={`${activityLabel}，点击停止`}
+						onClick={() => void command('pageStop', { task: activity.task })}
+					>
+						<span
+							aria-hidden="true"
+							className="flex group-hover/stop:hidden
+								group-focus-visible/stop:hidden"
+						>
+							{activity.status === 'pagePrivate' ? (
+								<LockKeyhole />
+							) : activity.status === 'pagePaused' ? (
+								<Pause />
+							) : (
+								<Orb variant="B4" size={20} />
+							)}
+						</span>
+						<Square
+							aria-hidden="true"
+							className="hidden size-3 fill-current group-hover/stop:block
+								group-focus-visible/stop:block"
+						/>
+					</Button>
+				)}
 				<DropdownMenu>
 					<DropdownMenuTrigger asChild>
 						<Button
@@ -989,46 +1025,6 @@ export default function BrowserPanel({
 					className="text-text-secondary p-2 text-xs break-words"
 				>
 					{error}
-				</div>
-			)}
-			{activity && (
-				<div
-					className="border-hairline flex flex-wrap items-center gap-2 border-b
-						p-2 text-xs"
-				>
-					<div
-						role="status"
-						className="flex min-w-0 grow basis-36 items-center gap-2"
-					>
-						<span
-							aria-hidden="true"
-							className="text-text-secondary flex shrink-0"
-						>
-							{activity.status === 'pagePrivate' ? (
-								<LockKeyhole size={18} />
-							) : activity.status === 'pagePaused' ? (
-								<Pause size={18} />
-							) : (
-								<Orb variant="B4" size={18} />
-							)}
-						</span>
-						<span className="min-w-0 break-words">
-							{activity.status === 'pagePrivate'
-								? '请完成敏感输入，离开输入框后自动继续'
-								: activity.status === 'pagePaused'
-									? '已暂停，等待你完成操作'
-									: '智能体正在操作'}
-						</span>
-					</div>
-					<Button
-						size="sm"
-						variant="ghost"
-						className="ml-auto shrink-0"
-						onClick={() => void command('pageStop', { task: activity.task })}
-					>
-						<Square aria-hidden="true" className="size-3 fill-current" />
-						停止
-					</Button>
 				</div>
 			)}
 			{!valid ? (

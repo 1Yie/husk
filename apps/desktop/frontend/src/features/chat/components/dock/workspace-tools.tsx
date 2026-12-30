@@ -22,14 +22,12 @@ import { bindingLabel } from '@/lib/shortcuts';
 import { useShortcutStore } from '@/lib/shortcuts-store';
 import {
 	FOCUS_RING,
-	SURFACE_INPUT,
-	SURFACE_OVERLAY,
 	SURFACE_OVERLAY_HOVER,
 	SURFACE_OVERLAY_SELECTED,
 } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import { useWorkspaceNavigation, webAddress } from '@/lib/workspace-navigation';
-import { splitPath } from './panel-ui';
+import { DOCK_GLYPH_LANE, DOCK_ROW, splitPath } from './panel-ui';
 
 const MAX_RESULTS = 8;
 
@@ -97,8 +95,7 @@ type OmniboxItem =
 	| { kind: 'url'; key: string; url: string }
 	| { kind: 'file'; key: string; file: FileItem };
 
-/** The dock's launcher: omnibox for files & URLs plus a quiet 4-tile grid
- *  matching Husk's monochrome surface hierarchy. */
+/** The dock's launcher: unified command-palette surface for files, URLs, and workspace tools. */
 export const WorkspaceTools = memo(function WorkspaceTools({
 	root,
 	hasChanges,
@@ -280,48 +277,55 @@ export const WorkspaceTools = memo(function WorkspaceTools({
 	const showDropdown =
 		focused && trimmed.length > 0 && (results.length > 0 || noFileMatch);
 	const changesStatus = !officeMode ? changesDescription : undefined;
+	const workspaceName = root
+		? root.split(/[\\/]/).filter(Boolean).pop() || root
+		: '工作区';
 
-	const tile = cn(
-		`group flex min-h-[82px] cursor-pointer flex-col justify-between rounded-2xl
-		border border-transparent bg-[var(--husk-n100)] p-3.5 text-left
-		transition-[background-color,border-color,box-shadow,color] duration-150
-		select-none enabled:hover:border-hairline enabled:hover:bg-card
-		enabled:hover:shadow-xs dark:border-[var(--husk-subtle-border)]
-		dark:bg-[var(--husk-card)] dark:enabled:hover:bg-[var(--husk-hover)]
-		disabled:cursor-default disabled:opacity-45 motion-reduce:transition-none`,
+	const actionCls = cn(
+		DOCK_ROW,
+		`h-9 rounded-lg px-2.5 text-[12.5px] disabled:cursor-default
+		disabled:opacity-45 disabled:hover:bg-transparent`,
 		FOCUS_RING
 	);
-	const iconCls =
-		'text-text-secondary transition-colors group-enabled:group-hover:text-text-primary';
-	const tileLabel =
-		'text-text-primary truncate text-[13px] leading-snug font-medium';
 	const kbdCls =
-		'border-hairline bg-[var(--husk-n50)] text-text-muted rounded-sm border px-1.5 py-0.5 text-[10px] leading-none [font-family:inherit]';
+		'border-hairline bg-[var(--husk-subtle-surface)] text-text-muted inline-flex h-[18px] shrink-0 items-center rounded border px-1.5 text-[10px] leading-none [font-family:inherit]';
 
 	return (
 		<div
-			className="@container flex min-h-full w-full flex-col justify-center px-4
-				pt-6 pb-12"
+			className="flex min-h-full w-full flex-col px-5 pt-[min(14vh,96px)] pb-10"
 		>
-			<div className="mx-auto flex w-full max-w-[560px] flex-col gap-6">
+			<div className="mx-auto flex w-full max-w-[380px] flex-col gap-3">
 				<h2 className="sr-only">工作区工具</h2>
 
-				{/* Omnibox — Codex-inspired rounded search/URL bar in Husk's input surface */}
-				<div ref={omniboxRef} className="relative w-full">
-					<div
-						className={cn(
-							SURFACE_INPUT,
-							`flex h-11 w-full items-center gap-2.5 rounded-full border px-4
-							shadow-xs transition-[border-color,box-shadow]
-							focus-within:border-neutral-400 focus-within:ring-[3px]
-							focus-within:ring-[color-mix(in_srgb,var(--husk-n950)_10%,transparent)]`
-						)}
+				{/* Quiet workspace label */}
+				<div className="flex flex-col gap-0.5 px-1">
+					<span
+						className="text-text-primary truncate text-[15px] font-semibold
+							tracking-tight"
 					>
-						<Search
-							size={15}
-							className="text-text-muted shrink-0"
-							aria-hidden="true"
-						/>
+						{workspaceName}
+					</span>
+					<span
+						className="text-text-muted truncate font-mono text-[11px]"
+						title={root || undefined}
+					>
+						{root || '未选择工作区'}
+					</span>
+				</div>
+
+				{/* Single unified command-palette launcher surface */}
+				<div
+					ref={omniboxRef}
+					className="bg-card border-hairline overflow-hidden rounded-2xl border
+						shadow-xs"
+				>
+					<div
+						className="border-hairline flex h-10 w-full items-center gap-2
+							border-b px-4"
+					>
+						<span className={cn(DOCK_GLYPH_LANE, 'text-text-muted')}>
+							<Search size={14} aria-hidden="true" />
+						</span>
 						<input
 							ref={inputRef}
 							type="text"
@@ -373,26 +377,22 @@ export const WorkspaceTools = memo(function WorkspaceTools({
 									inputRef.current?.focus();
 								}}
 								className="text-text-muted hover:text-text-primary flex size-5
-									shrink-0 cursor-pointer items-center justify-center
-									rounded-full transition-colors"
+									shrink-0 cursor-pointer items-center justify-center rounded-md
+									transition-colors"
 							>
 								<X size={13} aria-hidden="true" />
 							</button>
 						)}
 					</div>
 
-					{showDropdown && (
+					{showDropdown ? (
 						<div
 							role="listbox"
 							aria-label="快速打开建议"
-							className={cn(
-								SURFACE_OVERLAY,
-								`shadow-popup absolute inset-x-0 top-full z-20 mt-1.5 max-h-64
-								overflow-y-auto overscroll-contain p-1`
-							)}
+							className="max-h-64 overflow-y-auto overscroll-contain p-1.5"
 						>
 							{noFileMatch ? (
-								<p className="text-text-muted px-2.5 py-2 text-[12px]">
+								<p className="text-text-muted px-2.5 py-2.5 text-[12px]">
 									未找到匹配文件
 								</p>
 							) : (
@@ -412,8 +412,8 @@ export const WorkspaceTools = memo(function WorkspaceTools({
 												selectResult(item);
 											}}
 											className={cn(
-												`flex w-full cursor-pointer items-center gap-2
-													rounded-lg px-2.5 py-1.5 text-left text-[12.5px]
+												`flex h-8 w-full cursor-pointer items-center gap-2
+													rounded-lg px-2.5 text-left text-[12.5px]
 													transition-colors`,
 												selected
 													? SURFACE_OVERLAY_SELECTED
@@ -422,11 +422,13 @@ export const WorkspaceTools = memo(function WorkspaceTools({
 										>
 											{item.kind === 'url' ? (
 												<>
-													<Globe
-														size={14}
-														className="text-text-secondary shrink-0"
-														aria-hidden="true"
-													/>
+													<span className={DOCK_GLYPH_LANE}>
+														<Globe
+															size={14}
+															className="text-text-secondary shrink-0"
+															aria-hidden="true"
+														/>
+													</span>
 													<span
 														className="text-text-primary min-w-0 flex-1 truncate
 															font-medium"
@@ -443,10 +445,12 @@ export const WorkspaceTools = memo(function WorkspaceTools({
 												</>
 											) : (
 												<>
-													<WorkspaceFileIcon
-														name={item.file.name}
-														className="shrink-0"
-													/>
+													<span className={DOCK_GLYPH_LANE}>
+														<WorkspaceFileIcon
+															name={item.file.name}
+															className="shrink-0"
+														/>
+													</span>
 													<span
 														className="text-text-primary shrink-0 font-medium"
 													>
@@ -467,115 +471,103 @@ export const WorkspaceTools = memo(function WorkspaceTools({
 								})
 							)}
 						</div>
-					)}
-				</div>
-
-				{/* Action section */}
-				<div className="flex flex-col gap-2.5">
-					<div className="flex items-center justify-between gap-3 px-0.5">
-						<span className="text-text-secondary text-[12px] font-medium">
-							打开
-						</span>
-						<span
-							className="text-text-muted min-w-0 truncate text-[11px]"
-							title={root}
-						>
-							{root || '选择项目，或直接打开本机终端'}
-						</span>
-					</div>
-
-					<div
-						className={cn(
-							'grid grid-cols-2 gap-2.5',
-							officeMode ? '@[320px]:grid-cols-3' : '@[400px]:grid-cols-4'
-						)}
-					>
-						<button
-							type="button"
-							className={tile}
-							aria-label="预览工作区文件"
-							title={root ? '浏览工作区文件' : '先选择一个工作区'}
-							disabled={!root && !onOpenWorkspace}
-							onClick={() => {
-								if (!root) {
-									onOpenWorkspace?.();
-									return;
-								}
-								onFiles();
-							}}
-						>
-							<span className="flex w-full items-center justify-between gap-1">
-								<FolderOpen size={16} className={iconCls} aria-hidden="true" />
-								{filesShortcut && <kbd className={kbdCls}>{filesShortcut}</kbd>}
-							</span>
-							<span className={tileLabel}>文件</span>
-						</button>
-
-						<button
-							type="button"
-							className={tile}
-							aria-label="打开浏览器"
-							title="在侧栏打开并浏览网页"
-							onClick={onBrowser}
-						>
-							<span className="flex w-full items-center justify-between gap-1">
-								<Globe size={16} className={iconCls} aria-hidden="true" />
-							</span>
-							<span className={tileLabel}>浏览器</span>
-						</button>
-
-						{!officeMode && (
+					) : (
+						<div className="flex flex-col gap-0.5 p-1.5">
 							<button
 								type="button"
-								className={tile}
-								aria-label="查看工作区改动"
-								title={changesStatus ?? '查看工作区改动'}
-								onClick={onReview}
-								disabled={!hasChanges}
+								className={actionCls}
+								aria-label="预览工作区文件"
+								title={root ? '浏览工作区文件' : '先选择一个工作区'}
+								disabled={!root && !onOpenWorkspace}
+								onClick={() => {
+									if (!root) {
+										onOpenWorkspace?.();
+										return;
+									}
+									onFiles();
+								}}
 							>
-								<span className="flex w-full items-center justify-between gap-1">
-									<FileDiff size={16} className={iconCls} aria-hidden="true" />
-									{hasChanges && changesCount > 0 && (
+								<span className={cn(DOCK_GLYPH_LANE, 'text-text-secondary')}>
+									<FolderOpen size={15} aria-hidden="true" />
+								</span>
+								<span className="min-w-0 flex-1 truncate font-medium">
+									文件
+								</span>
+								{filesShortcut && <kbd className={kbdCls}>{filesShortcut}</kbd>}
+							</button>
+
+							<button
+								type="button"
+								className={actionCls}
+								aria-label="打开浏览器"
+								title="在侧栏打开并浏览网页"
+								onClick={onBrowser}
+							>
+								<span className={cn(DOCK_GLYPH_LANE, 'text-text-secondary')}>
+									<Globe size={15} aria-hidden="true" />
+								</span>
+								<span className="min-w-0 flex-1 truncate font-medium">
+									浏览器
+								</span>
+							</button>
+
+							{!officeMode && (
+								<button
+									type="button"
+									className={actionCls}
+									aria-label="查看工作区改动"
+									title={changesStatus ?? '查看工作区改动'}
+									onClick={onReview}
+									disabled={!hasChanges}
+								>
+									<span className={cn(DOCK_GLYPH_LANE, 'text-text-secondary')}>
+										<FileDiff size={15} aria-hidden="true" />
+									</span>
+									<span className="min-w-0 flex-1 truncate font-medium">
+										改动
+									</span>
+									{hasChanges && changesCount > 0 ? (
 										<span
-											className="text-text-secondary rounded-full
-												bg-[color-mix(in_srgb,var(--husk-n300)_45%,transparent)]
-												px-1.5 py-0.5 font-mono text-[10px] leading-none
-												tabular-nums"
+											className="border-hairline text-text-secondary inline-flex
+												h-[18px] shrink-0 items-center rounded border
+												bg-[var(--husk-subtle-surface)] px-1.5 font-mono
+												text-[10px] leading-none tabular-nums"
 										>
 											{changesCount}
 										</span>
-									)}
-								</span>
-								<span className={tileLabel}>改动</span>
-							</button>
-						)}
+									) : changesStatus ? (
+										<span
+											className="text-text-muted max-w-[160px] shrink-0 truncate
+												text-[11px]"
+										>
+											{changesStatus}
+										</span>
+									) : null}
+								</button>
+							)}
 
-						<button
-							type="button"
-							className={tile}
-							aria-label="打开终端"
-							title="打开本机终端"
-							onClick={() => openTerminal(true)}
-						>
-							<span className="flex w-full items-center justify-between gap-1">
-								<SquareTerminal
-									size={16}
-									data-icon="square-terminal"
-									className={iconCls}
-									aria-hidden="true"
-								/>
+							<button
+								type="button"
+								className={actionCls}
+								aria-label="打开终端"
+								title="打开本机终端"
+								onClick={() => openTerminal(true)}
+							>
+								<span className={cn(DOCK_GLYPH_LANE, 'text-text-secondary')}>
+									<SquareTerminal
+										size={15}
+										data-icon="square-terminal"
+										aria-hidden="true"
+									/>
+								</span>
+								<span className="min-w-0 flex-1 truncate font-medium">
+									终端
+								</span>
 								{terminalShortcut && (
 									<kbd className={kbdCls}>{terminalShortcut}</kbd>
 								)}
-							</span>
-							<span className={tileLabel}>终端</span>
-						</button>
-					</div>
-
-					{changesStatus && (
-						<p className="text-text-muted px-0.5 text-[11px] leading-4">
-							{changesStatus}
-						</p>
+							</button>
+						</div>
 					)}
 				</div>
 			</div>
