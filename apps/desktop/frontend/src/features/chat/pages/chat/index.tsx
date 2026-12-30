@@ -1,3 +1,7 @@
+import {
+	OpenUISession,
+	type UISession,
+} from '@/features/chat/components/openui/session';
 // Chat page — the conversation column of the main window: window title
 // bar (with the git/usage meter), the scrollable stream, and the composer.
 import {
@@ -506,6 +510,33 @@ export function ChatPage({
 		}
 	}, [artifacts, view.turnOpen, handleOpenWorkspaceFile, sessionKey]);
 
+	const uiSession = useMemo<UISession | null>(() => {
+		if (!sessionId || !workspaceRoot) return null;
+		const current = () => viewNow(workspaceRoot, sessionId);
+		return {
+			key: JSON.stringify([workspaceRoot, sessionId]),
+			view: current,
+			subscribe: useAgentStore.subscribe,
+			send: async (message) => {
+				const live = current();
+				if (onSendBlocked) {
+					onSendBlocked();
+					throw Error('当前会话暂时无法发送');
+				}
+				if (
+					!live ||
+					loading ||
+					live.historyConflict ||
+					live.streaming ||
+					live.turnOpen ||
+					live.pendingQuestion
+				)
+					throw Error('请等待当前回合结束后再发送');
+				await sendPrompt(message, { root: workspaceRoot, id: sessionId });
+			},
+		};
+	}, [workspaceRoot, sessionId, loading, onSendBlocked]);
+
 	return (
 		<WorkspaceNavigationContext.Provider value={navigation}>
 			<TitleBar
@@ -569,36 +600,38 @@ export function ChatPage({
 							className="relative flex min-h-0 min-w-0 flex-1 flex-col
 								transition-[flex-basis,margin] duration-300 ease-out"
 						>
-							<ChatStream
-								// Remount per session — scroll position, pin state, landing
-								// flag and the windowing shell state are all per-session.
-								key={sessionKey}
-								view={view}
-								bottomPad={composerH + 24}
-								composerH={composerH}
-								loading={loading}
-								onSendBlocked={onSendBlocked}
-								sessionKey={sessionKey}
-								hasMore={hasMore}
-								onLoadOlder={onLoadOlder}
-								dockOpen={dockFilesShown}
-								dockCount={activeDockCount}
-								dockTab={activeDockTab}
-								dockAdds={dockAdds}
-								dockDels={dockDels}
-								onToggleDock={workspaceRoot ? handleToggleDock : undefined}
-								jobs={jobsSummary}
-								jobsOpen={jobsShown}
-								onToggleJobs={workspaceRoot ? handleToggleJobs : undefined}
-								subagents={sessionChildren}
-								subagentsOpen={subagentsShown}
-								onToggleSubagents={
-									workspaceRoot ? handleToggleSubagents : undefined
-								}
-								suppressPills={mentionOpen}
-								workspaceRoot={workspaceRoot}
-								onOpenWorkspaceFile={handleOpenWorkspaceFile}
-							/>
+							<OpenUISession.Provider value={uiSession}>
+								<ChatStream
+									// Remount per session — scroll position, pin state, landing
+									// flag and the windowing shell state are all per-session.
+									key={sessionKey}
+									view={view}
+									bottomPad={composerH + 24}
+									composerH={composerH}
+									loading={loading}
+									onSendBlocked={onSendBlocked}
+									sessionKey={sessionKey}
+									hasMore={hasMore}
+									onLoadOlder={onLoadOlder}
+									dockOpen={dockFilesShown}
+									dockCount={activeDockCount}
+									dockTab={activeDockTab}
+									dockAdds={dockAdds}
+									dockDels={dockDels}
+									onToggleDock={workspaceRoot ? handleToggleDock : undefined}
+									jobs={jobsSummary}
+									jobsOpen={jobsShown}
+									onToggleJobs={workspaceRoot ? handleToggleJobs : undefined}
+									subagents={sessionChildren}
+									subagentsOpen={subagentsShown}
+									onToggleSubagents={
+										workspaceRoot ? handleToggleSubagents : undefined
+									}
+									suppressPills={mentionOpen}
+									workspaceRoot={workspaceRoot}
+									onOpenWorkspaceFile={handleOpenWorkspaceFile}
+								/>
+							</OpenUISession.Provider>
 
 							{/* Bottom gradient mask: subtle, soft dissolve behind the floating composer */}
 							<div

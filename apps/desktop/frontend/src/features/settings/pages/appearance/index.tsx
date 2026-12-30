@@ -432,7 +432,7 @@ export function AppearanceSettings() {
 					<KvListContent>
 						<SettingRow
 							title="回答展示"
-							description="自动模式下，工作模式优先用图表展示数据，其他对话按需使用"
+							description="自动模式会按需生成图表、可交互的表单或选项。输入的内容保存在本机，确认后才发送。"
 							icon={<PanelRight className="h-4 w-4" />}
 							wideControl
 						>

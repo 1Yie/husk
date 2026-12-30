@@ -30,6 +30,7 @@ function applyContrast(v: number) {
 }
 
 export function applyAppearance(cfg: AppearanceConfig) {
+	currentAppearance = cfg;
 	const root = document.documentElement;
 	root.dataset.replyDisplay = cfg.reply_display ?? 'auto';
 	const dark = isDarkMode(cfg);
@@ -74,7 +75,7 @@ export function applyAppearance(cfg: AppearanceConfig) {
 	document.body.style.color = fg ?? '';
 }
 
-let listener: ((e: MediaQueryListEvent) => void) | null = null;
+let currentAppearance: AppearanceConfig | undefined;
 let unlistenChanged: (() => void) | null = null;
 
 /** Cross-window sync — the settings window writes `appearance.json` then
@@ -95,16 +96,9 @@ async function handleAppearanceChanged() {
  *  the old wiring. */
 export function initAppearance(cfg: AppearanceConfig): () => void {
 	applyAppearance(cfg);
-	if (listener) mq.removeEventListener('change', listener);
 	if (unlistenChanged) unlistenChanged();
-
-	if (cfg.theme_mode === 'system') {
-		const onChange = () => applyAppearance(cfg);
-		mq.addEventListener('change', onChange);
-		listener = onChange;
-	} else {
-		listener = null;
-	}
+	mq.removeEventListener('change', refreshSystemTheme);
+	mq.addEventListener('change', refreshSystemTheme);
 
 	// Re-read + re-apply whenever any window persists a change.
 	void listen(APPEARANCE_CHANGED, handleAppearanceChanged).then((u) => {
@@ -112,9 +106,14 @@ export function initAppearance(cfg: AppearanceConfig): () => void {
 	});
 
 	return () => {
-		if (listener) mq.removeEventListener('change', listener);
+		mq.removeEventListener('change', refreshSystemTheme);
 		if (unlistenChanged) unlistenChanged();
 	};
+}
+
+function refreshSystemTheme() {
+	if (currentAppearance?.theme_mode === 'system')
+		applyAppearance(currentAppearance);
 }
 
 /** Settings window calls this after persisting — broadcasts to every

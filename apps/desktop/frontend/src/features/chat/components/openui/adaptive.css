@@ -1,0 +1,400 @@
+@reference '../../../../index.css';
+
+.hui-adaptive,
+.hui-plain {
+	container-type: inline-size;
+	margin: 12px 0;
+	min-width: 0;
+	max-width: 100%;
+	color: var(--husk-fg);
+	font-size: 14px;
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+	font-variant-numeric: tabular-nums;
+}
+.hui-plain {
+	white-space: pre-wrap;
+}
+.hui-content {
+	min-width: 0;
+	/* Leave room for focus rings and card shadows inside the scroll boundary. */
+	padding: 4px;
+	margin: -4px;
+	overflow: auto;
+}
+.hui-content :is(.openui-card-card, .openui-card-sunk, .hui-inline-dialog) {
+	border-radius: var(--openui-radius-xl);
+	border: 1px solid var(--husk-border);
+	background: var(--husk-card);
+	padding: clamp(12px, 3.2cqw, 16px);
+	box-shadow: var(--openui-shadow-s);
+}
+.hui-content .openui-card-sunk {
+	background: var(--husk-panel);
+	box-shadow: none;
+}
+.hui-content .openui-card-clear {
+	padding: 0;
+	border: 0;
+}
+.hui-content .husk-visual {
+	margin: 0;
+}
+.hui-content :is(.openui-card-sunk, .openui-card-card) > .husk-visual {
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+}
+.hui-content
+	:is(
+		.hui-stack,
+		.hui-row,
+		.hui-row > div > *,
+		.hui-stack > div > *,
+		.openui-card > *,
+		[role='tabpanel'] > *
+	) {
+	min-width: 0;
+	max-width: 100%;
+}
+.hui-content .hui-row > div {
+	flex-wrap: wrap !important;
+}
+.hui-content .hui-row > div > :is(.openui-card, .hui-stack, .husk-visual) {
+	flex: 1 1 min(215px, 100%) !important;
+}
+.hui-content :is(input, textarea, button) {
+	max-width: 100%;
+}
+.hui-content .openui-buttons {
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.hui-content :is(.openui-table-cell, .openui-table-head) {
+	padding: 9px 12px;
+}
+.hui-content .openui-table-head {
+	background: var(--husk-panel);
+	font-weight: 500;
+}
+.hui-content .openui-table-row:nth-child(even) {
+	background: transparent;
+}
+.hui-content .openui-table-row:hover {
+	background: var(--husk-subtle-surface-hover);
+}
+.hui-content .openui-accordion-trigger {
+	font: var(--openui-text-body-default-heavy);
+}
+.hui-content .openui-tag {
+	font-size: 12px;
+	font-weight: 500;
+	border-radius: var(--openui-radius-m);
+}
+.hui-content .openui-chip-item {
+	border-radius: 999px;
+	font-size: 13px;
+	min-height: 30px;
+	padding-inline: 12px;
+}
+.hui-content .openui-chip-item--selected {
+	color: var(--husk-n50);
+	background: var(--husk-n900);
+}
+.hui-content
+	:is(.openui-checkbox-item-description, .openui-radio-item-description) {
+	font-size: 12px;
+	color: var(--husk-fg-muted);
+}
+.hui-content
+	:is(.openui-checkbox-item-container, .openui-radio-item-container) {
+	overflow: visible;
+}
+.hui-content .openui-checkbox-item-root[data-state='checked'] {
+	border-color: var(--husk-n900);
+}
+.hui-content
+	:is(
+		.openui-input,
+		.openui-select-trigger,
+		.openui-date-picker-renderer-floating-input-container
+	) {
+	background: var(--husk-card);
+	border: 1px solid var(--husk-border);
+	border-radius: var(--openui-radius-xl);
+	box-shadow: var(--openui-shadow-s);
+	min-height: 36px;
+}
+.hui-content
+	:is(
+		.openui-input:focus,
+		.openui-date-picker-renderer-floating-input-container-open
+	) {
+	border-color: var(--husk-focus);
+	box-shadow: 0 0 0 3px var(--husk-subtle-track);
+}
+.hui-content [aria-invalid='true'],
+.hui-content div:has(> textarea[aria-invalid='true']) {
+	border-color: var(--husk-error);
+}
+.openui-select-content[class*='openui-theme-portal-'],
+:is(.hui-adaptive, [class*='openui-theme-portal-'])
+	.openui-date-picker-renderer-floating-menu {
+	border: 1px solid var(--husk-border);
+	background: var(--husk-card);
+	box-shadow: var(--openui-shadow-l);
+	border-radius: var(--openui-radius-xl);
+	max-width: calc(100vw - 16px);
+	overflow: auto;
+}
+/* Keep the SDK's numerical editor, stepped values and range validation. */
+.hui-content .openui-slider-block__header {
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.hui-content .openui-slider-block__label {
+	font-weight: 500;
+}
+.hui-content .openui-slider-container {
+	background: var(--husk-n200);
+	height: 6px;
+	border-radius: 999px;
+}
+.hui-content .openui-slider-track {
+	height: 6px;
+}
+.hui-content .openui-slider-range:not(.openui-slider-range--at-min) {
+	background: var(--husk-accent);
+}
+.hui-content .openui-slider-thumb {
+	border-radius: 50%;
+}
+.hui-content .openui-slider-thumb-handle {
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	background: var(--husk-n900);
+}
+.hui-content .openui-slider-thumb-handle-inner {
+	visibility: hidden;
+}
+.hui-content .openui-slider-root {
+	min-width: 0;
+	cursor: pointer;
+}
+:is(.hui-adaptive, [class*='openui-theme-portal-'])
+	:is(button[class*='openui-'], .openui-slider-thumb, summary):focus-visible,
+.hui-scroll button:focus-visible {
+	outline: 2px solid color-mix(in srgb, var(--husk-accent) 55%, transparent);
+	outline-offset: 1px;
+}
+/* Both SDK tooltip types portal to body, outside .hui-adaptive.
+   Match TooltipContent's bubble in both themes without affecting menus. */
+.openui-portal-tooltip .openui-chart-tooltip,
+.openui-tooltip-content[class*='openui-theme-portal-'] {
+	@apply dark:bg-card rounded-md border border-zinc-700/60 bg-neutral-900 px-2.5
+		py-1 text-xs text-zinc-50 shadow-md select-none;
+	font-family: var(--openui-font-body);
+	outline: none;
+	overflow-wrap: anywhere;
+}
+.openui-tooltip-content
+	:is(.openui-tooltip-heading, .openui-tooltip-text-content) {
+	font: inherit;
+	color: inherit;
+}
+.openui-tooltip-content .openui-tooltip-heading {
+	font-weight: 550;
+}
+.openui-portal-tooltip .openui-chart-tooltip {
+	width: max-content;
+	min-width: min(128px, calc(100vw - 16px));
+	max-width: min(18rem, calc(100vw - 16px));
+	padding-block: 8px;
+	gap: 5px;
+}
+.openui-portal-tooltip .openui-chart-tooltip-label {
+	color: inherit;
+	font: inherit;
+	font-weight: 550;
+}
+.openui-portal-tooltip .openui-chart-tooltip-label:empty,
+.openui-portal-tooltip .openui-chart-tooltip-content-item-separator {
+	display: none;
+}
+/* One shared value column, including the SDK's vertical one/two-series layout. */
+.openui-portal-tooltip .openui-chart-tooltip-content {
+	min-width: 0;
+	grid-template-columns: 7px minmax(0, 1fr) fit-content(55%);
+	align-items: center;
+	gap: 4px 8px;
+	color: inherit;
+	background: transparent;
+	font: inherit;
+}
+.openui-portal-tooltip
+	:is(
+		.openui-chart-tooltip-content-item,
+		.openui-chart-tooltip-content-value-wrapper
+	) {
+	display: contents;
+	line-height: inherit;
+}
+.openui-portal-tooltip .openui-chart-tooltip-content-indicator {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	margin: 0;
+	box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 20%, transparent);
+}
+.openui-portal-tooltip
+	:is(
+		.openui-chart-tooltip-content-label,
+		.openui-chart-tooltip-content-view-more
+	) {
+	min-width: 0;
+	font: inherit;
+	color: color-mix(in srgb, currentColor 78%, transparent);
+}
+.openui-portal-tooltip .openui-chart-tooltip-content-value {
+	min-width: 0;
+	white-space: normal;
+	text-align: right;
+	font: inherit;
+	font-weight: 550;
+	font-variant-numeric: tabular-nums;
+	color: inherit;
+}
+.hui-adaptive pre {
+	white-space: pre-wrap;
+	max-height: 16rem;
+	overflow: auto;
+}
+.hui-content .hui-inline-dialog header,
+.hui-actions {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.hui-actions {
+	justify-content: flex-end;
+}
+.hui-review,
+.hui-errors {
+	padding: 12px;
+	margin-top: 10px;
+	border-radius: var(--openui-radius-xl, 18px);
+	background: var(--husk-panel);
+	border: 1px solid var(--husk-border);
+	font-size: 13px;
+}
+.hui-review {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 10px;
+}
+.hui-notice {
+	font-size: 12px;
+	color: var(--husk-fg-secondary);
+	margin: 6px 0;
+}
+.hui-errors summary {
+	cursor: pointer;
+}
+.hui-errors[open] > * + * {
+	margin-top: 8px;
+}
+@container (max-width:420px) {
+	.hui-content .hui-row > div > :is(.openui-card, .hui-stack, .husk-visual) {
+		flex-basis: 100% !important;
+	}
+	.hui-content .openui-card[style*='flex-direction: row'] {
+		flex-wrap: wrap !important;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	:is(.hui-adaptive, .husk-visual, [class*='openui-theme-portal-']) * {
+		animation-duration: 0.01ms !important;
+		transition-duration: 0.01ms !important;
+	}
+}
+
+/* Keep the carousel controls inside the answer at every container width. */
+.hui-content .openui-carousel-button {
+	border: 1px solid var(--husk-border);
+	border-radius: var(--openui-radius-full, 50%);
+	background: var(--husk-card);
+	color: var(--husk-fg);
+	box-shadow: var(--openui-shadow-s);
+}
+.hui-content .openui-carousel-button-left {
+	left: 4px;
+}
+.hui-content .openui-carousel-button-right {
+	right: 4px;
+}
+.hui-content .openui-carousel .openui-carousel-item {
+	width: min(280px, 80cqw);
+}
+
+.hui-content [data-streamdown='code-block'] {
+	margin-block: 0;
+}
+
+/* The SDK paints a decorative stripe inside each bar. Leave axes, grid,
+   reference lines and hover marks intact. */
+.hui-content
+	:is(
+		.openui-bar-chart-internal-line,
+		.openui-horizontal-bar-chart-internal-line,
+		.openui-mini-bar-chart-inner-line,
+		.openui-segmented-bar-segment-line
+	) {
+	display: none;
+}
+
+/* WebKit positions the hanging baseline on the axis for CJK tspans.
+   Use a consistent alphabetic baseline below the plot in both engines. */
+.hui-content svg text[dominant-baseline='hanging'][class*='-x-tick'] {
+	dominant-baseline: alphabetic;
+	translate: 0 1em;
+}
+
+/* The SDK leaves two square corners for an attached footer. Husk renders
+   this table on its own. Follow its inner curve when a corner cell is edited. */
+.hui-content .openui-editable-table-wrapper {
+	border-radius: var(--openui-radius-xl);
+	--hui-cell-radius: calc(var(--openui-radius-xl) - 1px);
+}
+.hui-content
+	tbody
+	tr:last-child
+	td:first-child
+	.openui-editable-table-cell-base {
+	border-bottom-left-radius: var(--hui-cell-radius);
+}
+.hui-content
+	tbody
+	tr:last-child
+	td:last-child
+	.openui-editable-table-cell-base {
+	border-bottom-right-radius: var(--hui-cell-radius);
+}
+.hui-content
+	tbody
+	tr:last-child
+	td:is(:first-child, :last-child)
+	.openui-editable-table-cell-base {
+	& > [class^='openui-editable-table-cell-outline-'] {
+		display: none;
+	}
+	&:has(> .openui-editable-table-cell-outline-top-selected) {
+		box-shadow: inset 0 0 0 1px var(--openui-border-interactive-selected);
+	}
+	&:has(> .openui-editable-table-cell-outline-top-editing) {
+		box-shadow: inset 0 0 0 1.5px var(--openui-border-interactive-selected);
+	}
+}

@@ -1,4 +1,5 @@
 import { copyAnswer } from '../openui/protocol';
+import { OpenUISession } from '../openui/session';
 import {
 	memo,
 	createContext,
@@ -437,10 +438,19 @@ function TurnFooter({
 	const [copied, setCopied] = useState(false);
 	const [retryOpen, setRetryOpen] = useState(false);
 	const [undoOpen, setUndoOpen] = useState(false);
+	const uiSession = useContext(OpenUISession);
 	const copy = async () => {
 		if (!copyText) return;
 		try {
-			await navigator.clipboard.writeText(copyText);
+			const containsProgram =
+				align === 'start' &&
+				/^ {0,3}(?:`{3,}|~{3,})[ \t]*openui(?:-lang|-patch)?[ \t]*$/m.test(
+					copyText
+				);
+			const output = containsProgram
+				? (await import('../openui/adaptive')).copyPrograms(copyText, uiSession)
+				: copyText;
+			await navigator.clipboard.writeText(output);
 			setCopied(true);
 			setTimeout(() => setCopied(false), 1200);
 		} catch {

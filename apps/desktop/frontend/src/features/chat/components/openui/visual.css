@@ -16,29 +16,13 @@
 	flex: 1;
 	min-width: 0;
 }
-.husk-visual button {
-	cursor: pointer;
-	color: inherit;
-	font: inherit;
-}
 .hui-switch {
 	display: flex;
 	flex: none;
-	gap: 2px;
-	padding: 2px;
-	border-radius: 8px;
-	background: var(--husk-panel);
-	font-size: 11px;
-}
-.hui-switch button {
-	border-radius: 6px;
-	padding: 2px 9px;
+	padding: 3px;
+	border-radius: 10px;
+	background: var(--husk-n100);
 	color: var(--husk-fg-muted);
-}
-.hui-switch button[aria-pressed='true'] {
-	background: var(--husk-active);
-	color: var(--husk-fg);
-	box-shadow: 0 1px 3px rgb(0 0 0 / 0.1);
 }
 .husk-visual dl {
 	display: flex;
@@ -184,14 +168,54 @@
 	font-size: 13px;
 	margin-bottom: 2px;
 }
-.hui-scroll {
+.hui-data-frame {
+	position: relative;
+	min-width: 0;
+	overflow: hidden;
+	margin-bottom: 6px;
+}
+.hui-data-viewport {
 	max-height: 360px;
-	overflow: auto;
+	width: 100%;
+	overscroll-behavior-x: contain;
+}
+.hui-data-viewport:focus-visible {
+	outline: 2px solid var(--husk-focus);
+	outline-offset: -2px;
+}
+.hui-data-frame:has([data-orientation='horizontal']) .hui-data-viewport > div {
+	padding-bottom: 12px;
+}
+.hui-data-frame:has([data-orientation='vertical']) .hui-data-viewport > div {
+	padding-right: 10px;
+}
+.hui-data-viewport thead {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+}
+.husk-visual .answer-table :is(th, td) {
+	padding: 9px 16px;
+	min-width: 104px;
+}
+.husk-visual .answer-table th:last-child {
+	padding-right: 44px;
+}
+.husk-visual .answer-table thead {
+	background: var(--husk-panel);
+}
+.husk-visual .answer-copy-table {
+	right: 10px;
+	top: 6px;
+}
+.husk-visual .answer-table tbody tr:last-child {
+	border-bottom: 0;
 }
 .hui-scroll table {
+	min-width: 100%;
 	border-collapse: separate;
 	border-spacing: 0;
-	width: 100%;
+	width: max-content;
 	text-align: left;
 	font-size: 12px;
 }
@@ -209,6 +233,9 @@
 	font-weight: 500;
 }
 .hui-scroll button {
+	cursor: pointer;
+	color: inherit;
+	font: inherit;
 	display: flex;
 	align-items: center;
 	gap: 5px;
@@ -218,7 +245,7 @@
 	opacity: 0.55;
 }
 .hui-scroll tbody tr:hover {
-	background: var(--husk-n50);
+	background: var(--husk-subtle-surface-hover);
 }
 @container (max-width:340px) {
 	.hui-bars {

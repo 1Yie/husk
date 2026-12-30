@@ -1,5 +1,6 @@
-import { render, screen, waitFor } from '@testing-library/react';
-import { expect, test } from 'vitest';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { expect, test, vi } from 'vitest';
+import { TestIntersectionObserver } from '@/test/dom';
 import { ReasoningBody } from '../reasoning-body';
 import { MemoStreamdown } from '../markdown-stream';
 
@@ -62,6 +63,25 @@ test('both streaming and completed code keep distinct theme colours', async () =
 		expect(light).not.toBe(dark);
 		unmount();
 	}
+});
+
+test('long reasoning continues on scroll without a load button', () => {
+	const observe = vi
+		.spyOn(TestIntersectionObserver.prototype, 'observe')
+		.mockImplementation(function (this: TestIntersectionObserver, el) {
+			this.targets.add(el);
+		});
+	const text = ['first', 'second', 'last']
+		.map((label) => label + ' paragraph'.repeat(900))
+		.join('\n\n');
+	const { container } = render(<ReasoningBody text={text} />);
+	expect(container).toHaveTextContent('second');
+	expect(container).not.toHaveTextContent('last');
+	expect(screen.queryByRole('button')).toBeNull();
+	const end = observe.mock.calls.at(-1)![0];
+	act(() => TestIntersectionObserver.intersect(end));
+	expect(container).toHaveTextContent('last');
+	expect(screen.queryByRole('button')).toBeNull();
 });
 
 test('the reasoning renderer retains compact prose and themed fences during streaming and replay', () => {

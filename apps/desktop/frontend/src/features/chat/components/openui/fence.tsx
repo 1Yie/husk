@@ -18,21 +18,36 @@ import { Skeleton } from '@/components/ui/skeleton';
 import './frame.css';
 import { chatMarkdownComponents as md } from '../chat-stream/markdown-components';
 
-const Visual = lazy(() => {
-	// The SDK injects a floating inspector in development. Keep the desktop
-	// shell unchanged when the first card is opened under Vite.
-	Reflect.set(globalThis, Symbol.for('openui.devtools.autoMount'), true);
-	return import('./visual');
+export const Visual = lazy(() => import('./visual'));
+const Adaptive = lazy(() => {
+	// Keep SDK tools opt-in in the desktop app. Never publish user content.
+	if (!import.meta.env.VITE_OPENUI_DEVTOOLS)
+		Reflect.set(globalThis, Symbol.for('openui.devtools.autoMount'), true);
+	return import('./adaptive');
 });
-function subscribe(update: () => void) {
-	const observer = new MutationObserver(update);
-	observer.observe(document.documentElement, {
-		attributes: true,
-		attributeFilter: ['data-reply-display'],
-	});
-	return () => observer.disconnect();
+// All mounted answer blocks share one preference observer.
+const displayListeners = new Set<() => void>();
+let displayObserver: MutationObserver | undefined;
+export function subscribeDisplay(update: () => void) {
+	displayListeners.add(update);
+	if (!displayObserver) {
+		displayObserver = new MutationObserver(() =>
+			displayListeners.forEach((listener) => listener())
+		);
+		displayObserver.observe(document.documentElement, {
+			attributes: true,
+			attributeFilter: ['data-reply-display'],
+		});
+	}
+	return () => {
+		displayListeners.delete(update);
+		if (!displayListeners.size) {
+			displayObserver?.disconnect();
+			displayObserver = undefined;
+		}
+	};
 }
-class CardBoundary extends Component<{
+export class CardBoundary extends Component<{
 	children: ReactNode;
 	fallback: ReactNode;
 }> {
@@ -203,22 +218,70 @@ function CardSkeleton({ code, plain }: { code: string; plain: boolean }) {
 	);
 }
 
-export function OpenUIFence({ code, isIncomplete }: CustomRendererProps) {
+export function OpenUIFence({
+	code,
+	isIncomplete,
+	language,
+}: CustomRendererProps) {
 	const plain = useSyncExternalStore(
-		subscribe,
+		subscribeDisplay,
 		() => document.documentElement.dataset.replyDisplay === 'markdown',
 		() => false
 	);
-	const card = parseCard(code, isIncomplete, true);
-	const reason = card
-		? card.fallbackReason
-		: isIncomplete
-			? undefined
-			: 'invalid or unsupported literal';
+	const patch = language === 'openui-patch';
+	const card = patch ? null : parseCard(code, isIncomplete, true);
+	// Keep malformed legacy literals on the strict recovery path. Other
+	// components and multi-statement programs go to the SDK unchanged.
+	const root = /^\s*root\s*=\s*(\w+)\s*\(\s*/.exec(code);
+	const legacy =
+		root &&
+		Object.hasOwn(catalog, root[1]) &&
+		!['Table', 'Steps'].some(
+			(k) => root[1] === k && code[root[0].length] === '['
+		) &&
+		!/^\s*\$?\w+\s*=/m.test(code.slice(root[0].length));
+	const rich =
+		!card &&
+		code.length <= 65536 &&
+		!/^\]\]>openui:/m.test(code) &&
+		(patch ||
+			language === 'openui-lang' ||
+			(!legacy &&
+				root?.[1] !== 'Mutation' &&
+				root?.[1] !== 'Query' &&
+				/^\s*\$?\w+\s*=\s*[\w$]/.test(code)));
+	const reason = rich
+		? undefined
+		: card
+			? card.fallbackReason
+			: isIncomplete
+				? undefined
+				: 'invalid or unsupported literal';
 	useEffect(() => {
 		if (import.meta.env.DEV && reason) console.debug('[OpenUI]', reason);
 	}, [reason]);
 	const loading = <CardSkeleton code={code} plain={plain} />;
+	if (rich)
+		return (
+			<CardBoundary
+				key={isIncomplete ? 'stream' : 'finished'}
+				fallback={
+					<details>
+						<summary>无法显示内容 · 查看原文</summary>
+						<pre>{code}</pre>
+					</details>
+				}
+			>
+				<Suspense fallback={loading}>
+					<Adaptive
+						code={code}
+						patch={patch}
+						streaming={isIncomplete}
+						plain={plain}
+					/>
+				</Suspense>
+			</CardBoundary>
+		);
 	if (!card && isIncomplete && code.length <= 32768) return loading;
 	if (!card)
 		return (
@@ -240,7 +303,7 @@ export function OpenUIFence({ code, isIncomplete }: CustomRendererProps) {
 	return (
 		<CardBoundary fallback={fallback}>
 			<Suspense fallback={loading}>
-				<Visual card={card} streaming={isIncomplete} />
+				<Visual card={card} />
 			</Suspense>
 		</CardBoundary>
 	);

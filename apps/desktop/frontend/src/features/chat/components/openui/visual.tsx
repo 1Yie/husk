@@ -1,11 +1,5 @@
-import { useId, useState } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { useAnswerToggle } from '../chat-stream/history-state';
-import {
-	Renderer,
-	defineComponent,
-	createLibrary,
-} from '@openuidev/react-lang';
-import { z } from 'zod/v4';
 import {
 	ChartColumn as ChartNoAxesColumn,
 	ChartPie,
@@ -27,11 +21,13 @@ import {
 	totalAmount,
 	catalog,
 	change,
-	toSource,
 	type Card,
 	type Cell,
-	type Kind,
 } from './protocol';
+import { DataViewport } from './data-viewport';
+import { palette } from './palette';
+import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/button';
 import './visual.css';
 
 const icons = {
@@ -55,9 +51,20 @@ function sortValue(value: Cell) {
 	if (/^[+-]?\d+(?:\.\d+)?%$/.test(value)) return Number(value.slice(0, -1));
 	return value;
 }
-function Grid({ rows }: { rows: Cell[][] }) {
+export function Grid({ rows }: { rows: Cell[][] }) {
 	const [sort, setSort] = useState<{ col: number; asc: boolean } | null>(null);
-	const [header, ...body] = rows;
+	const [query, setQuery] = useState('');
+	const [page, setPage] = useState(0);
+	const paginate = rows.length > 11;
+	const header = rows[0];
+	const term = paginate ? query.trim().toLowerCase() : '';
+	const body = rows
+		.slice(1)
+		.filter(
+			(row) => !term || row.some((v) => String(v).toLowerCase().includes(term))
+		);
+	const pages = Math.max(1, Math.ceil(body.length / 10));
+	const current = Math.min(page, pages - 1);
 	if (sort)
 		body.sort((a, b) => {
 			const x = sortValue(a[sort.col]),
@@ -70,51 +77,105 @@ function Grid({ rows }: { rows: Cell[][] }) {
 			);
 		});
 	return (
-		<div className="hui-scroll">
-			<table>
-				<thead>
-					<tr>
-						{header.map((name, i) => {
-							const active = sort?.col === i;
-							const Arrow = active
-								? sort.asc
-									? ArrowUp
-									: ArrowDown
-								: ArrowUpDown;
-							return (
-								<th
-									key={i}
-									aria-sort={
-										active ? (sort.asc ? 'ascending' : 'descending') : 'none'
-									}
-								>
-									<button
-										type="button"
-										onClick={() =>
-											setSort(
-												active && !sort.asc ? null : { col: i, asc: !active }
-											)
-										}
-									>
-										{name}
-										<Arrow size={12} />
-									</button>
-								</th>
-							);
-						})}
-					</tr>
-				</thead>
-				<tbody>
-					{body.map((row, i) => (
-						<tr key={i}>
-							{row.map((cell, j) => (
-								<td key={j}>{cell}</td>
+		<>
+			{paginate && (
+				<div className="px-3 pb-2">
+					<Input
+						aria-label="筛选数据"
+						placeholder="筛选数据"
+						value={query}
+						onChange={(event) => {
+							setQuery(event.target.value);
+							setPage(0);
+						}}
+					/>
+				</div>
+			)}
+			<DataViewport>
+				<div className="hui-scroll">
+					<table>
+						<thead>
+							<tr>
+								{header.map((name, i) => {
+									const active = sort?.col === i;
+									const Arrow = active
+										? sort.asc
+											? ArrowUp
+											: ArrowDown
+										: ArrowUpDown;
+									return (
+										<th
+											key={i}
+											aria-sort={
+												active
+													? sort.asc
+														? 'ascending'
+														: 'descending'
+													: 'none'
+											}
+										>
+											<button
+												type="button"
+												onClick={() => {
+													setPage(0);
+													setSort(
+														active && !sort.asc
+															? null
+															: { col: i, asc: !active }
+													);
+												}}
+											>
+												{name}
+												<Arrow size={12} />
+											</button>
+										</th>
+									);
+								})}
+							</tr>
+						</thead>
+						<tbody>
+							{body.slice(current * 10, current * 10 + 10).map((row, i) => (
+								<tr key={i}>
+									{row.map((cell, j) => (
+										<td key={j}>{cell}</td>
+									))}
+								</tr>
 							))}
-						</tr>
-					))}
-				</tbody>
-			</table>
-		</div>
+						</tbody>
+					</table>
+				</div>
+			</DataViewport>
+			{paginate && (
+				<div
+					className="text-text-muted flex flex-wrap items-center gap-1 p-2
+						text-xs"
+				>
+					<span role="status" className="mr-auto pl-1">
+						{body.length
+							? current + 1 + ' / ' + pages + ' · ' + body.length + ' 条'
+							: '没有匹配的数据'}
+					</span>
+					<Button
+						variant="ghost"
+						size="sm"
+						type="button"
+						disabled={!current}
+						onClick={() => setPage(current - 1)}
+					>
+						上一页
+					</Button>
+					<Button
+						variant="ghost"
+						size="sm"
+						type="button"
+						disabled={current >= pages - 1}
+						onClick={() => setPage(current + 1)}
+					>
+						下一页
+					</Button>
+				</div>
+			)}
+		</>
 	);
 }
 
@@ -279,14 +340,6 @@ function Compare({ rows, unit }: Card) {
 	);
 }
 
-const palette = [
-	'var(--hui-ink)',
-	'#31aa97',
-	'#e7a74a',
-	'#a08ae1',
-	'#e57c85',
-	'#8192a8',
-];
 function Share({ card }: { card: Card }) {
 	const total = totalAmount(card.rows);
 	// Aggregate only the ring and legend. Data view and copy retain every row.
@@ -368,36 +421,77 @@ function Targets({ card }: { card: Card }) {
 	);
 }
 
-function Panel({ card }: { card: Card }) {
+export default function Panel({
+	card,
+	identity = '',
+	original,
+	alternatives,
+}: {
+	card: Card;
+	identity?: string;
+	original?: ReactNode;
+	alternatives?: Card[];
+}) {
+	const [selected, setSelected] = useState(0);
+	const multi = alternatives && alternatives.length > 1;
+	const active = multi && alternatives[selected] ? selected : 0;
+	card = alternatives?.[active] ?? card;
 	const { title, rows, kind, unit } = card;
-	const [table, setTable] = useAnswerToggle('table');
+	const [table, setTable] = useAnswerToggle('table' + identity);
 	const Icon = icons[kind];
 	const graph = catalog[kind].chart;
 	return (
-		<section className="husk-visual" aria-label={title}>
+		<section className="husk-visual" aria-label={multi ? '指标趋势' : title}>
 			<header>
 				<Icon size={15} aria-hidden />
 				<strong>
-					{title}
+					{multi ? '指标趋势' : title}
 					{!graph && unit ? '（' + unit + '）' : ''}
 				</strong>
-				{graph && (
+				{(graph || original) && (
 					<div className="hui-switch">
-						{['图表', '数据'].map((label, i) => (
-							<button
+						{[graph ? '图表' : '概览', '数据'].map((label, i) => (
+							<Button
+								size="sm"
+								variant="ghost"
+								className="h-6 rounded-md px-2 text-xs aria-pressed:bg-white
+									aria-pressed:text-neutral-950 aria-pressed:shadow"
 								key={label}
 								type="button"
 								aria-pressed={table === Boolean(i)}
 								onClick={() => setTable(Boolean(i))}
 							>
 								{label}
-							</button>
+							</Button>
 						))}
 					</div>
 				)}
 			</header>
+			{multi && !table && (
+				<div
+					className="flex flex-wrap gap-1 px-3 pb-2"
+					role="group"
+					aria-label="切换指标"
+				>
+					{alternatives.map((item, i) => (
+						<Button
+							type="button"
+							size="sm"
+							variant={active === i ? 'secondary' : 'ghost'}
+							aria-pressed={active === i}
+							key={i}
+							className="h-auto min-h-7 max-w-full px-2 text-xs
+								whitespace-normal"
+							onClick={() => setSelected(i)}
+						>
+							{item.title}
+							{item.unit ? '（' + item.unit + '）' : ''}
+						</Button>
+					))}
+				</div>
+			)}
 			{kind === 'Table' || table ? (
-				<Grid rows={asTable(card)} />
+				(original ?? <Grid rows={asTable(card)} />)
 			) : kind === 'Share' ? (
 				<Share card={card} />
 			) : kind === 'Targets' ? (
@@ -462,58 +556,5 @@ function Panel({ card }: { card: Card }) {
 				</div>
 			)}
 		</section>
-	);
-}
-
-function libraryFor(kind: Kind) {
-	const definition = defineComponent({
-		name: kind,
-		description: catalog[kind].purpose,
-		props: z.object({
-			title: z.string(),
-			rows: z.array(z.array(z.union([z.string(), z.number()]))),
-			unit: z.string().optional(),
-			source: z.string().optional(),
-			note: z.string().optional(),
-		}),
-		component: ({ props }) => (
-			<Panel
-				card={{
-					kind,
-					title: props.title,
-					rows: props.rows,
-					unit: props.unit ?? '',
-					source: props.source ?? '',
-					note: props.note ?? '',
-				}}
-			/>
-		),
-	});
-	return createLibrary({ components: [definition], root: kind });
-}
-const libraries = new Map<Kind, ReturnType<typeof libraryFor>>();
-export default function Visual({
-	card,
-	streaming,
-}: {
-	card: Card;
-	streaming: boolean;
-}) {
-	let library = libraries.get(card.kind);
-	if (!library) {
-		library = libraryFor(card.kind);
-		libraries.set(card.kind, library);
-	}
-	const [failed, setFailed] = useState(false);
-	if (failed) return <Panel card={card} />;
-	return (
-		<Renderer
-			response={toSource(card)}
-			library={library}
-			isStreaming={streaming}
-			onError={(errors) => {
-				if (errors.length) setFailed(true);
-			}}
-		/>
 	);
 }

@@ -44,7 +44,8 @@ export function estimateAnswerHeight(text: string, width?: number) {
 			while (count > 1 && !lines[start + count - 1]) count--;
 			count = Math.max(count, 1);
 			const language = marker[2].toLowerCase();
-			if (language === 'mermaid' || language === 'openui') add(240);
+			if (language === 'mermaid' || /^openui(?:-lang|-patch)?$/.test(language))
+				add(240);
 			else if (language === 'diff' || language === 'patch')
 				add(36 + Math.min(420, count * 20));
 			else add(54 + count * 21, 14);

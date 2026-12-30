@@ -1,5 +1,5 @@
-// Husk's read-only subset of OpenUI Lang. Only literal positional arguments
-// reach the SDK, never actions, bindings, function calls or tool expressions.
+// Fast path for the original standalone, literal-only cards. Composed
+// programs, bindings and actions are rendered separately by the SDK.
 import catalog from '../../../../../../../../crates/ipc/assets/openui.json';
 export type Kind = keyof typeof catalog;
 export { catalog };
@@ -51,7 +51,6 @@ export function parseCard(
 	if (!match || !Object.hasOwn(catalog, match[1])) return null;
 	const kind = match[1] as Kind;
 	const args = match[2].trimEnd();
-	const spec = catalog[kind];
 	const complete = args.endsWith(')');
 	if (!complete && !streaming) return null;
 	// Partial totals would show false percentages until all parts arrive.
@@ -59,94 +58,116 @@ export function parseCard(
 	try {
 		const literal = complete ? args.slice(0, -1) : completeRows(args);
 		if (!literal) return null;
-		const values = JSON.parse('[' + literal + ']');
-		const [title, rows, unit = '', sourceLabel = '', note = ''] = values;
-		if (
-			typeof sourceLabel !== 'string' ||
-			sourceLabel.length > 240 ||
-			typeof note !== 'string' ||
-			note.length > 400 ||
-			values.length > 5 ||
-			typeof title !== 'string' ||
-			!title.trim() ||
-			title.length > 160 ||
-			typeof unit !== 'string' ||
-			unit.length > 32 ||
-			!Array.isArray(rows) ||
-			!rows.length ||
-			rows.length >
-				(kind === 'Table' ? catalog.Table.maxRows : catalog.Table.maxRows - 1)
-		)
-			return null;
-		const width = rows[0]?.length;
-		if (!width || width > 8) return null;
-		for (const row of rows) {
-			if (
-				!Array.isArray(row) ||
-				row.length !== width ||
-				!row.every((c) =>
-					typeof c === 'string'
-						? c.length <= 512
-						: Number.isFinite(c) && Math.abs(c) <= Number.MAX_SAFE_INTEGER
-				)
-			)
-				return null;
-		}
-		const card: Card = {
+		return validateCard(
 			kind,
-			title,
-			rows,
-			unit,
-			source: sourceLabel.trim(),
-			note: note.trim(),
-		};
-		// Recover only rectangular literal data, never partial or executable inputs.
-		function table(fallbackReason: string): Card | null {
-			if (!recover || !complete || streaming || kind === 'Table') return null;
-			const header =
-				spec.columns === width
-					? asTable({ ...card, rows: [], unit: '' })[0].slice(0, width)
-					: Array.from({ length: width }, (_, i) => `列 ${i + 1}`);
-			return {
-				...card,
-				kind: 'Table',
-				rows: [header, ...rows],
-				fallbackReason,
-			};
-		}
-		if (spec.columns && width !== spec.columns) return table('column count');
-		if (rows.length < (['Table', 'Options', 'Share'].includes(kind) ? 2 : 1))
-			return table('too few rows');
-		if (rows.length > spec.maxRows && !(recover && kind === 'Share'))
-			return table('too many rows');
-		for (const row of rows) {
-			if (
-				spec.chart &&
-				row.slice(1).some((value: Cell) => typeof value !== 'number')
-			)
-				return table('non-numeric value');
-			if (
-				['Options', 'Timeline'].includes(kind) &&
-				row.some((v: Cell) => typeof v !== 'string' || !v.trim())
-			)
-				return table('empty or non-text field');
-			if (
-				kind === 'Targets' &&
-				(row[1] < 0 || row[2] <= 0 || !Number.isFinite((row[1] / row[2]) * 100))
-			)
-				return table('invalid target');
-			if (
-				(kind === 'Compare' || kind === 'Share') &&
-				row.slice(1).some((n: number) => n < 0)
-			)
-				return table('negative amount');
-		}
-		if (kind === 'Share' && !rows.some((row: Cell[]) => Number(row[1]) > 0))
-			return table('zero total');
-		return card;
+			JSON.parse('[' + literal + ']'),
+			recover,
+			streaming,
+			complete
+		);
 	} catch {
 		return null;
 	}
+}
+
+// Shared by the literal fast path and already-evaluated SDK props.
+export function validateCard(
+	kind: Kind,
+	values: unknown[],
+	recover = true,
+	streaming = false,
+	complete = true
+): Card | null {
+	const spec = catalog[kind];
+	const [title, rows, unit = '', sourceLabel = '', note = ''] = values;
+	if (
+		typeof sourceLabel !== 'string' ||
+		sourceLabel.length > 240 ||
+		typeof note !== 'string' ||
+		note.length > 400 ||
+		values.length > 5 ||
+		typeof title !== 'string' ||
+		!title.trim() ||
+		title.length > 160 ||
+		typeof unit !== 'string' ||
+		unit.length > 32 ||
+		!Array.isArray(rows) ||
+		!rows.length ||
+		rows.length >
+			(kind === 'Table' ? catalog.Table.maxRows : catalog.Table.maxRows - 1)
+	)
+		return null;
+	const width = rows[0]?.length;
+	if (!width || width > 8) return null;
+	for (const row of rows) {
+		if (
+			!Array.isArray(row) ||
+			row.length !== width ||
+			!row.every((c) =>
+				typeof c === 'string'
+					? c.length <= 512
+					: Number.isFinite(c) && Math.abs(c) <= Number.MAX_SAFE_INTEGER
+			)
+		)
+			return null;
+	}
+	const card: Card = {
+		kind,
+		title,
+		rows,
+		unit,
+		source: sourceLabel.trim(),
+		note: note.trim(),
+	};
+	// Recover only rectangular literal data, never partial or executable inputs.
+	function table(fallbackReason: string): Card | null {
+		if (!recover || !complete || streaming || kind === 'Table') return null;
+		const header =
+			spec.columns === width
+				? asTable({ ...card, rows: [], unit: '' })[0].slice(0, width)
+				: Array.from({ length: width }, (_, i) => `列 ${i + 1}`);
+		return {
+			...card,
+			kind: 'Table',
+			rows: [header, ...card.rows],
+			fallbackReason,
+		};
+	}
+	if (spec.columns && width !== spec.columns) return table('column count');
+	const minRows =
+		kind === 'Trend'
+			? 3
+			: ['Metrics', 'Table', 'Options', 'Share'].includes(kind)
+				? 2
+				: 1;
+	if (rows.length < minRows && complete) return table('too few rows');
+	if (rows.length > spec.maxRows && !(recover && kind === 'Share'))
+		return table('too many rows');
+	for (const row of rows) {
+		if (
+			spec.chart &&
+			row.slice(1).some((value: Cell) => typeof value !== 'number')
+		)
+			return table('non-numeric value');
+		if (
+			['Options', 'Timeline'].includes(kind) &&
+			row.some((v: Cell) => typeof v !== 'string' || !v.trim())
+		)
+			return table('empty or non-text field');
+		if (
+			kind === 'Targets' &&
+			(row[1] < 0 || row[2] <= 0 || !Number.isFinite((row[1] / row[2]) * 100))
+		)
+			return table('invalid target');
+		if (
+			(kind === 'Compare' || kind === 'Share') &&
+			row.slice(1).some((n: number) => n < 0)
+		)
+			return table('negative amount');
+	}
+	if (kind === 'Share' && !rows.some((row: Cell[]) => Number(row[1]) > 0))
+		return table('zero total');
+	return card;
 }
 
 export function toSource({ kind, title, rows, unit, source, note }: Card) {
@@ -245,38 +266,46 @@ export function asMarkdown(card: Card) {
 	].join('\n');
 }
 
-// Keep source intact in history. Convert only complete, top-level UI fences for copy.
-export function copyAnswer(text: string) {
+// Scan top-level fences only. An interrupted answer may lack the closing
+// marker even though its final expression was completed.
+export function mapInterfaces(
+	text: string,
+	convert: (code: string, language: string) => string | undefined
+) {
 	if (!text.includes('openui')) return text;
 	const lines = text.split('\n');
 	let start = -1,
 		fence = '',
-		ui = false;
-	for (let i = 0; i < lines.length; i++) {
+		language = '';
+	const output: string[] = [];
+	for (let i = 0; i <= lines.length; i++) {
 		if (start < 0) {
+			if (i === lines.length) break;
 			const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
-			if (m) {
-				start = i;
-				fence = m[1];
-				ui = m[2].trim() === 'openui';
+			if (!m) {
+				output.push(lines[i]);
+				continue;
 			}
+			start = i;
+			fence = m[1];
+			language = m[2].trim().split(/\s+/)[0];
 		} else if (
-			lines[i].trim().startsWith(fence) &&
-			/^(?:`+|~+)$/.test(lines[i].trim())
+			i === lines.length ||
+			(lines[i].trim().startsWith(fence) && /^(?:`+|~+)$/.test(lines[i].trim()))
 		) {
-			if (ui) {
-				const card = parseCard(
-					lines.slice(start + 1, i).join('\n'),
-					false,
-					true
-				);
-				if (card) {
-					lines.splice(start, i - start + 1, asMarkdown(card));
-					i = start;
-				}
-			}
+			const replacement = /^openui(?:-lang|-patch)?$/.test(language)
+				? convert(lines.slice(start + 1, i).join('\n'), language)
+				: undefined;
+			output.push(replacement ?? lines.slice(start, i + 1).join('\n'));
 			start = -1;
 		}
 	}
-	return lines.join('\n');
+	return output.join('\n');
+}
+export function copyAnswer(text: string) {
+	return mapInterfaces(text, (code, language) => {
+		if (language === 'openui-patch') return;
+		const card = parseCard(code, false, true);
+		if (card) return asMarkdown(card);
+	});
 }

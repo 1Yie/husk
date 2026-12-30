@@ -1,7 +1,7 @@
 import './markdown.css';
 import { useWorkspaceNavigation } from '@/lib/workspace-navigation';
 import { BlockIndex } from './history-state';
-import { answerMarkdownComponents } from './answer-markdown';
+import { AdaptiveTables, answerMarkdownComponents } from './answer-markdown';
 import { OpenUIFence } from '../openui/fence';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { cjk } from '@streamdown/cjk';
@@ -123,14 +123,17 @@ export const streamdownRenderers: CustomRenderer[] = [
 
 const streamingRenderers: CustomRenderer[] = [
 	...streamdownRenderers,
-	{ language: 'openui', component: OpenUIFence },
+	{
+		language: ['openui', 'openui-lang', 'openui-patch'],
+		component: OpenUIFence,
+	},
 ];
 // An interrupted response may end without a closing fence. Show its data
 // or source on replay instead of leaving a permanent loading indicator.
 const answerRenderers: CustomRenderer[] = [
 	...streamdownRenderers,
 	{
-		language: 'openui',
+		language: ['openui', 'openui-lang', 'openui-patch'],
 		component: (props) => <OpenUIFence {...props} isIncomplete={false} />,
 	},
 ];
@@ -325,25 +328,29 @@ export const MemoStreamdown = memo(function MemoStreamdown({
 		[animating, mermaidPlugin, visualAnswers]
 	);
 	return (
-		<Streamdown
-			BlockComponent={surface === 'answer' ? AnswerBlock : undefined}
-			className={chatCode ? `husk-chat-code husk-${surface}` : undefined}
-			isAnimating={animating}
-			plugins={plugins}
-			shikiTheme={codeThemes}
-			codeBlockMaxHeight={chatCode ? 0 : undefined}
-			components={scopedComponents}
-			rehypePlugins={rehypePlugins}
-			icons={streamdownIcons}
-			translations={streamdownTranslations}
-			controls={streamdownControls}
-			animated={
-				streamFx === 'animate' && text.length <= MAX_ANIMATED_CHARS
-					? streamdownAnimate
-					: undefined
-			}
+		<AdaptiveTables.Provider
+			value={visualAnswers && !animating && surface === 'answer'}
 		>
-			{text}
-		</Streamdown>
+			<Streamdown
+				BlockComponent={surface === 'answer' ? AnswerBlock : undefined}
+				className={chatCode ? `husk-chat-code husk-${surface}` : undefined}
+				isAnimating={animating}
+				plugins={plugins}
+				shikiTheme={codeThemes}
+				codeBlockMaxHeight={chatCode ? 0 : undefined}
+				components={scopedComponents}
+				rehypePlugins={rehypePlugins}
+				icons={streamdownIcons}
+				translations={streamdownTranslations}
+				controls={streamdownControls}
+				animated={
+					streamFx === 'animate' && text.length <= MAX_ANIMATED_CHARS
+						? streamdownAnimate
+						: undefined
+				}
+			>
+				{text}
+			</Streamdown>
+		</AdaptiveTables.Provider>
 	);
 });

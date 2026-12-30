@@ -1,4 +1,17 @@
-import { useRef, type ComponentPropsWithoutRef } from 'react';
+import type { Element } from 'hast';
+import { CardBoundary, Visual, subscribeDisplay } from '../openui/fence';
+import { DataViewport } from '../openui/data-viewport';
+import { presentations, textRows } from '../openui/presentation';
+import { OpenUISession, wantsTable } from '../openui/session';
+import { StepHistory } from './history-state';
+import {
+	createContext,
+	useContext,
+	useSyncExternalStore,
+	Suspense,
+	useRef,
+	type ComponentPropsWithoutRef,
+} from 'react';
 import { Copy } from '@keyline-icons/react';
 import {
 	extractTableDataFromElement,
@@ -18,10 +31,12 @@ import {
 	MarkdownTableViewport,
 } from './markdown-components';
 
+export const AdaptiveTables = createContext(false);
+
 function AnswerTable({
 	children,
 	...props
-}: ComponentPropsWithoutRef<'table'>) {
+}: ComponentPropsWithoutRef<'table'> & { node?: Element }) {
 	const ref = useRef<HTMLTableElement>(null);
 	const copy = async (format: 'markdown' | 'tsv') => {
 		if (!ref.current) return;
@@ -35,16 +50,28 @@ function AnswerTable({
 			toast.error('复制失败');
 		}
 	};
-	return (
+	const enabled = useContext(AdaptiveTables);
+	const session = useContext(OpenUISession);
+	const step = useContext(StepHistory)?.id;
+	const plain = useSyncExternalStore(
+		subscribeDisplay,
+		() => document.documentElement.dataset.replyDisplay === 'markdown',
+		() => false
+	);
+	const cards =
+		enabled && !plain && !wantsTable(session, step)
+			? presentations(textRows(props.node))
+			: undefined;
+	const original = (Viewport: typeof MarkdownTableViewport) => (
 		<div className="answer-table">
-			<MarkdownTableViewport>
+			<Viewport>
 				<table
 					ref={ref}
 					{...domProps(props, 'w-max min-w-full border-collapse text-left')}
 				>
 					{children}
 				</table>
-			</MarkdownTableViewport>
+			</Viewport>
 			<DropdownMenu>
 				<DropdownMenuTrigger
 					aria-label="复制表格"
@@ -63,6 +90,19 @@ function AnswerTable({
 				</DropdownMenuContent>
 			</DropdownMenu>
 		</div>
+	);
+	const fallback = original(MarkdownTableViewport);
+	if (!cards) return fallback;
+	return (
+		<CardBoundary fallback={fallback}>
+			<Suspense fallback={fallback}>
+				<Visual
+					card={cards[0]}
+					alternatives={cards}
+					original={original(DataViewport)}
+				/>
+			</Suspense>
+		</CardBoundary>
 	);
 }
 
