@@ -61,6 +61,28 @@ pub fn builtin_tool(meta: &SkillMetadata) -> Option<&'static str> {
     builtin(meta).map(|b| b.tool)
 }
 
+pub(super) fn builtin_tools() -> impl Iterator<Item = &'static str> {
+    BUILTINS.iter().map(|b| b.tool)
+}
+
+/// Only bundled instructions are trusted for the live system message.
+/// Named user invocations still resolve disk overrides through Catalog.
+pub fn computer_instructions() -> &'static str {
+    instructions("computer")
+}
+
+pub fn browser_instructions() -> &'static str {
+    instructions("browser_snapshot")
+}
+
+fn instructions(tool: &str) -> &'static str {
+    &BUILTINS
+        .iter()
+        .find(|b| b.tool == tool)
+        .expect("bundled device skill")
+        .body
+}
+
 pub fn builtin_source(meta: &SkillMetadata) -> Option<&'static str> {
     builtin(meta).map(|b| b.source)
 }

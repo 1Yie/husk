@@ -381,6 +381,14 @@ impl Controlled {
         )
     }
 
+    pub(crate) fn automatic_observation(&self) -> bool {
+        !self.cancel.load(Ordering::Acquire)
+            && self
+                .permissions
+                .read()
+                .is_ok_and(|gate| crate::desktop::automatic_observation(&gate))
+    }
+
     // A change during the cursor preview invalidates the approved dispatch.
     pub(crate) fn input_permission(
         &self,

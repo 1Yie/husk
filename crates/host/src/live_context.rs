@@ -114,6 +114,8 @@ pub(crate) fn project_script_results(messages: &mut Vec<ChatMessage>) {
 /// installed on a child route or the distiller's provider.
 pub(crate) struct LiveContext {
     root: PathBuf,
+    devices: std::sync::Weak<crate::device::Slot>,
+    ui: agent_kernel::channels::UiSink,
     mode: Arc<RwLock<String>>,
     permissions: Arc<RwLock<PermissionGate>>,
     linked: Arc<LinkedRoots>,
@@ -129,6 +131,7 @@ pub(crate) struct LiveContext {
     // complete session system message, not tool presence or a magic first line,
     // to avoid imposing a goal/plan contract on that independent summarizer.
     prompt: RwLock<Option<ChatMessage>>,
+    control: std::sync::OnceLock<Arc<husk_device::control::ControlScope>>,
     memory: std::sync::OnceLock<husk_coding::remember::MemoryHandle>,
     pub(crate) plugin_data: RwLock<String>,
     memory_task: RwLock<Option<String>>,
@@ -255,9 +258,13 @@ impl LiveContext {
         permissions: Arc<RwLock<PermissionGate>>,
         linked: Arc<LinkedRoots>,
         context_window: usize,
+        devices: std::sync::Weak<crate::device::Slot>,
+        ui: agent_kernel::channels::UiSink,
     ) -> Arc<Self> {
         Arc::new(Self {
             root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            devices,
+            ui,
             mode,
             permissions,
             linked,
@@ -266,11 +273,50 @@ impl LiveContext {
             office_cli_available: AtomicBool::new(true),
             masker: RwLock::new(EgressMasker::new(Vec::new())),
             prompt: RwLock::new(None),
+            control: Default::default(),
             memory: Default::default(),
             plugin_data: Default::default(),
             memory_task: Default::default(),
             observations: Default::default(),
         })
+    }
+
+    pub(crate) fn project_observations(&self, rows: &mut [ChatMessage]) {
+        self.devices
+            .upgrade()
+            .unwrap_or_default()
+            .project_observations(rows);
+    }
+
+    pub(crate) async fn refresh_observations(&self, rows: &mut [ChatMessage]) -> bool {
+        let Some(slot) = self.devices.upgrade() else {
+            return false;
+        };
+        slot.refresh_observations(rows).await
+    }
+
+    pub(crate) fn finish_observations(&self, rows: &mut [ChatMessage], foreground: bool) {
+        if let Some(slot) = self.devices.upgrade() {
+            slot.remove_orphan_deltas(rows);
+            if foreground {
+                slot.publish_previews(rows, &self.ui);
+            }
+        }
+    }
+
+    pub(crate) fn attach_control(&self, scope: Arc<husk_device::control::ControlScope>) {
+        assert!(self.control.set(scope).is_ok());
+    }
+
+    fn inline_device_tool(&self) -> Option<&'static str> {
+        let scope = self.control.get()?;
+        if scope.explicit_browser() {
+            Some("browser_snapshot")
+        } else if scope.desktop_selected() {
+            Some("computer")
+        } else {
+            None
+        }
     }
 
     pub(crate) fn attach_memory(&self, handle: husk_coding::remember::MemoryHandle) {
@@ -304,7 +350,11 @@ impl LiveContext {
         {
             let observations = self.observations.read().unwrap_or_else(|e| e.into_inner());
             let masker = self.masker.read().unwrap_or_else(|e| e.into_inner());
+            let inline = self.inline_device_tool();
             for (kind, value) in observations.iter() {
+                if inline == Some(*kind) {
+                    continue;
+                }
                 let value = serde_json::to_string(&masker.scrub(value).0)?;
                 let label = match *kind {
                     "computer" | "browser_snapshot" => "skill",
@@ -373,7 +423,10 @@ impl LiveContext {
             .and_then(Result::ok)
             .filter(|(version, _, _)| store.version().ok() == Some(*version))
         else {
-            let mut warning=ChatMessage::user_hidden(format!("{}\nMemory recall unavailable, including confirmed preferences. Ask before assuming missing preferences.\n</memory-context>", crate::session::MEMORY_CONTEXT_OPEN));
+            let mut warning = ChatMessage::user_hidden(format!(
+                "{}\nMemory recall unavailable, including confirmed preferences. Ask before assuming missing preferences.\n</memory-context>",
+                crate::session::MEMORY_CONTEXT_OPEN
+            ));
             warning.ts = None;
             memory.rows.push(warning);
             return Ok(memory);
@@ -483,7 +536,7 @@ impl LiveContext {
     pub(crate) fn projection_tokens(&self) -> usize {
         let mode = AgentMode::from_str(&self.mode.read().unwrap_or_else(|e| e.into_inner()));
         agent_kernel::compaction::estimate_tokens(&[ChatMessage::system(self.render())])
-            + crate::capabilities::guidance_reserve(mode)
+            + crate::capabilities::guidance_reserve(mode, self.inline_device_tool())
     }
 
     pub(crate) fn render(&self) -> String {
@@ -572,7 +625,7 @@ impl LiveContext {
         {
             out.push_str(&reply_guidance(display, AgentMode::from_str(&mode)));
         }
-        caps.guidance(agent_mode, office_cli, &mut out);
+        caps.guidance(agent_mode, office_cli, self.inline_device_tool(), &mut out);
         masker.scrub(&out).0
     }
 
@@ -780,11 +833,31 @@ impl LlmProvider for CurrentStateProvider {
                 items.iter_mut().for_each(crate::tool_text::script);
             }
             let mut view = agent_kernel::compaction::model_history(messages);
+            self.context.project_observations(&mut view);
             let mut overlay = self.context.request_memory(&view).await?;
             overlay.apply(&mut view);
             wire =
                 self.context
                     .request_messages(view, tools.as_ref(), params.max_tokens, &overlay)?;
+            if self.context.image_input.load(Ordering::Relaxed)
+                && self.context.refresh_observations(&mut wire).await
+            {
+                // An updated image can change the budget. Fit the exact
+                // outbound view again, without editing the journal.
+                let budget = agent_kernel::compaction::message_budget(
+                    self.context.context_window.load(Ordering::Relaxed),
+                    params.max_tokens,
+                    tools.as_ref(),
+                );
+                agent_kernel::compaction::fit_request(
+                    &mut wire,
+                    budget,
+                    true,
+                    confirmed_preference,
+                )
+                .map_err(anyhow::Error::msg)?;
+            }
+            self.context.finish_observations(&mut wire, true);
             project_script_results(&mut wire);
             if !self.foreground.native_tool_calls() {
                 agent_kernel::compaction::flatten_tool_calls_for_wire(&mut wire);

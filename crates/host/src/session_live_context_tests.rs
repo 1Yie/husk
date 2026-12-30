@@ -627,10 +627,12 @@ async fn compaction_refuses_oversize_tasks_and_keeps_them_on_disk() {
 #[tokio::test]
 async fn compaction_keeps_oversized_tool_evidence_and_stops_before_resampling() {
     let f = Fixture::new();
+    // The evidence alone must exceed the window even when a desktop UI
+    // contract is absent and the available tool schema shrinks.
     std::fs::write(
         f.root.join("large.txt"),
         (0..200)
-            .map(|i| format!("evidence {i}: {}\n", "x".repeat(130)))
+            .map(|i| format!("evidence {i}: {}\n", "sample value ".repeat(32)))
             .collect::<String>(),
     )
     .unwrap();
@@ -1196,6 +1198,69 @@ async fn adapters_keep_live_contract_trusted_and_job_output_at_user_privilege() 
             !conversation.contains(CURRENT),
             "{kind:?}: live state was lowered to user privilege"
         );
+    }
+}
+
+#[tokio::test]
+async fn routed_skill_catalog_follows_the_selected_role_and_clears_on_manual_return() {
+    use crate::orch::{self, Mode};
+    use husk_llm::config::orch::{Function, ToolAccess};
+    let f = Fixture::new();
+    let (mut actor, _channels) = SessionActor::spawn(f.config("build"));
+    let skills = actor
+        .ctx
+        .ext
+        .get::<husk_coding::skill::RoutedSkills>()
+        .unwrap();
+    let mut registry = agent_kernel::tools::ToolRegistry::new();
+    registry.register(husk_coding::skill::spec());
+    registry.register(agent_tools_computer::computer::spec());
+    crate::browser::specs(|spec| registry.register(spec));
+    let schema = registry.request_schema();
+    let history = [ChatMessage::system("host"), ChatMessage::user("inspect")];
+    for access in [ToolAccess::ReadOnly, ToolAccess::Session] {
+        let mut policy = orch::tests::policy("test", "test-model");
+        policy.roles.get_mut(&Function::Execution).unwrap().tools = access;
+        let provider = husk_llm::ProviderConfig {
+            base_url: "http://127.0.0.1".into(),
+            api_key: "fixture".into(),
+            models: vec!["test-model".into()],
+            ..Default::default()
+        };
+        actor.orch.configure_app(&husk_llm::AppConfig {
+            providers: [("test".into(), provider)].into(),
+            orch: Some(policy),
+            ..Default::default()
+        });
+        *actor.orch.mode.write().unwrap() = Mode::On;
+        let mut router = actor
+            .orch
+            .start(
+                actor.io.ui_tx.clone(),
+                None,
+                "fixture",
+                actor.live_context.clone(),
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        // Select only. No provider request or device operation is executed.
+        router
+            .select(&history, Some(&schema), &registry, "build")
+            .await
+            .unwrap()
+            .unwrap();
+        for name in ["computer", "browser_snapshot"] {
+            assert_eq!(skills.allows(name), access == ToolAccess::Session);
+        }
+        *actor.orch.mode.write().unwrap() = Mode::Off;
+        assert!(router
+            .select(&history, Some(&schema), &registry, "build")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(skills.allows("computer") && skills.allows("browser_snapshot"));
     }
 }
 

@@ -247,7 +247,7 @@ impl CommandRegistry {
                     expand_user_tokens(args, ctx.workspace_root, ctx.linked_roots)
                 ))
             }
-            "computer" => computer_command(
+            "computer" | "电脑控制" => computer_command(
                 crate::desktop::settings().enabled,
                 args,
                 ctx.workspace_root,
@@ -331,7 +331,8 @@ fn computer_command(
         return CommandResult::Reply("用法：/computer <要执行的任务>".into());
     }
     let expanded = expand_user_tokens(task, workspace_root, linked_roots);
-    CommandResult::FeedToAgent(format!("{COMPUTER_PROMPT_PREFIX}{expanded}"))
+    // Device guidance follows the visible tool schema. Keep it out of user history.
+    CommandResult::FeedToAgent(format!("/computer {expanded}"))
 }
 
 /// Strip expanded command/skill preambles, inlined file blocks, attachments,
@@ -359,6 +360,7 @@ pub(crate) fn user_intent_text(raw: &str) -> String {
         let is_raw_command = matches!(
             head,
             "/computer"
+                | "/电脑控制"
                 | "/browser"
                 | "/compact"
                 | "/clear"
@@ -1201,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn computer_command_guides_agent_and_guards_empty_or_disabled() {
+    fn computer_command_preserves_intent_and_guards_empty_or_disabled() {
         let (_d, root) = skill_ws();
         match computer_command(false, "打开浏览器", &root, &[]) {
             CommandResult::Reply(msg) => assert!(msg.contains("设置 › 电脑控制")),
@@ -1213,10 +1215,11 @@ mod tests {
         }
         match computer_command(true, "打开系统设置", &root, &[]) {
             CommandResult::FeedToAgent(prompt) => {
-                assert!(prompt.contains("ui_snapshot"));
-                assert!(prompt.contains("screenshot"));
-                assert!(prompt.contains("computer"));
-                assert!(prompt.contains("打开系统设置"));
+                assert_eq!(prompt, "/computer 打开系统设置");
+                assert_eq!(original_device_prompt(&prompt), prompt);
+                let legacy = format!("{COMPUTER_PROMPT_PREFIX}打开系统设置");
+                assert_eq!(original_device_prompt(&legacy), prompt);
+                assert_eq!(user_intent_text(&legacy), "打开系统设置");
                 assert_eq!(user_intent_text(&prompt), "打开系统设置");
             }
             _ => panic!("expected FeedToAgent with task"),

@@ -296,6 +296,8 @@ impl RoundRouter for Router {
                 }
                 engine.set_secrets(app.resolved_secrets());
                 engine.set_round_router(Some(Box::new(Router {
+                    // Children have no device grants and must never change the parent catalog.
+                    skills: None,
                     child: Some(Child {
                         inspection: inspection.clone(),
                         id,
@@ -340,6 +342,9 @@ impl RoundRouter for Router {
             if self.child.is_some() {
                 return Err("委派所属会话已切换模型".into());
             }
+            if let Some(skills) = &self.skills {
+                skills.clear();
+            }
             shared.lock().unwrap().last_route = None;
             return Ok(None);
         }
@@ -348,7 +353,8 @@ impl RoundRouter for Router {
             checkpoint.record_canonical(history);
             checkpoint.require_saved().await?;
         }
-        let projected = agent_kernel::compaction::model_history(history);
+        let canonical = history;
+        let mut projected = agent_kernel::compaction::model_history(canonical);
         let history = projected.as_slice();
         // Recall once, outside the book lock, before evaluating candidate windows.
         let memory = if self.child.is_none() {
@@ -359,90 +365,126 @@ impl RoundRouter for Router {
         } else {
             Default::default()
         };
-        let mut book = shared.lock().unwrap();
-        let previous_role = self.role;
-        if self.child.is_none() && self.blocked.is_empty() {
-            self.role = self.next_role(history, std::mem::take(&mut book.completed), mode);
-        }
-        let child_id = self.child.as_ref().map(|c| c.id);
-        if let Some(child) = &mut self.child {
-            if child.turn != book.turn {
-                return Err("委派所属任务已更改".into());
+        let (turn, previous_role, initial_role) = {
+            let mut book = shared.lock().unwrap();
+            let previous_role = self.role;
+            if self.child.is_none() && self.blocked.is_empty() {
+                self.role = self.next_role(history, std::mem::take(&mut book.completed), mode);
             }
-            child.views.sync(history)?;
-        } else {
-            book.views.sync(history)?;
-        }
-        let normal =
-            (self.role != Function::Execution && self.child.is_none() && self.blocked.is_empty())
+            if let Some(child) = &mut self.child {
+                if child.turn != book.turn {
+                    return Err("委派所属任务已更改".into());
+                }
+                child.views.sync(history)?;
+            } else {
+                book.views.sync(history)?;
+            }
+            (book.turn, previous_role, self.role)
+        };
+        // Sync the canonical transcript and select the role only once. A late
+        // frame may change the set of eligible targets, including image limits.
+        let mut refreshed = false;
+        let (mut view, target, model, effort, provider, schema) = loop {
+            self.context.project_observations(&mut projected);
+            let (target, model, effort, mut view, provider, schema) = {
+                let book = shared.lock().unwrap();
+                if book.turn != turn {
+                    return Err("任务已更改".into());
+                }
+                self.role = initial_role;
+                let normal = (self.role != Function::Execution
+                    && self.child.is_none()
+                    && self.blocked.is_empty())
                 .then_some(Function::Execution);
-        let mut reason = "没有可用的角色模型".to_owned();
-        let mut selected = None;
-        // A specialist is optional. Check its request against the actual inputs
-        // before switching away from the session's execution model.
-        'role: for role in std::iter::once(self.role).chain(normal) {
-            self.role = role;
-            let schema = self.schema(tools, registry);
-            if role != Function::Execution
+                let mut reason = "没有可用的角色模型".to_owned();
+                let mut selected = None;
+                // A specialist is optional. Check its request against the actual inputs
+                // before switching away from the session's execution model.
+                'role: for role in std::iter::once(self.role).chain(normal) {
+                    self.role = role;
+                    let schema = self.schema(tools, registry);
+                    if role != Function::Execution
+                        && self.child.is_none()
+                        && tools.is_some()
+                        && schema.is_none()
+                    {
+                        continue;
+                    }
+                    let live = self
+                        .child
+                        .is_none()
+                        .then(|| self.context.render_for(schema.as_ref()));
+                    let config = &self.policy.roles[&role];
+                    let mut targets = match &self.child {
+                        Some(child) => vec![child.target.clone()],
+                        None => config.targets().cloned().collect(),
+                    };
+                    targets.retain(|target| !self.blocked.contains(target));
+                    if role == previous_role {
+                        if let Some(current) = &self.current {
+                            targets.sort_by_key(|target| target != current);
+                        }
+                    }
+                    for target in targets {
+                        let model = target.resolve(&self.app)?;
+                        let effort = self.policy.roles[&role].mapped_effort(&model)?;
+                        let views = self.child.as_ref().map_or(&book.views, |c| &c.views);
+                        let view = match views.project(
+                            &projected,
+                            role,
+                            &target,
+                            &model,
+                            &effort,
+                            &schema,
+                            live.as_deref(),
+                            &memory,
+                        ) {
+                            Ok(view) => view,
+                            Err(e) => {
+                                reason = e;
+                                continue;
+                            }
+                        };
+                        let provider = match self.provider(&target) {
+                            Ok(provider) => provider,
+                            Err(e) => {
+                                reason = e;
+                                continue;
+                            }
+                        };
+                        if (effort.is_some() && !provider.capabilities().reasoning)
+                            || (!provider.capabilities().vision
+                                && view.messages.iter().any(|m| !m.images.is_empty()))
+                        {
+                            reason = "提供商不支持本轮能力".into();
+                            continue;
+                        }
+                        selected = Some((target, model, effort, view, provider, schema));
+                        break 'role;
+                    }
+                }
+                selected.ok_or(reason)?
+            };
+            // No routing lock during a device read. A second pass uses the
+            // same delivered frame, never another refresh or a stale probe.
+            if !refreshed
                 && self.child.is_none()
-                && tools.is_some()
-                && schema.is_none()
+                && provider.capabilities().vision
+                && model.input.iter().any(|s| s.eq_ignore_ascii_case("image"))
+                && self.context.refresh_observations(&mut view.messages).await
             {
+                refreshed = true;
+                projected = agent_kernel::compaction::model_history(canonical);
                 continue;
             }
-            let live = self
-                .child
-                .is_none()
-                .then(|| self.context.render_for(schema.as_ref()));
-            let config = &self.policy.roles[&role];
-            let mut targets = match &self.child {
-                Some(child) => vec![child.target.clone()],
-                None => config.targets().cloned().collect(),
-            };
-            targets.retain(|target| !self.blocked.contains(target));
-            if role == previous_role {
-                if let Some(current) = &self.current {
-                    targets.sort_by_key(|target| target != current);
-                }
-            }
-            for target in targets {
-                let model = target.resolve(&self.app)?;
-                let effort = self.policy.roles[&role].mapped_effort(&model)?;
-                let views = self.child.as_ref().map_or(&book.views, |c| &c.views);
-                let view = match views.project(
-                    role,
-                    &target,
-                    &model,
-                    &effort,
-                    &schema,
-                    live.as_deref(),
-                    &memory,
-                ) {
-                    Ok(view) => view,
-                    Err(e) => {
-                        reason = e;
-                        continue;
-                    }
-                };
-                let provider = match self.provider(&target) {
-                    Ok(provider) => provider,
-                    Err(e) => {
-                        reason = e;
-                        continue;
-                    }
-                };
-                if (effort.is_some() && !provider.capabilities().reasoning)
-                    || (!provider.capabilities().vision
-                        && view.messages.iter().any(|m| !m.images.is_empty()))
-                {
-                    reason = "提供商不支持本轮能力".into();
-                    continue;
-                }
-                selected = Some((target, model, effort, view, provider, schema));
-                break 'role;
-            }
+            break (view, target, model, effort, provider, schema);
+        };
+        let mut book = shared.lock().unwrap();
+        if book.turn != turn {
+            return Err("任务已更改".into());
         }
-        let (target, model, effort, view, provider, schema) = selected.ok_or(reason)?;
+        self.context
+            .finish_observations(&mut view.messages, self.child.is_none());
         let window = model.context_window.unwrap_or(256_000) as usize;
         let params = ProviderFactory::model_params_from(&model);
         let switched = self.current.as_ref().is_some_and(|t| t != &target);
@@ -453,7 +495,7 @@ impl RoundRouter for Router {
             "read_hits":book.views.hits,"read_misses":book.views.misses,"effort":effort
         });
         if let Some(child) = &mut self.child {
-            report["child_id"] = json!(child_id);
+            report["child_id"] = json!(child.id);
             child.views.issuer = Some(target.clone());
         } else {
             book.views.issuer = Some(target.clone());
@@ -473,6 +515,9 @@ impl RoundRouter for Router {
         // Attach decisions only to the selected request, never to budget probes
         // or cached providers reused for a different role.
         let selected = crate::capabilities::Capabilities::from_schema(schema.as_ref());
+        if let Some(skills) = &self.skills {
+            skills.select(|tool| selected.shows(tool));
+        }
         let role = crate::capabilities::Capabilities::from_schema(tools)
             .names()
             .filter(|name| crate::tool_text::get(name).is_some() && !selected.has(name))

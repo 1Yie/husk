@@ -46,6 +46,7 @@ impl SessionActor {
         let prev_is_raw = source.title.starts_with("请使用电脑控制工具")
             || source.title.starts_with("The user invoked the `")
             || source.title.starts_with("/computer ")
+            || source.title.starts_with("/电脑控制 ")
             || source.title.starts_with("/browser ");
         self.titles.spawn(async move {
             let Some(config) = app.providers.get(&provider) else {

@@ -125,6 +125,7 @@ impl Views {
 
     pub fn project(
         &self,
+        history: &[ChatMessage],
         role: Function,
         target: &Target,
         model: &ModelConfig,
@@ -133,7 +134,7 @@ impl Views {
         live: Option<&str>,
         memory: &RequestMemory,
     ) -> Result<View, String> {
-        let history = &self.original;
+        debug_assert_eq!(history.len(), self.original.len());
         crate::live_context::require_supported_input(
             history,
             model.input.iter().any(|s| s.eq_ignore_ascii_case("image")),
@@ -244,10 +245,13 @@ impl Views {
             }
             let cost = (start..end)
                 .map(|i| {
-                    memory.searches.get(&i).map_or_else(
-                        || self.costs[i],
-                        |row| estimate_tokens(std::slice::from_ref(row)),
-                    )
+                    if let Some(row) = memory.searches.get(&i) {
+                        estimate_tokens(std::slice::from_ref(row))
+                    } else if history[i].images != self.original[i].images {
+                        estimate_tokens(std::slice::from_ref(&history[i]))
+                    } else {
+                        self.costs[i]
+                    }
                 })
                 .sum::<usize>();
             if let Some(count) = supported_images(model, rows, image_count).filter(|_| cost <= left)

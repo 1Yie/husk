@@ -50,6 +50,7 @@ pub(crate) fn read(store: &husk_store::SessionStore, id: i64) -> Mode {
 #[derive(Default)]
 pub(crate) struct Session {
     pub mode: Preference,
+    pub(crate) skills: Arc<husk_coding::skill::RoutedSkills>,
     config: Option<Arc<AppConfig>>,
     #[cfg(test)]
     providers: BTreeMap<Target, Arc<dyn LlmProvider>>,
@@ -99,6 +100,7 @@ impl Session {
         store: Option<Store>,
         turn: u32,
     ) -> Option<Box<dyn RoundRouter>> {
+        self.skills.clear();
         if !self.active() {
             return None;
         }
@@ -112,6 +114,7 @@ impl Session {
         drop(book);
         Some(Box::new(Router {
             mode: self.mode.clone(),
+            skills: Some(self.skills.clone()),
             app,
             policy,
             role: Function::Execution,
@@ -135,6 +138,7 @@ impl Session {
     }
 
     pub fn finish_history(&self, history: &[ChatMessage]) {
+        self.skills.clear();
         let mut book = self.book.lock().unwrap();
         book.completed = Default::default();
         if book.views.issuer.is_some() {
@@ -167,6 +171,7 @@ struct Child {
 
 struct Router {
     child: Option<Child>,
+    skills: Option<Arc<husk_coding::skill::RoutedSkills>>,
     mode: Preference,
     app: Arc<AppConfig>,
     policy: OrchConfig,

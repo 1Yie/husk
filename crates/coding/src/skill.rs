@@ -1,7 +1,7 @@
 //! `skill` — the agent-facing adapter over the skill backend.
 //!
 //! The catalog combines installed manifests with embedded Husk procedures.
-//! The model discovers metadata first and fetches a body only on demand.
+//! Desktop turns and explicit /browser requests receive bundled instructions directly. Other procedures load on demand.
 //!
 //! Read-only and auto-approved: it reads instruction files, never the workspace.
 //! Loading a skill grants nothing — the text lands as instructions, and every
@@ -9,17 +9,43 @@
 
 mod catalog;
 
-pub use catalog::{builtin_source, builtin_tool, catalog_line, Catalog};
+pub use catalog::{
+    browser_instructions, builtin_source, builtin_tool, catalog_line, computer_instructions,
+    Catalog,
+};
 
 use std::sync::Arc;
 
-use crate::policy::CodingPolicy;
+use crate::policy::exclusion;
 use agent_capabilities::WorkspaceCtx;
-use agent_kernel::turn_policy::TurnPolicy;
 use futures::FutureExt;
 
 use agent_kernel::tools::registry::{ExecFn, ToolCtx, ToolError, ToolResult, ToolSpec};
 use agent_skills::SkillMetadata;
+
+/// The mode registry can be wider than the tools sent to the current role.
+/// Only remember the backing tools for embedded procedures, never the schema.
+#[derive(Default)]
+pub struct RoutedSkills(std::sync::RwLock<Option<Vec<&'static str>>>);
+
+impl RoutedSkills {
+    pub fn select(&self, visible: impl Fn(&str) -> bool) {
+        *self.0.write().unwrap() = Some(catalog::builtin_tools().filter(|t| visible(t)).collect());
+    }
+
+    pub fn clear(&self) {
+        *self.0.write().unwrap() = None;
+    }
+
+    /// A route can exclude a procedure. The mode and live device grants still apply.
+    pub fn allows(&self, tool: &str) -> bool {
+        self.0
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|tools| tools.contains(&tool))
+    }
+}
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct SkillArgs {
@@ -39,12 +65,13 @@ fn invoke(
     ctx: &ToolCtx,
     skills: Vec<SkillMetadata>,
 ) -> Result<ToolResult, ToolError> {
-    let policy = CodingPolicy::from_ctx(ctx);
+    let routed = ctx.ext.get::<RoutedSkills>();
     let registry = ctx.active_registry.read().unwrap().clone();
     let skills = skills.into_iter().filter(|s| {
         builtin_tool(s).is_none_or(|tool| {
-            registry.as_ref().is_none_or(|r| r.spec(tool).is_some())
-                && policy.advertise_tool(ctx, tool)
+            routed.as_ref().is_none_or(|r| r.allows(tool))
+                && registry.as_ref().is_none_or(|r| r.spec(tool).is_some())
+                && exclusion(ctx, tool).is_none()
         })
     });
     // Search the complete catalog before paging. No skill body is needed.
@@ -201,6 +228,14 @@ mod tests {
         check(&ctx, true, false);
         ctx.ext
             .insert(Arc::new(BrowserAvailable(Box::new(|| true))));
+        check(&ctx, true, true);
+        let routed = Arc::new(RoutedSkills::default());
+        ctx.ext.insert(routed.clone());
+        routed.select(|_| false);
+        check(&ctx, false, false);
+        routed.select(|tool| tool == "browser_snapshot");
+        check(&ctx, false, true);
+        routed.clear();
         check(&ctx, true, true);
         // Plan mode can hold a device grant while omitting its tools.
         let mut restricted = agent_kernel::tools::registry::ToolRegistry::new();

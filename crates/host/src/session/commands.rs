@@ -313,10 +313,12 @@ impl SessionActor {
                 Some("/browser") if self.lifecycle.devices.get("browser_open").is_some() => {
                     Some(CommandResult::FeedToAgent(text.clone()))
                 }
-                Some("/computer") if self.lifecycle.devices.get("computer").is_some() => {
+                Some("/computer" | "/电脑控制")
+                    if self.lifecycle.devices.get("computer").is_some() =>
+                {
                     Some(CommandResult::FeedToAgent(text.clone()))
                 }
-                Some("/browser" | "/computer") => Some(CommandResult::Reply(
+                Some("/browser" | "/computer" | "/电脑控制") => Some(CommandResult::Reply(
                     "设备连接不可用。请在当前桌面窗口中单独发送设备指令。".into(),
                 )),
                 _ => CommandRegistry::try_run(&text, &mut ctx).await,

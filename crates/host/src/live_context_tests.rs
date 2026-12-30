@@ -13,6 +13,8 @@ fn context(prompt: &ChatMessage) -> Arc<LiveContext> {
         Arc::new(RwLock::new(PermissionGate::from_mode_str("auto"))),
         Arc::new(LinkedRoots::default()),
         256_000,
+        Default::default(),
+        agent_kernel::channels::UiSink::channel().0,
     );
     context.set_prompt(Some(prompt));
     context
@@ -405,6 +407,57 @@ fn assistant_calls(ids: &[&str]) -> ChatMessage {
             .collect(),
     );
     assistant
+}
+
+#[tokio::test]
+async fn device_observation_expiry_is_request_only_and_preserves_other_images() {
+    use husk_llm::types::ImageRef;
+
+    let fixed = ChatMessage::system("host");
+    let context = context(&fixed);
+    let probe = Arc::new(Probe {
+        fail: AtomicBool::new(false),
+        calls: Mutex::new(Vec::new()),
+    });
+    let provider = context.wrap(probe.clone());
+    let expired =
+        ImageRef::for_path("/private/device-observations/husk-observation-gone.png".into())
+            .unwrap();
+    let attachment = ImageRef::for_path("/workspace/chart.png".into()).unwrap();
+    let history = vec![
+        fixed,
+        ChatMessage::user("inspect").with_images(vec![attachment.clone()]),
+        assistant_calls(&["capture"]),
+        ChatMessage::tool_result("capture", "receipt")
+            .tool_result_with_images(vec![expired, attachment.clone()]),
+    ];
+    let original = history.clone();
+    drop(
+        provider
+            .chat_stream("model", &history, None, 0.0, None, &ModelParams::default())
+            .await
+            .unwrap(),
+    );
+    let calls = probe.calls.lock().unwrap();
+    let messages = &calls[0].messages;
+    let result = messages.last().unwrap();
+    assert_eq!(result.images, [attachment.clone()]);
+    assert_eq!(
+        messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .unwrap()
+            .images,
+        [attachment]
+    );
+    assert_eq!(
+        result.content.as_deref(),
+        Some("receipt\n[device screenshot expired]")
+    );
+    assert!(!serde_json::to_string(messages)
+        .unwrap()
+        .contains("husk-observation-"));
+    assert_eq!(history, original);
 }
 
 async fn assert_oversized_latest_round_is_rejected(mut messages: Vec<ChatMessage>, native: bool) {
@@ -811,6 +864,122 @@ async fn device_skill_hints_follow_the_tools_on_each_request() {
             browser,
             "{names:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn desktop_skill_follows_the_live_turn_without_a_skill_call() {
+    use husk_device::control::{ControlScope, Target};
+    let system = ChatMessage::system("required");
+    let live = context(&system);
+    *live.mode.write().unwrap() = "build".into();
+    let scope = Arc::new(ControlScope::new(|| true));
+    live.attach_control(scope.clone());
+    live.set_observations(vec![("computer", "computer-control".into())]);
+    let tools = serde_json::json!([{"function":{"name":"computer"}},{"function":{"name":"skill"}}]);
+    let user = ChatMessage::user("/computer read");
+    let body = crate::skill::computer_instructions();
+    assert!(body.contains("content_pending") && body.contains("base_snapshot_id"));
+    for command in ["/computer read", "/电脑控制 read"] {
+        scope.begin(crate::control::requested(command));
+        let history = vec![system.clone(), ChatMessage::user(command)];
+        let overlay = live.request_memory(&history).await.unwrap();
+        let wire = live
+            .request_messages(history.clone(), Some(&tools), None, &overlay)
+            .unwrap();
+        assert_eq!(wire.last(), history.last());
+        assert_eq!(wire[1].content.as_deref().unwrap().matches(body).count(), 1);
+        assert!(!wire.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|s| s.contains("skill: \"computer-control\""))));
+    }
+    scope.begin(Target::Auto);
+    assert!(!live.render_for(Some(&tools)).contains(body));
+    scope.check("screenshot", true).unwrap();
+    let desktop = serde_json::json!([{"function":{"name":"computer"}}]);
+    assert!(live.render_for(Some(&desktop)).contains(body));
+    assert!(!live.render_for(None).contains(body));
+    assert!(!live
+        .render_for(Some(&serde_json::json!([{"function":{"name":"skill"}}])))
+        .contains(body));
+    *live.mode.write().unwrap() = "plan".into();
+    assert!(!live.render_for(Some(&tools)).contains(body));
+    *live.mode.write().unwrap() = "build".into();
+    for target in [Target::Browser, Target::Inactive, Target::Auto] {
+        scope.begin(target);
+        assert!(!live
+            .render_for_request(Some(&tools), user.content.as_deref())
+            .contains(body));
+    }
+}
+
+#[tokio::test]
+async fn explicit_browser_inlines_only_the_visible_bundled_skill() {
+    use husk_device::control::{ControlScope, Target};
+    let system = ChatMessage::system("required");
+    let live = context(&system);
+    *live.mode.write().unwrap() = "build".into();
+    let scope = Arc::new(ControlScope::new(|| true));
+    live.attach_control(scope.clone());
+    live.set_observations(vec![("browser_snapshot", "browser-control".into())]);
+    let tools =
+        serde_json::json!([{"function":{"name":"browser_snapshot"}},{"function":{"name":"skill"}}]);
+    let command = "/browser 打开百度";
+    scope.begin(crate::control::requested(command));
+    let history = vec![system, ChatMessage::user(command)];
+    let overlay = live.request_memory(&history).await.unwrap();
+    let wire = live
+        .request_messages(history.clone(), Some(&tools), None, &overlay)
+        .unwrap();
+    let body = crate::skill::browser_instructions();
+    assert!(body.contains("# Browser control"));
+    assert_eq!(wire.last(), history.last());
+    let guidance = wire[1].content.as_deref().unwrap();
+    assert_eq!(guidance.matches(body).count(), 1);
+    assert!(guidance.contains("browser-control skill already loaded"));
+    assert!(!guidance.contains(crate::skill::computer_instructions()));
+    assert!(!wire.iter().any(|m| m
+        .content
+        .as_deref()
+        .is_some_and(|s| s.contains("skill: \"browser-control\""))));
+    assert!(!live.render_for(None).contains(body));
+    assert!(!live
+        .render_for(Some(&serde_json::json!([{"function":{"name":"skill"}}])))
+        .contains(body));
+    *live.mode.write().unwrap() = "plan".into();
+    assert!(!live.render_for(Some(&tools)).contains(body));
+    *live.mode.write().unwrap() = "build".into();
+    for target in [Target::Desktop, Target::Inactive, Target::Auto] {
+        scope.begin(target);
+        assert!(!live.render_for(Some(&tools)).contains(body));
+    }
+    scope.check("browser_open", true).unwrap();
+    assert!(!live.render_for(Some(&tools)).contains(body));
+}
+
+#[test]
+fn desktop_batch_guidance_follows_the_current_request() {
+    let line = crate::tool_text::entry("computer")
+        .guidance
+        .as_deref()
+        .unwrap();
+    assert!(line.contains("`actions`") && line.contains("`observe`"));
+    assert!(line.contains("read each screen") && line.contains("newly visible content"));
+    for (mode, tool, expected) in [
+        (AgentMode::Build, "computer", 1),
+        (AgentMode::Build, "browser_snapshot", 0),
+        (AgentMode::Plan, "computer", 0),
+    ] {
+        let schema = serde_json::json!([{"function": {"name": tool}}]);
+        let mut rendered = String::new();
+        crate::capabilities::Capabilities::from_schema(Some(&schema)).guidance(
+            mode,
+            false,
+            None,
+            &mut rendered,
+        );
+        assert_eq!(rendered.matches(line).count(), expected, "{rendered}");
     }
 }
 

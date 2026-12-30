@@ -35,26 +35,33 @@ impl<'a> Capabilities<'a> {
         }
     }
 
-    pub fn guidance(self, mode: AgentMode, office_cli: bool, out: &mut String) {
+    pub fn guidance(
+        self,
+        mode: AgentMode,
+        office_cli: bool,
+        inline: Option<&str>,
+        out: &mut String,
+    ) {
         if self.0.is_empty() {
             out.push_str("\nNo tools available for this request. Use existing evidence only.\n");
             return;
         }
-        render_guidance(mode, office_cli, |name| self.has(name), out);
+        render_guidance(mode, office_cli, inline, |name| self.has(name), out);
     }
 }
 
 /// The kernel requests a compaction estimate before it exposes the schema.
 /// Reserve the longest guidance for the mode, never send this projection.
-pub(crate) fn guidance_reserve(mode: AgentMode) -> usize {
+pub(crate) fn guidance_reserve(mode: AgentMode, inline: Option<&str>) -> usize {
     let mut text = String::new();
-    render_guidance(mode, true, |_| true, &mut text);
+    render_guidance(mode, true, inline, |_| true, &mut text);
     agent_kernel::compaction::estimate_tokens(&[husk_llm::ChatMessage::system(text)])
 }
 
 fn render_guidance(
     mode: AgentMode,
     office_cli: bool,
+    inline: Option<&str>,
     has: impl Fn(&str) -> bool,
     out: &mut String,
 ) {
@@ -68,6 +75,7 @@ fn render_guidance(
         out.push_str(&crate::tool_text::TEXT.devices);
         out.push('\n');
     }
+    let inline = inline.filter(|tool| has(tool));
     // Ordinary guidance follows the visible schema automatically. Only
     // cross-tool dependencies and mode-specific instructions need a gate.
     for (name, text) in &crate::tool_text::TEXT.tools {
@@ -90,9 +98,21 @@ fn render_guidance(
         if (text.guide_modes.is_empty() || text.guide_modes.iter().any(|m| m == mode.as_str()))
             && text.requires.iter().all(|t| has(t))
         {
+            if inline == Some(name) {
+                continue;
+            }
             out.push_str(line);
             out.push('\n');
         }
+    }
+    if inline == Some("computer") {
+        out.push_str("\nBuilt-in computer-control skill already loaded. Use the available desktop tools directly. Do not search for or reload this skill.\n");
+        out.push_str(crate::skill::computer_instructions());
+        out.push('\n');
+    } else if inline == Some("browser_snapshot") {
+        out.push_str("\nBuilt-in browser-control skill already loaded. Use the available sidebar browser tools directly. Do not search for or reload this skill.\n");
+        out.push_str(crate::skill::browser_instructions());
+        out.push('\n');
     }
 }
 

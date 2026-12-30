@@ -1579,6 +1579,7 @@ fn script_history_keeps_error_images_and_excludes_stale_calls_in_routed_views() 
     vision.input.push("image".into());
     let view = views
         .project(
+            &rows,
             Function::Execution,
             &tgt,
             &vision,
@@ -1604,6 +1605,188 @@ fn script_history_keeps_error_images_and_excludes_stale_calls_in_routed_views() 
 }
 
 #[test]
+fn routed_device_observation_expiry_precedes_image_and_budget_checks() {
+    let mut views = Views::default();
+    let target = target("test", "main");
+    let mut deployment = model("main", false, 1.);
+    deployment.input = vec!["text".into()];
+    deployment.context_window = Some(900);
+    let mut call = ChatMessage::assistant("").with_model_reasoning("main", "source".into());
+    call.tool_calls = Some(vec![ToolCall {
+        id: "shot".into(),
+        name: "screenshot".into(),
+        arguments: "{}".into(),
+    }]);
+    let image = husk_llm::types::ImageRef::for_path(
+        "/profile/device-observations/husk-observation-missing.png".into(),
+    )
+    .unwrap();
+    let history = [
+        ChatMessage::system("host"),
+        ChatMessage::user("inspect"),
+        call,
+        ChatMessage::tool_result("shot", "receipt").tool_result_with_images(vec![image]),
+    ];
+    views.issuer = Some(target.clone());
+    views.sync(&history).unwrap();
+    let mut projected = history.clone();
+    crate::device::Slot::default().project_observations(&mut projected);
+    let view = views
+        .project(
+            &projected,
+            Function::Execution,
+            &target,
+            &deployment,
+            &None,
+            &None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(view.messages, projected);
+    assert_eq!(view.messages[2].reasoning.as_deref(), Some("source"));
+    assert!(view.messages[3].images.is_empty());
+    assert_eq!(history[3].images.len(), 1);
+}
+
+#[tokio::test]
+async fn late_window_frame_reselects_the_model_once_and_updates_the_matching_preview() {
+    use agent_kernel::permissions::PermissionGate;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let dir = tempfile::tempdir().unwrap();
+    let slot = Arc::new(crate::device::Slot::default());
+    let (link, mut history) = slot.test_pending_action(dir.path()).await;
+    let path = dir.path().join("input.png");
+    image::DynamicImage::new_rgb8(2, 2).save(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    history[1]
+        .images
+        .push(husk_llm::types::ImageRef::for_path(path).unwrap());
+    let (events, mut rx) = UiSink::channel();
+    let context = LiveContext::new(
+        dir.path(),
+        Arc::new(RwLock::new("build".into())),
+        Arc::new(RwLock::new(PermissionGate::from_mode_str(
+            "bypassPermissions",
+        ))),
+        Default::default(),
+        256000,
+        Arc::downgrade(&slot),
+        events.clone(),
+    );
+    let mut orch = Session::default();
+    let mut p = policy("test", "main");
+    p.roles
+        .get_mut(&Function::Execution)
+        .unwrap()
+        .fallbacks
+        .push(target("test", "small"));
+    let mut cfg = app(p);
+    let mut first = model("main", true, 1.);
+    first.input = vec!["image".into()];
+    first.input_limits = Some(husk_llm::config::InputLimits {
+        images: Some(husk_llm::ImageLimits {
+            max_per_request: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut second = model("small", false, 1.);
+    second.input = vec!["image".into()];
+    cfg.providers.get_mut("test").unwrap().models =
+        vec![ModelEntry::Detailed(first), ModelEntry::Detailed(second)];
+    orch.configure_app(&cfg);
+    *orch.mode.write().unwrap() = Mode::On;
+    for id in ["main", "small"] {
+        orch.providers
+            .insert(target("test", id), Arc::new(ScriptedProvider::new()));
+    }
+    let mut router = orch
+        .start(events, None, "preview", context, None, None, 1)
+        .unwrap();
+    let registry = ToolRegistry::default();
+    let lease = crate::device::Lease::new(link.clone());
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(router.select(&history,None,&registry,"build"), async {
+            let id = loop {
+                let claim = lease.wait_for_request().await.unwrap();
+                if let Some(id) = claim["request"].as_u64() { break id }
+            };
+            let request = link.poll(Some(id)).unwrap();
+            assert_eq!(request["name"],husk_device::WINDOW_UPDATE);
+            let digest = husk_device::output::hash(&bytes);
+            link.chunk(id,0,&STANDARD.encode(&bytes)).unwrap();
+            link.stage_image(id,&digest).unwrap();
+            let text = "[device screenshot]\nwindow of \"Reader\", image: 2x2. Use app=\"Reader\" and snapshot_id=14 with computer.";
+            link.complete(id,Ok(text.into()),Some(&digest),0,false).unwrap();
+        })
+    }).await.expect("a second refresh would time out");
+    let chosen = result.unwrap().unwrap();
+    assert_eq!(chosen.model, "small");
+    assert_eq!(chosen.messages.iter().flat_map(|m| &m.images).count(), 2);
+    assert!(history[3].images.is_empty());
+    assert!(link.poll(None).unwrap().is_null());
+    let shot = chosen
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Tool)
+        .unwrap();
+    let mut seen = 0;
+    while let Some(event) = rx.try_recv() {
+        if let UiEvent::Custom { kind, payload } = event {
+            if kind == "tool.images" {
+                assert_eq!(payload["call_id"], "click");
+                assert_eq!(payload["images"], json!(shot.images));
+                assert_eq!(payload["device_receipt"], json!(shot.content));
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, 1);
+    let mut display = json!(history);
+    slot.display_previews(display.as_array_mut().unwrap());
+    assert_eq!(display[3]["images"], json!(shot.images));
+    assert_eq!(display[3]["content"], json!(shot.content));
+}
+
+#[test]
+fn routed_single_image_budget_cannot_send_a_delta_without_its_base() {
+    let root = tempfile::tempdir().unwrap();
+    let slot = crate::device::Slot::default();
+    let mut rows = slot.test_observation_chain(root.path());
+    let mut views = Views::default();
+    views.sync(&rows).unwrap();
+    slot.project_observations(&mut rows);
+    assert!(!slot.needs_request_keyframe(&rows));
+    let mut deployment = model("main", true, 1.);
+    deployment.input = vec!["image".into()];
+    deployment.input_limits = Some(husk_llm::config::InputLimits {
+        images: Some(husk_llm::ImageLimits {
+            max_per_request: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut view = views
+        .project(
+            &rows,
+            Function::Execution,
+            &target("test", "main"),
+            &deployment,
+            &None,
+            &None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(view.messages.iter().flat_map(|m| &m.images).count(), 1);
+    assert!(slot.needs_request_keyframe(&view.messages));
+    slot.remove_orphan_deltas(&mut view.messages);
+    assert!(view.messages.iter().all(|row| row.images.is_empty()));
+    assert_eq!(rows.iter().flat_map(|m| &m.images).count(), 3);
+}
+
+#[test]
 fn small_projection_preserves_whole_tool_groups_and_reuses_only_matching_prefixes() {
     let mut views = Views::default();
     let m = model("main", true, 1.);
@@ -1622,11 +1805,12 @@ fn small_projection_preserves_whole_tool_groups_and_reuses_only_matching_prefixe
         ChatMessage::assistant("decision"),
     ];
     views.sync(&source).unwrap();
-    let project = |views: &Views, w, tools| {
+    let project = |views: &Views, rows: &[ChatMessage], w, tools| {
         let mut model = m.clone();
         model.context_window = Some(w);
         views
             .project(
+                rows,
                 Function::Execution,
                 &tgt,
                 &model,
@@ -1637,12 +1821,12 @@ fn small_projection_preserves_whole_tool_groups_and_reuses_only_matching_prefixe
             )
             .unwrap()
     };
-    let small = project(&views, 1800, None);
+    let small = project(&views, &source, 1800, None);
     assert!(!small
         .messages
         .iter()
         .any(|m| m.tool_calls.is_some() || m.tool_call_id.is_some()));
-    let big = project(&views, 128000, None);
+    let big = project(&views, &source, 128000, None);
     assert!(big.messages.iter().any(|m| m
         .content
         .as_deref()
@@ -1651,25 +1835,29 @@ fn small_projection_preserves_whole_tool_groups_and_reuses_only_matching_prefixe
     prefix.tokens = big.input;
     views.prefixes.insert(tgt.clone(), prefix);
     assert_eq!(
-        project(&views, 128000, None).hit > 0,
+        project(&views, &source, 128000, None).hit > 0,
         m.prompt_cache
             .as_ref()
             .unwrap()
             .active_lifetime(m.compat.as_ref())
             .is_some()
     );
-    assert_eq!(project(&views, 128000, Some(json!(["new"]))).hit, 0);
+    assert_eq!(
+        project(&views, &source, 128000, Some(json!(["new"]))).hit,
+        0
+    );
     views.issuer = Some(tgt.clone());
     source
         .push(ChatMessage::assistant("public").with_model_reasoning("main", "private".to_string()));
     views.sync(&source).unwrap();
-    let same = project(&views, 128000, None);
+    let same = project(&views, &source, 128000, None);
     assert!(same
         .messages
         .iter()
         .any(|m| m.reasoning.as_deref() == Some("private")));
     let other = views
         .project(
+            &source,
             Function::Execution,
             &target("other", "main"),
             &m,
@@ -1686,7 +1874,7 @@ fn small_projection_preserves_whole_tool_groups_and_reuses_only_matching_prefixe
         .any(|m| m.content.as_deref() == Some("public") && m.reasoning.is_none()));
     source[1] = ChatMessage::user("updated");
     views.sync(&source).unwrap();
-    assert_eq!(project(&views, 128000, None).hit, 0);
+    assert_eq!(project(&views, &source, 128000, None).hit, 0);
 }
 
 #[tokio::test]
@@ -1758,18 +1946,18 @@ fn routed_budget_counts_resolved_searches_and_pins_preferences_before_optional_f
         name: "memory_search".into(),
         arguments: "{}".into(),
     }]);
-    views
-        .sync(&[
-            ChatMessage::system("host"),
-            ChatMessage::user("task"),
-            call,
-            ChatMessage::tool_result("search", husk_coding::remember::SEARCH_REFERENCE),
-        ])
-        .unwrap();
+    let history = [
+        ChatMessage::system("host"),
+        ChatMessage::user("task"),
+        call,
+        ChatMessage::tool_result("search", husk_coding::remember::SEARCH_REFERENCE),
+    ];
+    views.sync(&history).unwrap();
     let mut model = model("main", true, 1.);
     model.context_window = Some(1800);
     let project = |memory: &crate::live_context::RequestMemory| {
         views.project(
+            &history,
             Function::Execution,
             &target("test", "main"),
             &model,
@@ -1932,6 +2120,7 @@ fn manual_and_orch_retain_the_same_mandatory_evidence() {
             vec![]
         };
         let routed = views.project(
+            &history,
             Function::Execution,
             &target("test", "main"),
             &model,

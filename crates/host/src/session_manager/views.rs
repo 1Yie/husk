@@ -455,6 +455,15 @@ impl WorkspaceCore {
     }
 }
 
+impl SessionManager {
+    /// Apply live, session-owned device references to a display page only.
+    pub fn display_device_previews(&self, id: i64, rows: &mut [Value]) {
+        if let Some(h) = self.handles.get(&id).filter(|h| h.lifecycle.live()) {
+            h.lifecycle.devices.display_previews(rows);
+        }
+    }
+}
+
 impl SessionView {
     pub fn resolve_conflict(&self, preserve: bool) -> Result<SessionView, String> {
         self.core
@@ -493,12 +502,17 @@ impl SessionView {
         Ok(())
     }
 
-    pub fn device_preview(&self, name: &str) -> Result<String, String> {
-        let slot = self.checked()?.handles[&self.id()]
+    fn preview_slot(&self) -> Result<Arc<crate::device::Slot>, String> {
+        Ok(self.checked()?.handles[&self.id()]
             .lifecycle
             .devices
-            .clone();
-        slot.preview(name)
+            .clone())
+    }
+    pub fn has_device_preview(&self, name: &str) -> Result<bool, String> {
+        Ok(self.preview_slot()?.has_preview(name))
+    }
+    pub fn device_preview(&self, name: &str) -> Result<String, String> {
+        self.preview_slot()?.preview(name)
     }
     pub fn device_prompt(&mut self, text: String) -> Result<Value, String> {
         let link = {
@@ -716,7 +730,7 @@ impl SessionView {
         })
     }
     pub fn snapshot(&self, before: Option<usize>, count: usize) -> Result<Value, String> {
-        let (store, status, pending, local) = {
+        let (store, status, pending, local, devices) = {
             let mgr = self.core.manager.lock().map_err(|e| e.to_string())?;
             let h = mgr
                 .handles
@@ -728,9 +742,10 @@ impl SessionView {
                 mgr.stream_status(self.id()),
                 h.pending_interactions(),
                 h.lifecycle.local_history(),
+                h.lifecycle.devices.clone(),
             )
         };
-        let (rows, total, turns, turn_offset, revision) = SessionManager::display_view(
+        let (mut rows, total, turns, turn_offset, revision) = SessionManager::display_view(
             &store,
             self.id(),
             before,
@@ -738,6 +753,7 @@ impl SessionView {
             local.as_deref(),
         )
         .map_err(|e| e.to_string())?;
+        devices.display_previews(&mut rows);
         Ok(
             json!({"session":self.id(),"status":status,"pending":pending,"history":rows,"turns":turns,"turn_offset":turn_offset,"total":total,"revision":revision}),
         )

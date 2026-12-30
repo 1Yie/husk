@@ -529,6 +529,8 @@ impl SessionActor {
         tool_ctx.install_ui(channels.event_tx.clone());
         crate::control::install(&mut tool_ctx);
         crate::tool_loading::install(&mut tool_ctx);
+        let orch = crate::orch::Session::default();
+        tool_ctx.ext.insert(orch.skills.clone());
         if let Some(c) = &checkpoint {
             tool_ctx.ext.insert(c.breakdown_observer().trace.clone());
         }
@@ -552,6 +554,7 @@ impl SessionActor {
                 permissions.clone(),
             );
         } else {
+            desktop.install_observation(&mut tool_ctx);
             // Embedded actors have a native backend. Listing tools must
             // not claim an environment on an undecided foreground turn.
             let scope = tool_ctx
@@ -664,8 +667,15 @@ impl SessionActor {
             permissions_slot.clone(),
             linked_roots.clone(),
             engine.context_window(),
+            Arc::downgrade(&lifecycle.devices),
+            channels.event_tx.clone(),
         );
         child_modes.bind(&live_context);
+        live_context.attach_control(
+            ctx.ext
+                .get::<husk_device::control::ControlScope>()
+                .expect("session control scope"),
+        );
         live_context.attach_memory(memory_handle.clone());
         live_context.set_image_input(
             cfg.model_input
@@ -826,7 +836,7 @@ impl SessionActor {
                 live_context,
                 usage_observer: None,
                 warming,
-                orch: Default::default(),
+                orch,
                 queued: Arc::new(std::sync::Mutex::new(cfg.queued_prompts.into())),
                 prompt,
                 bg_jobs,

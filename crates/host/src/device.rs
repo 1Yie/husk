@@ -1,13 +1,14 @@
 //! A native connection belongs to one foreground window and one turn.
 //! The core only publishes tool requests. Native drivers live in the GUI.
 mod permission;
+mod projection;
 mod transfer;
 use agent_kernel::tools::{
     registry::{ToolError, ToolSpec},
     ToolCtx, ToolRegistry, ToolResult,
 };
 use futures::FutureExt;
-use husk_device::allowed;
+use husk_device::{allowed, WINDOW_UPDATE};
 pub use husk_device::{target, NativeTurn, Output};
 use permission::InputGrant;
 use serde_json::{json, Value};
@@ -44,7 +45,19 @@ pub struct Link {
     images: Arc<transfer::Images>,
     started: AtomicBool,
     closed: AtomicBool,
+    changed: tokio::sync::Notify,
+    // The serial driver must drop this tentative image without consuming
+    // the previous binding or disconnecting the entire turn.
+    discarded_delivery: std::sync::atomic::AtomicU64,
+    // The driver serializes execution, but may still be finishing one
+    // claimed update while subsequent, unclaimed offers time out.
+    discarded_offer: std::sync::atomic::AtomicU64,
+    delivered: Mutex<Option<transfer::chain::Frame>>,
     pending: Mutex<Option<Pending>>,
+    // The native client polls while the model is thinking, including when
+    // there is no pending call. Revocation must also reach a parked stream.
+    observing: Mutex<Option<InputGrant>>,
+    projection: Mutex<projection::Projection>,
 }
 impl Link {
     #[cfg(test)]
@@ -65,7 +78,13 @@ impl Link {
             images,
             started: AtomicBool::default(),
             closed: AtomicBool::new(false),
+            changed: Default::default(),
+            discarded_delivery: Default::default(),
+            discarded_offer: Default::default(),
+            delivered: Default::default(),
             pending: Mutex::default(),
+            observing: Mutex::default(),
+            projection: Mutex::default(),
         })
     }
 
@@ -98,11 +117,79 @@ impl Link {
         let mut pending = self.pending.lock().unwrap();
         self.closed.store(true, Ordering::Release);
         pending.take();
+        self.changed.notify_one();
     }
+
+    fn discard_refresh(&self, update: &Pending) -> u64 {
+        debug_assert_eq!(update.request["name"], WINDOW_UPDATE);
+        let id = update.request["request"].as_u64().unwrap();
+        if update.claimed {
+            self.discarded_delivery.store(id, Ordering::Release);
+        } else {
+            self.discarded_offer.store(id, Ordering::Release);
+        }
+        id
+    }
+
+    fn drop_abandoned_refresh(&self, pending: &mut Option<Pending>) -> Option<u64> {
+        let p = pending.as_ref()?;
+        if p.request["name"] != WINDOW_UPDATE || !p.reply.is_closed() {
+            return None;
+        }
+        Some(self.discard_refresh(&pending.take().unwrap()))
+    }
+
+    fn discarded_delivery(&self, id: u64) -> bool {
+        // A cancelled model request can drop its receiver before a
+        // heartbeat, or while Core is validating an attachment.
+        let mut pending = self.pending.lock().unwrap();
+        self.drop_abandoned_refresh(&mut pending);
+        id != 0
+            && !self.is_closed()
+            && (self.discarded_delivery.load(Ordering::Acquire) == id
+                || self.discarded_offer.load(Ordering::Acquire) == id)
+    }
+
+    async fn wait_for_request(&self) -> Result<Value, String> {
+        let idle = self.poll(None)?;
+        if !idle.is_null() || self.pending.lock().unwrap().is_some() {
+            return Ok(idle);
+        }
+        // notify_one stores a permit if publication races this await.
+        // Keep a heartbeat for permission changes without an explicit close.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            self.changed.notified(),
+        )
+        .await;
+        self.poll(None)
+    }
+
     pub(crate) fn poll(&self, claim: Option<u64>) -> Result<Value, String> {
         let mut pending = self.pending.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return Err("设备任务已结束".into());
+        }
+        // One-shot input and screen grants can also be revoked while
+        // dispatching a batch. Polling must stop the native owner promptly.
+        if pending
+            .as_ref()
+            .filter(|p| p.claimed)
+            .and_then(|p| p.input.as_ref())
+            .is_some_and(|grant| !grant.valid())
+            || self
+                .observing
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|grant| !grant.valid())
+        {
+            self.closed.store(true, Ordering::Release);
+            let message = "Desktop observation permission changed";
+            if let Some(p) = pending.take() {
+                let _ = p.reply.send(Err(message.into()));
+            }
+            return Err(message.into());
         }
         if let Some(error) = pending
             .as_ref()
@@ -114,10 +201,12 @@ impl Link {
             }
             return Err(error);
         }
+        self.drop_abandoned_refresh(&mut pending);
         if pending
             .as_ref()
-            .is_some_and(|p| p.claimed && p.reply.is_closed())
+            .is_some_and(|p| p.reply.is_closed() && p.claimed)
         {
+            pending.take();
             self.closed.store(true, Ordering::Release);
             return Err("设备调用已取消".into());
         }
@@ -133,6 +222,14 @@ impl Link {
                 let message = "Desktop permission changed before dispatch";
                 let _ = pending.take().unwrap().reply.send(Err(message.into()));
                 return Err(message.into());
+            }
+            if let Some(input) = &p.input {
+                *self.observing.lock().unwrap() = input.automatic.then(|| input.clone());
+                // This belongs to the trusted claim envelope, never tool arguments.
+                p.request["autoObserve"] = json!(input.automatic);
+                if input.automatic && self.images.needs_keyframe() {
+                    p.request["forceKeyframe"] = json!(true);
+                }
             }
             p.claimed = true;
             return Ok(p.request.clone());
@@ -152,12 +249,25 @@ impl Link {
         args: Value,
         input: Option<InputGrant>,
     ) -> Result<ToolResult, ToolError> {
-        if name == "computer" && input.as_ref().is_none_or(|grant| !grant.valid()) {
+        // Only the foreground projection can borrow an already claimed
+        // screen grant. This operation is never exposed as an agent tool.
+        let update = name == WINDOW_UPDATE;
+        if update {
+            if !input.as_ref().is_some_and(|g| g.automatic && g.valid())
+                || !self.permits("screenshot")
+            {
+                return Err(ToolError::Failed("Desktop observation expired".into()));
+            }
+        } else if (name == "computer" && input.is_none())
+            || input
+                .as_ref()
+                .is_some_and(|grant| !grant.permits_call(name))
+        {
             return Err(ToolError::Failed(
                 "desktop control no longer allowed".into(),
             ));
         }
-        if !self.permits(name) {
+        if !update && !self.permits(name) {
             return Err(ToolError::Failed("Device unavailable".into()));
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -165,12 +275,21 @@ impl Link {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         {
             let mut pending = self.pending.lock().unwrap();
+            self.drop_abandoned_refresh(&mut pending);
             if self.closed.load(Ordering::Acquire)
                 || pending
                     .as_ref()
                     .is_some_and(|p| p.claimed || !p.reply.is_closed())
             {
                 return Err(ToolError::Failed("Desktop unavailable or busy".into()));
+            }
+            let mut projection = self.projection.lock().unwrap();
+            if update {
+                if !projection.matches(&args) {
+                    return Err(ToolError::Failed("Desktop observation superseded".into()));
+                }
+            } else {
+                projection.before_call(name, &args);
             }
             *pending = Some(Pending {
                 request: json!({"request":id,"name":name,"args":args}),
@@ -181,9 +300,10 @@ impl Link {
                 buffer: Some(Default::default()),
             });
         }
+        self.changed.notify_one();
         // Do not hold the pending mutex across the Core's policy lock.
         // Revoke takes them in the opposite order and can invalidate this call.
-        if let Some(offer) = self.offer.get() {
+        if let Some(offer) = self.offer.get().filter(|_| !update) {
             if let Err(reason) = offer.activate(allowed(true, name)) {
                 self.close();
                 return Err(ToolError::Failed(reason));
@@ -192,7 +312,12 @@ impl Link {
         // While the user is deciding, the foreground desktop keeps polling.
         // The bound is on silence, never on the duration of an approved turn.
         const SILENCE: std::time::Duration = std::time::Duration::from_secs(90);
-        let mut deadline = tokio::time::Instant::now() + SILENCE;
+        let mut deadline = tokio::time::Instant::now()
+            + if update {
+                std::time::Duration::from_secs(4)
+            } else {
+                SILENCE
+            };
         loop {
             if let Ok(reply) = tokio::time::timeout_at(deadline, &mut rx).await {
                 return reply
@@ -205,6 +330,13 @@ impl Link {
                 deadline = tokio::time::Instant::now() + SILENCE;
                 continue;
             };
+            if update {
+                // A read-only projection cannot leave a late image bound
+                // behind the model's back. Reject any late delivery.
+                self.discard_refresh(p);
+                pending.take();
+                return Err(ToolError::Failed("Desktop observation timed out".into()));
+            }
             deadline = p.last_seen + SILENCE;
             if deadline <= tokio::time::Instant::now() {
                 self.closed.store(true, Ordering::Release);
@@ -295,17 +427,25 @@ pub(crate) fn install(
                 let Some(checkpoint) = checkpoint else {
                     return Err(ToolError::Failed("设备操作需要可保存的会话".into()));
                 };
-                let input = if name == "computer" {
-                    Some(InputGrant::new(permissions, &args)?)
-                } else {
-                    None
+                let input = match name {
+                    "computer" => Some(InputGrant::new(permissions, &args)?),
+                    "screenshot" => Some(InputGrant::for_capture(permissions, &args)?),
+                    _ => None,
                 };
+                let started = tokio::time::Instant::now();
                 if !checkpoint.reserve_call(name, &args).await {
                     return Err(ToolError::Failed(
                         "无法确认设备请求已保存或请求已失效，未发送到桌面".into(),
                     ));
                 }
-                link.call(name, args, input).await
+                let dispatch = tokio::time::Instant::now();
+                let result = link.call(name, args, input).await;
+                tracing::info!(target: "husk::timing",
+                    session = checkpoint.local_session_id(), tool = name,
+                    reserve_ms = (dispatch - started).as_millis() as u64,
+                    device_ms = dispatch.elapsed().as_millis() as u64,
+                    reply_received = result.is_ok(), "device tool ended");
+                result
             }
             .boxed()
         });
@@ -328,12 +468,56 @@ impl Lease {
     pub fn close(&self) {
         self.0.close();
     }
+    /// A heartbeat or an unclaimed operation cannot authorize input.
+    pub fn verify_input(&self, request: u64) -> Result<Value, String> {
+        let pending = self.0.pending.lock().unwrap();
+        if !self.0.is_closed()
+            && pending.as_ref().is_some_and(|p| {
+                p.claimed
+                    && !p.reply.is_closed()
+                    && p.request["request"] == request
+                    && p.request["name"] == "computer"
+                    && p.input.as_ref().is_some_and(|g| g.permits_call("computer"))
+            })
+        {
+            Ok(json!(true))
+        } else {
+            Err("设备输入授权已失效".into())
+        }
+    }
+
+    pub async fn wait_for_request(&self) -> Result<Value, String> {
+        self.0.wait_for_request().await
+    }
+
     pub fn poll(&self, claim: Option<u64>) -> Result<Value, String> {
-        self.0.poll(claim)
+        self.0.poll(claim).or_else(|error| {
+            if claim.is_some_and(|id| self.0.discarded_delivery(id)) {
+                Ok(json!({"discard":true}))
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    fn acknowledge(&self, id: u64, result: Result<(), String>) -> Result<Value, String> {
+        match result {
+            Ok(()) => Ok(json!(true)),
+            Err(_) if self.0.discarded_delivery(id) => Ok(json!({"discard":true})),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn stage_image(&self, id: u64, digest: &str) -> Result<Value, String> {
+        match self.0.stage_image(id, digest) {
+            Ok(true) => Ok(json!(true)),
+            // Ask for the text receipt even when the image is unusable.
+            Ok(false) => Ok(json!({"rejected":true})),
+            Err(e) => self.acknowledge(id, Err(e)),
+        }
     }
     pub fn chunk(&self, id: u64, offset: usize, bytes: &str) -> Result<Value, String> {
-        self.0.chunk(id, offset, bytes)?;
-        Ok(json!(true))
+        self.acknowledge(id, self.0.chunk(id, offset, bytes))
     }
     pub fn reply(
         &self,
@@ -343,8 +527,7 @@ impl Lease {
         offset: usize,
         more: bool,
     ) -> Result<Value, String> {
-        self.0.complete(id, result, digest, offset, more)?;
-        Ok(json!(true))
+        self.acknowledge(id, self.0.complete(id, result, digest, offset, more))
     }
 }
 impl Drop for Lease {
@@ -356,6 +539,34 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn idle_driver_wakes_on_a_new_request_or_stop_before_the_heartbeat() {
+        use tokio::time::{Duration, Instant};
+        for stop in [false, true] {
+            let link = Link::new("/computer test").unwrap();
+            let start = Instant::now();
+            let waiter = tokio::spawn({
+                let link = link.clone();
+                async move { link.wait_for_request().await }
+            });
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(7)).await;
+            if stop {
+                link.close();
+                assert!(waiter.await.unwrap().is_err());
+            } else {
+                let (call, _) = tokio::join!(link.call("ui_snapshot", json!({}), None), async {
+                    let request = waiter.await.unwrap().unwrap();
+                    let id = request["request"].as_u64().unwrap();
+                    assert_eq!(link.poll(Some(id)).unwrap()["name"], "ui_snapshot");
+                    link.reply(id, Ok("ok".into())).unwrap();
+                });
+                assert_eq!(call.unwrap().content, "ok");
+            }
+            assert_eq!(start.elapsed(), Duration::from_millis(7));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_live_confirmation_does_not_expire_but_a_lost_lease_does() {
         let link = Link::new("/computer test").unwrap();
