@@ -636,7 +636,7 @@ try {
 				});
 				await build.hover();
 				await page
-					.getByRole('tooltip', { name: /编程 — 在项目中读写代码、运行命令/ })
+					.getByRole('tooltip', { name: /读写代码、运行命令/ })
 					.waitFor();
 				await page.screenshot({
 					path: path.join(output, `sidebar-${state}-tooltip.png`),
@@ -644,12 +644,12 @@ try {
 				// Cross the hoverable tooltip's pointer grace area before waiting.
 				await page.mouse.move(700, 18, { steps: 8 });
 				await page
-					.getByRole('tooltip', { name: /编程 — 在项目中读写代码、运行命令/ })
+					.getByRole('tooltip', { name: /读写代码、运行命令/ })
 					.waitFor({ state: 'hidden' });
 				await office.hover();
 				await page
 					.getByRole('tooltip', {
-						name: /工作 — 创建与编辑 Word \/ Excel \/ PPT/,
+						name: /创建与编辑办公文档/,
 					})
 					.waitFor();
 				await office.click();

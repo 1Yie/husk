@@ -366,9 +366,18 @@ export async function checkSettingsShell({ browser, base, engine, mac }) {
 		const terminalKey = page.getByLabel('打开／收起终端的当前快捷键');
 		const defaultTerminal = (await terminalKey.textContent())?.trim() ?? '';
 		assert.ok(defaultTerminal.length > 0, 'terminal row shows its binding');
-		assert.equal(
-			await page.locator(".settings-layout [class*='divide-y'] > div").count(),
-			8,
+		const shortcuts = await page.evaluate(async () => {
+			const { SHORTCUTS } = await import('/src/lib/shortcuts.ts');
+			return SHORTCUTS.map(({ label }) => label + '的当前快捷键');
+		});
+		const rows = page.locator('.settings-layout [aria-label$="的当前快捷键"]');
+		assert.deepEqual(
+			(
+				await rows.evaluateAll((items) =>
+					items.map((el) => el.getAttribute('aria-label'))
+				)
+			).sort(),
+			shortcuts.sort(),
 			'one row per application shortcut'
 		);
 		await page.getByRole('button', { name: '重新绑定打开／收起终端' }).click();
