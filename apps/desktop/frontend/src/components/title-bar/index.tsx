@@ -737,13 +737,13 @@ export function TitleBar({
 					/>
 				</CardBody>
 				{breakdown && <ContextSources breakdown={breakdown} />}
-				{breakdown?.tool_inspection && (
+				{(breakdown?.tool_inspection ||
+					breakdown?.child_tool_inspection ||
+					Object.keys(breakdown?.child_tool_inspections ?? {}).length > 0) && (
 					<ToolInspector
-						inspection={breakdown.tool_inspection}
-						child={breakdown.child_tool_inspection}
-						routed={breakdown.child_tool_inspections}
-						execution={view?.codeMode}
-						running={busy || compacting}
+						inspection={breakdown?.tool_inspection}
+						child={breakdown?.child_tool_inspection}
+						routed={breakdown?.child_tool_inspections}
 					/>
 				)}
 				{onCompact && (

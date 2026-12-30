@@ -305,6 +305,33 @@ describe('context card', () => {
 		expect(screen.getAllByText('~50K')).toHaveLength(2);
 	});
 
+	function setupCodeMode(v: ReturnType<typeof viewWith>, sessionId: number) {
+		const execution = {
+			root: '/toggle',
+			session_id: sessionId,
+			revision: 0,
+			view_id: null,
+			view: { publication: 'none' as const },
+			runtime_available: true,
+			script_tool_requested: false,
+			script_tool_enabled: false,
+			drain_pending: false,
+		};
+		v.codeMode = execution;
+	}
+
+	it.each([false, true])(
+		'hides the inspector without request records (compacted=%s)',
+		async (compacted) => {
+			const v = emptyView();
+			if (compacted) v.compactedPrompt = 20_000;
+			setupCodeMode(v, compacted ? 18 : 17);
+			renderBar(v);
+			fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
+			expect(screen.queryByText('工具检查器')).toBeNull();
+		}
+	);
+
 	it('inspects only the last live schema and searches across loading states', async () => {
 		const v = viewWith();
 		v.contextBreakdown = {
@@ -352,33 +379,12 @@ describe('context card', () => {
 				external: 1,
 			},
 		};
-		const execution = {
-			root: '/toggle',
-			session_id: 16,
-			revision: 0,
-			view_id: null,
-			view: { publication: 'none' as const },
-			runtime_available: true,
-			script_tool_requested: false,
-			script_tool_enabled: false,
-			drain_pending: false,
-		};
-		v.codeMode = execution;
-		mockCommand('code_mode_state', () => execution);
-		const toggle = vi.fn(() => ({
-			...execution,
-			script_tool_requested: true,
-			script_tool_enabled: true,
-		}));
-		mockCommand('script_tool_set', toggle);
+		setupCodeMode(v, 16);
 		renderBar(v);
 		fireEvent.click(screen.getByRole('button', { name: '上下文窗口' }));
 		fireEvent.click(await screen.findByText('工具检查器'));
-		const control = await screen.findByRole('switch', { name: /脚本工具/ });
-		fireEvent.click(control);
-		await waitFor(() => expect(control).toBeChecked());
-		expect(toggle).toHaveBeenCalledTimes(1);
-		const scope = screen.getByRole('combobox', { name: '检查请求' });
+		const scope = await screen.findByRole('combobox', { name: '检查请求' });
+		expect(screen.queryByRole('switch', { name: /脚本工具/ })).toBeNull();
 		fireEvent.change(scope, { target: { value: '23' } });
 		expect(screen.getByText(/编排角色已过滤/)).toBeTruthy();
 		expect(screen.getByText(/33 tokens/)).toBeTruthy();
