@@ -70,3 +70,19 @@
 	height: 85vh;
 	min-height: 0;
 }
+.workspace-files-dialog .workspace-files-status {
+	min-height: 32px;
+	padding-inline: 16px;
+	gap: 12px;
+	background: var(--husk-subtle-surface);
+}
+.workspace-files-dialog .workspace-files-gutter {
+	border-right: 1px solid var(--husk-border);
+}
+.workspace-files-dialog .workspace-files-code-line {
+	padding-left: 16px;
+}
+.workspace-files-dialog .workspace-files-line-number[data-selected] {
+	color: var(--husk-fg);
+	font-weight: 600;
+}

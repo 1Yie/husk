@@ -7,7 +7,6 @@ import {
 	type CSSProperties,
 } from 'react';
 import { CodeLoadingSkeleton } from '../loading';
-import { useScrollEdges } from '@/components/ui/scroll-edges';
 import {
 	codeHighlightPlugin,
 	normalizeLanguage,
@@ -83,12 +82,12 @@ export function SourcePreview({
 		[ready, text]
 	);
 	const scroller = useRef<HTMLDivElement>(null);
-	useScrollEdges(scroller, large && ready ? 'shadow' : false);
 	const sourceLines = useMemo(() => source.split('\n'), [source]);
 	const visibleLines = useMemo(() => text.split('\n'), [text]);
 	const line = location?.line;
 	const column = location?.column;
 	let notice = '';
+	let located = false;
 	if (line !== undefined) {
 		if (
 			!Number.isSafeInteger(line) ||
@@ -105,10 +104,12 @@ export function SourcePreview({
 			(column !== undefined && column > visibleLines[line - 1].length + 1)
 		)
 			notice = '目标位置超出当前预览范围；可展开预览查看。';
-		else
-			notice = `第 ${line} 行${column === undefined ? '' : `，第 ${column} 列`} · 只读`;
+		else {
+			located = true;
+			notice = `第 ${line} 行${column === undefined ? '' : `，第 ${column} 列`}`;
+		}
 	}
-	const located = line !== undefined && notice.endsWith('只读');
+
 	useLayoutEffect(() => {
 		if (!ready || !located || !scroller.current) return;
 		const element = scroller.current.querySelector<HTMLElement>(
@@ -134,13 +135,14 @@ export function SourcePreview({
 					已打开文档；暂不支持标题锚点定位：#{location.fragment}
 				</p>
 			)}
-			{line !== undefined && (
+			{line !== undefined && !(large && located) && (
 				<p
 					className="workspace-files-note border-hairline border-b"
 					role="status"
 					aria-label="文件定位"
 				>
 					{notice}
+					{located && ' · 只读'}
 				</p>
 			)}
 			{text.length < source.length && (
@@ -236,6 +238,7 @@ export function SourcePreview({
 				file={file}
 				language={language || 'text'}
 				lines={sourceLines.length}
+				location={large && located ? notice : undefined}
 			/>
 		</>
 	);

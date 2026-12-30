@@ -145,6 +145,15 @@ describe('workspace files', () => {
 			'border-b',
 			'border-hairline'
 		);
+		fireEvent.click(screen.getByRole('button', { name: '展开预览' }));
+		const modal = within(
+			await screen.findByRole('dialog', { name: 'notes.md' })
+		);
+		const location = modal.getByRole('status', { name: '文件定位' });
+		expect(location).toHaveTextContent('第 2 行，第 3 列');
+		expect(modal.getByLabelText('文件状态')).toContainElement(location);
+		fireEvent.click(modal.getByRole('button', { name: 'Close' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 		rerender(
 			<WorkspaceFiles
 				root="/fixture"

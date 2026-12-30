@@ -206,11 +206,13 @@ export function WorkspaceBrowser({
 
 	function previewHeader(modes?: React.ReactNode) {
 		const path = preview.path!;
+		const parent = path.split('/').slice(0, -1).join(' / ');
+		const name = path.split('/').pop() ?? path;
 		return (
 			<WorkspaceFilesHeader
 				modes={modes}
-				parent={path.split('/').slice(0, -1).join(' / ')}
-				name={path.split('/').pop() ?? path}
+				parent={parent}
+				name={name}
 				path={path}
 				onBack={backToFiles}
 				backLabel="返回文件列表"
@@ -236,32 +238,45 @@ export function WorkspaceBrowser({
 								</DialogTrigger>
 							</TooltipSimple>
 							<DialogContent
-								className="workspace-files-dialog"
+								className="workspace-files-dialog gap-0 overflow-hidden p-0"
 								aria-describedby={undefined}
 							>
-								{dialogOpen && (
-									<PreviewBody
-										header={(tabs) => (
+								<PreviewBody
+									header={(tabs) => (
+										<header
+											className="border-hairline flex h-[52px] shrink-0
+												items-center gap-3 border-b pr-12 pl-4"
+										>
 											<div
-												className="flex min-w-0 shrink-0 items-center gap-3
-													pr-8"
+												className="flex min-w-0 flex-1 items-center gap-2"
+												title={path}
 											>
+												<WorkspaceFileIcon name={name} />
 												<DialogTitle
-													className="min-w-0 flex-1 truncate text-sm"
-													title={path}
+													className="text-text-primary min-w-0 truncate text-sm
+														font-medium tracking-normal"
+													aria-label={path}
 												>
-													{path}
+													{name}
 												</DialogTitle>
-												{tabs}
+												{parent && (
+													<span
+														className="text-text-muted min-w-0 flex-1 truncate
+															text-left text-xs [direction:rtl]"
+													>
+														<bdi dir="auto">{parent}</bdi>
+													</span>
+												)}
 											</div>
-										)}
-										file={preview.file}
-										large
-										location={preview.location}
-										root={root}
-										onNavigate={navigate}
-									/>
-								)}
+											{tabs}
+										</header>
+									)}
+									file={preview.file}
+									large
+									location={preview.location}
+									root={root}
+									onNavigate={navigate}
+								/>
 							</DialogContent>
 						</Dialog>
 					)}
