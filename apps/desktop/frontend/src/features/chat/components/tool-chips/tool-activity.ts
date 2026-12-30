@@ -50,7 +50,6 @@ import {
 } from './display-label';
 import { DESKTOP_ACTION_VERBS, parseComputerBatch } from './desktop-batch';
 import { parseTodos } from '@/features/chat/components/todo-view/index';
-import type { OperationDisplay } from '@/lib/agent-ipc/code-mode';
 import type { ToolChipRow } from './index';
 
 type ToolActivityIcon = ComponentType<{
@@ -280,16 +279,6 @@ export function toolAction(row: ToolChipRow) {
 	};
 }
 
-// Count a group once or count its operations, never both. Trace operations
-// can mirror child tool events, so prefer the trace when it has mixed results.
-export function mixedOperations(operations: OperationDisplay[]) {
-	const completed = operations.filter((op) => op.state === 'completed');
-	const failed = completed.filter((op) => op.error_kind).length;
-	return failed && failed < completed.length
-		? { total: completed.length, failed }
-		: undefined;
-}
-
 export function partialFailures(
 	row: ToolChipRow
 ): { total: number; failed: number } | undefined {
@@ -298,9 +287,6 @@ export function partialFailures(
 		(row.status !== 'done' && row.status !== 'aborted')
 	)
 		return;
-	const operations = row.codeMode?.operations;
-	const mixed = operations && mixedOperations(operations);
-	if (mixed) return mixed;
 	if (!row.children?.length) {
 		if (row.label === 'computer') {
 			const batch = parseComputerBatch(row.detail?.join('\n') ?? '');
@@ -465,21 +451,22 @@ function desktopDetail(label: string, chip: string): string {
 		// Older activity previews can contain just the action or app name.
 	}
 	if (typeof args === 'string') {
-		if (label === 'ui_snapshot') return args;
+		if (label === 'ui_snapshot' || label === 'screenshot') return args;
 		args = { action: args };
 	}
 	if (!args || typeof args !== 'object') return '';
 	const { app, action, list_windows } = args as Record<string, unknown>;
 	const target = typeof app === 'string' ? app : '';
+	if (label === 'screenshot') return target;
 	if (label === 'ui_snapshot') {
 		if (!target) return '应用列表';
-		return list_windows === true ? target + ' · 窗口列表' : target;
+		return list_windows === true ? target + ' 窗口列表' : target;
 	}
 	const key = typeof action === 'string' ? action.trim().toLowerCase() : '';
 	const verb = Object.hasOwn(DESKTOP_ACTION_VERBS, key)
 		? DESKTOP_ACTION_VERBS[key]
 		: '';
-	return [verb, target].filter(Boolean).join(' · ');
+	return [verb, target].filter(Boolean).join(' ');
 }
 
 export function formatChipArgs(row: ToolChipRow): string {
@@ -499,12 +486,21 @@ export function formatChipArgs(row: ToolChipRow): string {
 				? `${children.length} 项`
 				: '';
 	}
+	if (
+		(label === 'screenshot' || label === 'browser_screenshot') &&
+		(chip === label || chip === '{}')
+	)
+		return '';
 	if (label === 'browser_act') {
 		const batch = parseControlReceipt(row.detail?.join('\n') ?? '')?.report;
 		if (batch?.total) return `${batch.total} 项`;
 		return '';
 	}
-	if (label === 'ui_snapshot' || label === 'computer') {
+	if (
+		label === 'ui_snapshot' ||
+		label === 'computer' ||
+		label === 'screenshot'
+	) {
 		if (label === 'computer') {
 			const batch = parseComputerBatch(row.detail?.join('\n') ?? '');
 			if (batch) {

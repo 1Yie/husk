@@ -290,9 +290,85 @@ export function summarizeObservation(observation?: string): string | null {
 	return nodes ? `#${id} ${nodes} 个控件` : `#${id}`;
 }
 
-/** Build real `ToolChipRow` children for a `computer` batch so every step and
- *  attached observation renders and expands through the exact `batch_execute`
- *  `renderRow` path. */
+// Automatic feedback can carry focus or loading state without an image.
+// Only translate recognized observation data, leaving input errors intact.
+function observationStatus(text: string): string | undefined {
+	if (!text.startsWith('{')) return;
+	try {
+		const state = JSON.parse(text);
+		if (state?.error || state?.observationError) return;
+		if (state?.content_pending === true) return '内容仍在加载，操作结果待确认';
+		if (state?.scroll_progress === 'no_visible_change')
+			return '滚动后画面无变化';
+		if (state?.target_changed === true) return '操作目标已变化';
+		if (state?.event === 'editable_field_focused') return '输入框已获得焦点';
+		if (state?.focus_changed === true) return '焦点已变化';
+		if (state?.value_changed === true) return '控件内容已变化';
+		if (state?.transient_change === true) return '画面变化后已恢复';
+		if (state?.status === 'unchanged') return '画面无变化';
+		if (state?.screen_changed === true) return '画面已变化';
+	} catch {
+		// Preserve unrecognized or incomplete receipts as received.
+	}
+}
+
+// Captures carry instructions for the model. Keep the original receipt for
+// execution and history, and show only the actual output and preview in chat.
+export function captureDetails(
+	row: ToolChipRow,
+	text: string,
+	batch: ComputerBatchReport | null
+) {
+	if (row.batchStep) return;
+	if (row.label === 'browser_screenshot') {
+		if (row.status !== 'done' || !text.startsWith('{')) return;
+		try {
+			const shot = JSON.parse(text);
+			if (shot.viewport && shot.path && !shot.error) return { output: '' };
+		} catch {
+			// Leave unrecognized receipts intact.
+		}
+		return;
+	}
+	if (row.label !== 'screenshot' && row.label !== 'computer') return;
+	const observed = batch ? batch.observation : text;
+	if (!observed) return;
+	const marker =
+		/(?:^|\r?\n\r?\n)(\[device screenshot( expired)?\]|screenshot saved: [^\r\n]+)(?:\r?\n|$)/.exec(
+			observed
+		);
+	if (!marker) {
+		if (row.label !== 'computer') return;
+		const message = batch
+			? observed
+			: /^Computer action: effect=\w+\r?\nRequested [^\r\n]+\r?\n\r?\n([\s\S]+)$/.exec(
+					observed
+				)?.[1];
+		const status = message && observationStatus(message);
+		if (status)
+			return { output: [batch?.error, status].filter(Boolean).join('\n') };
+		return;
+	}
+	const dimensions = /\bimage: (\d+)x(\d+)\b/.exec(
+		observed.slice(marker.index)
+	);
+	// The existing step rows already contain each action and its error.
+	const prefix = batch ? (batch.error ?? '') : text.slice(0, marker.index);
+	const request =
+		/^(?:Computer action: effect=\w+\r?\n)?Requested \w+(?: in "(?:[^"\\]|\\.)*")?\.(?: \(delivery=[^\r\n]+)?$/.test(
+			prefix
+		);
+	return {
+		output: !batch && request ? '' : prefix,
+		expired: Boolean(marker[2]),
+		dimensions:
+			dimensions && !/"view"\s*:\s*"delta"/.test(observed)
+				? `${dimensions[1]} × ${dimensions[2]}`
+				: undefined,
+	};
+}
+
+/** Attached images belong to the computer call. They are never extra steps. */
 export function computerBatchChildren(
 	row: ToolChipRow,
 	report: ComputerBatchReport
@@ -337,16 +413,6 @@ export function computerBatchChildren(
 			label: 'ui_snapshot',
 			chip: snapshotSummary,
 			status: 'done',
-			detail: [report.observation],
-		});
-	} else if (report.observation && row.imagePaths?.length) {
-		children.push({
-			id: `${row.id}:screenshot`,
-			label: 'screenshot',
-			chip: '',
-			status: 'done',
-			uiType: 'screenshot',
-			imagePaths: row.imagePaths,
 			detail: [report.observation],
 		});
 	}

@@ -8,7 +8,7 @@ import {
 	Image,
 	X,
 } from '@keyline-icons/react';
-import { invoke } from '@tauri-apps/api/core';
+import { readToolImage, type ToolImages } from './tool-image';
 import {
 	Dialog,
 	DialogClose,
@@ -24,8 +24,6 @@ import {
 	DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Skeleton } from '@/components/ui/skeleton';
-import { resolveWorkspaceLink } from '@/features/workspace-files/lib/file-reference';
-import type { FilePreview } from '@/features/workspace-files/types';
 import { saveDownload } from '@/lib/agent-ipc/sessions';
 import { FOCUS_RING, SURFACE_FLOATING_PILL } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -36,7 +34,7 @@ type Props =
 			images: { name: string; src: string | null | undefined }[];
 			startIndex: number;
 	  }
-	| { paths: string[]; root: string; linked?: string[]; sessionKey?: string };
+	| (ToolImages & { onUnavailable?: (path: string) => void });
 const floating = cn(
 	SURFACE_FLOATING_PILL,
 	'gap-1.5 text-[13px] font-medium text-neutral-900 transition-colors disabled:opacity-50'
@@ -114,29 +112,24 @@ function Viewer(props: Props) {
 		'images' in props
 			? props.images.map((image) => image.name)
 			: props.paths.map(filename);
-	const name = preview?.name ?? names[index];
+	// Device cache keys are not useful filenames in the viewer.
+	const titles = names.map((item, i) =>
+		'paths' in props && /^husk-observation-[\w-]+\.png$/.test(item)
+			? names.length > 1
+				? `截图 ${i + 1}`
+				: '截图'
+			: item
+	);
+	const name =
+		titles[index] !== names[index]
+			? titles[index]
+			: (preview?.name ?? names[index]);
 	const src = attachment ? attachment.src : preview?.src;
 	const error =
 		attachment?.src === null ? '无法读取图片，文件可能已移动或删除' : loadError;
-	const selected =
-		'paths' in props
-			? resolveWorkspaceLink(props.paths[index], props.root, props.linked)
-			: undefined;
-	const folder =
-		selected?.linkedRoot ?? ('root' in props ? props.root : undefined);
-	const path = selected?.path;
-	// Only a filename is sent. The Core resolves it against its live session
-	// handles. A missing handle must never fall through to a file read.
-	const observation =
-		'paths' in props && !path
-			? /(?:^|[\\/])device-observations[\\/](husk-observation-[\w-]+\.png)$/.exec(
-					props.paths[index]
-				)?.[1]
-			: undefined;
-	const session =
-		'paths' in props && props.sessionKey?.startsWith(props.root + ':')
-			? Number(props.sessionKey.slice(props.root.length + 1))
-			: undefined;
+	const files = 'paths' in props ? props : undefined;
+	const { root, linked, sessionKey, onUnavailable } = files ?? {};
+	const target = files?.paths[index];
 	const multiple = names.length > 1;
 	const select = (next: number) => {
 		if (next < 0 || next >= names.length || next === index) return;
@@ -149,60 +142,26 @@ function Viewer(props: Props) {
 	};
 
 	useEffect(() => {
-		if (!folder) return;
-		if (!path && !observation) {
-			setError('图片不在已授权的工作区内');
-			return;
-		}
-		if (
-			observation &&
-			(!session || !Number.isSafeInteger(session) || session < 1)
-		) {
-			setError('截图已过期或不属于当前会话');
-			return;
-		}
+		if (!root || !target) return;
 		let current = true;
-		const request = observation
-			? invoke<FilePreview>('agent_session', {
-					op: 'device_image',
-					path: folder,
-					id: session,
-					payload: { name: observation },
-				})
-			: invoke<FilePreview>('workspace_preview_file', { root: folder, path });
-		void request.then(
+		void readToolImage({ root, linked, sessionKey }, target).then(
 			(result) => {
 				if (!current) return;
-				if (
-					result.kind === 'image' &&
-					result.data &&
-					/^image\/(png|jpeg|gif|webp)$/.test(result.mime ?? '')
-				) {
-					setPreview({
-						name: result.name,
-						src: `data:${result.mime};base64,${result.data}`,
-					});
-				} else {
-					setError(
-						result.kind === 'too_large'
-							? '图片超过 8 MiB，无法预览'
-							: '不支持此图片格式'
-					);
-				}
+				setPreview({
+					name: result.name,
+					src: `data:${result.mime};base64,${result.data}`,
+				});
 			},
-			() => {
-				if (current)
-					setError(
-						observation
-							? '截图已过期或不属于当前会话'
-							: '无法读取图片，文件可能已移动或删除'
-					);
+			(error: Error) => {
+				if (!current) return;
+				if (onUnavailable) onUnavailable(target);
+				else setError(error.message);
 			}
 		);
 		return () => {
 			current = false;
 		};
-	}, [folder, path, index, observation, session]);
+	}, [root, linked, sessionKey, target, index, onUnavailable]);
 
 	useEffect(() => {
 		const el = stage.current;
@@ -255,7 +214,7 @@ function Viewer(props: Props) {
 								value={String(index)}
 								onValueChange={(v) => select(Number(v))}
 							>
-								{names.map((label, i) => (
+								{titles.map((label, i) => (
 									<DropdownMenuRadioItem
 										key={i}
 										value={String(i)}
@@ -318,7 +277,10 @@ function Viewer(props: Props) {
 						setSaving(true);
 						setSaveError(false);
 						try {
-							await saveDownload(name, src.slice(src.indexOf(',') + 1));
+							await saveDownload(
+								preview?.name ?? names[index],
+								src.slice(src.indexOf(',') + 1)
+							);
 						} catch {
 							setSaveError(true);
 						} finally {

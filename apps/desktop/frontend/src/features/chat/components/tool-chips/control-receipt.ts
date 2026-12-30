@@ -76,7 +76,10 @@ export function computerDetail(text: string) {
 		);
 	if (header) {
 		const body = text.slice(header[0].length);
-		return body.replace(/^([^\r\n]*) \(delivery=\w+\) [^\r\n]*/, '$1');
+		return body.replace(
+			/^([^\r\n]*) \(delivery=\w+(?:, status=\w+)?\) [^\r\n]*/,
+			'$1'
+		);
 	}
 	const receipt = parseControlReceipt(text);
 	if (!receipt || !('effect' in receipt.parsed)) return text;
@@ -118,6 +121,6 @@ export function controlStatus(label: string, text: string) {
 	if (skipped) parts.push(`${skipped} 项未执行`);
 	if (observationError) parts.push('观察失败');
 	return parts.length
-		? { summary: parts.join(' · '), noActions: receipt.report.completed === 0 }
+		? { summary: parts.join(' '), noActions: receipt.report.completed === 0 }
 		: undefined;
 }
