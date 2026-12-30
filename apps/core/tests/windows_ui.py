@@ -27,8 +27,8 @@ def parse_cli():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("binary", type=Path)
     modes = parser.add_mutually_exclusive_group()
-    for mode in ("compaction", "devices", "worker", "large-history", "large-tools",
-                 "event-crash", "sandbox-plugins", "soak"):
+    for mode in ("openui", "compaction", "devices", "worker", "large-history", "large-tools",
+                 "event-crash", "sandbox-plugins", "automations", "soak"):
         modes.add_argument("--" + mode, action="store_true")
     modes.add_argument("--native-wait", type=Path, metavar="HARNESS")
     modes.add_argument("--write-failure", nargs="?", const="", metavar="MOUNT")
@@ -37,7 +37,7 @@ def parse_cli():
     args = parser.parse_args()
     if args.editor_first and not args.worker:
         parser.error("--editor-first requires --worker")
-    if args.require_wasm and (args.compaction or args.devices or args.worker or args.large_history
+    if args.require_wasm and (args.openui or args.compaction or args.devices or args.worker or args.large_history
                               or args.large_tools or args.event_crash or args.native_wait
                               or args.write_failure is not None):
         parser.error("--require-wasm requires the main suite, --soak or --sandbox-plugins")
@@ -246,6 +246,8 @@ class Provider(BaseHTTPRequestHandler):
         stop="stop"
         usage = None
         if request.get("tools"):
+            if cli.openui:
+                visual_requests.append(str(request["messages"]))
             plugin_requests.append(str(request["messages"])[-10000:])
             texts = user_texts(request["messages"][-1])
             if texts and texts[-1].startswith("meter-"):
@@ -261,9 +263,11 @@ class Provider(BaseHTTPRequestHandler):
             if any(marker in text for text in texts for marker in (
                     "control-check", "undo-proof", "steer", "promote only once")):
                 controls.append(texts)
-            if texts == ["hold-for-steer"]:
+            if texts == ["hold-for-steer"] or (cli.automations and "hold-for-steer" in str(request["messages"][-1])):
                 steer_started.set()
                 assert release_steer.wait(timeout=12), "missing steering commands"
+                if cli.automations:
+                    return  # The cancelled client already closed this stream.
             if texts == ["control-check"]:
                 answer = {"content": f"control reply {controls.count(texts)}"}
             if texts == ["undo-proof"]:
@@ -310,6 +314,13 @@ class Provider(BaseHTTPRequestHandler):
                 answer={"tool_calls":[dict(index=0,id="timeout",type="function",function={"name":"apply_patch",
                      "arguments":json.dumps({"patch":"*** Begin Patch\n*** Add File: never-approved.txt\n+blocked\n*** End Patch\n"})})]}
                 stop="tool_calls"
+            if "invoke-reader-515" in str(request["messages"][-1]) and "delegate" in str(request["tools"]):
+                answer = {"tool_calls": [dict(index=0, id="call_reader", type="function",
+                          function={"name": "delegate", "arguments": json.dumps(
+                              {"agent": "brief:reader", "task": "inspect-sample-516", "readonly": True})})]}
+                stop = "tool_calls"
+            if "inspect-sample-516" in str(request["messages"][-1]) and "Check facts in Chinese." in str(request["messages"]):
+                plugin_requests.append("plugin-reader-ran")
             if "invoke-plugin-422" in str(request["messages"][-1]) and "bridge__echo" in str(request["tools"]):
                 answer={"tool_calls":[dict(index=0,id="call_bridge",type="function",
                       function={"name":"bridge__echo","arguments":"{}"})]}
@@ -417,6 +428,56 @@ output=250.0
         stack.callback(lambda: proc.kill() if proc.poll() is None else None)
         assert json.loads(proc.stdout.readline())["pid"] == proc.pid
     ticket = json.loads((cfg / "desktop.ticket").read_text())
+    if cli.openui:
+        # Inspect the actual request, including on the first turn before
+        # anything has written appearance preferences in this Core process.
+        visual_requests = []
+        signal.alarm(60)
+
+        def check_display(window, marker, preference, *, text=None, plain_request=False, hint=None):
+            sid = window.session["selection"]["active"]
+            assert window.call("get_appearance")["reply_display"] == preference
+            target = dict(path=str(root), id=sid, request_id=marker)
+            window.call("command", **target, payload={"Prompt": {"text": text or marker}})
+            assert window.event("AssistantMessage")["event"]["AssistantMessage"] == "window reply"
+            for _ in range(100):
+                if window.call("receipt", **target)["state"] == "completed":
+                    break
+                time.sleep(.03)
+            else:
+                raise AssertionError("OpenUI turn did not complete")
+            prompt = visual_requests[-1]
+            plain = preference == "markdown" or plain_request
+            assert prompt.count("## Adaptive answers") == int(not plain), marker
+            assert ("Do not emit OpenUI blocks." in prompt) == plain, marker
+            for feature in ("@ToAssistant", "@Sort", "session_activity", "openui-patch"):
+                assert (feature in prompt) != plain, (marker, feature)
+            if hint:
+                assert hint in prompt, marker
+
+        window = Window(root=str(root), new_window=True)
+        check_display(window, "cold-start", "auto")
+        check_display(window, "trend", "auto", text="分析收入趋势", hint="Use ordered time data")
+        check_display(window, "table-only", "auto", text="只要表格", plain_request=True)
+        window.call("set_appearance", payload={"reply_display": "markdown"})
+        check_display(window, "markdown", "markdown")
+        window.events.close()
+        proc.terminate()
+        assert proc.wait(timeout=12) == 0
+        again = stack.enter_context(subprocess.Popen(
+            [binary, "--managed"], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE))
+        stack.callback(lambda: again.kill() if again.poll() is None else None)
+        assert json.loads(again.stdout.readline())["pid"] == again.pid
+        ticket = json.loads((cfg / "desktop.ticket").read_text())
+        fresh = Window(root=str(root), new_window=True)
+        check_display(fresh, "cold-restart", "markdown")
+        fresh.call("set_appearance", payload={"reply_display": "visual"})
+        check_display(fresh, "visual", "visual")
+        fresh.events.close()
+        again.terminate()
+        assert again.wait(timeout=12) == 0
+        print("OpenUI desktop prompt verified on cold start, preference changes and restart")
+        sys.exit(0)
     if cli.compaction:
         signal.alarm(80)
         source = Window(root=str(root), new_window=True)
@@ -492,7 +553,9 @@ output=250.0
             root = home
         target = dict(path=str(root), id=w.call("switch_workspace", path=str(root))["active"])
         initial = w.call("execution", **target)
+        assert "script_tool" in w.session["features"], w.session
         assert initial["script_tool_enabled"] and not initial["fallback_reason"], initial
+        assert initial["execution_strategy"] == initial["requested_strategy"] == "code_mode", initial
         skills = {s["name"]: s for s in w.call("list_skills")}
         for name in ("computer-control", "browser-control"):
             assert not skills[name]["writable"] and not skills[name]["path"]
@@ -505,7 +568,7 @@ output=250.0
         # intact. Wait for the next write in another window so even a delayed
         # echo of the read would be caught before the strategy notification.
         observer = Window(root=str(root), id=target["id"])
-        w.call("strategy", **target, payload={"strategy": "react"})
+        w.call("script_tool", **target, payload={"enabled": False})
         before = observer.event("Custom")
         assert before["event"]["Custom"]["kind"] == "execution_strategy.changed", before
         assert not w.call("execution", **target)["script_tool_enabled"]
@@ -663,6 +726,35 @@ output=250.0
         assert again.wait(timeout=12) == 0
         print("Recovered a torn event with one provider call and one committed reply")
         sys.exit(0)
+    if cli.automations:
+        window = Window(root=str(root), new_window=True)
+        task = window.call("automation_save", payload=dict(
+            name="Stop fixture", workspace=str(root), prompt="hold-for-steer",
+            schedule=dict(kind="every", interval_secs=3600), enabled=True))["task"]
+        target = dict(id=task["id"])
+        run = window.call("automation_run_now", payload=target)["run"]
+        try:
+            assert steer_started.wait(timeout=8), (window.call("automation_runs"), str(plugin_requests)[-400:])
+            window.call("automation_toggle", payload=dict(target, enabled=False))
+            window.call("automation_stop", payload=dict(target, run_id="stale"), error=True)
+            active = window.call("automation_list")
+            assert active["active_runs"][task["id"]]["run_id"] == run["run_id"]
+            window.call("automation_stop", payload=dict(target, run_id=run["run_id"]))
+            for _ in range(100):
+                state = window.call("automation_list")
+                if not state["running_ids"]:
+                    break
+                time.sleep(.05)
+            assert not state["running_ids"], state
+            assert window.call("automation_runs")["runs"][0]["status"] == "cancelled"
+            assert state["tasks"][0]["consecutive_failures"] == 0
+            assert not window.call("automation_list")["tasks"][0]["enabled"]
+        finally:
+            release_steer.set()
+        proc.terminate()
+        assert proc.wait(timeout=12) == 0
+        print("Stopped an active automation while preserving the disabled task setting")
+        sys.exit(0)
     if cli.sandbox_plugins:
         import plugin_runtime
         upgrading = plugin_runtime.exercise(stack, Window, root, cfg, profile, plugin_requests,
@@ -748,6 +840,14 @@ output=250.0
     prefs_path.unlink()
     prefs_path.with_suffix(".bak").rename(prefs_path)
     saved=a.call("get_default_prefs")
+    enabled = saved["script_tool_enabled"]
+    a.call("script_tool_default", payload=not enabled)
+    assert b.call("get_default_prefs")["script_tool_enabled"] == (not enabled)
+    b.call("execution_default", payload="code_mode" if enabled else "react")
+    assert a.call("get_default_prefs") == saved
+    b.call("set_default_prefs", payload={"script_tool_enabled": not enabled})
+    assert a.call("get_default_prefs")["script_tool_enabled"] == (not enabled)
+    a.call("set_default_prefs", payload={"script_tool_enabled": enabled})
     alternate="build" if saved["default_workspace_mode"]!="build" else "office"
     a.call("set_default_prefs",payload={"default_workspace_mode":alternate,"sandbox_network":"invalid"},error=True)
     assert b.call("get_default_prefs")==saved,"reject an invalid preference patch as a unit"
@@ -770,12 +870,12 @@ output=250.0
         # The clean profile requests Code Mode. With no delegation this
         # must take the explicit fallback path, never an unconfined worker.
         assert "HUSK_CODE_MODE_CGROUP" in (runtime["worker_issue"] or ""), runtime
-        assert status["requested_strategy"] == "codemode", status
+        assert status["script_tool_requested"] and status["requested_strategy"] == "code_mode", status
         assert status["fallback_reason"] == "runtime_unavailable", status
         print("Missing cgroup delegation reported before Worker startup")
     if runtime["worker_issue"]:
         assert not status["runtime_available"]
-        if status["requested_strategy"]=="codemode":
+        if status["script_tool_requested"]:
             assert status["execution_strategy"]=="react" and status["fallback_detail"]==runtime["worker_issue"]
         a.call("strategy",path=str(root),id=active,payload={"strategy":"code_mode"},error=True)
     else:
