@@ -1,0 +1,4 @@
+Compare on common criteria. State which constraint changes the recommendation. Use Compare only for matched numeric pairs. For qualitative alternatives use Options or a table.
+```openui-lang
+root = Options("Hosting",[["Local","Works offline","Manual updates"],["Hosted","Managed updates","Needs network"]])
+```

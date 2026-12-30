@@ -1,0 +1,5 @@
+Use the matching scoped Query for live session status. Distinguish pending, failed and completed jobs. Do not hardcode a snapshot.
+```openui-lang
+root = Stack([TextContent("Recent calls: " + @Count(activity.rows))])
+activity = Query("session_activity",{},{rows:[]})
+```

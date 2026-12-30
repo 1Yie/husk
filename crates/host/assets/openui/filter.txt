@@ -1,0 +1,10 @@
+For local filtering keep a single dataset. Update the count and detail together. Offer a way back to all rows.
+```openui-lang
+root = Stack([toggle,summary,detail])
+$open = false
+items = [{name:"API",state:"Open"},{name:"UI",state:"Done"}]
+rows = $open ? @Filter(items,"state","==","Open") : items
+toggle = Button($open ? "Show all" : "Open only",@Set($open,$open == false))
+summary = TextContent("Rows: " + @Count(rows))
+detail = Table([Col("Task",rows.name),Col("Status",rows.state)])
+```

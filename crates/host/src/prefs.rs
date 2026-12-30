@@ -306,6 +306,21 @@ pub fn set_reply_display(value: ReplyDisplay) {
     *REPLY_DISPLAY.write().unwrap_or_else(|e| e.into_inner()) = Some(value);
 }
 
+/// Initialize once, after a desktop has joined. A simultaneous settings write wins.
+pub fn attach_reply_renderer() {
+    if REPLY_DISPLAY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+    {
+        let display = load_appearance_settings().reply_display;
+        REPLY_DISPLAY
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(display);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Global rows — app-level singletons in the `globals` table.
 // ---------------------------------------------------------------------------

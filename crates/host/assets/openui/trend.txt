@@ -1,0 +1,8 @@
+For ordered time data compare equal periods. Show gaps in a table. Quantify the largest change. Share data between chart and detail.
+```openui-lang
+root = Tabs([TabItem("plot","Trend",[plot]),TabItem("data","Values",[table])])
+days = ["Mon","Tue","Wed"]
+ms = [90,45,60]
+plot = LineChart(days,[Series("Latency (ms)",ms)])
+table = Table([Col("Day",days),Col("Latency (ms)",ms,"number")])
+```

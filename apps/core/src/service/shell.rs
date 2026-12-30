@@ -244,6 +244,7 @@ pub(super) fn serve(
                     return handle.block_on(respond(&mut input, json!({"error":e.to_string()})))
                 }
             };
+            husk_host::prefs::attach_reply_renderer();
             let key = identity()?;
             let (listener, mut events) = core.windows.events.listen();
             let reply = json!({"result":{"window":key,"generation":core.generation,"pid":std::process::id(),

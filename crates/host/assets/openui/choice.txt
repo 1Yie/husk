@@ -1,0 +1,7 @@
+Collect only missing decisions. Use one reviewed follow-up with the selected value. Keep mandatory host questions.
+```openui-lang
+root = Form("delivery",actions,[field])
+$day = "Mon"
+field = FormControl("Day",Select("day",[SelectItem("Mon","Monday"),SelectItem("Tue","Tuesday")],"Day",{},$day))
+actions = Buttons([Button("Plan delivery",@ToAssistant("Plan delivery","Day: " + $day))])
+```

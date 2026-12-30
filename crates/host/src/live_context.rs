@@ -544,6 +544,10 @@ impl LiveContext {
     }
 
     pub(crate) fn render_for(&self, tools: Option<&serde_json::Value>) -> String {
+        self.render_for_request(tools, None)
+    }
+
+    fn render_for_request(&self, tools: Option<&serde_json::Value>, user: Option<&str>) -> String {
         let caps = crate::capabilities::Capabilities::from_schema(tools);
         // No lock crosses an await; mode/gate/roots have no second state copy.
         // These slots are independent (as are their IPC writers), not an atomic
@@ -623,7 +627,8 @@ impl LiveContext {
             .read()
             .unwrap_or_else(|e| e.into_inner())
         {
-            out.push_str(&reply_guidance(display, AgentMode::from_str(&mode)));
+            let hint = user.and_then(presentation_hint);
+            out.push_str(&reply_guidance(display, agent_mode, hint));
         }
         caps.guidance(agent_mode, office_cli, self.inline_device_tool(), &mut out);
         masker.scrub(&out).0
@@ -651,7 +656,13 @@ impl LiveContext {
             .iter()
             .take_while(|m| m.role == Role::System && m.notice.is_none())
             .count();
-        wire.insert(at, ChatMessage::system(self.render_for(tools)));
+        let user = wire
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User && m.notice.is_none())
+            .and_then(|m| m.content.as_deref());
+        let snapshot = self.render_for_request(tools, user);
+        wire.insert(at, ChatMessage::system(snapshot));
         let budget = agent_kernel::compaction::message_budget(
             self.context_window.load(Ordering::Relaxed),
             max_tokens,
@@ -694,7 +705,10 @@ fn visual_catalog() -> &'static VisualCatalog {
         use std::fmt::Write;
         let entries: std::collections::BTreeMap<String, Entry> =
             serde_json::from_str(husk_ipc::appearance::OPENUI_CATALOG).expect("OpenUI catalog");
-        let mut rows = String::from("Components (max rows), sample row and use:\n");
+        let mut rows = String::from(include_str!("../assets/openui-signatures.txt"));
+        rows.push_str(
+            "Husk components (max rows), sample row and use. Call with title, row arrays, optional unit, source, note. Use \"\" to skip. Numeric charts use raw values. Use DataTable and Milestones inside layouts for legacy Table and Steps. The standalone openui fence below also accepts legacy names.\n",
+        );
         let mut cards = std::collections::BTreeMap::new();
         for (kind, entry) in entries {
             writeln!(
@@ -716,9 +730,122 @@ fn visual_catalog() -> &'static VisualCatalog {
     })
 }
 
-fn reply_guidance(display: crate::prefs::ReplyDisplay, mode: AgentMode) -> String {
+const PLAIN_REPLY: &str = "plain";
+
+// Only static hints cross the user/system boundary. Ignore quoted code and
+// cap work on large attachments. Actual evidence and explicit format win.
+fn presentation_hint(user: &str) -> Option<&'static str> {
+    let text = user
+        .split("```")
+        .next()?
+        .chars()
+        .take(1200)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&[
+        "不要交互",
+        "不要界面",
+        "只要文本",
+        "只输出json",
+        "只输出 json",
+        "只要 markdown",
+        "no ui",
+        "纯文本",
+        "只要文字",
+        "不要图表",
+        "只要表格",
+        "仅表格",
+        "不要可视化",
+        "只输出代码",
+        "plain text",
+        "markdown only",
+        "table only",
+        "no charts",
+        "code only",
+        "json only",
+    ]) {
+        return Some(PLAIN_REPLY);
+    }
+    if has(&[
+        "上一个表单",
+        "刚才的表格",
+        "上一张图",
+        "保留选项",
+        "上一个界面",
+        "上张图",
+        "刚才的图",
+        "保留输入",
+        "previous chart",
+        "previous form",
+    ]) {
+        return Some(include_str!("../assets/openui/patch.txt"));
+    }
+    if has(&[
+        "最近工具调用",
+        "工具状态",
+        "工具调用记录",
+        "运行中的任务",
+        "本次会话用量",
+        "tool activity",
+        "running jobs",
+        "session usage",
+    ]) {
+        return Some(include_str!("../assets/openui/session.txt"));
+    }
+    if has(&[
+        "费用模拟",
+        "实时计算",
+        "试算",
+        "调节",
+        "计算器",
+        "预算模拟",
+        "what if",
+        "what-if",
+        "calculator",
+        "cost simulator",
+    ]) {
+        return Some(include_str!("../assets/openui/estimate.txt"));
+    }
+    if has(&[
+        "让我选",
+        "让我填",
+        "收集偏好",
+        "交互表单",
+        "交互式表单",
+        "let me choose",
+        "let me pick",
+        "interactive form",
+    ]) {
+        return Some(include_str!("../assets/openui/choice.txt"));
+    }
+    if has(&["筛选", "过滤表格", "filterable", "filter by", "filter rows"]) {
+        return Some(include_str!("../assets/openui/filter.txt"));
+    }
+    if has(&["趋势", "走势", "环比", "同比", "trend", "over time"]) {
+        return Some(include_str!("../assets/openui/trend.txt"));
+    }
+    if has(&[
+        "对比",
+        "比较",
+        "选型",
+        "优缺点",
+        "compare ",
+        "trade-off",
+        "versus ",
+    ]) {
+        return Some(include_str!("../assets/openui/compare.txt"));
+    }
+    None
+}
+
+fn reply_guidance(
+    display: crate::prefs::ReplyDisplay,
+    mode: AgentMode,
+    hint: Option<&'static str>,
+) -> String {
     use crate::prefs::ReplyDisplay;
-    if display == ReplyDisplay::Markdown {
+    if display == ReplyDisplay::Markdown || hint == Some(PLAIN_REPLY) {
         return crate::tool_text::PROMPTS.plain.as_str().into();
     }
     let preference = if display == ReplyDisplay::Visual || mode == AgentMode::Office {
@@ -728,6 +855,7 @@ fn reply_guidance(display: crate::prefs::ReplyDisplay, mode: AgentMode) -> Strin
     };
     let catalog = visual_catalog();
     let cards = &catalog.cards;
+    // Keep mode constraints even when a targeted example replaces the generic one.
     let (task, sample) = match mode {
         AgentMode::Build => (
             crate::tool_text::PROMPTS.reply_build.as_str(),
@@ -756,11 +884,12 @@ fn reply_guidance(display: crate::prefs::ReplyDisplay, mode: AgentMode) -> Strin
         ),
     };
     format!(
-        "\n{}{} {task}\n{}{}\n\n{sample}\n",
+        "\n{}{} {task}\n{}{}\n\n{}\n",
         include_str!("../assets/openui.md"),
         preference,
         catalog.rows,
         crate::tool_text::PROMPTS.sample_warning,
+        hint.unwrap_or(&sample),
     )
 }
 

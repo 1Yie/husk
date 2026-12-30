@@ -1,0 +1,8 @@
+For simulations bind editable assumptions and recalculate locally. Use supported defaults and label estimates.
+```openui-lang
+root = Stack([field,total,reset])
+$n = "3"
+field = FormControl("Seats",Input("seats","Seats","number",{min:1},$n))
+total = TextContent($n > 0 ? "Monthly USD " + ($n * 12) : "Enter seats")
+reset = Button("Reset",@Reset($n),"secondary")
+```

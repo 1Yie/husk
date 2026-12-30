@@ -756,11 +756,11 @@ fn visual_reply_guidance_is_optional_and_keeps_mode_contracts() {
         AgentMode::Goal,
         AgentMode::Office,
     ] {
-        let plain = reply_guidance(Markdown, mode);
+        let plain = reply_guidance(Markdown, mode, None);
         assert!(!plain.contains("root =") && !plain.contains("Components ("));
-        let guidance = reply_guidance(Auto, mode);
+        let guidance = reply_guidance(Auto, mode, None);
         assert_eq!(
-            guidance.contains("Prefer visual"),
+            guidance.contains("Prefer adaptive"),
             mode == AgentMode::Office
         );
         let expected: &[&str] = match mode {
@@ -769,9 +769,19 @@ fn visual_reply_guidance_is_optional_and_keeps_mode_contracts() {
             AgentMode::Goal => &["Targets"],
             AgentMode::Office => &["Trend", "Share"],
         };
-        for prompt in [&guidance, &reply_guidance(Visual, mode)] {
-            assert!(prompt.len() < 3000, "visual prompt: {} bytes", prompt.len());
-            assert!(prompt.contains("Skip cards") && prompt.contains("distinct question"));
+        for prompt in [&guidance, &reply_guidance(Visual, mode, None)] {
+            assert!(prompt.len() < 9500, "visual prompt: {} bytes", prompt.len());
+            for feature in [
+                "openui-lang",
+                "openui-patch",
+                "Form(",
+                "@ToAssistant",
+                "session_stats",
+                "TabItem(",
+                "Series(",
+            ] {
+                assert!(prompt.contains(feature), "missing {feature}");
+            }
             for name in visual_catalog().cards.keys() {
                 assert_eq!(prompt.matches(&format!("- {name} (")).count(), 1);
             }
@@ -1000,4 +1010,46 @@ fn stale_build_schema_does_not_recommend_writes_in_plan() {
         assert!(!state.contains(&format!("`{hidden}`")), "{state}");
     }
     assert!(state.contains("`skill`") && state.contains("`batch_execute`"));
+}
+
+#[test]
+fn adaptive_hints_respect_format_and_keep_user_content_out_of_system() {
+    assert_eq!(presentation_hint("比较趋势，只要表格"), Some(PLAIN_REPLY));
+    assert_eq!(
+        presentation_hint("plain text calculator"),
+        Some(PLAIN_REPLY)
+    );
+    assert_eq!(
+        presentation_hint("修复这个函数\n```ts\n// calculator"),
+        None
+    );
+    assert_eq!(presentation_hint("你好"), None);
+    for (user, expected) in [
+        ("比较方案", "criteria"),
+        ("比较方案让我选", "@ToAssistant"),
+        ("让我筛选表格", "@Filter"),
+        ("上张图改成蓝色", "patch"),
+        ("查看工具状态", "Query"),
+        ("预算模拟", "locally"),
+        ("分析收入趋势", "time data"),
+    ] {
+        let hint = presentation_hint(&format!("{user} PRIVATE_VALUE")).unwrap();
+        assert!(hint.contains(expected) && !hint.contains("PRIVATE_VALUE"));
+        use crate::prefs::ReplyDisplay::*;
+        for mode in [
+            AgentMode::Build,
+            AgentMode::Plan,
+            AgentMode::Office,
+            AgentMode::Goal,
+        ] {
+            let prompt = reply_guidance(Auto, mode, Some(hint));
+            assert!(prompt.len() < 9500);
+            assert!(prompt.contains(hint));
+            assert_eq!(prompt.matches("```openui").count(), 1);
+            assert_eq!(
+                reply_guidance(Markdown, mode, Some(hint)),
+                reply_guidance(Visual, mode, Some(PLAIN_REPLY))
+            );
+        }
+    }
 }

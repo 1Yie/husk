@@ -1,0 +1,4 @@
+Only patch a known previous UI. Reuse its exact assignment identifiers. For example, to change the rate in total while retaining the bound $n:
+```openui-patch
+total = TextContent($n > 0 ? "Monthly USD " + ($n * 15) : "Enter seats")
+```
