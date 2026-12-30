@@ -2059,6 +2059,7 @@ export function App() {
 					sessionKey={`${workspace.root}:${activeId}`}
 					sessionId={activeId}
 					sessionsEmpty={noActiveSession}
+					onOpenSession={handleOpenSession}
 					onNewSession={handleNewSession}
 					onEnsureSession={draftSession ? handleEnsureSession : undefined}
 					onLoadOlder={handleLoadOlder}

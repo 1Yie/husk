@@ -12,6 +12,8 @@ import {
 	useRef,
 	useState,
 } from 'react';
+import { GlobalSearch } from '@/features/global-search';
+import { pickWorkspaceDir } from '@/lib/agent-ipc/sessions';
 import { Plus } from '@keyline-icons/react';
 import { toast } from '@/lib/toast';
 import { framedShell } from '@/lib/platform';
@@ -110,6 +112,7 @@ interface ChatPageProps {
 	 *  show welcome instead of a composer that would send to nothing. */
 	sessionsEmpty?: boolean;
 	/** The empty state's CTA — creates the workspace's next session. */
+	onOpenSession?: (root: string, id: number) => void;
 	onNewSession?: () => void;
 	/** Lazily creates the real session on first send while in draft mode. */
 	onEnsureSession?: EnsureDraftSession;
@@ -132,9 +135,19 @@ export function ChatPage({
 	workspaceReady = true,
 	onRetryWorkspace,
 	sessionsEmpty = false,
+	onOpenSession,
 	onNewSession,
 	onEnsureSession,
 }: ChatPageProps) {
+	const [searchOpen, setSearchOpen] = useState(false);
+	useRegisterCommand('global-search', () => {
+		if (!workspaceCovered) setSearchOpen(true);
+	});
+	useRegisterCommand('open-folder', () => {
+		void pickWorkspaceDir().then((folder) => {
+			if (folder) onOpenRecent?.(folder.path);
+		}).catch((error) => toast.error(String(error)));
+	});
 	useRegisterCommand('new-session', () => onNewSession?.());
 	// The conversation's live data comes from the store, not from props: the
 	// shell must not be a subscriber of the 60 fps stream (it used to re-render —
@@ -539,6 +552,12 @@ export function ChatPage({
 
 	return (
 		<WorkspaceNavigationContext.Provider value={navigation}>
+			<GlobalSearch
+				open={searchOpen}
+				root={workspaceRoot}
+				onClose={() => setSearchOpen(false)}
+				onSession={onOpenSession}
+			/>
 			<TitleBar
 				title={title}
 				view={view}
@@ -674,7 +693,7 @@ export function ChatPage({
 					)}
 				</div>
 				<SessionDock
-					workspaceCovered={workspaceCovered}
+					workspaceCovered={workspaceCovered || searchOpen}
 					changes={changes}
 					workspaceChanges={
 						officeMode || !workspaceRoot ? undefined : workspaceChanges

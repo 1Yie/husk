@@ -36,6 +36,7 @@ export function shortcutAllowed(
 	active = document.activeElement
 ): boolean {
 	if (isTerminalFocused()) return action === 'terminal';
+	if (action === 'global-search' && isOverlayOpen()) return false;
 	const definition = shortcutDefinition(action);
 	if (
 		definition.scope === 'workspace' &&
