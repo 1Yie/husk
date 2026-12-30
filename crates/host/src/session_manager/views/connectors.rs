@@ -5,6 +5,7 @@ mod binding;
 mod grants;
 mod hooks;
 mod identity;
+pub(super) use identity::validate as validate_manifest;
 mod listing;
 mod oauth;
 
@@ -31,7 +32,7 @@ use wasm::WasmPlugin;
 const STALE: &str = "插件状态或清单已更改，请刷新后重试";
 const BUSY: &str = "请在工作区会话空闲后启用或重连";
 
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
@@ -70,6 +71,7 @@ impl Scope {
     }
 }
 struct Live {
+    package: super::plugin_package::Contributions,
     manifest: PluginManifest,
     plugin: Option<Arc<dyn Plugin>>,
     revision: String,
@@ -78,7 +80,31 @@ struct Live {
     used: AtomicBool,
     scratch: tempfile::TempDir,
 }
+pub(super) fn is_package(manifest: &PluginManifest) -> bool {
+    !matches!(manifest.kind, Some(agent_plugin::PluginKind::Mcp))
+        && (manifest.entry.is_none()
+            || matches!(manifest.kind, Some(agent_plugin::PluginKind::Wasm)))
+}
+
+fn missing_reference(text: &str, available: impl FnOnce() -> Vec<Arc<Live>>) -> Option<String> {
+    let mut required = crate::commands::plugin_references(text).peekable();
+    required.peek()?;
+    let tools = available()
+        .into_iter()
+        .filter(|item| item.has_package_tools())
+        .map(|item| item.manifest.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    required.find(|id| !tools.contains(*id)).map(String::from)
+}
+
 impl Live {
+    fn has_package_tools(&self) -> bool {
+        is_package(&self.manifest)
+            && self
+                .plugin
+                .as_ref()
+                .is_some_and(|p| !p.tool_names().is_empty())
+    }
     fn available(&self) -> bool {
         !*self.revoked.borrow()
             && !self.used.load(Ordering::Acquire)
@@ -195,6 +221,7 @@ impl Connectors {
             }
         };
         Ok(Arc::new(Live {
+            package: entry.package,
             manifest,
             plugin,
             revision: entry.revision,

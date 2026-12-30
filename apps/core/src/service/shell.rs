@@ -7,6 +7,7 @@ mod automations;
 mod commands;
 mod device;
 mod feeds;
+mod plugin_catalog;
 mod preferences;
 mod sessions;
 mod settings;
@@ -731,6 +732,9 @@ impl Window {
             "set_plugin_enabled"
                 | "mcp_probe"
                 | "trust_mcp"
+                | "plugin_settings"
+                | "plugin_install"
+                | "plugin_uninstall"
                 | "add_mcp"
                 | "remove_mcp"
                 | "recover_view"
@@ -1088,19 +1092,35 @@ impl Window {
             "test_provider_config" => {
                 handle.block_on(sessions::test_provider_config_op(payload, &core.paths))
             }
-            "plugin_commands" | "reload_mcp" | "mcp_probe" | "set_plugin_enabled" | "trust_mcp" => {
+            "plugin_catalog" => handle.block_on(plugin_catalog::read(payload)),
+            "plugin_list" => {
+                let mut plugins = self.inventory(core, &selected)?;
+                plugins.retain(|row| row["package"] == true);
+                Ok(
+                    json!({"plugins":plugins,"grantTarget":self.grant_target(&selected),"workspaceAvailable":selected.project.is_some()}),
+                )
+            }
+            "reload_mcp" => {
+                let project = selected.project.as_ref().ok_or("请先打开工作区")?;
+                Ok(json!({"plugins":self.plugin_rows(&selected,project)?}))
+            }
+            "plugin_mentions" | "plugin_commands" | "mcp_probe" | "set_plugin_enabled"
+            | "trust_mcp" => {
                 let Some(project) = selected.project.as_ref() else {
-                    if op == "plugin_commands" {
+                    if matches!(op.as_str(), "plugin_commands" | "plugin_mentions") {
                         return Ok(json!([]));
                     }
                     return Err("请先打开工作区".into());
                 };
                 let owner = Some(self.key.as_str());
                 let instance = selected.view.as_ref().map_or(0, |v| v.instance());
+                if op == "plugin_mentions" {
+                    return Ok(json!(project.host.plugin_mentions(&self.key, instance)));
+                }
                 if op == "plugin_commands" {
                     return Ok(json!(project.host.plugin_commands(&self.key, instance)));
                 }
-                if op != "reload_mcp" {
+                {
                     let args = payload.ok_or("缺少插件身份")?;
                     if args["grantTarget"] != self.grant_target(&selected) {
                         return Err("窗口或会话已切换，请刷新插件列表后重新授权".into());
@@ -1168,7 +1188,14 @@ impl Window {
                 );
                 let overview = op == "agent_overview";
                 let runtime_info = op == "workspace_info";
-                let edits_plugin = matches!(op.as_str(), "remove_mcp" | "add_mcp");
+                let edits_plugin = matches!(
+                    op.as_str(),
+                    "remove_mcp"
+                        | "add_mcp"
+                        | "plugin_install"
+                        | "plugin_uninstall"
+                        | "plugin_settings"
+                );
                 let _manifest = edits_plugin
                     .then(|| {
                         core.manifests
@@ -1180,7 +1207,7 @@ impl Window {
                     self.prepare_edit(
                         core,
                         &selected,
-                        op == "remove_mcp",
+                        &op,
                         payload.as_ref().ok_or("缺少插件身份")?,
                     )?
                 } else {
@@ -1217,16 +1244,75 @@ impl Window {
                 } else {
                     payload
                 };
-                let mut result = sessions::dispatch(
-                    manager,
-                    op,
-                    id,
-                    path,
-                    payload,
-                    selected.id,
-                    &core.paths,
-                    handle,
-                )?;
+                let mut result = if op == "plugin_uninstall" {
+                    let args = payload.ok_or("缺少插件身份")?;
+                    let root = if selected.project.is_some() {
+                        &selected.root
+                    } else {
+                        &core.paths.config_dir
+                    };
+                    SessionManager::remove_plugin(
+                        root,
+                        args["id"].as_str().ok_or("缺少插件 ID")?,
+                        args["source"].as_str().ok_or("缺少插件来源")?,
+                        &core.paths,
+                    )?;
+                    json!({"success":true})
+                } else if matches!(op.as_str(), "plugin_install" | "plugin_settings") {
+                    let mut args = payload.ok_or("缺少插件清单")?;
+                    let manifest = if op == "plugin_settings" {
+                        let root = if selected.project.is_some() {
+                            &selected.root
+                        } else {
+                            &core.paths.config_dir
+                        };
+                        let (_, mut value) = husk_host::plugins::selected_manifest(
+                            root,
+                            &core.paths,
+                            args["id"].as_str().ok_or("缺少插件 ID")?,
+                            args["source"].as_str().ok_or("缺少插件来源")?,
+                        )?;
+                        let before = value["settings"].as_object().ok_or("插件没有配置项")?;
+                        let next = args["settings"].as_object().ok_or("无效的插件配置")?;
+                        if value["schemaVersion"] != 2
+                            || next.len() != before.len()
+                            || !next.keys().all(|k| before.contains_key(k))
+                        {
+                            return Err("无效的插件配置".into());
+                        }
+                        value["settings"] = args["settings"].take();
+                        value
+                    } else {
+                        args["manifest"].take()
+                    };
+                    if args["id"] != manifest["id"] {
+                        return Err("插件 ID 不匹配".into());
+                    }
+                    let workspace = if args["repoLocal"] == true {
+                        selected.project.as_ref().ok_or("请先打开工作区")?;
+                        Some(selected.root.as_path())
+                    } else {
+                        None
+                    };
+                    WorkspaceCore::install_plugin(
+                        &core.paths,
+                        workspace,
+                        args["source"].as_str(),
+                        manifest,
+                    )?;
+                    json!({"success":true})
+                } else {
+                    sessions::dispatch(
+                        manager,
+                        op,
+                        id,
+                        path,
+                        payload,
+                        selected.id,
+                        &core.paths,
+                        handle,
+                    )?
+                };
                 if runtime_info {
                     result["runtime"]["loaded_workspaces"] =
                         json!(core.projects.lock().unwrap().len());

@@ -284,6 +284,12 @@ impl SessionActor {
         // Snapshot the enabled plugins' declared commands — the live handle
         // is shared, so a mid-session `reload_plugins` reaches `/x` dispatch.
         let plugin_commands = if let Some(binding) = &self.managed_binding {
+            if let Some(id) = binding.missing_plugin(&text) {
+                let message = format!("插件 {id} 不可用，请检查连接和授权。");
+                let _ = self.io.ui_tx.send(UiEvent::SystemMessage(message.clone()));
+                self.history.push(ChatMessage::notice(message));
+                return;
+            }
             binding.commands()
         } else {
             self.plugins

@@ -64,6 +64,17 @@ impl Binding {
                     .any(|h| h.event == *event)
             })
     }
+    pub(crate) fn missing_plugin(&self, text: &str) -> Option<String> {
+        missing_reference(text, || self.eligible())
+    }
+    pub(crate) fn plugin_agent(
+        &self,
+        name: &str,
+    ) -> Option<agent_kernel::tools::delegate::ChildSpec> {
+        self.eligible()
+            .iter()
+            .find_map(|item| item.package.agents.get(name).cloned())
+    }
     pub(crate) fn commands(&self) -> Vec<PluginCommand> {
         self.eligible()
             .iter()

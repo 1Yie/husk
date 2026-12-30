@@ -10,6 +10,7 @@ pub(super) const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(super) struct Candidate {
     pub manifest: PluginManifest,
+    pub package: super::super::plugin_package::Contributions,
     // Safe, pre-resolution presentation for the editor. Never used to execute.
     pub edit_entry: Option<Value>,
     pub revision: String,
@@ -158,7 +159,11 @@ fn check_env(env: &serde_json::Map<String, Value>, local: bool) -> Result<(), St
     Ok(())
 }
 
-fn validate(m: &mut PluginManifest, hash: &mut Sha256, local: bool) -> Result<(), String> {
+pub(in crate::session_manager::views) fn validate(
+    m: &mut PluginManifest,
+    hash: &mut Sha256,
+    local: bool,
+) -> Result<(), String> {
     m.validate()?;
     if !valid_name(&m.id) || m.id.contains("__") || m.id.ends_with('_') {
         return Err("无效插件标识".into());
@@ -268,7 +273,8 @@ impl Connectors {
                 if raw.len() > 65536 {
                     return None;
                 }
-                let mut m: PluginManifest = serde_json::from_slice(&raw).ok()?;
+                let value: Value = serde_json::from_slice(&raw).ok()?;
+                let mut m: PluginManifest = serde_json::from_value(value.clone()).ok()?;
                 m.dir = dir;
                 let local = !crate::plugins::private_manifest(&m.dir, &self.paths);
                 if local && !m.dir.starts_with(&self.root) {
@@ -284,12 +290,20 @@ impl Connectors {
                     .as_ref()
                     .filter(|v| v.get("command").is_some())
                     .map(super::listing::stdio_entry);
-                let error = validate(&mut m, &mut hash, local).err();
+                let mut package = Default::default();
+                let error = if super::is_package(&m) {
+                    super::super::plugin_package::expand(&value, &mut m).map(|v| package = v)
+                } else {
+                    Ok(())
+                }
+                .and_then(|_| validate(&mut m, &mut hash, local))
+                .err();
                 let revision = hex(hash.finalize());
                 Some((
                     source,
                     Candidate {
                         manifest: m,
+                        package,
                         edit_entry: edit_entry.filter(|_| error.is_none()),
                         revision,
                         error,

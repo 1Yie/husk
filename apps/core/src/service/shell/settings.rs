@@ -25,7 +25,7 @@ impl Window {
         &self,
         core: &Service,
         sel: &Selection,
-        remove: bool,
+        op: &str,
         args: &Value,
     ) -> Result<Vec<Arc<Core>>, String> {
         const STALE: &str = "窗口、会话或插件已变化，请刷新后重新编辑";
@@ -33,16 +33,18 @@ impl Window {
             return Err(STALE.into());
         }
         let Some(source) = args.get("source") else {
-            if remove || args.get("epoch").is_some() || args.get("revision").is_some() {
+            if matches!(op, "remove_mcp" | "plugin_uninstall" | "plugin_settings")
+                || args.get("epoch").is_some()
+                || args.get("revision").is_some()
+            {
                 return Err(STALE.into());
             }
-            // Creation is profile-local, uses persist_noclobber and grants no trust.
+            // Creation uses persist_noclobber and grants no trust.
             return Ok(Vec::new());
         };
         let source = source.as_str().ok_or(STALE)?;
-        let project = sel.project.as_ref().ok_or("请先选择工作区")?;
         let row = self
-            .plugin_rows(sel, project)?
+            .inventory(core, sel)?
             .into_iter()
             .find(|p| p["dir"] == source)
             .filter(|p| {
@@ -51,16 +53,30 @@ impl Window {
                     && p["revision"] == args["revision"]
             })
             .ok_or(STALE)?;
+        if matches!(
+            op,
+            "plugin_install" | "plugin_uninstall" | "plugin_settings"
+        ) && row["package"] != true
+        {
+            return Err("请在设置的连接器页面管理 MCP 服务".into());
+        }
+        if matches!(op, "remove_mcp" | "add_mcp") && row["package"] == true {
+            return Err("请在插件页面管理此插件".into());
+        }
         if row["oneShotInFlight"] == true {
             return Err("请先结束调用或撤销单次授权".into());
         }
         if row["inUseElsewhere"] == true {
             return Err("此插件由其他窗口或会话使用".into());
         }
-        let mut affected = vec![project.clone()];
+        let mut affected: Vec<_> = sel.project.iter().cloned().collect();
         if row["repoLocal"] != true {
             for (_, other) in core.workspaces()? {
-                if Arc::ptr_eq(project, &other) {
+                if sel
+                    .project
+                    .as_ref()
+                    .is_some_and(|project| Arc::ptr_eq(project, &other))
+                {
                     continue;
                 }
                 if other.host.connector_borrowed(source) {
@@ -70,6 +86,17 @@ impl Window {
             }
         }
         Ok(affected)
+    }
+    pub(super) fn inventory(&self, core: &Service, sel: &Selection) -> Result<Vec<Value>, String> {
+        if let Some(project) = &sel.project {
+            return self.plugin_rows(sel, project);
+        }
+        let mut rows = WorkspaceCore::global_plugins(&core.paths);
+        let target = self.grant_target(sel);
+        for row in &mut rows {
+            row["grantTarget"] = json!(target);
+        }
+        Ok(rows)
     }
     pub(super) fn grant_target(&self, selection: &Selection) -> String {
         hex(format!("{}:{}", self.key, selection.revision).as_bytes())
@@ -134,6 +161,7 @@ impl Service {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    script_tool_enabled: Option<bool>,
     permission_mode: Option<String>,
     agent_mode: Option<String>,
     thinking_level: Option<String>,
@@ -187,6 +215,9 @@ impl Service {
             let previous = p.memory_enabled && p.semantic_recall;
             if let Some(lim) = limits {
                 sandbox_prefs::merge_patch(p, &args, lim);
+            }
+            if let Some(enabled) = patch.script_tool_enabled {
+                p.script_tool_enabled = enabled;
             }
             if let Some(mode) = patch.permission_mode {
                 p.permission_mode = mode;

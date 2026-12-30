@@ -1,5 +1,7 @@
 //! Fixed-workspace core. Only the legacy desktop manager has navigation state.
 pub(crate) mod connectors;
+mod plugin_install;
+mod plugin_package;
 mod shutdown;
 pub use shutdown::Frozen;
 mod requests;

@@ -322,6 +322,9 @@ impl SessionActor {
         // delegated child reaches the same roots, and a later grant lands in
         // every context at once — they share the `Arc`.
         tool_ctx.install_linked_roots(linked_roots.clone());
+        tool_ctx
+            .ext
+            .insert(Arc::new(crate::subagents::PluginAgents::new()));
         links.install(&mut tool_ctx);
         // This actor's handle is what the hub refreshes on every grant; the
         // notice channel is how the model hears about one it did not make.

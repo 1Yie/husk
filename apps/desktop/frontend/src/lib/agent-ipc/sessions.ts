@@ -786,6 +786,13 @@ export function setFastMode(tier: FastTier, id: number, root: string) {
  * spawned for the settings display). */
 export type PluginScope = 'once' | 'client' | 'session' | 'workspace';
 export interface PluginItem {
+	package?: boolean;
+	pluginSkills?: string[];
+	pluginAgents?: string[];
+	pluginSettings?: Record<string, string>;
+	hasSession?: boolean;
+	workspaceAvailable?: boolean;
+	providers?: string[];
 	grantTarget?: string;
 	revision?: string;
 	epoch?: number;
@@ -1881,6 +1888,7 @@ export interface PluginCommand {
 	name: string;
 	qualified: string;
 	pluginId: string;
+	pluginName?: string;
 	description: string;
 	action: string;
 }

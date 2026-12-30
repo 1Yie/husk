@@ -8,9 +8,19 @@ use agent_kernel::tools::registry::ToolCtx;
 use husk_llm::types::ChatMessage;
 
 pub struct HuskSubagents;
+pub(crate) type PluginAgents =
+    std::sync::OnceLock<std::sync::Weak<crate::session_manager::Binding>>;
 
 impl SubagentHost for HuskSubagents {
     fn resolve(&self, ctx: &ToolCtx, name: &str) -> Option<ChildSpec> {
+        if name.contains(':') {
+            return ctx
+                .ext
+                .get::<PluginAgents>()?
+                .get()?
+                .upgrade()?
+                .plugin_agent(name);
+        }
         let s = find_subagent(ctx.root().ok()?, name, &ctx.app_paths().ok()?)?;
         Some(ChildSpec {
             name: s.name,

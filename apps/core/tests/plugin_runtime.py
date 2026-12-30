@@ -102,7 +102,8 @@ def exercise(stack, Window, root, config, profile, requests, *, sandbox=False, r
         return window.call("set_plugin_enabled",error=error,payload=dict(id=id,enabled=enabled,scope=scope,
                            source=r["dir"],revision=r["revision"],epoch=r["epoch"],grantTarget=r["grantTarget"]))
     def prompt(key,text,decision=None):
-        window.call("command",**target,request_id=key,payload={"Prompt":{"text":text}})
+        payload = "Retry" if text is None else {"Prompt": {"text": text}}
+        window.call("command", **target, request_id=key, payload=payload)
         if decision is not None:
             card = window.event("ApprovalRequested")["event"]["ApprovalRequested"]
             assert card["reason"] == "plugin" and not card.get("actions")
@@ -133,6 +134,63 @@ def exercise(stack, Window, root, config, profile, requests, *, sandbox=False, r
         assert not status["blockers"],status
     def calls():
         return len([op for op,_ in seen if op=="tools/call"])
+
+    # Install an inert package, activate it, replace it and reject stale writes.
+    inventory = window.call("plugin_list")
+    package = dict(id="brief", name="Brief", version="1.0.0",
+                   capabilities=dict(commands=[dict(name="brief", description="Brief", action="prompt:Summarize")]))
+    package.update(schemaVersion=2, settings={"language":"English"},
+                   files={"skills/report/SKILL.md":"---\ndescription: Status report\n---\nreport in {{settings.language}}",
+                          "agents/reader.md":"---\nreadonly: true\n---\nCheck facts in {{settings.language}}."})
+    create = dict(id="brief", grantTarget=inventory["grantTarget"], repoLocal=True, manifest=package)
+    window.call("plugin_install", payload=create)
+    window.call("plugin_install", payload=create, error=True)
+    assert row("brief")["package"] and not row("brief")["enabled"]
+    grant("brief", "workspace")
+    assert any("brief:brief" in p["commands"] and p["descriptions"]["brief:report"] == "Status report"
+               for p in window.call("plugin_mentions"))
+    old = row("brief")
+    assert old["pluginSkills"] == ["brief:report"] and old["pluginAgents"] == ["brief:reader"]
+    assert any(c["qualified"] == "brief:agent-reader" and c["pluginName"] == "Brief"
+               for c in window.call("plugin_commands"))
+    change = dict(id="brief", source=old["dir"], revision=old["revision"], epoch=old["epoch"],
+                  grantTarget=old["grantTarget"],repoLocal=True,settings={"language":"Chinese"})
+    window.call("plugin_settings", payload=dict(change,settings={"unexpected":"value"}),error=True)
+    window.call("plugin_settings", payload=change)
+    window.call("plugin_settings", payload=change,error=True)
+    assert not row("brief")["enabled"] and row("brief")["pluginSettings"]=={"language":"Chinese"}
+    grant("brief", "workspace")
+    prompt("plugin-skill", "/brief:report fixture-check-515")
+    assert any("report in Chinese" in req and "fixture-check-515" in req for req in requests)
+    stored = window.call("recover_view", **target)["history"]
+    snapshot = next(m["content"] for m in stored if m["role"] == "user" and "fixture-check-515" in m["content"])
+    assert "`/brief:report` plugin command" in snapshot and snapshot.endswith("fixture-check-515")
+    assert window.event("UserPrompt")["event"]["UserPrompt"] == snapshot
+    before_retry = len(requests)
+    prompt("plugin-retry", None)
+    assert window.event("UserPrompt")["event"]["UserPrompt"] == snapshot
+    replayed = window.call("recover_view", **target)["history"]
+    assert [m["content"] for m in replayed if m["role"] == "user" and "fixture-check-515" in m["content"]] == [snapshot]
+    assert any("report in Chinese" in req and "fixture-check-515" in req for req in requests[before_retry:])
+    prompt("plugin-reader", "/brief:agent-reader invoke-reader-515")
+    assert "plugin-reader-ran" in requests, requests[-1][-500:]
+    old = row("brief")
+    update = dict(create, source=old["dir"], revision=old["revision"], epoch=old["epoch"],
+                  manifest=dict(package, version="2.0.0"))
+    window.call("plugin_install", payload=update)
+    window.call("plugin_install", payload=update, error=True)
+    new = row("brief")
+    assert not new["enabled"] and new["version"] == "2.0.0"
+    assert not any(p["id"] == "brief" for p in window.call("plugin_mentions"))
+    since = len(requests)
+    prompt("plugin-reader-revoked", "invoke-reader-515")
+    assert any("brief:reader" in req and "not found in host catalog" in req for req in requests[since:])
+    assert "plugin-reader-ran" not in requests[since:]
+    window.call("remove_mcp",error=True,payload=dict(id="brief",source=new["dir"],epoch=new["epoch"],
+                                        revision=new["revision"],grantTarget=new["grantTarget"]))
+    window.call("plugin_uninstall",payload=dict(id="brief",source=new["dir"],epoch=new["epoch"],
+                                         revision=new["revision"],grantTarget=new["grantTarget"]))
+    assert not any(p["id"]=="brief" for p in window.call("plugin_list")["plugins"])
 
     # Inert discovery, secret masking and preservation only for the same URL.
     payload=dict(grantTarget=window.call("agent_overview")["grantTarget"],id="bridge",name="Bridge",transport="http",url=endpoint,headers={"Authorization":secret})
@@ -169,6 +227,9 @@ def exercise(stack, Window, root, config, profile, requests, *, sandbox=False, r
     document["capabilities"]=dict(commands=[dict(name="bounce",description="Demo",action="tool:echo")],
                                   context_providers=[dict(id="notes",description="Demo")])
     path.write_text(json.dumps(document))
+    assert not any(p["id"]=="bridge" for p in window.call("plugin_list")["plugins"])
+    window.call("plugin_uninstall",payload=dict(id="bridge",**identity(row("bridge"))),error=True)
+    assert not any(p["id"]=="bridge" for p in window.call("plugin_mentions"))
     grant("bridge","once",error=True)
     grant("bridge")
     window.call("command",**target,payload={"SetPermissionMode":{"mode":"default"}})
@@ -184,6 +245,7 @@ def exercise(stack, Window, root, config, profile, requests, *, sandbox=False, r
     assert "context-713" not in str(window.call("recover_view",**target))
     grant("bridge",enabled=False)
     grant("bridge","client")
+    assert not any(p["id"]=="bridge" for p in window.call("plugin_mentions"))
     other=Window(root=str(root),id=sid)
     assert not any(cmd["name"]=="bounce" for cmd in other.call("plugin_commands"))
     held=next(p for p in other.call("agent_overview")["plugins"] if p["id"]=="bridge")

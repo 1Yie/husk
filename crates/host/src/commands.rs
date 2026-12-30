@@ -273,11 +273,13 @@ impl CommandRegistry {
                         };
                     }
                     if let Some(prompt) = pc.action.strip_prefix("prompt:") {
-                        let body = if args.is_empty() {
-                            prompt.to_string()
-                        } else {
-                            format!("{prompt}\n\n{args}")
-                        };
+                        // Keep a self-contained snapshot for retry. The desktop folds
+                        // this block back to the qualified command and typed arguments.
+                        let fence = backtick_fence(prompt);
+                        let body = format!(
+                            "The user invoked the `/{}` plugin command. Follow these instructions:\n{fence}\n{prompt}\n{fence}\n\n{args}",
+                            pc.qualified()
+                        );
                         return CommandResult::FeedToAgent(body);
                     }
                     return CommandResult::Reply(format!(
@@ -344,7 +346,19 @@ pub(crate) fn user_intent_text(raw: &str) -> String {
     if let Some(rest) = text.strip_prefix(COMPUTER_PROMPT_PREFIX) {
         text = rest.trim();
     } else if let Some(after) = text.strip_prefix("The user invoked the `") {
-        if let Some((token, body)) =
+        if let Some((token, snapshot)) =
+            after.split_once("` plugin command. Follow these instructions:\n")
+        {
+            // The snapshot uses a fence longer than every run in the template.
+            // Truncated previews must not expose the template either.
+            text = snapshot
+                .split_once('\n')
+                .filter(|(fence, _)| fence.len() >= 3 && fence.bytes().all(|b| b == b'`'))
+                .and_then(|(fence, rest)| rest.split_once(&format!("\n{fence}\n\n")))
+                .map(|(_, args)| args.trim())
+                .filter(|args| !args.is_empty())
+                .unwrap_or_else(|| token.trim_start_matches('/'));
+        } else if let Some((token, body)) =
             after.split_once("` skill. Follow its instructions exactly.\n\n---\n")
         {
             text = body
@@ -475,6 +489,19 @@ fn backtick_fence(text: &str) -> String {
     "`".repeat((longest + 1).max(3))
 }
 
+fn plugin_reference(word: &str) -> Option<&str> {
+    word.strip_prefix("@plugin:").filter(|s| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    })
+}
+
+pub(crate) fn plugin_references(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace().filter_map(plugin_reference)
+}
+
 /// Parse only original tokens. File contents and skill bodies are opaque,
 /// including when they contain references to other files or procedures.
 fn expand_user_tokens(
@@ -508,6 +535,8 @@ fn expand_user_tokens(
             } else {
                 out.push_str(word);
             }
+        } else if let Some(id) = plugin_reference(word) {
+            out.push_str(&format!("【使用插件 {id} 的可用工具（{id}__ 前缀）】"));
         } else if let Some(token) = word
             .strip_prefix('@')
             .filter(|v| !v.is_empty() && !v.starts_with('@'))
@@ -1195,8 +1224,10 @@ mod tests {
             .unwrap()
         {
             CommandResult::FeedToAgent(p) => {
-                assert!(p.contains("Read the docs."));
-                assert!(p.contains("section-2"));
+                assert_eq!(
+                    p,
+                    "The user invoked the `/docs:guide` plugin command. Follow these instructions:\n```\nRead the docs.\n```\n\nsection-2"
+                );
             }
             _ => panic!("expected FeedToAgent"),
         }
@@ -1230,6 +1261,10 @@ mod tests {
     fn user_intent_text_strips_commands_preambles_and_inlined_blocks() {
         assert_eq!(user_intent_text("/computer 打开系统设置"), "打开系统设置");
         assert_eq!(user_intent_text("/browser 搜索资料"), "搜索资料");
+        assert_eq!(
+            user_intent_text("The user invoked the `/demo:brief` plugin command. Follow these instructions:\n````\nprivate\n```\nexample\n````\n\n整理纪要"),
+            "整理纪要"
+        );
         assert_eq!(
             user_intent_text("/demo:review 检查 auth.ts"),
             "检查 auth.ts"

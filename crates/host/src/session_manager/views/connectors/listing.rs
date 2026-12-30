@@ -37,10 +37,50 @@ fn entry(m: &PluginManifest, valid: bool) -> Value {
 }
 
 impl WorkspaceCore {
+    /// Only active tools and prompt shortcuts for this caller. No credentials or prompt bodies.
+    pub fn plugin_mentions(&self, key: &str, instance: u64) -> Vec<Value> {
+        self.connectors
+            .matching_if(Some(key), instance, |item| is_package(&item.manifest))
+            .iter()
+            .filter_map(|item| {
+                let mut commands = Vec::new();
+                let mut descriptions = serde_json::Map::new();
+                for command in item.commands().filter(|c| c.action.starts_with("prompt:")) {
+                    let qualified = command.qualified();
+                    descriptions.insert(qualified.clone(), Value::String(command.description));
+                    commands.push(qualified);
+                }
+                let tools = item.has_package_tools();
+                if !tools && commands.is_empty() {
+                    return None;
+                }
+                Some(json!({
+                    "id": item.manifest.id, "name": item.manifest.name, "tools": tools,
+                    "commands": commands, "descriptions": descriptions,
+                }))
+            })
+            .collect()
+    }
+
+    pub fn missing_automation_plugin(&self, text: &str) -> Option<String> {
+        missing_reference(text, || {
+            self.connectors.matching_if(None, 0, |l| {
+                is_package(&l.manifest) && matches!(l.scope, Scope::Workspace)
+            })
+        })
+    }
+
     pub fn plugin_commands(&self, key: &str, instance: u64) -> Vec<Value> {
-        self.connectors.matching(Some(key),instance).iter().flat_map(|l|l.commands()).map(|c|
-            json!({"name":c.name,"qualified":c.qualified(),"pluginId":c.plugin_id,"description":c.description,"action":c.action})
-        ).collect()
+        self.connectors
+            .matching(Some(key), instance)
+            .iter()
+            .flat_map(|item| {
+                item.commands().map(move |c| json!({
+                "name": c.name, "qualified": c.qualified(), "pluginId": c.plugin_id,
+                "pluginName": item.manifest.name, "description": c.description, "action": c.action,
+            }))
+            })
+            .collect()
     }
 
     pub fn plugin_overview(&self, key: Option<&str>, instance: u64) -> Result<Vec<Value>, String> {
@@ -71,53 +111,24 @@ impl WorkspaceCore {
             c.save(&saved)?;
             r.epoch += 1;
         }
-        let mut rows = Vec::new();
-        for (source, candidate) in found {
-            let m = candidate.manifest;
-            let grant = live.get(&source);
-            let eligible = grant.filter(|l| l.scope.permits(key, instance));
-            let on = eligible.is_some_and(|l| l.available());
-            let error = candidate.error.as_ref().or_else(|| r.errors.get(&source));
-            let plugin = eligible.and_then(|l| l.plugin.as_ref());
-            let tools = plugin.map(|p| p.tool_names()).unwrap_or_else(|| {
-                m.capabilities
-                    .tools
-                    .iter()
-                    .map(|t| t.name.clone())
-                    .collect()
-            });
-            let commands=m.capabilities.commands.iter().map(|cmd|json!({"name":cmd.name,"qualified":format!("{}:{}",m.id,cmd.name),"description":cmd.description,"action":cmd.action})).collect::<Vec<_>>();
-            let hooks = m
-                .capabilities
-                .hooks
-                .iter()
-                .map(|hook| {
-                    let run = hook.run.as_ref().filter(|_| candidate.error.is_none());
-                    json!({"event":hook.event,"command":run.map(|r| &r.command),
-                    "args":run.map(|r| display_args(&r.args)).unwrap_or_default()})
-                })
-                .collect::<Vec<_>>();
-            let scope = grant
-                .map(|l| l.scope.name())
-                .or_else(|| saved.contains_key(&source).then_some("workspace"));
-            let kind = if matches!(m.kind, Some(agent_plugin::PluginKind::Wasm)) {
-                Some("wasm")
-            } else {
-                m.entry.as_ref().map(|_| "mcp")
-            };
-            rows.push(json!({
-               "id":m.id,"name":m.name,"version":m.version,"dir":source,"kind":kind,
-               "revision":candidate.revision,"epoch":r.epoch,"entry":entry(&m,candidate.error.is_none()),"editEntry":candidate.edit_entry,
-               "tools":tools,"hooks":hooks,"commandList":commands,"commands":commands.len(),
-               "contexts":m.capabilities.context_providers.len(),
-               "sandboxed":m.sandboxed,"repoLocal":!crate::plugins::private_manifest(&m.dir, &c.paths),"supported":candidate.error.is_none(),
-               "enabled":on,"trusted":eligible.is_some(),"connected":on&&plugin.is_some(),"scope":scope,
-               "oneShotInFlight":eligible.is_some_and(|l| l.used.load(Ordering::Acquire)),
-               "inUseElsewhere":grant.is_some()&&eligible.is_none(),"error":error,
-               "serverVersion":plugin.map(|p|p.server_info().1),
-            }));
-        }
-        Ok(rows)
+        Ok(render_rows(
+            found, &c.paths, key, instance, &live, &saved, &r,
+        ))
+    }
+
+    /// Browse profile installs without creating a session or resuming any grants.
+    pub fn global_plugins(paths: &agent_paths::AppPaths) -> Vec<Value> {
+        let registry = Connectors::new(paths.config_dir.clone(), paths.clone());
+        let found = registry.discover_if(|dir| crate::plugins::private_manifest(dir, paths));
+        render_rows(
+            found,
+            paths,
+            None,
+            0,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        )
     }
 
     /// Compact diagnostic API retains its original count and stale-row shape.
@@ -152,4 +163,68 @@ impl WorkspaceCore {
         }
         Ok(json!({"epoch":r.epoch,"items":rows}))
     }
+}
+
+fn render_rows(
+    found: BTreeMap<String, identity::Candidate>,
+    paths: &agent_paths::AppPaths,
+    key: Option<&str>,
+    instance: u64,
+    live: &BTreeMap<String, Arc<Live>>,
+    saved: &BTreeMap<String, String>,
+    registry: &Registry,
+) -> Vec<Value> {
+    let epoch = registry.epoch;
+    let errors = &registry.errors;
+    let mut rows = Vec::new();
+    for (source, candidate) in found {
+        let m = candidate.manifest;
+        let grant = live.get(&source);
+        let eligible = grant.filter(|l| l.scope.permits(key, instance));
+        let on = eligible.is_some_and(|l| l.available());
+        let error = candidate.error.as_ref().or_else(|| errors.get(&source));
+        let plugin = eligible.and_then(|l| l.plugin.as_ref());
+        let tools = plugin.map(|p| p.tool_names()).unwrap_or_else(|| {
+            m.capabilities
+                .tools
+                .iter()
+                .map(|t| t.name.clone())
+                .collect()
+        });
+        let commands=m.capabilities.commands.iter().map(|cmd|json!({"name":cmd.name,"qualified":format!("{}:{}",m.id,cmd.name),"description":cmd.description,"action":cmd.action})).collect::<Vec<_>>();
+        let hooks = m
+            .capabilities
+            .hooks
+            .iter()
+            .map(|hook| {
+                let run = hook.run.as_ref().filter(|_| candidate.error.is_none());
+                json!({"event":hook.event,"command":run.map(|r| &r.command),
+                    "args":run.map(|r| display_args(&r.args)).unwrap_or_default()})
+            })
+            .collect::<Vec<_>>();
+        let scope = grant
+            .map(|l| l.scope.name())
+            .or_else(|| saved.contains_key(&source).then_some("workspace"));
+        let kind = if matches!(m.kind, Some(agent_plugin::PluginKind::Wasm)) {
+            Some("wasm")
+        } else {
+            m.entry.as_ref().map(|_| "mcp")
+        };
+        let package = is_package(&m);
+        rows.push(json!({
+                "pluginSkills":candidate.package.skills,"pluginAgents":candidate.package.agents.keys().collect::<Vec<_>>(),"pluginSettings":candidate.package.settings,
+                "package":package, "hasSession":instance>0, "workspaceAvailable":key.is_some(),
+                "providers":m.capabilities.context_providers.iter().map(|p| &p.id).collect::<Vec<_>>(),
+               "id":m.id,"name":m.name,"version":m.version,"dir":source,"kind":kind,
+               "revision":candidate.revision,"epoch":epoch,"entry":entry(&m,candidate.error.is_none()),"editEntry":candidate.edit_entry,
+               "tools":tools,"hooks":hooks,"commandList":commands,"commands":commands.len(),
+               "contexts":m.capabilities.context_providers.len(),
+               "sandboxed":m.sandboxed,"repoLocal":!crate::plugins::private_manifest(&m.dir, paths),"supported":candidate.error.is_none(),
+               "enabled":on,"trusted":eligible.is_some(),"connected":on&&plugin.is_some(),"scope":scope,
+               "oneShotInFlight":eligible.is_some_and(|l| l.used.load(Ordering::Acquire)),
+               "inUseElsewhere":grant.is_some()&&eligible.is_none(),"error":error,
+               "serverVersion":plugin.map(|p|p.server_info().1),
+            }));
+    }
+    rows
 }

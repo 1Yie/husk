@@ -16,6 +16,9 @@ impl SessionActor {
         let chain = HookChain::new();
         chain.replace(vec![binding.clone()]);
         self.set_hooks(chain);
+        if let Some(slot) = self.ctx.ext.get::<crate::subagents::PluginAgents>() {
+            let _ = slot.set(Arc::downgrade(&binding));
+        }
         self.managed_binding = Some(binding);
         self.engine.set_plugins(router.clone());
         self.managed_plugins = Some(router);
