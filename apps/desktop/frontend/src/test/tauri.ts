@@ -167,6 +167,7 @@ export function resetTauri() {
 	mockCommand('agent_session', () => [], 'list_files');
 	mockCommand('agent_session', () => [], 'list_skills');
 	mockCommand('agent_session', () => [], 'plugin_commands');
+	mockCommand('agent_session', () => [], 'plugin_mentions');
 	mockCommand(
 		'agent_session',
 		() => ({ desktop_notifications: true }),

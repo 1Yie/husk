@@ -25,8 +25,10 @@ describe('sent command chip', () => {
 		expect(screen.getByText('内置浏览器')).toBeVisible();
 	});
 
-	test('folds both legacy and current expanded /computer preambles into a visual chip', async () => {
+	test('renders raw and legacy expanded /computer messages with the same chip', async () => {
 		for (const prompt of [
+			'/computer 打开系统设置',
+			'/电脑控制 打开系统设置',
 			'请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作，操作后验证结果。\n\n打开系统设置',
 			'请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（`"screenshot"` 或 `"snapshot"`）在同一回合里验收结果并拿到新的 `snapshot_id`；确定性的短连击（如点击输入框→输入→回车）可使用 `actions` 序列。\n\n打开系统设置',
 		]) {
@@ -41,7 +43,9 @@ describe('sent command chip', () => {
 			expect(screen.queryByText(/请使用电脑控制工具/)).toBeNull();
 			fireEvent.pointerEnter(chip);
 			fireEvent.pointerMove(chip);
-			expect(await screen.findByText('使用电脑控制执行任务')).toBeInTheDocument();
+			expect(
+				await screen.findByText('使用电脑控制执行任务')
+			).toBeInTheDocument();
 			unmount();
 		}
 	});
@@ -53,6 +57,7 @@ describe('cleanCopyText', () => {
 			'请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；先观察当前界面状态再操作，操作后验证结果。\n\n打开系统设置';
 		expect(cleanCopyText(computerPrompt)).toBe('打开系统设置');
 		expect(cleanCopyText('/computer 打开系统设置')).toBe('打开系统设置');
+		expect(cleanCopyText('/电脑控制 打开系统设置')).toBe('打开系统设置');
 		expect(cleanCopyText('/browser 搜索资料')).toBe('搜索资料');
 		expect(cleanCopyText('/remember 用中文回答')).toBe('用中文回答');
 		expect(cleanCopyText('$review 检查边界条件')).toBe('检查边界条件');
@@ -72,4 +77,61 @@ describe('cleanCopyText', () => {
 			'看下这个 `<workspace-file path="src/main.rs">` ```\nfn main() {}\n```\n<attached-image path="/ws/.husk/shot.png" name="shot.png" />';
 		expect(cleanCopyText(md, '/ws')).toBe('看下这个 @src/main.rs');
 	});
+});
+
+test('live, restored and legacy plugin prompts show one badge and only the typed arguments', async () => {
+	const { viewFromHistory } =
+		await import('@/features/chat/hooks/view-from-history');
+	const { catalog } = await import('@/features/plugins/catalog');
+	const template = catalog
+		.find((p) => p.id === 'meeting-brief')!
+		.capabilities.commands[0].action.slice(7)
+		.replace('{{settings.language}}', '中文');
+	const snapshot =
+		'The user invoked the `/meeting-brief:brief` plugin command. Follow these instructions:\n````\nprivate\n```\nbody\n````\n\n执行';
+	for (const prompt of [
+		snapshot,
+		template + '\n\n执行',
+		'/meeting-brief:brief 执行',
+	]) {
+		for (const view of [
+			applyEvents(emptyView(), [{ UserPrompt: prompt }]),
+			viewFromHistory([{ role: 'user', content: prompt }]),
+		]) {
+			expect(view.items[0]).toMatchObject({
+				kind: 'user',
+				text: '/meeting-brief:brief 执行',
+			});
+			const { container, unmount } = renderWithProviders(
+				<ChatStream view={view} sessionKey="/project:1" />
+			);
+			expect(
+				container.querySelector('[data-plugin-token="/meeting-brief:brief"]')
+			).toHaveTextContent('会议纪要');
+			expect(container).toHaveTextContent('执行');
+			expect(container).not.toHaveTextContent(
+				/private|本次对话提供|plugin command/
+			);
+			expect(cleanCopyText(prompt)).toBe('执行');
+			unmount();
+		}
+	}
+});
+
+test('tool plugin references are not files and work beside plugin commands', () => {
+	const view = applyEvents(emptyView(), [
+		{ UserPrompt: '/demo:report 检查 @plugin:lookup @src/main.rs' },
+	]);
+	const { container } = renderWithProviders(
+		<ChatStream view={view} sessionKey="/project:1" />
+	);
+	expect(container.querySelectorAll('[data-plugin-token]')).toHaveLength(2);
+	expect(
+		container
+			.querySelector('[data-plugin-token="@plugin:lookup"]')
+			?.closest('a')
+	).toBeNull();
+	expect(cleanCopyText('/demo:report 检查 @plugin:lookup')).toBe(
+		'检查 @plugin:lookup'
+	);
 });

@@ -2,6 +2,7 @@
 // per-session `SessionView`; paired with `viewFromHistory` it is the
 // other half of "same stream, two sources".
 
+import { pluginUserText } from '@/features/plugins/message';
 import type { AgentEventEnvelope } from '@/types';
 import { compactionStats, emptyView } from '@/features/chat/hooks/stream-view';
 import {
@@ -673,7 +674,11 @@ function applyEventInto(
 		};
 	}
 	if ('UserPrompt' in ev) {
-		items.push({ kind: 'user', text: ev.UserPrompt, ts: Date.now() });
+		items.push({
+			kind: 'user',
+			text: pluginUserText(ev.UserPrompt),
+			ts: Date.now(),
+		});
 		return {
 			...v,
 			items,

@@ -1,5 +1,7 @@
+import { pluginTokenLabel, pluginUserText } from '@/features/plugins/message';
 import { memo, useEffect, useMemo, useState } from 'react';
 import {
+	Plug,
 	CursorSparkles,
 	Globe,
 	FileCode,
@@ -139,22 +141,27 @@ function SentImages({ pictures }: { pictures: Picture[] }) {
 }
 
 function UserTokenChip({ token }: { token: string }) {
-	const file = token.startsWith('@');
+	const plugin = pluginTokenLabel(token);
+	const file = !plugin && token.startsWith('@');
 	const command = token.startsWith('/');
 	const value = token.slice(1);
-	const Icon = file
-		? FileCode
-		: token === '/computer'
-			? CursorSparkles
-			: token === '/browser'
-				? Globe
-				: command
-					? Terminal
-					: Sparkles;
+	const Icon = plugin
+		? Plug
+		: file
+			? FileCode
+			: token === '/computer'
+				? CursorSparkles
+				: token === '/browser'
+					? Globe
+					: command
+						? Terminal
+						: Sparkles;
 	const cmdName = command ? value.split(/\s/)[0] : '';
-	const label = file
-		? basename(value)
-		: (command && commandLabel(cmdName)) || token;
+	const label = plugin
+		? plugin
+		: file
+			? basename(value)
+			: (command && commandLabel(cmdName)) || token;
 	const desc = command ? commandDesc(cmdName) : undefined;
 	return (
 		<TooltipSimple
@@ -167,17 +174,20 @@ function UserTokenChip({ token }: { token: string }) {
 						<MentionPreview path={value} />
 					)}
 					<span>
-						{file
-							? value
-							: command
-								? `${commandLabel(cmdName) ?? token}`
-								: `技能 ${token}`}
+						{plugin
+							? token
+							: file
+								? value
+								: command
+									? `${commandLabel(cmdName) ?? token}`
+									: `技能 ${token}`}
 					</span>
 					{desc && <span>{desc}</span>}
 				</span>
 			}
 		>
 			<span
+				data-plugin-token={plugin ? token : undefined}
 				tabIndex={0}
 				className={cn(
 					`inline-flex max-w-[min(19rem,90%)] items-center gap-1 rounded-md
@@ -208,7 +218,7 @@ const userMarkdownComponents = {
 							.join('')
 							.trim()
 					: '';
-		if (/^@.+|^[$/][\w.-]+(?:\s.*)?$/.test(text)) {
+		if (pluginTokenLabel(text) || /^@.+|^[$/][\w.-]+(?:\s.*)?$/.test(text)) {
 			return <UserTokenChip token={text} />;
 		}
 		return <InlineCodePill {...props}>{children}</InlineCodePill>;
@@ -233,6 +243,7 @@ const COMPUTER_PROMPT_RE =
 	/^请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；(?:先观察当前界面状态再操作，操作后验证结果。|先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（(?:`"screenshot"` 或 `"snapshot"`|阅读网页正文、图片或视觉布局用 `"screenshot"`，需要结构化控件索引时用 `"snapshot"`)）在同一回合里验收结果并拿到新的 `snapshot_id`；确定性的短连击（如点击输入框→输入→回车）可使用 `actions` 序列。)\n\n([\s\S]+)$/;
 
 export function cleanCopyText(md: string, workspaceRoot?: string): string {
+	md = pluginUserText(md);
 	const root = workspaceRoot?.replaceAll('\\', '/').replace(/\/$/, '');
 	md = md.replace(MANAGED_DESKTOP_PREFIX, '');
 	const computer = COMPUTER_PROMPT_RE.exec(md);
@@ -268,8 +279,10 @@ export function cleanCopyText(md: string, workspaceRoot?: string): string {
 		.trim();
 	// Strip a raw leading slash command or `$skill` token when followed by user
 	// task text so copying never drags command syntax along.
+	const [first] = cleaned.split(/\s+/, 1);
+	if (pluginTokenLabel(first)) return cleaned.slice(first.length).trim();
 	const leading =
-		/^(?:\/(?:computer|browser|compact|clear|undo|remember)|\$[A-Za-z_][\w.-]*)\s+([\s\S]+)$/.exec(
+		/^(?:\/(?:computer|电脑控制|browser|compact|clear|undo|remember)|\$[A-Za-z_][\w.-]*)\s+([\s\S]+)$/.exec(
 			cleaned
 		);
 	if (leading) return leading[1].trim();
@@ -278,13 +291,16 @@ export function cleanCopyText(md: string, workspaceRoot?: string): string {
 
 export function parseSentMessage(md: string, workspaceRoot?: string) {
 	const images: Picture[] = [];
+	md = pluginUserText(md);
 	const root = workspaceRoot?.replaceAll('\\', '/').replace(/\/$/, '');
 	const skill = SKILL_PROMPT_RE.exec(md);
 	if (skill) {
 		const args = /Skill arguments: ([\s\S]+)$/.exec(md)?.[1]?.trim();
 		md = `\`${skill[1]}\`${args ? ` ${args}` : ''}`;
 	}
-	md = md.replace(MANAGED_DESKTOP_PREFIX, '');
+	md = md
+		.replace(MANAGED_DESKTOP_PREFIX, '')
+		.replace(/^\/电脑控制(?=\s|$)/, '/computer');
 	const computer = COMPUTER_PROMPT_RE.exec(md);
 	if (computer) {
 		md = `\`/computer\` ${computer[1].trim()}`;
@@ -322,7 +338,7 @@ export function parseSentMessage(md: string, workspaceRoot?: string) {
 			return part
 				.replace(ATTACHMENT, attachment)
 				.replace(
-					/(^|[\s（(，：])(@(?!@)[^\s`，。！？、；：,;）)]+?|[$/][a-zA-Z_][a-zA-Z0-9_.-]*?)(?=\s|[.:!?](?:\s|$)|[，。！？、；：）),;]|$)/g,
+					/(^|[\s（(，：])(@(?!@)[^\s`，。！？、；：,;）)]+?|\/[\w-]{1,64}:[\w-]{1,64}|[$/][a-zA-Z_][a-zA-Z0-9_.-]*?)(?=\s|[.:!?](?:\s|$)|[，。！？、；：）),;]|$)/g,
 					'$1`$2`'
 				);
 		})

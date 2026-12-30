@@ -1,3 +1,5 @@
+import { pluginTokenLabel } from '@/features/plugins/message';
+import { pluginMentions, type PluginMention } from '@/lib/agent-ipc/plugins';
 import { toolIconFor } from '../tool-chips/tool-activity';
 import { displayToolLabel } from '../tool-chips/display-label';
 // Composer — floating input bar with config.toml-based model selection & Orb-driven send button.
@@ -17,6 +19,7 @@ import { shallow } from 'zustand/vanilla/shallow';
 import { listen } from '@tauri-apps/api/event';
 import { setCachedAttachmentImage } from '@/lib/attachment-cache';
 import {
+	Plug,
 	Plus,
 	ChevronDown,
 	ArrowUp,
@@ -711,9 +714,14 @@ function ComposerBarContent({
 	};
 	const [mention, setMention] = useState<Mention | null>(null);
 	const [selectedKey, setSelectedKey] = useState<string>();
-	const [files, setFiles] = useState<FileItem[]>([]);
+	const [fileResult, setFileResult] = useState<{
+		query: string;
+		items: FileItem[] | null;
+	}>();
+	const [loadingPlugins, setLoadingPlugins] = useState(false);
 	const [knownFileMentions, setKnownFileMentions] = useState<string[]>([]);
 	const [skills, setSkills] = useState<SkillItem[]>([]);
+	const [references, setReferences] = useState<PluginMention[]>([]);
 	const [pluginCmds, setPluginCmds] = useState<agent.PluginCommand[]>([]);
 
 	// Recompute the active mention token from the current text + caret.
@@ -749,28 +757,44 @@ function ComposerBarContent({
 
 	useEffect(() => {
 		setMention(null);
-		setFiles([]);
+		setFileResult(undefined);
 		setKnownFileMentions([]);
+		setReferences([]);
 		setSkills([]);
 		setPluginCmds([]);
 	}, [sessionKey, officeMode]);
 
 	const mentionTrigger = mention?.trigger;
 	const mentionQuery = mentionTrigger === '@' ? mention?.query : undefined;
+	const searchPlugins = !!mentionQuery;
+	useEffect(() => {
+		if (!searchPlugins) return;
+		setLoadingPlugins(true);
+		let active = true;
+		void pluginMentions()
+			.then((rows) => {
+				if (active) setReferences(rows);
+			})
+			.catch(() => {
+				if (active) setReferences([]);
+			})
+			.finally(() => {
+				if (active) setLoadingPlugins(false);
+			});
+		return () => {
+			active = false;
+		};
+	}, [searchPlugins, sessionKey]);
 	const showCommands = mentionTrigger === '/' && !!mention?.leading;
 	useEffect(() => {
+		setFileResult(undefined);
 		if (mentionTrigger === undefined) return;
 		let dead = false;
-		if (mentionTrigger === '@') {
-			setFiles([]);
-			agent
-				.listFiles(mentionQuery)
-				.then((r) => {
-					if (!dead) setFiles(r);
-				})
-				.catch(() => {
-					if (!dead) setFiles([]);
-				});
+		if (mentionQuery !== undefined) {
+			const finish = (items: FileItem[] | null) => {
+				if (!dead) setFileResult({ query: mentionQuery, items });
+			};
+			void agent.listFiles(mentionQuery).then(finish, () => finish(null));
 		} else {
 			setSkills([]);
 			agent
@@ -805,14 +829,47 @@ function ComposerBarContent({
 		if (!mention) return [];
 		const q = mention.query.toLowerCase();
 		if (mention.trigger === '@') {
-			return files.map((f) => ({
+			// Never let an early plugin response take the file selection.
+			if (fileResult?.query !== mention.query || !fileResult.items) return [];
+			const rows: MentionRow[] = fileResult.items.map((f) => ({
 				key: `@${f.path}`,
 				label: f.name,
-				hint: f.path,
+				hint: f.path.slice(
+					0,
+					Math.max(0, f.path.lastIndexOf('/'), f.path.lastIndexOf('\\'))
+				),
 				icon: 'file' as const,
 				group: 'file' as const,
 				insert: `@${f.path}`,
 			}));
+			if (!q || loadingPlugins) return rows;
+			for (const plugin of references) {
+				const matches = (plugin.name + ' ' + plugin.id)
+					.toLowerCase()
+					.includes(q);
+				if (plugin.tools && matches)
+					rows.push({
+						key: 'plugin:' + plugin.id,
+						label: plugin.name,
+						hint: '工具插件',
+						icon: 'plugin',
+						group: 'plugin',
+						insert: '@plugin:' + plugin.id,
+					});
+				if (mention.leading)
+					for (const command of plugin.commands) {
+						if (matches || command.toLowerCase().includes(q))
+							rows.push({
+								key: 'command:' + command,
+								label: plugin.name,
+								hint: plugin.descriptions?.[command] || '/' + command,
+								icon: 'plugin',
+								group: 'plugin',
+								insert: '/' + command,
+							});
+					}
+			}
+			return rows;
 		}
 		const rows: MentionRow[] = [];
 		if (showCommands) {
@@ -839,19 +896,22 @@ function ComposerBarContent({
 			);
 			for (const pc of userCmds) {
 				const spelling = pc.qualified;
+				const token = '/' + spelling;
+				const label = pluginTokenLabel(token, pc.pluginName) ?? token;
 				if (
 					q &&
 					!spelling.toLowerCase().startsWith(q) &&
-					!pc.name.toLowerCase().startsWith(q)
+					!pc.name.toLowerCase().startsWith(q) &&
+					!label.toLowerCase().includes(q)
 				)
 					continue;
 				rows.push({
-					key: `/${pc.pluginId}:${pc.name}`,
-					label: `/${spelling}`,
-					hint: `${pc.description}${pc.pluginId ? ` · ${pc.pluginId}` : ''}`,
+					key: token,
+					label,
+					hint: pc.description || token,
 					icon: 'plugin' as const,
 					group: 'plugin' as const,
-					insert: `/${spelling}`,
+					insert: token,
 				});
 			}
 		}
@@ -867,16 +927,47 @@ function ComposerBarContent({
 			});
 		}
 		return rows;
-	}, [mention, files, skills, pluginCmds, showCommands]);
+	}, [
+		mention,
+		fileResult,
+		loadingPlugins,
+		skills,
+		pluginCmds,
+		showCommands,
+		references,
+	]);
 	const knownLeadingTokens = useMemo<KnownLeadingTokens>(
 		() => ({
-			pluginCommands: pluginCmds
-				.filter((pc) => !pc.action.startsWith('tool:'))
-				.flatMap((pc) => [pc.qualified, pc.name]),
+			pluginLabels: new Map<string, string>([
+				...references.flatMap((p) =>
+					['@plugin:' + p.id, ...p.commands.map((c) => '/' + c)].map(
+						(token) => [token, p.name] as const
+					)
+				),
+				...pluginCmds.flatMap((pc) =>
+					pc.pluginName ? [['/' + pc.qualified, pc.pluginName] as const] : []
+				),
+			]),
+			pluginCommands: [
+				...references.flatMap((p) => p.commands),
+				...pluginCmds
+					.filter((pc) => !pc.action.startsWith('tool:'))
+					.flatMap((pc) => [pc.qualified, pc.name]),
+			],
 			skills: skills.map((s) => s.name),
 		}),
-		[pluginCmds, skills]
+		[pluginCmds, skills, references]
 	);
+	const mentionStatus =
+		mentionQuery === undefined || mentionRows.length
+			? undefined
+			: fileResult?.query !== mentionQuery
+				? 'loading'
+				: fileResult.items === null
+					? 'error'
+					: searchPlugins && loadingPlugins
+						? 'loading'
+						: undefined;
 	const mentionIndex = Math.max(
 		0,
 		mentionRows.findIndex((row) => row.key === selectedKey)
@@ -2490,6 +2581,7 @@ function ComposerBarContent({
 									mentionIndex={mentionIndex}
 									setMentionIndex={setMentionIndex}
 									mentionRows={mentionRows}
+									mentionStatus={mentionStatus}
 									knownMentions={knownFileMentions}
 									knownLeadingTokens={knownLeadingTokens}
 									onRefreshMention={refreshMention}
@@ -2569,6 +2661,7 @@ function ComposerBarContent({
 								mentionIndex={mentionIndex}
 								setMentionIndex={setMentionIndex}
 								mentionRows={mentionRows}
+								mentionStatus={mentionStatus}
 								knownMentions={knownFileMentions}
 								knownLeadingTokens={knownLeadingTokens}
 								onRefreshMention={refreshMention}
@@ -2900,6 +2993,7 @@ function ComposerTextarea({
 	mentionIndex,
 	setMentionIndex,
 	mentionRows,
+	mentionStatus,
 	knownMentions,
 	knownLeadingTokens,
 	onRefreshMention,
@@ -2927,6 +3021,7 @@ function ComposerTextarea({
 	mentionIndex: number;
 	setMentionIndex: (i: number) => void;
 	mentionRows: MentionRow[];
+	mentionStatus?: 'loading' | 'error';
 	knownMentions?: readonly string[];
 	knownLeadingTokens?: KnownLeadingTokens;
 	onRefreshMention: (value: string, caret: number) => void;
@@ -3042,21 +3137,25 @@ function ComposerTextarea({
 	}, [displayValue]);
 
 	const LeadingIcon =
-		leading?.kind === 'computer'
-			? CursorSparkles
-			: leading?.kind === 'browser'
-				? Globe
-				: leading?.kind === 'skill'
-					? Sparkles
-					: Terminal;
+		leading?.kind === 'plugin'
+			? Plug
+			: leading?.kind === 'computer'
+				? CursorSparkles
+				: leading?.kind === 'browser'
+					? Globe
+					: leading?.kind === 'skill'
+						? Sparkles
+						: Terminal;
 
 	return (
-		<div className="relative">
+		<div>
 			{open && (
 				<MentionPopup
 					id={listId}
 					rows={mentionRows}
+					status={mentionStatus}
 					active={mentionIndex}
+					onHighlight={setMentionIndex}
 					onPick={onAcceptMention}
 				/>
 			)}
@@ -3116,12 +3215,19 @@ function ComposerTextarea({
 						setMenuPoint({ x: e.clientX, y: e.clientY });
 					}}
 					onChange={(e) => {
-						const next = rawPrefix + e.target.value;
+						const raw = e.target.value;
+						const caret = e.target.selectionStart ?? raw.length;
+						// Strip leaked ASCII arrow control chars (U+001C..U+001F) that
+						// macOS WKWebView can insert for numpad/arrow keys.
+						const cleaned = raw.replace(/[\u001c-\u001f]/g, '');
+						const strippedBefore =
+							cleaned === raw
+								? 0
+								: raw.slice(0, caret).length -
+									raw.slice(0, caret).replace(/[\u001c-\u001f]/g, '').length;
+						const next = rawPrefix + cleaned;
 						onChange(next);
-						onRefreshMention(
-							next,
-							prefixLen + (e.target.selectionStart ?? e.target.value.length)
-						);
+						onRefreshMention(next, prefixLen + caret - strippedBefore);
 					}}
 					onScroll={(e) => {
 						if (mirrorRef.current) {
@@ -3240,6 +3346,15 @@ function ComposerTextarea({
 								return;
 							}
 						}
+						if (
+							open &&
+							mentionStatus &&
+							!e.shiftKey &&
+							(e.key === 'Enter' || e.key === 'Tab')
+						) {
+							e.preventDefault();
+							return;
+						}
 						if (open && e.key === 'Escape') {
 							e.preventDefault();
 							onDismissMention();
@@ -3297,7 +3412,7 @@ function ComposerTextarea({
 					chrome="none"
 					className="relative max-h-[180px] min-h-[42px] resize-none
 						bg-transparent px-2 pt-1 text-[14px] leading-relaxed
-						text-transparent caret-neutral-800
+						text-transparent caret-neutral-800 placeholder:truncate
 						selection:bg-[color-mix(in_srgb,var(--husk-n300)_70%,transparent)]
 						dark:bg-transparent"
 				/>

@@ -1,3 +1,4 @@
+import { pluginTokenLabel } from '@/features/plugins/message';
 import { commandLabel, findCommand } from './commands';
 
 export interface LeadingToken {
@@ -7,18 +8,19 @@ export interface LeadingToken {
 	token: string;
 	/** Visual label shown inside the chip pill. */
 	label: string;
-	kind: 'computer' | 'browser' | 'command' | 'skill';
+	kind: 'plugin' | 'computer' | 'browser' | 'command' | 'skill';
 	/** Remaining editable text after the token and its separating space. */
 	rest: string;
 }
 
 export interface KnownLeadingTokens {
 	pluginCommands?: readonly string[];
+	pluginLabels?: ReadonlyMap<string, string>;
 	skills?: readonly string[];
 }
 
 const LEADING_TOKEN_RE =
-	/^(\/[\p{L}\w.-]+(?::[\p{L}\w.-]+)?|\$[A-Za-z_][\w.-]*)[ \t]+/u;
+	/^(@plugin:[\w-]{1,64}|\/[\p{L}\w.-]+(?::[\p{L}\w.-]+)?|\$[A-Za-z_][\w.-]*)[ \t]+/u;
 
 /** Split a completed leading `/command ` or `$skill ` token off the composer
  *  text so it can render as a real bubble-styled chip without drifting the
@@ -32,6 +34,8 @@ export function splitLeadingToken(
 	if (!match) return null;
 	const [raw, token] = match;
 	const rest = value.slice(raw.length);
+	const plugin = pluginTokenLabel(token, known?.pluginLabels?.get(token));
+	if (plugin) return { raw, token, label: plugin, kind: 'plugin', rest };
 	if (token.startsWith('$')) {
 		const name = token.slice(1);
 		if (!known?.skills?.includes(name)) return null;
@@ -44,7 +48,7 @@ export function splitLeadingToken(
 		};
 	}
 	const name = token.slice(1);
-	if (name === 'computer') {
+	if (name === 'computer' || name === '电脑控制') {
 		return {
 			raw,
 			token,

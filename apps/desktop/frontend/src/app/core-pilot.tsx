@@ -1,3 +1,4 @@
+import { pluginUserText } from '@/features/plugins/message';
 import { invoke } from '@tauri-apps/api/core';
 import { createPortal } from 'react-dom';
 import {
@@ -505,7 +506,11 @@ export function Pilot({
 														? 'Husk'
 														: '工具'}
 											</small>
-											<p>{m.content}</p>
+											<p>
+												{m.role === 'user'
+													? pluginUserText(m.content ?? '')
+													: m.content}
+											</p>
 										</article>
 									))}
 							{!running &&

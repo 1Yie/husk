@@ -4,6 +4,7 @@
 // stay red (`is_error`), turn-end salvage markers become system lines,
 // steer annotations strip to the bare text.
 
+import { pluginUserText } from '@/features/plugins/message';
 import * as agent from '@/lib/agent-ipc/index';
 import {
 	compactionStats,
@@ -1107,7 +1108,7 @@ function foldMessage(
 	if (m.role === 'user') {
 		v.items.push({
 			kind: 'user',
-			text,
+			text: isSteer ? text : pluginUserText(text),
 			ts: m.ts ?? undefined,
 			hi,
 			...(isSteer ? { steer: true } : {}),

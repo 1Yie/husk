@@ -1,25 +1,24 @@
-/** The mention popup — absolutely positioned above the textarea, driven by
+/** The mention popup — absolutely positioned above the composer frame, driven by
  * the `mention`/`mentionIndex` state the parent keeps in sync with the
  * caret. Rows arrive in one flat list; the section headers are drawn here, so
  * the keyboard index stays flat too. Mouse-down (not click) so the textarea
  * keeps focus. */
 
-import { Fragment, useEffect, useRef } from 'react';
+import { Fragment, useLayoutEffect, useRef } from 'react';
 import {
 	CursorSparkles,
 	Globe,
-	FileCode,
+	CornerDownLeft,
 	Plug,
 	Sparkles,
 	Terminal,
 } from '@keyline-icons/react';
+import { WorkspaceFileIcon } from '@/features/workspace-files/components/file-icon';
+import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import {
 	BORDER_OVERLAY_DIVIDER,
 	INK_OVERLAY_SECONDARY,
-	OVERLAY_HEADING,
-	SURFACE_OVERLAY,
-	SURFACE_OVERLAY_HOVER,
 	SURFACE_OVERLAY_SELECTED,
 } from '@/lib/theme';
 
@@ -51,8 +50,13 @@ const GROUP_LABEL: Record<MentionGroup, string> = {
 	file: '文件',
 };
 
-function RowIcon({ icon }: { icon: MentionRow['icon'] }) {
-	if (icon === 'file') return <FileCode className="h-3.5 w-3.5" />;
+const panel =
+	'@container bg-card border-hairline absolute -inset-x-px bottom-full z-50 mb-2 overflow-hidden rounded-[18px] border';
+const keycap =
+	'border-hairline bg-[var(--husk-n50)] inline-flex h-4 min-w-4 items-center justify-center rounded-sm border px-1 text-[10px] leading-none [font-family:inherit]';
+
+function RowIcon({ icon, label }: Pick<MentionRow, 'icon' | 'label'>) {
+	if (icon === 'file') return <WorkspaceFileIcon name={label} />;
 	if (icon === 'browser') return <Globe className="h-3.5 w-3.5" />;
 	if (icon === 'computer') return <CursorSparkles className="h-3.5 w-3.5" />;
 	if (icon === 'skill') return <Sparkles className="h-3.5 w-3.5" />;
@@ -63,73 +67,79 @@ function RowIcon({ icon }: { icon: MentionRow['icon'] }) {
 export function MentionPopup({
 	id,
 	rows,
+	status,
 	active,
+	onHighlight,
 	onPick,
 }: {
 	id: string;
 	rows: MentionRow[];
+	status?: 'loading' | 'error';
 	active: number;
+	onHighlight: (index: number) => void;
 	onPick: (row: MentionRow) => void;
 }) {
 	const listRef = useRef<HTMLDivElement | null>(null);
-	// Keep the active row visible on ↑/↓ — done manually instead of
-	// scrollIntoView so ancestor scrollers (the chat stream) never move. The
-	// headers shift the DOM index, so the rows are looked up by their own mark.
-	useEffect(() => {
+	// Scroll only the options viewport, leaving the shortcut bar in normal flow.
+	useLayoutEffect(() => {
 		const list = listRef.current;
-		const row =
-			list?.querySelectorAll<HTMLElement>('[data-mention-row]')[active];
+		const row = list?.querySelector<HTMLElement>('[aria-selected="true"]');
 		if (!list || !row) return;
-		if (row.offsetTop < list.scrollTop) {
-			list.scrollTop = row.offsetTop;
-		} else if (
-			row.offsetTop + row.offsetHeight >
-			list.scrollTop + list.clientHeight
-		) {
-			list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight;
+		const viewport = list.getBoundingClientRect();
+		const bounds = row.getBoundingClientRect();
+		const gutter = parseFloat(getComputedStyle(list).paddingTop);
+		if (active === 0) list.scrollTop = 0;
+		else if (bounds.top < viewport.top + gutter) {
+			list.scrollTop -= Math.ceil(viewport.top + gutter - bounds.top);
+		} else if (bounds.bottom > viewport.bottom - gutter) {
+			list.scrollTop += Math.ceil(bounds.bottom - viewport.bottom + gutter);
 		}
 	}, [active, rows]);
 
 	if (rows.length === 0) {
 		return (
 			<div
-				className={cn(
-					`@container absolute right-0 bottom-full left-0 z-50 mb-5
-					overflow-hidden`,
-					SURFACE_OVERLAY
-				)}
+				className={panel}
 				id={id}
 				role="status"
+				aria-busy={status === 'loading'}
 			>
-				<div className={cn('px-3 py-2.5 text-xs', INK_OVERLAY_SECONDARY)}>
-					无匹配项
-				</div>
+				{status === 'loading' ? (
+					<div aria-hidden="true" className="p-1.5 motion-safe:animate-pulse">
+						{['w-24', 'w-32', 'w-20'].map((width) => (
+							<div key={width} className="flex items-center gap-2 px-2.5 py-2">
+								<Skeleton className="mx-0.5 size-4 shrink-0" />
+								<div
+									className="flex min-w-0 flex-1 flex-col gap-1.5
+										@[22rem]:flex-row @[22rem]:items-center @[22rem]:gap-3"
+								>
+									<Skeleton className={cn('h-3.5 max-w-full', width)} />
+									<Skeleton className="h-3 w-2/5" />
+								</div>
+							</div>
+						))}
+					</div>
+				) : (
+					<div className={cn('px-3 py-2.5 text-xs', INK_OVERLAY_SECONDARY)}>
+						{status === 'error' ? '文件加载失败' : '无匹配项'}
+					</div>
+				)}
 			</div>
 		);
 	}
 	return (
-		<div
-			className={cn(
-				`@container absolute right-0 bottom-full left-0 z-50 mb-5
-				overflow-hidden`,
-				SURFACE_OVERLAY
-			)}
-			role="listbox"
-			id={id}
-			aria-label="输入建议"
-		>
+		<div className={panel} role="listbox" id={id} aria-label="输入建议">
 			<div
 				ref={listRef}
-				className="relative max-h-[min(20rem,48vh)] overflow-y-auto
-					overscroll-contain p-1"
+				className="no-scrollbar max-h-[min(20rem,48vh)] overflow-y-auto
+					overscroll-contain p-1.5"
 			>
 				{rows.map((r, i) => (
 					<Fragment key={r.key}>
 						{i === 0 || rows[i - 1].group !== r.group ? (
 							<div
 								className={cn(
-									'px-2.5 pb-1 text-xs',
-									OVERLAY_HEADING,
+									'text-text-muted px-2.5 pb-1.5 text-[11px] font-medium',
 									i === 0 ? 'pt-1' : 'pt-2'
 								)}
 							>
@@ -143,15 +153,18 @@ export function MentionPopup({
 							tabIndex={-1}
 							aria-selected={i === active}
 							data-mention-row
-							title={r.label + ' · ' + r.hint}
+							onMouseMove={(e) => {
+								if (i !== active && (e.movementX || e.movementY))
+									onHighlight(i);
+							}}
 							onMouseDown={(e) => {
 								e.preventDefault();
 								if (e.button === 0) onPick(r);
 							}}
 							className={cn(
-								`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left
-								text-[13px] transition-colors`,
-								i === active ? SURFACE_OVERLAY_SELECTED : SURFACE_OVERLAY_HOVER
+								`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2
+								text-left text-[13px] transition-colors`,
+								i === active && SURFACE_OVERLAY_SELECTED
 							)}
 						>
 							<span
@@ -160,7 +173,7 @@ export function MentionPopup({
 									INK_OVERLAY_SECONDARY
 								)}
 							>
-								<RowIcon icon={r.icon} />
+								<RowIcon icon={r.icon} label={r.label} />
 							</span>
 							<span
 								className="flex min-w-0 flex-1 flex-col gap-0.5
@@ -184,14 +197,16 @@ export function MentionPopup({
 										</span>
 									)}
 								</span>
-								<span
-									className={cn(
-										'min-w-0 truncate text-xs',
-										INK_OVERLAY_SECONDARY
-									)}
-								>
-									{r.hint}
-								</span>
+								{r.hint && (
+									<span
+										className={cn(
+											'text-text-muted min-w-0 truncate text-xs',
+											r.group === 'file' && '@[22rem]:ml-auto'
+										)}
+									>
+										{r.hint}
+									</span>
+								)}
 							</span>
 							{r.local ? (
 								<span
@@ -200,19 +215,34 @@ export function MentionPopup({
 									打开
 								</span>
 							) : null}
+							{!r.local && (
+								<CornerDownLeft
+									aria-hidden="true"
+									className={cn(
+										'text-text-muted size-3.5 shrink-0',
+										i !== active && 'invisible'
+									)}
+								/>
+							)}
 						</button>
 					</Fragment>
 				))}
 			</div>
 			<div
 				className={cn(
-					`hidden items-center gap-1 border-t px-3 py-2 text-[11px]
-					@[16rem]:flex`,
-					BORDER_OVERLAY_DIVIDER,
-					INK_OVERLAY_SECONDARY
+					`bg-card text-text-muted hidden items-center gap-1 border-t px-4 py-2
+					text-[11px] @[16rem]:flex`,
+					BORDER_OVERLAY_DIVIDER
 				)}
 			>
-				↑↓ 选择 · Enter 确认 · Esc 关闭
+				<kbd className={keycap}>↑</kbd>
+				<kbd className={keycap}>↓</kbd>选择
+				<span className="ml-2 flex items-center gap-1">
+					<kbd className={keycap}>Enter</kbd>确认
+				</span>
+				<span className="ml-auto flex items-center gap-1">
+					<kbd className={keycap}>Esc</kbd>关闭
+				</span>
 			</div>
 		</div>
 	);

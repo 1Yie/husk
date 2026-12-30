@@ -1351,6 +1351,161 @@ describe('slash command panel', () => {
 		expect(input).toHaveValue('请使用 $clear ');
 	});
 
+	test.each([
+		['会议', 'meeting-brief:brief', '会议纪要', undefined],
+		['brief', 'meeting-brief:brief', '会议纪要', '会议纪要'],
+		['巡检', 'inspect:check', '仓库巡检', '仓库巡检'],
+	])(
+		'slash search %s shows the plugin name and sends its qualified command',
+		async (query, qualified, label, pluginName) => {
+			const [pluginId, name] = qualified.split(':');
+			mockCommand(
+				'agent_session',
+				() => [
+					{
+						name,
+						pluginId,
+						qualified,
+						pluginName,
+						description: '整理结果',
+						action: 'prompt:review',
+					},
+				],
+				'plugin_commands'
+			);
+			const user = userEvent.setup();
+			renderWithProviders(
+				<ComposerBar view={emptyView()} sessionKey="/ws:1" />
+			);
+			await loaded();
+			await user.type(screen.getByRole('textbox'), '/' + query);
+			const option = await screen.findByRole('option', {
+				name: new RegExp(label),
+			});
+			expect(option).not.toHaveTextContent(pluginId);
+			await user.click(option);
+			expect(document.querySelector('[data-composer-token]')).toHaveTextContent(
+				label
+			);
+			await user.keyboard('执行{Enter}');
+			expect(sent()[0]?.[1]).toMatchObject({
+				cmd: { Prompt: { text: '/' + qualified + ' 执行' } },
+			});
+		}
+	);
+
+	test('file lookup owns @ until the current query resolves, even with a fast plugin response', async () => {
+		const user = userEvent.setup();
+		const first = deferred<unknown[]>(),
+			current = deferred<unknown[]>();
+		mockCommand(
+			'agent_session',
+			(args) =>
+				(args?.payload as { query: string }).query
+					? current.promise
+					: first.promise,
+			'list_files'
+		);
+		mockCommand(
+			'agent_session',
+			() => [{ id: 'demo', name: 'Demo', tools: true, commands: [] }],
+			'plugin_mentions'
+		);
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '@');
+		const loading = screen.getByRole('status', { busy: true });
+		expect(loading.textContent).toBe('');
+		expect(loading.querySelectorAll('[aria-hidden="true"] > div')).toHaveLength(
+			3
+		);
+		await user.keyboard('d');
+		await act(async () => first.resolve([{ name: 'old', path: 'old' }]));
+		expect(screen.queryByRole('option')).toBeNull();
+		expect(screen.queryByText('无匹配项')).toBeNull();
+		await user.keyboard('{Enter}{Tab}');
+		expect(input).toHaveValue('@d');
+		expect(sent()).toHaveLength(0);
+		await act(async () =>
+			current.resolve([{ name: 'demo.rs', path: 'demo.rs' }])
+		);
+		expect(screen.getByRole('option', { selected: true })).toHaveTextContent(
+			'demo.rs'
+		);
+		await user.keyboard('{Enter}');
+		expect(input).toHaveValue('@demo.rs ');
+	});
+
+	test('bare @ lists only files and distinguishes an empty result from a failure', async () => {
+		const user = userEvent.setup();
+		mockCommand(
+			'agent_session',
+			(args) => {
+				if ((args?.payload as { query: string }).query) throw Error('offline');
+				return [];
+			},
+			'list_files'
+		);
+		mockCommand(
+			'agent_session',
+			() => [{ id: 'demo', name: 'Demo', tools: true, commands: [] }],
+			'plugin_mentions'
+		);
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		await user.type(screen.getByRole('textbox'), '@');
+		expect(await screen.findByText('无匹配项')).toBeInTheDocument();
+		expect(screen.queryByText('插件')).toBeNull();
+		await user.keyboard('d');
+		expect(await screen.findByText('文件加载失败')).toBeInTheDocument();
+		await user.keyboard('{Escape}');
+		expect(screen.queryByText('文件加载失败')).toBeNull();
+	});
+
+	test('keeps file references alongside enabled plugins and inserts their typed references', async () => {
+		mockCommand(
+			'agent_session',
+			() => [
+				{
+					id: 'demo',
+					name: 'Demo',
+					tools: true,
+					commands: ['demo:check'],
+					descriptions: { 'demo:check': '检查项目' },
+				},
+			],
+			'plugin_mentions'
+		);
+		mockCommand(
+			'agent_session',
+			() => [{ name: 'demo.md', path: 'demo.md' }],
+			'list_files'
+		);
+		const user = userEvent.setup();
+		renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+		await loaded();
+		const input = screen.getByRole('textbox');
+		await user.type(input, '@demo');
+		expect(
+			await screen.findByRole('option', { name: /demo.md/ })
+		).toBeInTheDocument();
+		await user.click(await screen.findByRole('option', { name: /工具插件/ }));
+		expect(
+			document.querySelector('[data-composer-token="@plugin:demo"]')
+		).toHaveTextContent('Demo');
+		expect(input).toHaveValue('');
+		await user.click(screen.getByRole('button', { name: '移除 Demo' }));
+		await user.type(input, '@demo');
+		await user.click(await screen.findByRole('option', { name: /检查项目/ }));
+		expect(
+			document.querySelector('[data-composer-token="/demo:check"]')
+		).toBeInTheDocument();
+		await user.keyboard('执行{Enter}');
+		expect(sent()[0]?.[1]).toMatchObject({
+			cmd: { Prompt: { text: '/demo:check 执行' } },
+		});
+	});
 	test('reads the catalogs once, replaces whole tokens and dismisses on blur', async () => {
 		mockCommand(
 			'agent_session',
@@ -2051,4 +2206,14 @@ test('idle parent keeps send and stop-all and routes simultaneous child approval
 	});
 	expect(screen.queryByRole('button', { name: '中断回复' })).toBeNull();
 	expect(screen.getByRole('textbox')).toBeEnabled();
+});
+
+test('strips leaked ASCII arrow control chars (U+001C..U+001F) from prompt input', async () => {
+	renderWithProviders(<ComposerBar view={emptyView()} sessionKey="/ws:1" />);
+	await loaded();
+	const box = screen.getByRole('textbox') as HTMLTextAreaElement;
+	fireEvent.change(box, {
+		target: { value: 'hello\u001d\u001c\u001e\u001f!' },
+	});
+	expect(box.value).toBe('hello!');
 });

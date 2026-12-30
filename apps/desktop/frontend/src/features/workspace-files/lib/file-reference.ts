@@ -223,7 +223,9 @@ export function workspaceFileLinks({
 				if (child.tagName === 'code' && child.children?.length === 1) {
 					const text = child.children[0].value ?? '';
 					const href =
-						userMentions && text.startsWith('@')
+						userMentions &&
+						text.startsWith('@') &&
+						!/^@plugin:[\w-]{1,64}$/.test(text)
 							? local(text.slice(1))
 							: /^https?:\/\/\S+$/i.test(text) && text;
 					if (href) {
