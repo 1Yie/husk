@@ -2,6 +2,7 @@
 //! Concurrent calls use a short connection and an unguessable window handle.
 //! Closing the event channel invalidates that handle; requests never select an
 //! actor globally, and an approval cannot be routed to a different workspace.
+mod automations;
 #[cfg(test)]
 mod commands;
 mod device;
@@ -706,7 +707,7 @@ impl Window {
 
     fn call(
         &self,
-        core: &Service,
+        core: &Arc<Service>,
         request: Call,
         handle: &tokio::runtime::Handle,
     ) -> Result<Value, String> {
@@ -1128,6 +1129,10 @@ impl Window {
                 }
                 Ok(json!({"plugins":self.plugin_rows(&selected,project)?}))
             }
+            _ if automations::handles(&op) => {
+                let _runtime = handle.enter();
+                automations::dispatch(&op, payload, core)
+            }
             _ if sidebar::handles(&op) => sidebar::dispatch(
                 &manager,
                 &op,
@@ -1323,6 +1328,10 @@ fn drain_command(cmd: &UiCommand) -> bool {
     }
 }
 
+pub(super) fn bump_sidebar_revision() {
+    sidebar::Mutation::for_op("new").bump_now();
+}
+
 fn read_or_settle(op: &str, payload: Option<&Value>) -> bool {
     if op == "switch_workspace" && payload.is_some_and(|v| v.get("links").is_some()) {
         return false;
@@ -1332,9 +1341,13 @@ fn read_or_settle(op: &str, payload: Option<&Value>) -> bool {
     (op == "device_settings"
         && payload.is_some_and(|p| matches!(p["action"].as_str(), Some("get" | "save"))))
         || (op == "set_plugin_enabled" && payload.is_some_and(|p| p["enabled"] == false))
+        || op == "automation_stop"
+        || (op == "automation_toggle" && payload.is_some_and(|p| p["enabled"] == false))
         || matches!(
             op,
-            "workspace_info"
+            "automation_list"
+                | "automation_runs"
+                | "workspace_info"
                 | "draft"
                 | "agent_overview"
                 | "open"

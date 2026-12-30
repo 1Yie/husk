@@ -24,9 +24,16 @@ export function onCoreConnection(handler: (state: CoreConnection) => void) {
 }
 
 export type CoreChange = {
-	control: 'editor' | 'workspace' | 'settings' | 'plugins';
+	control: 'editor' | 'workspace' | 'settings' | 'plugins' | 'automations';
 	root?: string;
 	session?: number;
+	task_id?: string;
+	task_name?: string;
+	run_id?: string;
+	status?: string;
+	error?: string;
+	notify?: boolean;
+	auto_paused?: boolean;
 };
 export function onCoreChange(handler: (change: CoreChange) => void) {
 	return listen<CoreChange>('core://change', ({ payload }) => handler(payload));

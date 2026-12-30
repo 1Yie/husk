@@ -1,5 +1,6 @@
 //! One storage owner per profile. Bind a connection to one authorized workspace.
 //! Editor, desktop and diagnostic connections have distinct capability checks.
+mod automations;
 mod device_settings;
 mod reply;
 mod shell;
@@ -173,6 +174,7 @@ struct Service {
     // view of every active workspace sharing this profile.
     manifests: std::sync::RwLock<()>,
     settings: std::sync::Mutex<()>,
+    automations: Arc<automations::Manager>,
     devices: device_settings::Devices,
     windows: shell::Windows,
     upgrade: upgrade::Upgrade,
@@ -555,6 +557,7 @@ pub fn run() -> Result<()> {
     let core = Arc::new(Service {
         manifests: Default::default(),
         settings: Default::default(),
+        automations: automations::Manager::new(&paths.data_dir, automatic && custom.is_none()),
         devices: device_settings::Devices::new(dir.join("native")),
         windows: shell::Windows::default(),
         upgrade: Default::default(),
@@ -821,6 +824,9 @@ async fn serve(core: Arc<Service>) -> Result<()> {
         }
         if (!draining || shutdown_requested) && sweep.elapsed() >= Duration::from_secs(5) {
             core.collect_inactive(&mut inactive);
+            if !draining && !shutdown_requested {
+                core.automations.tick(&core);
+            }
             sweep = std::time::Instant::now();
         }
         // Idle expiration requires no clients. A system shutdown instead
@@ -830,10 +836,14 @@ async fn serve(core: Arc<Service>) -> Result<()> {
         if !stopping && !core.upgrade.active() && (vacant || shutdown_requested) && core.idle() {
             let since = idle_since.get_or_insert_with(std::time::Instant::now);
             let idle_timeout = Duration::from_secs(if core.profile == "custom" { 2 } else { 90 });
+            let replaced = executable_replaced();
+            let keep_alive = core.automations.keep_alive() && !replaced;
             let ready = if shutdown_requested {
                 vacant || since.elapsed() >= Duration::from_secs(1)
             } else {
-                core.root.is_none() && (since.elapsed() >= idle_timeout || executable_replaced())
+                core.root.is_none()
+                    && !keep_alive
+                    && (since.elapsed() >= idle_timeout || replaced)
             };
             if ready && (shutdown_requested || core.gate.drain()) {
                 let check = core.clone();

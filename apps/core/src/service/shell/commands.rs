@@ -5,6 +5,7 @@ fn test_service(home: &Path) -> Service {
     Service {
         manifests: Default::default(),
         settings: Default::default(),
+        automations: super::super::automations::Manager::new(&home.join("data"), false),
         devices: device_settings::Devices::new(home.join("native")),
         windows: Default::default(),
         upgrade: Default::default(),

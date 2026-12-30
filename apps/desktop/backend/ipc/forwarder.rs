@@ -108,6 +108,7 @@ pub fn spawn(app: AppHandle, mut rx: Events, client: Arc<Window>) {
                         || control == "workspace"
                         || control == "settings"
                         || control == "plugins"
+                        || control == "automations"
                     {
                         let _ = app.emit("core://change", &envelope);
                     } else {

@@ -4,6 +4,7 @@
 //! lives here.
 
 pub mod admission;
+pub mod automations;
 pub mod browser;
 mod capabilities;
 mod checkpoint;

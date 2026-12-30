@@ -66,6 +66,13 @@ invariants = ["桌面各版本和默认 ACP 共用一个 Core，只有持有资�
 
 [设备设置](../apps/core/src/service/device_settings.rs)在同一把锁下检查当前版本、比较完整配置和撤销通道。排空时只允许关闭设备或禁止浏览器接受智能体操作。合法撤权先停用当前通道，再尝试写盘。写入失败时报告错误，后续授权依据重读的配置。过期或夹带其他变更的排空请求不会关闭正在使用的通道。
 
+## 自动任务
+
+- [调度定义](../crates/host/src/automations.rs)复用 `jiff` 计算 `at`、`every` 与 5 段 Cron（含 IANA 时区与夏令时跳过），默认 `misfire = skip`、`permission_mode = dontAsk`、`timeout_secs = 600`、`max_failures = 3`。
+- [Core 调度器](../apps/core/src/service/automations.rs)将任务定义原子写入 `~/.husk/data/automations/tasks.json`，运行账本追加写入 `runs.jsonl`。重启时将遗留的非终态记录标为 `interrupted` 且绝不自动重发；文件损坏时拒绝写入以免覆盖。
+- 存在已启用任务或运行中任务时，默认 Core 跳过 90 秒空闲退出（可执行文件已替换且空闲时仍允许退出交接）。升级排空与系统退出期间停止派发新任务；`automation_list`、`automation_runs` 与禁用操作列入 `read_or_settle`。
+- 触发时按需打开工作区并分配隔离会话（`attach(None)`），**不绑定窗口、不授予任何设备能力**；单任务防重入并按 `(task_id, scheduled_for)` 幂等记录。状态变更与通知经 `control: "automations"` 推送至桌面端。
+
 ## 升级排空
 
 [排空协调器](../apps/core/src/service/upgrade.rs)把租约绑定到订阅窗口。`upgrade_begin` 暂停新工作，`upgrade_status` 返回活跃请求和各项目阻塞原因。结清审批、停止任务、缩短队列和处理执行视图仍被计入进行中的请求。项目忙时返回阻塞，不能无限等待项目锁。

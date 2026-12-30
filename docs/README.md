@@ -42,6 +42,7 @@
 
 已实施提案：
 
+- [侧边栏导航与自动任务](./proposals/implemented/2026-12-30-automations/proposal.md) 记录编程模式顶部 `新对话` / `自动任务` / `插件` 入口、Core 单实例调度器与无人值守权限边界。
 - [初始引导](./proposals/implemented/2026-12-21-onboarding/proposal.md) 记录全新安装 3 步引导、模型预设与真实链路连通探测、欢迎页兜底与设置页重开验收。
 - [husk-browser](./proposals/implemented/2026-12-18-agent-browser/proposal.md) 统一用户与智能体使用的侧栏标签和内置网页工具。
 - 会话与执行：[会话身份和存储结果](./proposals/implemented/2026-12-17-session-targets/proposal.md)、[宿主命令提交](./proposals/implemented/2026-12-17-host-command-ownership/proposal.md)。

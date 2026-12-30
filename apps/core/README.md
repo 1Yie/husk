@@ -37,7 +37,7 @@ macOS、Linux 和 Windows 都将托管资料存放在用户主目录下的 `.hus
 项目扩展、附件和子代理记录写在项目根目录下的 `.husk/`。将用户主目录选作工作区时，项目文件仍与 `~/.husk/config/` 下的全局设置分开。以下目录均直接位于 `~/.husk/` 下。
 
 - `config/` 存放全局指令、插件、授权和本次启动的连接票据。请勿分享票据或提交到仓库。
-- `data/` 存放记忆库 `memory.db`、会话目录 `conversations/` 和办公工作区 `office/`。
+- `data/` 存放记忆库 `memory.db`、会话目录 `conversations/`、自动任务目录 `automations/`（`tasks.json` 与 `runs.jsonl`）和办公工作区 `office/`。
 - `native/` 存放设备策略、桌面设置 `settings.toml`、窗口偏好 `preferences.json` 和日志 `logs/husk.log`。首次启动从本窗口的旧 WebView 导入布局、Dock、终端、SSH 项目、快捷键及更新提示，只补充缺少的项目。
 - `updates/` 存放更新缓存。
 
