@@ -18,6 +18,30 @@ pub const TEXT_LIMIT: usize = 512 * 1024;
 pub const OVERSIZE: &str =
     "Device result exceeds 512 KiB. Check the current state. Do not replay actions.";
 
+/// A lost observation is never permission to repeat an action. Preserve the
+/// original effects, step counts, errors and delivery evidence without a
+/// stale snapshot ID or a reference to a file the receiver did not accept.
+pub fn without_observation(text: &str, reason: &str) -> Option<String> {
+    const NEXT: &str = "Observation unavailable. Check current state before continuing. Do not replay completed inputs.";
+    let receipt = if text.starts_with("Computer action: effect=") {
+        let (action, _) = text.split_once("\n\n")?;
+        format!("{action}\n\nObservation failed: {reason}. {NEXT}")
+    } else {
+        let mut payload: Value = serde_json::from_str(text).ok()?;
+        if !payload["steps"].is_array() || !payload["effect"].is_string() {
+            return None;
+        }
+        payload["observation"] = Value::Null;
+        payload["observationError"] = json!(reason);
+        payload["next"] = json!(NEXT);
+        if payload["status"] == "completed" {
+            payload["status"] = json!("observation_failed");
+        }
+        payload.to_string()
+    };
+    (receipt.len() <= TEXT_LIMIT).then_some(receipt)
+}
+
 /// Native tools return their own staged attachment. Read only that file,
 /// before releasing the page/desktop, and send bounded raw PNG chunks.
 pub struct Output {
@@ -29,15 +53,14 @@ impl Output {
         if result.commit.is_some() || result.images.len() > 1 {
             return Err("不支持此设备输出类型".into());
         }
-        let image = if let Some(image) = result.images.pop() {
+        let read_image = |file: &Path| -> Result<Vec<u8>, String> {
             let root = root.canonicalize().map_err(|_| "工作区已失效")?;
             let dir = root
                 .join(crate::profile::workspace_dir_name())
                 .join("attachments");
-            let file = &image.path;
             if file.parent() != Some(dir.as_path())
                 || file.is_symlink()
-                || file.canonicalize().ok().as_ref() != Some(file)
+                || file.canonicalize().ok().as_deref() != Some(file)
                 || !file.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
                     (s.starts_with("shot-") || s.starts_with("browser-")) && s.ends_with(".png")
                 })
@@ -56,9 +79,19 @@ impl Output {
             if bytes.len() > LIMIT || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err("无效的截图".into());
             }
-            Some(bytes)
-        } else {
-            None
+            Ok(bytes)
+        };
+        let mut image = match result
+            .images
+            .pop()
+            .map(|image| read_image(&image.path))
+            .transpose()
+        {
+            Ok(image) => image,
+            Err(error) => {
+                result.content = without_observation(&result.content, &error).ok_or(error)?;
+                None
+            }
         };
         if result.content.len() > TEXT_LIMIT {
             // Preserve action receipts when only the observation overflowed.
@@ -70,8 +103,12 @@ impl Output {
             for key in ["observation", "snapshot", "result"] {
                 object.remove(key);
             }
+            // A crop without its grid and base must never be accepted as a
+            // full image or advance the native comparison baseline.
+            image = None;
             payload["truncated"] = json!(true);
             payload["observationError"] = json!(OVERSIZE);
+            payload["next"] = json!("Check current state. Do not replay completed inputs.");
             result.content = payload.to_string();
             if result.content.len() > TEXT_LIMIT {
                 return Err(OVERSIZE.into());
@@ -94,6 +131,75 @@ impl Output {
         }
         Ok(Some(hash(data)))
     }
+}
+
+#[test]
+fn missing_or_oversized_files_preserve_the_receipt_without_a_binding() {
+    use agent_llm_core::types::ImageRef;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root
+        .join(crate::profile::workspace_dir_name())
+        .join("attachments");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("shot-test.png");
+    let image = ImageRef::for_path(file.clone()).unwrap();
+    let capture = "[device screenshot]\nwindow of Reader and snapshot_id=12";
+    let action = "Computer action: effect=unverified\nRequested click. (delivery=pointer)";
+    let batch = json!({"status":"interrupted","effect":"unverified","actionDispatched":true,
+        "completedSteps":1,"discardedSteps":2,"steps":[{"status":"ok"},{"status":"failed"},{"status":"skipped"}],
+        "observation":capture,"error":"target changed"});
+    for oversized in [false, true] {
+        if oversized {
+            std::fs::File::create(&file)
+                .unwrap()
+                .set_len((LIMIT + 1) as u64)
+                .unwrap();
+        }
+        for text in [
+            format!("{action}\n\n{capture}"),
+            batch.to_string(),
+            capture.into(),
+        ] {
+            let mut tool = ToolResult::text(text.clone());
+            tool.images.push(image.clone());
+            let result = Output::from_tool(&root, tool);
+            if text == capture {
+                assert!(result.is_err());
+                continue;
+            }
+            let out = result.unwrap();
+            assert!(out.image.is_none() && !out.text.contains("snapshot_id"));
+            assert!(out.text.contains("Do not replay"));
+            if text.starts_with(action) {
+                assert!(out.text.starts_with(action));
+            } else {
+                let actual: Value = serde_json::from_str(&out.text).unwrap();
+                for key in [
+                    "steps",
+                    "effect",
+                    "status",
+                    "completedSteps",
+                    "discardedSteps",
+                    "error",
+                    "actionDispatched",
+                ] {
+                    assert_eq!(actual[key], batch[key]);
+                }
+                assert!(actual["observation"].is_null());
+            }
+        }
+    }
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut long = batch;
+    long["observation"] = json!(capture.repeat(TEXT_LIMIT / capture.len() + 1));
+    let mut tool = ToolResult::text(long.to_string());
+    tool.images.push(image);
+    let out = Output::from_tool(&root, tool).unwrap();
+    assert!(out.image.is_none() && !out.text.contains("snapshot_id"));
+    let actual: Value = serde_json::from_str(&out.text).unwrap();
+    assert_eq!(actual["truncated"], true);
+    assert_eq!(actual["steps"], long["steps"]);
 }
 
 #[test]

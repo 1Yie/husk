@@ -7,8 +7,12 @@ mod native;
 pub mod output;
 
 pub use husk_private_fs::profile;
-pub use native::NativeTurn;
+pub use native::{DeliveryGuard, NativeTurn};
 pub use output::Output;
+
+/// A read-only claim from an existing live lease. Deliberately absent
+/// from the tool allowlists, registry and diagnostic command surface.
+pub const WINDOW_UPDATE: &str = "window_update";
 
 pub fn allowed(browser: bool, name: &str) -> bool {
     if browser {

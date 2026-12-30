@@ -77,6 +77,10 @@ pub enum CursorPoint {
 }
 
 pub enum OverlayEvent {
+    #[cfg(target_os = "macos")]
+    BeforeClick(StopHandle, u32, Ack),
+    #[cfg(target_os = "macos")]
+    AfterClick(StopHandle),
     Move(StopHandle, CursorPoint, Option<Ack>),
     Hover(StopHandle),
     Click(StopHandle),
@@ -89,24 +93,14 @@ pub enum OverlayEvent {
     Close(StopHandle),
 }
 
-/// Allow the 425 ms spring animation plus rAF paint and IPC before falling back.
-const MOVE_ACK_TIMEOUT: Duration = Duration::from_millis(1200);
-
-async fn cursor_ack_with_timeout(
-    rx: oneshot::Receiver<Result<(), String>>,
-    limit: Duration,
-) -> bool {
-    match tokio::time::timeout(limit, rx).await {
+async fn cursor_ack(rx: oneshot::Receiver<Result<(), String>>) -> bool {
+    match tokio::time::timeout(Duration::from_millis(500), rx).await {
         Ok(Ok(Ok(()))) => true,
         result => {
             tracing::warn!(?result, "desktop cursor unavailable");
             false
         }
     }
-}
-
-async fn cursor_ack(rx: oneshot::Receiver<Result<(), String>>) -> bool {
-    cursor_ack_with_timeout(rx, Duration::from_millis(500)).await
 }
 
 // A cancelled hold must release its visual state as well.
@@ -271,15 +265,13 @@ impl Preview {
         })
     }
 
-    async fn show(&self, stop: &StopHandle) -> bool {
+    fn show(&self, stop: &StopHandle) -> bool {
         let Some(send) = OVERLAY.get() else {
             return false;
         };
-        let (tx, rx) = oneshot::channel();
-        send(OverlayEvent::Move(stop.clone(), self.point, Some(tx)));
-        if !cursor_ack_with_timeout(rx, MOVE_ACK_TIMEOUT).await {
-            return false;
-        }
+        // Movement is visual feedback only. The permission and window
+        // checks at dispatch are independent of when the webview paints.
+        send(OverlayEvent::Move(stop.clone(), self.point, None));
         if self.hover {
             send(OverlayEvent::Hover(stop.clone()));
         }
@@ -311,6 +303,12 @@ pub trait InputControl: Clone + Send + Sync + 'static {
         action: &str,
         observation: Option<(&str, bool)>,
     ) -> Option<Self::Permission>;
+    fn automatic_observation(&self) -> bool {
+        false
+    }
+    fn requires_keyframe(&self, _staged: usize) -> bool {
+        false
+    }
     fn stop(self);
 }
 
@@ -320,6 +318,7 @@ type Stop = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct StopHandle {
     control: Arc<Mutex<Option<Stop>>>,
+    observer: Arc<Mutex<Option<std::sync::Weak<dyn agent_computer::ui::UiBackend>>>>,
     #[cfg(target_os = "macos")]
     focus: Arc<agent_computer::ui::BackgroundFocus>,
 }
@@ -333,9 +332,26 @@ impl StopHandle {
         self.control.lock().is_ok_and(|control| control.is_some())
     }
 
+    fn stop_observing(&self) {
+        if let Some(backend) = self
+            .observer
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|w| w.upgrade())
+        {
+            backend.stop_observing();
+        }
+    }
+
     pub fn stop(&self) {
-        let mut control = self.control.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(target) = control.take() {
+        let target = self
+            .control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(target) = target {
+            self.stop_observing();
             target();
             #[cfg(target_os = "macos")]
             self.focus.finish();
@@ -381,25 +397,101 @@ impl Drop for Lease {
             .take();
         #[cfg(target_os = "macos")]
         self.stop.focus.finish();
+        self.stop.stop_observing();
         if let Some(send) = OVERLAY.get() {
             send(OverlayEvent::Close(self.stop.clone()));
         }
     }
 }
 
+/// A screen-only grant does not acquire the exclusive input lease.
+struct ScreenAccess<T>(T);
+
+#[async_trait::async_trait]
+impl<T: InputControl> agent_computer::ui::Feedback for ScreenAccess<T> {
+    fn automatic_observation(&self) -> bool {
+        settings().enabled && self.0.automatic_observation()
+    }
+    fn check_observe(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.automatic_observation(), "screen observation stopped");
+        Ok(())
+    }
+    async fn before(&self, _: usize) -> anyhow::Result<()> {
+        anyhow::bail!("screen observation cannot authorize input")
+    }
+    fn after(&self, _: usize, _: bool) {}
+    async fn before_observe(&self, _: bool) -> anyhow::Result<Box<dyn Send>> {
+        self.check_observe()?;
+        Ok(Box::new(()))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ForceKeyframe(pub std::sync::atomic::AtomicBool);
+
 pub struct DesktopSession<T> {
+    observer: Mutex<Option<std::sync::Weak<dyn agent_computer::ui::UiBackend>>>,
     target: T,
     lease: Mutex<Option<Lease>>,
 }
 
 struct StepPreview {
-    pointer: Option<Preview>,
+    pointer: OnceLock<Preview>,
+    #[cfg(target_os = "macos")]
+    shield_chat: bool,
     direction: Option<ScrollDir>,
     keys: Option<Vec<String>>,
     hold: bool,
 }
 
+impl StepPreview {
+    fn new(step: &serde_json::Value, ctx: &impl ToolContext) -> Self {
+        use agent_tools_computer::computer;
+        let name = computer::action_of(step);
+        let direction = computer::scroll_dir_of(step);
+        Self {
+            pointer: OVERLAY
+                .get()
+                .and_then(|_| Preview::new(step, ctx, direction.is_some()))
+                .map(OnceLock::from)
+                .unwrap_or_default(),
+            // Chromium input is window-directed. Leave the chat at its
+            // current level so the user can freely switch foreground apps.
+            #[cfg(target_os = "macos")]
+            shield_chat: step["app"]
+                .as_str()
+                .is_some_and(|app| !agent_computer::ui::is_chromium_browser(app)),
+            keys: key_caps(&name, step),
+            hold: name == "hold_key",
+            direction,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shield_target(&self) -> Option<u32> {
+        if !self.shield_chat {
+            return None;
+        }
+        let Preview {
+            point: CursorPoint::Screen(at),
+            click: true,
+            ..
+        } = self.pointer.get()?
+        else {
+            return None;
+        };
+        u32::try_from(at.window?).ok().filter(|id| *id != 0)
+    }
+}
+
+// A single managed claim can be revoked in a different window. Clone the
+// callback with that claim only; never look up a newer request at dispatch.
+pub(crate) struct DispatchCheck(pub Box<dyn Fn() -> bool + Send + Sync>);
+
 struct HostFeedback {
+    dispatch: Option<Arc<DispatchCheck>>,
+    force_keyframe: bool,
+    automatic: bool,
     stop: StopHandle,
     allowed: Box<dyn Fn() -> bool + Send + Sync>,
     steps: Vec<StepPreview>,
@@ -420,22 +512,62 @@ impl HostFeedback {
 
 #[async_trait::async_trait]
 impl agent_computer::ui::Feedback for HostFeedback {
+    fn check_input(&self) -> anyhow::Result<()> {
+        self.check()?;
+        if let Some(check) = &self.dispatch {
+            anyhow::ensure!((check.0)(), "desktop control stopped");
+            // Local stop can race the round trip to the session owner.
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    fn force_keyframe(&self) -> bool {
+        self.force_keyframe
+    }
+
+    fn automatic_observation(&self) -> bool {
+        self.automatic
+    }
+
     #[cfg(target_os = "macos")]
     fn background_focus(&self) -> Option<Arc<agent_computer::ui::BackgroundFocus>> {
         Some(self.stop.focus.clone())
     }
 
+    async fn before_resolved(&self, index: usize, point: ScreenPoint) -> anyhow::Result<()> {
+        self.steps[index]
+            .pointer
+            .set(Preview {
+                point: CursorPoint::Screen(point),
+                end: None,
+                click: true,
+                hover: false,
+            })
+            .map_err(|_| anyhow::anyhow!("duplicate pointer target"))?;
+        self.before(index).await
+    }
+
     async fn before(&self, index: usize) -> anyhow::Result<()> {
         self.check()?;
         let step = &self.steps[index];
-        let Some(send) = OVERLAY.get().filter(|_| settings().show_cursor) else {
+        let Some(send) = OVERLAY.get() else {
             return Ok(());
         };
-        let shown = match &step.pointer {
-            Some(p) => p.show(&self.stop).await,
-            None => false,
+        let shown = match step.pointer.get() {
+            Some(p) if settings().show_cursor => p.show(&self.stop),
+            _ => false,
         };
         self.check()?;
+        // Protect the chat independently of the cursor animation.
+        // This is independent of both cursor and click feedback preferences.
+        #[cfg(target_os = "macos")]
+        if let Some(id) = step.shield_target() {
+            let (tx, rx) = oneshot::channel();
+            send(OverlayEvent::BeforeClick(self.stop.clone(), id, tx));
+            let _ = tokio::time::timeout(Duration::from_millis(150), rx).await;
+            self.check()?;
+        }
         self.shown.store(shown, Ordering::Release);
         if step.hold && settings().show_cursor {
             if let Some(keys) = &step.keys {
@@ -448,6 +580,11 @@ impl agent_computer::ui::Feedback for HostFeedback {
 
     fn after(&self, index: usize, success: bool) {
         self.hold.lock().unwrap().take();
+        // A failed verification can still follow a delivered mouse-down.
+        #[cfg(target_os = "macos")]
+        if let (Some(send), Some(_)) = (OVERLAY.get(), self.steps[index].shield_target()) {
+            send(OverlayEvent::AfterClick(self.stop.clone()));
+        }
         let Some(send) = OVERLAY
             .get()
             .filter(|_| success && settings().show_cursor && self.stop.active())
@@ -459,16 +596,20 @@ impl agent_computer::ui::Feedback for HostFeedback {
             send(OverlayEvent::Keys(self.stop.clone(), keys.clone()));
             send(OverlayEvent::KeysUp(self.stop.clone()));
         } else if self.shown.load(Ordering::Acquire) {
-            if let Some(end) = step.pointer.as_ref().and_then(|p| p.end) {
+            if let Some(end) = step.pointer.get().and_then(|p| p.end) {
                 send(OverlayEvent::Move(self.stop.clone(), end, None));
             }
             if let Some(dir) = step.direction {
                 send(OverlayEvent::Scroll(self.stop.clone(), dir));
             }
-            if settings().click_feedback && step.pointer.as_ref().is_some_and(|p| p.click) {
+            if settings().click_feedback && step.pointer.get().is_some_and(|p| p.click) {
                 send(OverlayEvent::Click(self.stop.clone()));
             }
         }
+    }
+
+    fn check_observe(&self) -> anyhow::Result<()> {
+        self.check()
     }
 
     async fn before_observe(&self, screenshot: bool) -> anyhow::Result<Box<dyn Send>> {
@@ -489,9 +630,21 @@ impl agent_computer::ui::Feedback for HostFeedback {
 }
 
 impl<T: InputControl> DesktopSession<T> {
+    pub fn install_observation<C: ToolContext>(&self, ctx: &mut C) {
+        if let Ok(backend) = ctx.ui_backend() {
+            *self.observer.lock().unwrap() = Some(Arc::downgrade(&backend));
+            ctx.extensions_mut().insert(Arc::new(
+                agent_tools_computer::screenshot::WindowObserver(Arc::new(ScreenAccess(
+                    self.target.clone(),
+                ))),
+            ));
+        }
+    }
+
     pub fn install<C: ToolContext>(register: impl FnOnce(ToolSpec<C>), target: T) -> Arc<Self> {
         let session = Arc::new(Self {
             target,
+            observer: Mutex::default(),
             lease: Mutex::default(),
         });
         if crate::profile::headless() {
@@ -531,34 +684,41 @@ impl<T: InputControl> DesktopSession<T> {
                             }
                         }
                     }
-                    let name = computer::action_of(&step);
-                    let direction = computer::scroll_dir_of(&step);
-                    StepPreview {
-                        pointer: OVERLAY
-                            .get()
-                            .and_then(|_| Preview::new(&step, ctx.as_ref(), direction.is_some())),
-                        keys: key_caps(&name, &step),
-                        hold: name == "hold_key",
-                        direction,
-                    }
+                    StepPreview::new(&step, ctx.as_ref())
                 };
                 let steps = match args["actions"].as_array() {
                     Some(batch) => batch.iter().cloned().map(preview).collect(),
                     None => vec![preview(args.clone())],
                 };
                 let cancel = ctx.cancel_flag();
+                let target = controller.target.clone();
+                let automatic = (computer::automatic_output(&args).is_some()
+                    || observation == Some(("screenshot", true)))
+                    && target.automatic_observation();
+                #[cfg(target_os = "macos")]
+                let automatic = automatic && agent_computer::macos::screen_capture_access().is_ok();
+                if let Ok(backend) = ctx.ui_backend() {
+                    *stop.observer.lock().unwrap() = Some(Arc::downgrade(&backend));
+                }
                 let feedback = HostFeedback {
+                    dispatch: ctx.service::<DispatchCheck>(),
+                    force_keyframe: ctx.service::<ForceKeyframe>().map_or_else(
+                        || {
+                            ctx.service::<agent_tools_computer::screenshot::ScreenshotFiles>()
+                                .is_some_and(|files| target.requires_keyframe(files.staged_count()))
+                        },
+                        |flag| flag.0.load(Ordering::Acquire),
+                    ),
+                    automatic,
                     steps,
                     stop,
                     hide_for_capture: !cfg!(target_os = "macos") || !args["app"].is_string(),
                     shown: Default::default(),
                     hold: Mutex::default(),
                     allowed: Box::new(move || {
-                        controller
-                            .target
-                            .input_permission(&action, observation)
-                            .as_ref()
-                            == Some(&permission)
+                        (!automatic || target.automatic_observation())
+                            && target.input_permission(&action, observation).as_ref()
+                                == Some(&permission)
                             && !cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
                     }),
                 };
@@ -589,6 +749,7 @@ impl<T: InputControl> DesktopSession<T> {
             .map_err(|_| ToolError::Failed("Cannot acquire exclusive desktop input".into()))?;
         let target = self.target.clone();
         let stop = StopHandle {
+            observer: Default::default(),
             control: Arc::new(Mutex::new(Some(Box::new(move || target.stop())))),
             #[cfg(target_os = "macos")]
             focus: Arc::default(),
@@ -613,6 +774,16 @@ impl<T: InputControl> DesktopSession<T> {
 pub struct DesktopTurn<T>(Arc<DesktopSession<T>>);
 impl<T> Drop for DesktopTurn<T> {
     fn drop(&mut self) {
+        if let Some(backend) = self
+            .0
+            .observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            backend.stop_observing();
+        }
         self.0
             .lease
             .lock()
@@ -633,6 +804,26 @@ mod tests {
     use anyhow::Result;
     use std::path::Path;
     use std::sync::{atomic::AtomicBool, RwLock};
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires an existing application with an open file panel"]
+    async fn live_file_panel_observation() -> Result<()> {
+        let app = std::env::var("HUSK_TEST_PANEL_APP")?;
+        let parent = std::env::var("HUSK_TEST_PARENT_ID")?.parse()?;
+        let panel = std::env::var("HUSK_TEST_PANEL_ID")?.parse()?;
+        let ui = agent_computer::ui::detect_backend();
+        let observed = ui.observation_window(&app, parent, None).await?;
+        assert_eq!(observed, panel);
+        assert_eq!(ui.observation_window(&app, panel, None).await?, panel);
+        println!("Observed panel {panel} above window {parent}");
+        if std::env::var_os("HUSK_TEST_PANEL_CAPTURE").is_some() {
+            let shot = ui.screenshot(&app, Some(observed)).await?;
+            assert_eq!(shot.window_id, Some(panel));
+            assert_eq!(ui.screenshot(&app, None).await?.window_id, Some(panel));
+        }
+        Ok(())
+    }
 
     #[derive(Default)]
     struct Pointer(std::sync::atomic::AtomicUsize);
@@ -723,6 +914,34 @@ mod tests {
     }
 
     #[test]
+    fn local_stop_during_core_confirmation_cannot_authorize_a_new_input() {
+        use agent_computer::ui::Feedback;
+        let stop = StopHandle {
+            control: Arc::new(Mutex::new(Some(Box::new(|| {})))),
+            observer: Default::default(),
+            #[cfg(target_os = "macos")]
+            focus: Arc::default(),
+        };
+        let local = stop.clone();
+        let feedback = HostFeedback {
+            dispatch: Some(Arc::new(DispatchCheck(Box::new(move || {
+                local.stop();
+                true
+            })))),
+            force_keyframe: false,
+            automatic: false,
+            stop,
+            allowed: Box::new(|| true),
+            steps: Vec::new(),
+            hide_for_capture: false,
+            shown: Default::default(),
+            hold: Mutex::default(),
+        };
+        assert!(feedback.check_input().is_err());
+        assert!(!feedback.stop.active());
+    }
+
+    #[test]
     fn input_lock_excludes_a_second_owner_and_releases_on_drop() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(".husk");
@@ -744,10 +963,99 @@ mod tests {
         assert!(caps("set_value", "private").is_none());
     }
 
+    // Share the process-wide overlay installed by the cursor test below.
+    #[cfg(target_os = "macos")]
+    async fn check_scoped_click_feedback(
+        stop: &StopHandle,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<OverlayEvent>,
+    ) {
+        use agent_computer::ui::Feedback;
+        let point = ScreenPoint {
+            position: [60., 40.],
+            window: Some(89),
+            bounds: [0., 0., 800., 600.],
+            active: false,
+        };
+        for (app, shield) in [("Google Chrome", false), ("Editor", true)] {
+            for named in [false, true] {
+                let mut args = serde_json::json!({
+                    "app": app, "snapshot_id": 1, "action": "left_click"
+                });
+                if named {
+                    args["target"] = serde_json::json!({"text": "Test tab"});
+                } else {
+                    args["element"] = serde_json::json!(92);
+                }
+                let step = StepPreview::new(&args, &ToolCtx::new());
+                if !named {
+                    assert!(step
+                        .pointer
+                        .set(Preview {
+                            point: CursorPoint::Screen(point),
+                            end: None,
+                            click: true,
+                            hover: false,
+                        })
+                        .is_ok());
+                }
+                let feedback = HostFeedback {
+                    dispatch: None,
+                    force_keyframe: false,
+                    automatic: false,
+                    stop: stop.clone(),
+                    allowed: Box::new(|| true),
+                    steps: vec![step],
+                    hide_for_capture: false,
+                    shown: Default::default(),
+                    hold: Mutex::default(),
+                };
+                let before = async {
+                    feedback.before(0).await.unwrap();
+                    if named {
+                        feedback.before_resolved(0, point).await.unwrap();
+                    }
+                };
+                let preview = async {
+                    let Some(OverlayEvent::Move(owner, CursorPoint::Screen(at), None)) =
+                        rx.recv().await
+                    else {
+                        panic!("missing cursor preview")
+                    };
+                    assert_eq!(at, point);
+                    assert!(owner.same(stop));
+                    if shield {
+                        let Some(OverlayEvent::BeforeClick(_, 89, ack)) = rx.recv().await else {
+                            panic!("missing chat protection")
+                        };
+                        ack.send(Ok(())).unwrap();
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(before, preview);
+                })
+                .await
+                .unwrap();
+                feedback.after(0, true);
+                if shield {
+                    assert!(matches!(rx.try_recv(), Ok(OverlayEvent::AfterClick(_))));
+                }
+                assert!(matches!(rx.try_recv(), Ok(OverlayEvent::Click(_))));
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cursor_is_optional_and_stop_during_preview_prevents_delivery() {
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop_on_move = Arc::new(AtomicBool::new(false));
+        let cancel_preview = stop_on_move.clone();
         install_overlay(move |event| {
+            if let OverlayEvent::Move(owner, _, _) = &event {
+                if cancel_preview.swap(false, Ordering::AcqRel) {
+                    owner.stop();
+                }
+            }
             let _ = events.send(event);
         });
         let gate = Arc::new(RwLock::new(PermissionGate::from_mode_str(
@@ -796,6 +1104,7 @@ mod tests {
         {
             assert!(!Arc::ptr_eq(&old.focus, &fresh.focus));
             assert!(Arc::ptr_eq(&fresh.focus, &a.acquire().unwrap().focus));
+            check_scoped_click_feedback(&fresh, &mut rx).await;
         }
         old.stop();
         assert!(!cancel_a.load(Ordering::Acquire));
@@ -858,10 +1167,9 @@ mod tests {
         let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .expect("missing scroll cursor");
-        let Some(OverlayEvent::Move(_, CursorPoint::Desktop(None), Some(ack))) = event else {
+        let Some(OverlayEvent::Move(_, CursorPoint::Desktop(None), None)) = event else {
             panic!()
         };
-        ack.send(Ok(())).unwrap();
         scroll.await.unwrap().unwrap();
         assert!(matches!(
             rx.try_recv(),
@@ -879,11 +1187,10 @@ mod tests {
             serde_json::json!({"action":"hover","coordinate":[40,20],"duration_ms":1}),
             Arc::new(ToolCtx::new().with_desktop(pointer.clone())),
         ));
-        let Some(OverlayEvent::Move(_, at, Some(ack))) = rx.recv().await else {
+        let Some(OverlayEvent::Move(_, at, None)) = rx.recv().await else {
             panic!()
         };
         assert_eq!(at, CursorPoint::Normalized([0.4, 0.2]));
-        ack.send(Ok(())).unwrap();
         hover.await.unwrap().unwrap();
         assert!(matches!(rx.try_recv(), Ok(OverlayEvent::Hover(_))));
         assert!(rx.try_recv().is_err());
@@ -895,11 +1202,10 @@ mod tests {
         ));
         assert!(matches!(rx.recv().await, Some(OverlayEvent::Keys(_, _))));
         assert!(matches!(rx.recv().await, Some(OverlayEvent::KeysUp(_))));
-        let Some(OverlayEvent::Move(_, at, Some(ack))) = rx.recv().await else {
+        let Some(OverlayEvent::Move(_, at, None)) = rx.recv().await else {
             panic!()
         };
         assert_eq!(at, CursorPoint::Normalized([0.25, 0.5]));
-        ack.send(Ok(())).unwrap();
         assert!(matches!(rx.recv().await, Some(OverlayEvent::Hover(_))));
         assert!(batch
             .await
@@ -913,32 +1219,61 @@ mod tests {
                 Arc::new(ToolCtx::new().with_desktop(pointer.clone())),
             ))
         };
-        for (x, ready) in [(50, false), (0, true), (50, true)] {
-            let task = click(x);
-            let Some(OverlayEvent::Move(_, at, Some(ack))) = rx.recv().await else {
+        for x in [50, 0, 50] {
+            // No renderer or paint ACK: even the first click completes.
+            let done = tokio::time::timeout(Duration::from_millis(500), click(x))
+                .await
+                .expect("input waited for cursor paint")
+                .unwrap();
+            let Some(OverlayEvent::Move(_, at, None)) = rx.recv().await else {
                 panic!()
             };
             assert_eq!(at, CursorPoint::Normalized([x as f64 / 100., 0.25]));
-            ack.send(if ready {
-                Ok(())
-            } else {
-                Err("cursor failed".into())
-            })
-            .unwrap();
-            assert_eq!(task.await.unwrap().is_ok(), x != 0);
-            if ready && x != 0 {
+            assert_eq!(done.is_ok(), x != 0);
+            if x != 0 {
                 assert!(matches!(rx.try_recv(), Ok(OverlayEvent::Click(_))));
             }
             assert!(rx.try_recv().is_err());
         }
         assert_eq!(pointer.0.load(Ordering::SeqCst), 3);
+        // An independent Core can revoke after step one while the local
+        // stop flag still reads active. No watchdog tick is needed here.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let issued = checks.clone();
+        let isolated = Arc::new(Pointer::default());
+        let mut checked = ToolCtx::new().with_desktop(isolated.clone());
+        checked.ext.insert(Arc::new(DispatchCheck(Box::new(move || {
+            issued.fetch_add(1, Ordering::SeqCst) == 0
+        }))));
+        let result = exec(
+            serde_json::json!({"observe":"none","actions":[
+                {"action":"left_click","coordinate":[10,10]},
+                {"action":"left_click","coordinate":[20,10]},
+                {"action":"left_click","coordinate":[30,10]}
+            ]}),
+            Arc::new(checked),
+        )
+        .await
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(report["completedSteps"], 1);
+        assert_eq!(report["discardedSteps"], 2);
+        assert_eq!(report["steps"][1]["status"], "failed");
+        assert_eq!(report["steps"][2]["status"], "skipped");
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert_eq!(isolated.0.load(Ordering::SeqCst), 1);
+        assert!(fresh.active());
+        assert!(matches!(rx.try_recv(), Ok(OverlayEvent::Move(_, _, None))));
+        assert!(matches!(rx.try_recv(), Ok(OverlayEvent::Click(_))));
+        assert!(matches!(rx.try_recv(), Ok(OverlayEvent::Move(_, _, None))));
+        assert!(rx.try_recv().is_err());
+        // A stop at the move enqueue boundary must still prevent the click.
+        stop_on_move.store(true, Ordering::Release);
         let task = click(50);
-        let Some(OverlayEvent::Move(_, _, Some(ack))) = rx.recv().await else {
-            panic!()
-        };
-        assert!(!task.is_finished());
-        fresh.stop();
-        ack.send(Ok(())).unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(OverlayEvent::Move(_, _, None))
+        ));
         assert_eq!(
             task.await.unwrap().unwrap_err().to_string(),
             "desktop control stopped"

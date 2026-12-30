@@ -10,8 +10,14 @@ pub enum Target {
     Inactive,
 }
 
+#[derive(Default)]
+struct Turn {
+    target: Target,
+    explicit_browser: bool,
+}
+
 pub struct ControlScope {
-    target: Mutex<Target>,
+    turn: Mutex<Turn>,
     desktop_enabled: fn() -> bool,
     auto_desktop: fn() -> bool,
 }
@@ -19,7 +25,7 @@ pub struct ControlScope {
 impl ControlScope {
     pub fn new(desktop_enabled: fn() -> bool) -> Self {
         Self {
-            target: Mutex::default(),
+            turn: Mutex::default(),
             desktop_enabled,
             auto_desktop: || true,
         }
@@ -31,7 +37,20 @@ impl ControlScope {
     }
 
     pub fn begin(&self, target: Target) {
-        *self.target.lock().unwrap() = target;
+        *self.turn.lock().unwrap() = Turn {
+            target,
+            explicit_browser: target == Target::Browser,
+        };
+    }
+
+    /// A visible desktop tool alone does not select it on an Auto turn.
+    pub fn desktop_selected(&self) -> bool {
+        self.turn.lock().unwrap().target == Target::Desktop
+    }
+
+    /// Auto browser tasks can already have loaded the skill before claiming a page.
+    pub fn explicit_browser(&self) -> bool {
+        self.turn.lock().unwrap().explicit_browser
     }
 
     pub fn check(&self, name: &str, claim: bool) -> Result<(), &'static str> {
@@ -40,12 +59,13 @@ impl ControlScope {
             name if name.starts_with("browser_") => Target::Browser,
             _ => return Ok(()),
         };
-        let mut target = self.target.lock().unwrap();
+        let mut turn = self.turn.lock().unwrap();
+        let target = &mut turn.target;
         match (*target, requested) {
             (Target::Inactive, _) => return Err("No foreground device request"),
             (Target::Auto, Target::Desktop) if !(self.auto_desktop)() => return Err("No desktop window is attached"),
             (Target::Browser, Target::Desktop) => return Err("This task is in Husk's built-in browser. Use browser_snapshot and browser_act. Do not switch to desktop tools."),
-            (Target::Desktop, Target::Browser) => return Err("This task targets a desktop application. Use ui_snapshot, screenshot and computer with the named app. Do not open the sidebar."),
+            (Target::Desktop, Target::Browser) => return Err("This task targets a desktop application. Use the latest app image or screenshot(app), then computer with the named app. Do not open the sidebar."),
             (_, Target::Desktop) if !(self.desktop_enabled)() => return Err("Computer control is disabled in settings"),
             (Target::Auto, _) if claim => *target = requested,
             _ => {}

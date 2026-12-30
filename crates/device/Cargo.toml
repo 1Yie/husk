@@ -1,6 +1,6 @@
 [package]
 name = "husk-device"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native desktop input, browser pages and foreground device turns"
 license = "MIT"
@@ -32,3 +32,6 @@ libc.workspace = true
 
 [dev-dependencies]
 agent-kernel.workspace = true
+
+[features]
+observation-metrics = ["agent-computer/metrics"]

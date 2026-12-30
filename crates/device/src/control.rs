@@ -11,6 +11,7 @@ pub fn install(ctx: &mut impl ToolContext) -> Arc<ControlScope> {
     scope
 }
 
+/// Legacy history only. New turns keep the raw /computer command.
 pub const COMPUTER_PROMPT_PREFIX: &str =
     "请使用电脑控制工具（`ui_snapshot`、`screenshot`、`computer`）完成以下桌面操作任务；\
      先观察当前界面状态再操作。执行 `computer` 时优先传 `observe`（阅读网页正文、图片或视觉布局用 \
@@ -34,7 +35,7 @@ pub fn original_device_prompt(raw: &str) -> std::borrow::Cow<'_, str> {
 /// sees the window's available tools until its first authorized device call.
 pub fn requested(text: &str) -> Target {
     match text.split_whitespace().next() {
-        Some("/computer") => Target::Desktop,
+        Some("/computer" | "/电脑控制") => Target::Desktop,
         Some("/browser") => Target::Browser,
         _ => Target::Auto,
     }
@@ -85,9 +86,35 @@ pub fn guarded<C: ToolContext>(mut spec: ToolSpec<C>) -> ToolSpec<C> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_requested_scroll_sequence_reaches_the_native_validator_once() {
+        use agent_kernel::tools::ToolCtx;
+        use serde_json::json;
+        let mut spec = agent_tools_computer::computer::spec::<ToolCtx>();
+        spec.exec = Arc::new(|args, _| {
+            async move {
+                assert_eq!(args["actions"].as_array().unwrap().len(), 3);
+                Ok(agent_tool::ToolResult::text("one batch"))
+            }
+            .boxed()
+        });
+        let spec = guarded(spec);
+        let down =
+            json!({"action":"scroll","coordinate":[210,350],"scroll_direction":"down","pages":0.7});
+        let args = json!({"app":"Reader","snapshot_id":3,"actions":[down, {"action":"wait","duration_ms":50}, down]});
+        let ctx = Arc::new(ToolCtx::new());
+        let review = spec.review.unwrap()(&args, &ctx);
+        assert!(review.deny.is_none());
+        if let Some(prepare) = review.prepare {
+            prepare.await.unwrap();
+        }
+        assert_eq!((spec.exec)(args, ctx).await.unwrap().content, "one batch");
+    }
+
     #[test]
     fn only_exact_leading_commands_set_the_environment() {
         assert_eq!(requested("  /computer 打开内置浏览器"), Target::Desktop);
+        assert_eq!(requested("/电脑控制 打开 Chrome"), Target::Desktop);
         assert_eq!(requested("/browser\n打开 Chrome"), Target::Browser);
         for text in [
             "打开百度搜索",

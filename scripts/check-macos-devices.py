@@ -105,6 +105,12 @@ if __name__ == "__main__":
     for case, (variables, success) in CASES.items():
         exercise(executables[case], variables, success)
     desktop = executables["native_desktop"]
+    exercise(
+        desktop,
+        {"HUSK_TEST_NATIVE_DESKTOP": "1", "HUSK_TEST_MANAGED_WAIT": "1",
+         "HUSK_TEST_CLICK_ORDER": "1"},
+        "Chat stayed above external target throughout click without changing focus",
+    )
     for mode in (["local", "native"] if options.native_click else ["local"]):
         exercise(
             desktop,
