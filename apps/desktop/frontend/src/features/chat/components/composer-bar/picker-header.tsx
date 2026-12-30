@@ -18,7 +18,7 @@ export function LevelHeader({
 	trailing?: React.ReactNode;
 }) {
 	return (
-		<div className="flex items-center gap-1 px-2 py-1">
+		<div className="flex min-h-9 items-center gap-1 px-2 py-1">
 			<button
 				type="button"
 				aria-label="返回"
@@ -38,7 +38,9 @@ export function LevelHeader({
 			</button>
 			<span className={cn('text-xs leading-5', OVERLAY_HEADING)}>{title}</span>
 			{trailing && (
-				<div className="ml-auto flex items-center gap-2">{trailing}</div>
+				<div className="flex min-w-0 flex-1 items-center justify-end gap-2">
+					{trailing}
+				</div>
 			)}
 		</div>
 	);

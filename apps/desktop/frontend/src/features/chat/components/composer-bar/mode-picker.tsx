@@ -25,8 +25,9 @@ import {
 	SlidersHorizontal,
 	ChevronsUpDown,
 } from '@keyline-icons/react';
+import { OVERLAY_HEADING } from '@/lib/theme';
 import { cn } from '@/lib/utils';
-import { OVERLAY_HEADING, SURFACE_OVERLAY_SELECTED } from '@/lib/theme';
+
 import type { ToolbarDensity } from '@/features/chat/components/composer-bar/toolbar-density';
 import styles from './mode-picker.module.css';
 import { useRef, useState } from 'react';
@@ -127,12 +128,15 @@ const HINTS = {
 function ModeChoice({
 	choice,
 	active,
+	preview,
 	onSelect,
 }: {
 	choice: ModeSpec;
 	active: boolean;
+	preview: boolean;
 	onSelect: (value: string) => Promise<void>;
 }) {
+	const Icon = choice.icon;
 	const item = useRef<HTMLDivElement>(null);
 	// Each exiting tooltip must keep its own position when focus changes rows.
 	const [placement, setPlacement] = useState({ open: false, offset: 6 });
@@ -149,7 +153,6 @@ function ModeChoice({
 			});
 		else setPlacement((prev) => ({ ...prev, open: false }));
 	}
-	const Icon = choice.icon;
 
 	const hint = 'desc' in choice ? choice.desc : HINTS[choice.value];
 	return (
@@ -167,20 +170,20 @@ function ModeChoice({
 					data-current={active}
 					onSelect={() => void onSelect(choice.value)}
 					ref={item}
-					density="compact"
 					className={cn(
 						styles.tile,
-						'text-xs font-medium',
-						active && SURFACE_OVERLAY_SELECTED
+						'px-0 py-1 text-xs font-medium focus:bg-transparent',
+						!preview && 'focus-visible:bg-[var(--husk-overlay-highlight)]'
 					)}
 				>
-					<span className={cn(styles.face, choice.tone)}>
-						<span className="flex h-6 items-center justify-center">
-							<Icon aria-hidden className="size-4" />
-						</span>
-						<span className={cn(!active && 'text-neutral-700')}>
-							{choice.label}
-						</span>
+					<span
+						className={cn(
+							'flex items-center gap-1',
+							preview ? choice.tone : 'text-neutral-600'
+						)}
+					>
+						<Icon aria-hidden className="size-3.5 shrink-0" />
+						{choice.label}
 					</span>
 				</DropdownMenuItem>
 			</TooltipTrigger>
@@ -197,25 +200,140 @@ function ModeChoice({
 }
 
 function ModeSection({
+	alignStart = false,
+	showTitle,
 	title,
 	choices,
 	current,
 	onSelect,
 }: {
+	alignStart?: boolean;
+	showTitle: boolean;
 	title: string;
 	choices: readonly ModeSpec[];
 	current: ModeSpec;
 	onSelect: (value: string) => Promise<void>;
 }) {
+	const selected = choices.findIndex(
+		(choice) => choice.value === current.value
+	);
+	const [preview, setPreview] = useState<number | null>(null);
+	const position = preview ?? selected;
+	// Keep four choices balanced in two rows and cap longer menus at three columns.
+	const columns =
+		choices.length === 4 ? 2 : Math.min(3, Math.max(1, choices.length));
+	const rows = Math.ceil(choices.length / columns);
+	const cellWidth = Math.max(
+		58,
+		...choices.map(({ label }) => label.length * 12 + 32)
+	);
+	const press = useRef<{
+		id: number;
+		x: number;
+		y: number;
+		dragging: boolean;
+	} | null>(null);
+	const suppressClick = useRef(false);
+
+	function segment(event: React.PointerEvent<HTMLDivElement>) {
+		const rect = event.currentTarget.getBoundingClientRect();
+		if (
+			!rect.width ||
+			event.clientX < rect.left ||
+			event.clientX >= rect.right ||
+			event.clientY < rect.top ||
+			event.clientY >= rect.bottom
+		)
+			return null;
+		const column = Math.floor(
+			((event.clientX - rect.left) * columns) / rect.width
+		);
+		const row = Math.floor(((event.clientY - rect.top) * rows) / rect.height);
+		const index = row * columns + column;
+		return index < choices.length ? index : null;
+	}
+
+	function cancelDrag() {
+		press.current = null;
+		setPreview(null);
+	}
+
 	return (
 		<DropdownMenuGroup aria-label={title}>
-			<DropdownMenuLabel className={OVERLAY_HEADING}>{title}</DropdownMenuLabel>
-			<div className="flex flex-wrap gap-0.5">
-				{choices.map((choice) => (
+			{showTitle && (
+				<DropdownMenuLabel className={cn(OVERLAY_HEADING, 'py-1 text-xs')}>
+					{title}
+				</DropdownMenuLabel>
+			)}
+
+			<div
+				className={cn(styles.track, alignStart && styles.alignStart)}
+				style={{
+					width: columns * cellWidth,
+					gridTemplateColumns: `repeat(${columns}, 1fr)`,
+				}}
+				onPointerDown={(event) => {
+					if (event.button !== 0 || event.isPrimary === false) return;
+					suppressClick.current = false;
+					press.current = {
+						id: event.pointerId,
+						x: event.clientX,
+						y: event.clientY,
+						dragging: false,
+					};
+					event.currentTarget.setPointerCapture(event.pointerId);
+				}}
+				onPointerMove={(event) => {
+					const start = press.current;
+					if (!start || start.id !== event.pointerId) return;
+					if (Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 4)
+						start.dragging = true;
+					if (start.dragging) setPreview(segment(event));
+				}}
+				onPointerCancel={cancelDrag}
+				onLostPointerCapture={cancelDrag}
+				onPointerUpCapture={(event) => {
+					const start = press.current;
+					if (!start || start.id !== event.pointerId) return;
+					const track = event.currentTarget;
+					cancelDrag();
+					// Without capture, a regular tap already goes to the Radix item.
+					if (!start.dragging && !track.hasPointerCapture(event.pointerId))
+						return;
+					event.preventDefault();
+					suppressClick.current = true;
+					const index = segment(event);
+					if (index !== null) {
+						// Let Radix handle selection and closing just as for Enter.
+						track
+							.querySelectorAll<HTMLElement>('[role="menuitem"]')
+							[index]?.click();
+					}
+				}}
+				onClickCapture={(event) => {
+					if (suppressClick.current && event.detail > 0) {
+						event.preventDefault();
+						event.stopPropagation();
+					}
+				}}
+			>
+				{position >= 0 && (
+					<span
+						aria-hidden
+						className={cn(styles.thumb, 'rounded-lg')}
+						style={{
+							width: 100 / columns + '%',
+							height: 100 / rows + '%',
+							transform: `translate(${(position % columns) * 100}%, ${Math.floor(position / columns) * 100}%)`,
+						}}
+					/>
+				)}
+				{choices.map((choice, index) => (
 					<ModeChoice
 						key={choice.value}
 						choice={choice}
-						active={current.value === choice.value}
+						active={selected === index}
+						preview={position === index}
 						onSelect={onSelect}
 					/>
 				))}
@@ -225,7 +343,7 @@ function ModeSection({
 }
 
 const PANEL =
-	'w-60 max-w-[calc(100vw-1rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto';
+	'max-w-[calc(100vw-1rem)] max-h-[min(20rem,var(--radix-dropdown-menu-content-available-height))] overflow-y-auto';
 
 function moveAcross(event: React.KeyboardEvent<HTMLDivElement>) {
 	if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
@@ -269,6 +387,7 @@ export function ModePicker({
 	density?: ToolbarDensity;
 }) {
 	const modes = availableModes(permissionModes);
+	const folded = density === 'tight' && !officeMode;
 	const permission = modes.find((m) => m.value === mode) ?? PERMISSION_MODES[0];
 	const agent =
 		AGENT_MODES.find((m) => m.value === agentMode) ?? AGENT_MODES[0];
@@ -288,6 +407,7 @@ export function ModePicker({
 	};
 	const agents = (
 		<ModeSection
+			showTitle={folded}
 			title="代理模式"
 			choices={agentModes}
 			current={agent}
@@ -296,6 +416,8 @@ export function ModePicker({
 	);
 	const permissions = (
 		<ModeSection
+			alignStart
+			showTitle={folded}
 			title="权限模式"
 			choices={modes}
 			current={permission}
@@ -304,27 +426,21 @@ export function ModePicker({
 	);
 	return (
 		<>
-			{!officeMode && density === 'tight' && (
+			{folded && (
 				<DropdownMenu>
-					<Tooltip>
-						<TooltipTrigger asChild>
-							<DropdownMenuTrigger asChild>
-								<button
-									type="button"
-									ref={collapsedTrigger}
-									aria-label="模式与权限"
-									className={ICON_PILL}
-								>
-									<SlidersHorizontal
-										aria-hidden
-										className="size-3.5 text-neutral-500"
-									/>
-									{chevron}
-								</button>
-							</DropdownMenuTrigger>
-						</TooltipTrigger>
-						<TooltipContent side="top">模式与权限</TooltipContent>
-					</Tooltip>
+					<DropdownMenuTrigger asChild>
+						<button
+							type="button"
+							ref={collapsedTrigger}
+							aria-label="模式与权限"
+							className={cn(ICON_PILL, 'size-7 p-0')}
+						>
+							<SlidersHorizontal
+								aria-hidden
+								className="size-3.5 text-neutral-500"
+							/>
+						</button>
+					</DropdownMenuTrigger>
 					<DropdownMenuContent
 						align="start"
 						side="top"

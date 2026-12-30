@@ -1,14 +1,53 @@
+.track {
+	position: relative;
+	display: grid;
+	grid-auto-rows: 1fr;
+	max-width: 100%;
+	min-width: 100%;
+	touch-action: none;
+	user-select: none;
+}
+
+/* Inset both highlights without changing the grid or drag targets. */
+.thumb,
 .tile {
-	flex: 1 0 30%;
+	border: 2px solid transparent;
+	background-clip: padding-box;
+}
+
+.thumb {
+	position: absolute;
+	top: 0;
+	left: 0;
+	background-color: var(--husk-overlay-highlight);
+	pointer-events: none;
+	transition: transform 140ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.thumb {
+		transition: none;
+	}
+}
+
+.tile {
 	min-width: 0;
 	justify-content: center;
+	white-space: nowrap;
 }
-.face {
-	display: flex;
-	flex-direction: column;
-	align-items: center;
-	width: 100%;
-	height: 56px;
-	justify-content: center;
-	gap: 5px;
+
+.alignStart .tile {
+	justify-content: flex-start;
+	padding-inline-start: 6px;
+}
+
+@media (max-width: 260px) {
+	.track .tile > span {
+		gap: 2px;
+	}
+
+	.track svg {
+		width: 12px;
+		height: 12px;
+	}
 }

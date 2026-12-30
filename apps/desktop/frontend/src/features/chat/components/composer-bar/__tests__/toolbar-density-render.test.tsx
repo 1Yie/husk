@@ -2,7 +2,7 @@
 // main column is wide, icons at 480px, and one folded mode button at 360px —
 // the row that used to squeeze three pills until their labels vanished.
 
-import { screen } from '@testing-library/react';
+import { fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { ComposerBar } from '../index';
@@ -52,7 +52,8 @@ describe('composer toolbar density', () => {
 		expect(screen.queryByRole('button', { name: '权限模式' })).toBeNull();
 
 		const trigger = screen.getByRole('button', { name: '模式与权限' });
-		expect(trigger.querySelectorAll('svg')).toHaveLength(2);
+		expect(trigger.querySelectorAll('svg')).toHaveLength(1);
+		expect(trigger).not.toHaveAttribute('data-husk-tooltip-trigger');
 		await user.click(trigger);
 		// Both groups stay one click away, each item naming itself in full.
 		expect(
@@ -61,12 +62,41 @@ describe('composer toolbar density', () => {
 		expect(screen.getByRole('menuitem', { name: /默认/ })).toBeInTheDocument();
 		expect(screen.getByRole('menuitem', { name: /计划/ })).toBeInTheDocument();
 
+		for (const option of screen.getAllByRole('menuitem')) {
+			expect(option.querySelector('svg')).toBeInTheDocument();
+		}
+
 		// The folded menu drives the same handlers the pills always did.
 		await user.click(screen.getByRole('menuitem', { name: /计划/ }));
 		expect(tauri.invoke).toHaveBeenCalledWith('agent_cmd', {
 			cmd: { SetAgentMode: { mode: 'plan' } },
 			target: { root: '/ws', id: 1 },
 		});
+	});
+
+	test('dragging down selects the permission in the same column only on release', async () => {
+		const user = await composerAt(360);
+		await user.click(screen.getByRole('button', { name: '模式与权限' }));
+		const track = screen.getByRole('menuitem', { name: '默认' }).parentElement!;
+		vi.spyOn(track, 'getBoundingClientRect').mockReturnValue(
+			new DOMRect(0, 0, 240, 56)
+		);
+		const pointer = {
+			isPrimary: true,
+			pointerId: 1,
+			button: 0,
+			clientX: 40,
+			clientY: 42,
+		};
+		fireEvent.pointerDown(track, { ...pointer, clientY: 14 });
+		fireEvent.pointerMove(track, pointer);
+		const commands = () =>
+			tauri.invoke.mock.calls
+				.filter(([cmd]) => cmd === 'agent_cmd')
+				.map(([, args]) => args?.cmd);
+		expect(commands()).toEqual([]);
+		fireEvent.pointerUp(track, pointer);
+		expect(commands()).toEqual([{ SetPermissionMode: { mode: 'dontAsk' } }]);
 	});
 
 	test('a mid row keeps the mode icons and drops their labels', async () => {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Brain, Check, Zap } from '@keyline-icons/react';
-import { SearchBox, matchQuery } from '@/components/ui/search-box';
+import { Brain, Check, Search, X, Zap } from '@keyline-icons/react';
+import { matchQuery } from '@/components/ui/search-box';
 import {
 	DropdownMenuGroup,
 	DropdownMenuItem,
@@ -8,7 +8,12 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { TruncatedText } from '@/components/ui/truncated-text';
 import { groupOptions } from '@/lib/group-options';
-import { SURFACE_OVERLAY_SELECTED } from '@/lib/theme';
+import {
+	BORDER_OVERLAY_DIVIDER,
+	INK_OVERLAY_SECONDARY,
+	SURFACE_OVERLAY_HOVER,
+	SURFACE_OVERLAY_SELECTED,
+} from '@/lib/theme';
 import { cn } from '@/lib/utils';
 import type * as agent from '@/lib/agent-ipc/index';
 import { LevelHeader } from './picker-header';
@@ -201,47 +206,92 @@ export function ModelPanel({
 
 	return (
 		<>
-			<LevelHeader title="模型" onBack={onBack} />
-			{models.length > 0 && (
-				<div className="px-1.5 pt-0.5 pb-1.5">
-					<SearchBox
-						value={query}
-						inputRef={input}
-						placeholder="搜索模型"
-						className="ml-0 w-full sm:w-full"
-						onChange={setQuery}
-						onCompositionStart={ime.onCompositionStart}
-						onCompositionUpdate={ime.onCompositionUpdate}
-						onCompositionEnd={ime.onCompositionEnd}
-						onKeyDown={(event) => {
-							// Keep editing keys and IME input away from menu typeahead.
-							event.stopPropagation();
-							if (ime.shouldIgnoreKeyDown(event)) {
-								if (event.key === 'Escape') event.nativeEvent.stopPropagation();
-								return;
-							}
-							if (event.key === 'Escape' && query) {
-								event.preventDefault();
-								event.nativeEvent.stopPropagation();
-								setQuery('');
-							} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-								event.preventDefault();
-								const items =
-									rows.current?.querySelectorAll<HTMLElement>(
-										'[role="menuitem"]'
-									);
-								items?.[
-									event.key === 'ArrowDown' ? 0 : items.length - 1
-								]?.focus();
-							} else if (event.key === 'Enter') {
-								event.preventDefault();
-								const first = sections[0]?.items[0];
-								if (terms && first) onSelect(first);
-							}
-						}}
-					/>
-				</div>
-			)}
+			<LevelHeader
+				title="模型"
+				onBack={onBack}
+				trailing={
+					models.length > 0 && (
+						<>
+							<label
+								className="group ml-2 flex h-7 min-w-0 flex-1 cursor-text
+									items-center gap-2"
+							>
+								<span
+									aria-hidden
+									className={cn('h-4 border-l', BORDER_OVERLAY_DIVIDER)}
+								/>
+								<Search
+									aria-hidden
+									className={cn(
+										'size-3.5 shrink-0 group-focus-within:text-neutral-900',
+										INK_OVERLAY_SECONDARY
+									)}
+								/>
+								<input
+									ref={input}
+									aria-label="搜索模型"
+									placeholder="搜索模型"
+									className="h-full min-w-0 flex-1 bg-transparent text-[13px]
+										text-neutral-900 outline-none placeholder:text-neutral-500"
+									value={query}
+									onChange={(event) => setQuery(event.target.value)}
+									onCompositionStart={ime.onCompositionStart}
+									onCompositionUpdate={ime.onCompositionUpdate}
+									onCompositionEnd={ime.onCompositionEnd}
+									onKeyDown={(event) => {
+										// Keep editing keys and IME input away from menu typeahead.
+										event.stopPropagation();
+										if (ime.shouldIgnoreKeyDown(event)) {
+											if (event.key === 'Escape')
+												event.nativeEvent.stopPropagation();
+											return;
+										}
+										if (event.key === 'Escape' && query) {
+											event.preventDefault();
+											event.nativeEvent.stopPropagation();
+											setQuery('');
+										} else if (
+											event.key === 'ArrowDown' ||
+											event.key === 'ArrowUp'
+										) {
+											event.preventDefault();
+											const items =
+												rows.current?.querySelectorAll<HTMLElement>(
+													'[role="menuitem"]'
+												);
+											items?.[
+												event.key === 'ArrowDown' ? 0 : items.length - 1
+											]?.focus();
+										} else if (event.key === 'Enter') {
+											event.preventDefault();
+											const first = sections[0]?.items[0];
+											if (terms && first) onSelect(first);
+										}
+									}}
+								/>
+							</label>
+							{query && (
+								<button
+									type="button"
+									aria-label="清除搜索"
+									className={cn(
+										`flex size-6 shrink-0 items-center justify-center
+										rounded-full`,
+										INK_OVERLAY_SECONDARY,
+										SURFACE_OVERLAY_HOVER
+									)}
+									onClick={() => {
+										setQuery('');
+										input.current?.focus();
+									}}
+								>
+									<X aria-hidden className="size-3.5" />
+								</button>
+							)}
+						</>
+					)
+				}
+			/>
 			<DropdownMenuSeparator className="my-0" />
 			<DropdownMenuGroup
 				ref={listRef}
@@ -256,7 +306,7 @@ export function ModelPanel({
 						: undefined
 				}
 				className="no-scrollbar
-					max-h-[min(14.5rem,calc(var(--radix-dropdown-menu-content-available-height)-5.75rem))]
+					max-h-[min(17rem,calc(var(--radix-dropdown-menu-content-available-height)-3rem))]
 					overflow-x-hidden overflow-y-auto pb-1"
 			>
 				<div ref={rows}>
