@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -30,12 +31,15 @@ def build():
     for name in CASES:
         command.extend(["--test", name])
     command.extend(["--no-run", "--message-format=json-render-diagnostics"])
-    return artifacts(command, "test", CASES)
+    # Embed the real cursor overlay so the WebView can acknowledge moves
+    # without a running Vite server or a prebuilt frontend.
+    config = {"build": {"devUrl": None, "frontendDist": "./frontend/public"}}
+    return artifacts(command, "test", CASES, env={**os.environ, "TAURI_CONFIG": json.dumps(config)})
 
 
-def artifacts(command, kind, names):
+def artifacts(command, kind, names, *, env=None):
     # Test harnesses and ordinary binaries can live in unrelated Cargo directories.
-    output = subprocess.check_output(command, cwd=ROOT, text=True)
+    output = subprocess.check_output(command, cwd=ROOT, text=True, env=env)
     binaries = {}
     for line in output.splitlines():
         event = json.loads(line)
